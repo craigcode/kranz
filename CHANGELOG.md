@@ -5,6 +5,11 @@ Notable user-visible changes are documented here. This project follows
 
 ## Unreleased
 
+- Fixed: `kranz serve`'s `/api/hooks/github` and `/api/hooks/sentry` routes
+  no longer echo a config-load failure's filesystem path to an unsigned
+  caller (the full error still goes to the server's stderr log), and both
+  routes now do their config, git, and ticket-draft file work on the
+  blocking pool instead of the async runtime worker.
 - Fixed: `kranz serve` now requires the mutation token on every
   non-GET/HEAD request (PUT, PATCH, DELETE, and any other method), not
   just POST, closing a gap where a tokenless mutation could reach an

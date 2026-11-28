@@ -130,7 +130,10 @@ draft parks for review like a plain fix label and the ticket records
 inside the local `hooks` object to enable your own comment triggers.
 Workflow-failure triggers remain independent of this comment allowlist, but
 must originate in the receiving repository; a fork's matching branch name
-does not authorize a draft.
+does not authorize a draft. A malformed or operator-only-key config, from
+either webhook route, never echoes its filesystem path (or any config
+content) back to the caller — the response is a fixed, generic error and the
+full error goes to the server's own log.
 In a multi-repository
 serve the repo-scoped twin `/api/repos/:repoId/hooks/github` verifies against
 THAT repository's config and identity. CI-failure triggers are capped: at most `hooks.ciDraftsPerHour` new tickets (default 3) are drafted per rolling hour, and a further failing run is answered `429` with `outcome: "rate-limited"`. The project file may lower that number and may not raise it.
