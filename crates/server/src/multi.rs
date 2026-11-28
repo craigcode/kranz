@@ -572,31 +572,40 @@ fn lexical_normalize(path: &Path) -> PathBuf {
     normalized
 }
 
+/// Category string for an unmountable repository root, with no filesystem
+/// path embedded — these reasons reach unauthenticated callers via
+/// `repo_unavailable_handler`'s 503. The full detail (path and, for the last
+/// case, the underlying Git error) is logged to stderr at startup instead
+/// (see the call site in [`MultiRepoHost::from_config`]).
 fn repository_unavailable_reason(root: &Path) -> Option<String> {
-    if !root.exists() {
-        return Some(format!(
-            "repository root does not exist: {}",
-            root.display()
-        ));
-    }
-    if !root.is_dir() {
-        return Some(format!(
-            "repository root is not a directory: {}",
-            root.display()
-        ));
-    }
-    if !root.join(".git").exists() {
-        return Some(format!(
-            "repository root is not a Git worktree: {}",
-            root.display()
-        ));
-    }
-    GitRepo::open(root).err().map(|error| {
-        format!(
-            "repository root is not a usable Git worktree: {} ({error})",
-            root.display()
+    let (category, detail) = if !root.exists() {
+        (
+            "repository root does not exist",
+            format!("repository root does not exist: {}", root.display()),
         )
-    })
+    } else if !root.is_dir() {
+        (
+            "repository root is not a directory",
+            format!("repository root is not a directory: {}", root.display()),
+        )
+    } else if !root.join(".git").exists() {
+        (
+            "repository root is not a Git worktree",
+            format!("repository root is not a Git worktree: {}", root.display()),
+        )
+    } else if let Err(error) = GitRepo::open(root) {
+        (
+            "repository root is not a usable Git worktree",
+            format!(
+                "repository root is not a usable Git worktree: {} ({error})",
+                root.display()
+            ),
+        )
+    } else {
+        return None;
+    };
+    eprintln!("kranz serve: {detail}");
+    Some(category.to_string())
 }
 
 fn fallback_repo_id(root: &Path) -> String {

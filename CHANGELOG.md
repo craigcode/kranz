@@ -5,6 +5,12 @@ Notable user-visible changes are documented here. This project follows
 
 ## Unreleased
 
+- Fixed: `kranz serve` now requires the mutation token on every
+  non-GET/HEAD request (PUT, PATCH, DELETE, and any other method), not
+  just POST, closing a gap where a tokenless mutation could reach an
+  unavailable repository's 503 handler before authentication; that
+  handler's `detail` field no longer embeds the repository's filesystem
+  path, which is instead logged to stderr at startup.
 - Fixed: a worker that was denied a command but carried on and later
   failed for another reason is no longer parked for a grant to lift that
   deny rule; the run goes to the normal judgement and respawn budget, and

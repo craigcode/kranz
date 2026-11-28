@@ -1030,8 +1030,9 @@ struct HostGate {
     bind_is_loopback: bool,
 }
 
-/// Require mutation authority on protected POST routes. Gated GET/HEAD reads
-/// accept either token in the header, but only read authority in a query.
+/// Require mutation authority on every protected non-GET/HEAD route (POST,
+/// PUT, PATCH, DELETE, and anything else). Gated GET/HEAD reads accept
+/// either token in the header, but only read authority in a query.
 /// Browser WebSockets obtain that read authority through [`read_token`];
 /// rejecting mutation tokens in URLs also protects non-WebSocket reads.
 /// Hook routes apply their own authentication at registration instead.
@@ -1053,9 +1054,8 @@ async fn require_mutation_token(
         || (path.ends_with("/report.md")
             && axum::extract::Query::<rest::ReportQuery>::try_from_uri(request.uri())
                 .map_or(true, |query| query.review));
-    let needs_auth = !is_health
-        && (request.method() == Method::POST
-            || ((gate.require_read_token || human_review) && is_read));
+    let needs_auth =
+        !is_health && (!is_read || ((gate.require_read_token || human_review) && is_read));
     if needs_auth {
         let read_ok = |presented: &str| is_read && token_matches(presented, &gate.read_authority);
         let header_ok = request
