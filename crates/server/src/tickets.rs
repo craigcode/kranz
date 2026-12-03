@@ -67,6 +67,8 @@ pub(crate) async fn get_ticket(
 /// `GET /api/missions/:id/ws` feed and the terminal outcome (Review vs
 /// NeedsContext) via `GET /api/tickets/:slug`. 400 for an invalid slug, 404
 /// for a missing ticket — both checked synchronously before anything spawns.
+const SERVE_CONSENT_ACTOR: &str = "serve:mutation-capability";
+
 pub(crate) async fn draft_ticket(
     State(server): State<Arc<ServerState>>,
     UrlPath(slug): UrlPath<String>,
@@ -74,8 +76,14 @@ pub(crate) async fn draft_ticket(
 ) -> Result<impl IntoResponse, ApiError> {
     Ticket::ensure_valid_slug(&slug)
         .map_err(|e| ApiError::bad_request(format!("invalid ticket slug '{slug}': {e}")))?;
+    let claim = server.host.claim_draft(&slug)?;
     if !body.is_empty() && !body.iter().all(|b| b.is_ascii_whitespace()) {
         let value = crate::host::parse_body(&body)?;
+        if value.get("actor").is_some() {
+            return Err(ApiError::unprocessable(
+                "consent actor is assigned by the server",
+            ));
+        }
         let consent_signal = value
             .get("consentSignal")
             .and_then(Value::as_bool)
@@ -85,17 +93,11 @@ pub(crate) async fn draft_ticket(
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        let actor = value
-            .get("actor")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("dashboard:operator");
         if consent_signal {
             kranz_engine::signals::proposal::consent_signal_proposal(
                 server.host.repo_root(),
                 &slug,
-                actor,
+                SERVE_CONSENT_ACTOR,
                 traced_from_mission,
                 None,
             )?;
@@ -103,7 +105,7 @@ pub(crate) async fn draft_ticket(
             Ticket::seed_traced_from_mission(server.host.repo_root(), &slug, traced)?;
         }
     }
-    let mission_id = server.host.draft_async(&slug, false).await?;
+    let mission_id = server.host.draft_async_claimed(&slug, false, claim).await?;
     Ok((
         StatusCode::ACCEPTED,
         Json(json!({ "missionId": mission_id })),

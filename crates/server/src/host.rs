@@ -51,7 +51,7 @@ use kranz_engine::queue;
 use kranz_engine::ticket::Ticket;
 use kranz_engine::types::{MissionConfig, MissionStatus, Plan, TokenUsage};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -118,6 +118,12 @@ pub struct MissionHost {
     /// The single tracked background queue drain slot (see
     /// [`MissionHost::drain`]).
     drain: Mutex<DrainSlot>,
+    /// Ticket slugs with an in-flight `POST /api/tickets/:slug/draft`: the
+    /// single-start claim (see [`MissionHost::claim_draft`]) that closes the
+    /// check-then-act race between the `Ticket::read_state` check and the
+    /// `TicketState::Drafting` write in [`MissionHost::draft_async_claimed`].
+    /// Never held across an `.await` — lock, mutate, unlock.
+    draft_claims: Mutex<HashSet<String>>,
     /// Shared by every repository in a [`crate::MultiRepoHost`]. A permit is
     /// held for the complete background mission/drain lifetime, so the
     /// operator's `host.maxConcurrentRepos` is a real spend/load bound.
@@ -202,6 +208,26 @@ fn drain_state_json(state: &DrainState) -> Value {
     })
 }
 
+/// RAII single-start claim on a ticket slug's draft (see
+/// [`MissionHost::claim_draft`]): removes the slug from the host's
+/// `draft_claims` set on drop, whether that is an early return (bad slug,
+/// missing ticket, conflicting state, backend/engine error) or the normal
+/// release once `TicketState::Drafting` is persisted and the mission is
+/// registered.
+pub(crate) struct DraftClaim<'a> {
+    claims: &'a Mutex<HashSet<String>>,
+    slug: String,
+}
+
+impl Drop for DraftClaim<'_> {
+    fn drop(&mut self) {
+        self.claims
+            .lock()
+            .expect("draft claims lock")
+            .remove(&self.slug);
+    }
+}
+
 /// A tracked background drain: the task handle plus the state it shares with
 /// this host. `join.is_finished()` is how [`MissionHost::drain`] decides
 /// whether a tracked drain is still live.
@@ -233,6 +259,7 @@ impl MissionHost {
             missions: Arc::new(Mutex::new(HashMap::new())),
             sweeper: Mutex::new(None),
             drain: Mutex::new(DrainSlot::Idle),
+            draft_claims: Mutex::new(HashSet::new()),
             global_run_permits: None,
             gate_executor: real_gate_executor(),
             readiness_front_cache: Mutex::new(None),
@@ -249,6 +276,7 @@ impl MissionHost {
             missions: Arc::new(Mutex::new(HashMap::new())),
             sweeper: Mutex::new(None),
             drain: Mutex::new(DrainSlot::Idle),
+            draft_claims: Mutex::new(HashSet::new()),
             global_run_permits: None,
             gate_executor: real_gate_executor(),
             readiness_front_cache: Mutex::new(None),
@@ -270,6 +298,7 @@ impl MissionHost {
             missions: Arc::new(Mutex::new(HashMap::new())),
             sweeper: Mutex::new(None),
             drain: Mutex::new(DrainSlot::Idle),
+            draft_claims: Mutex::new(HashSet::new()),
             global_run_permits: None,
             gate_executor: Arc::new(gate_executor),
             readiness_front_cache: Mutex::new(None),
@@ -288,6 +317,7 @@ impl MissionHost {
             missions: Arc::new(Mutex::new(HashMap::new())),
             sweeper: Mutex::new(None),
             drain: Mutex::new(DrainSlot::Idle),
+            draft_claims: Mutex::new(HashSet::new()),
             global_run_permits: Some(global_run_permits),
             gate_executor: real_gate_executor(),
             readiness_front_cache: Mutex::new(None),
@@ -309,6 +339,7 @@ impl MissionHost {
             missions: Arc::new(Mutex::new(HashMap::new())),
             sweeper: Mutex::new(None),
             drain: Mutex::new(DrainSlot::Idle),
+            draft_claims: Mutex::new(HashSet::new()),
             global_run_permits: Some(global_run_permits),
             gate_executor: real_gate_executor(),
             readiness_front_cache: Mutex::new(None),
@@ -454,6 +485,41 @@ impl MissionHost {
     /// mission id right away. The final outcome (Review vs NeedsContext) is
     /// read back later via `GET /api/tickets/:slug`.
     pub async fn draft_async(&self, slug: &str, then_enqueue: bool) -> Result<String, ApiError> {
+        let claim = self.claim_draft(slug)?;
+        self.draft_async_claimed(slug, then_enqueue, claim).await
+    }
+
+    /// Takes the per-slug in-flight claim that makes a draft single-start: a
+    /// losing concurrent `POST /api/tickets/:slug/draft` fails here, before
+    /// the state read, with no file or ledger work done. Callers that must
+    /// take the claim before other side effects (`draft_ticket` consents a
+    /// signal proposal before drafting) call this directly and pass the
+    /// claim into [`Self::draft_async_claimed`]; [`Self::draft_async`] and
+    /// `hooks.rs` just take it themselves.
+    pub(crate) fn claim_draft(&self, slug: &str) -> Result<DraftClaim<'_>, ApiError> {
+        let mut claims = self.draft_claims.lock().expect("draft claims lock");
+        if !claims.insert(slug.to_string()) {
+            return Err(ApiError::conflict(format!(
+                "ticket '{slug}' is already being drafted"
+            )));
+        }
+        Ok(DraftClaim {
+            claims: &self.draft_claims,
+            slug: slug.to_string(),
+        })
+    }
+
+    /// [`Self::draft_async`]'s body, given an already-taken [`DraftClaim`].
+    /// The claim is held across the check-then-act window (the
+    /// `Ticket::read_state` check through the `TicketState::Drafting` write
+    /// and mission registration) and dropped — releasing the slug — right
+    /// after, or on any earlier error return (rollback included).
+    pub(crate) async fn draft_async_claimed(
+        &self,
+        slug: &str,
+        then_enqueue: bool,
+        claim: DraftClaim<'_>,
+    ) -> Result<String, ApiError> {
         use kranz_engine::ticket::TicketState;
         Ticket::ensure_valid_slug(slug)?;
         let ticket_path = Ticket::tickets_dir(&self.repo_root).join(format!("{slug}.md"));
@@ -507,6 +573,9 @@ impl MissionHost {
             .expect("missions registry lock")
             .insert(id.clone(), new_planning(Arc::clone(&cell)));
         self.ensure_sweeper_started();
+        // The persisted Drafting state now rejects any later concurrent
+        // request itself, so the in-flight claim can release here.
+        drop(claim);
 
         let repo_root = self.repo_root.clone();
         let missions = Arc::clone(&self.missions);
