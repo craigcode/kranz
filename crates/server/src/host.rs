@@ -625,16 +625,27 @@ impl MissionHost {
         Ok(id)
     }
 
-    /// `POST /api/tickets/:slug/approve`: the shared `kranz_engine::deps`
-    /// gate (cycle detection, unsatisfied-blocker refusal) plus the
-    /// enqueue side effects — the exact same core `kranz_cli`'s `kranz
-    /// ticket approve` calls, so the CLI and REST surfaces can never drift.
-    /// Runs on the blocking pool: the gate reads several ticket/status/event
-    /// log files synchronously.
+    /// The shared `kranz_engine::deps` gate (cycle detection, unsatisfied-
+    /// blocker refusal) plus the enqueue side effects — the exact same core
+    /// `kranz_cli`'s `kranz ticket approve` calls, so the CLI and REST
+    /// surfaces can never drift.
     ///
     /// `reviewed_mission` is the drafted mission the calling surface showed
     /// the operator, if it showed one; a ticket re-drafted since is refused.
-    pub async fn approve_ticket(
+    pub fn approve_ticket(
+        &self,
+        slug: &str,
+        force: bool,
+        reviewed_mission: Option<&str>,
+    ) -> Result<deps::ApprovedTicket, ApiError> {
+        deps::approve_reviewed_ticket(&self.repo_root, slug, reviewed_mission, force)
+            .map_err(ApiError::from)
+    }
+
+    /// `POST /api/tickets/:slug/approve`'s variant of [`Self::approve_ticket`],
+    /// run on the blocking pool because the gate reads several ticket,
+    /// status and event-log files synchronously.
+    pub async fn approve_ticket_on_blocking_pool(
         &self,
         slug: &str,
         force: bool,

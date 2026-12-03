@@ -226,7 +226,10 @@ pub(crate) async fn approve_ticket(
         ),
         None => None,
     };
-    let approved = server.host.approve_ticket(&slug, force, shown).await?;
+    let approved = server
+        .host
+        .approve_ticket_on_blocking_pool(&slug, force, shown)
+        .await?;
     Ok(Json(
         json!({ "approved": true, "missionId": approved.mission_id }),
     ))
