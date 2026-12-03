@@ -971,8 +971,34 @@ pub(crate) fn authority_read_deny_paths(inputs: &SandboxInputs) -> Vec<PathBuf> 
 ///   nothing against the agent it is meant to exclude). Denied for writes
 ///   too ([`authority_write_denies`]): a session that can replace the key
 ///   can re-sign whatever it likes.
+/// - `<mission_dir>/runs/contract-output/`, current AND every sibling
+///   mission under the same `missions/` parent — the scrubbed,
+///   size-bounded tail of a failed contract command's stdout/stderr
+///   ([`crate::command_output`]). `runs/` itself stays broadly readable
+///   (transcripts a worker may legitimately want to see); only the
+///   artefact subdirectory is denied, because its whole purpose is to hold
+///   debugging detail that the lint the assertion is steering authors away
+///   from swallowing must stay out of the sandboxed session that produced
+///   it.
 pub(crate) fn authority_read_deny_dirs(inputs: &SandboxInputs) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
+    let mut mission_dirs = vec![inputs.mission_dir.clone(), absolutize(&inputs.mission_dir)];
+    if let Some(missions) = inputs
+        .mission_dir
+        .parent()
+        .filter(|path| path.ends_with("missions"))
+    {
+        if let Ok(entries) = std::fs::read_dir(missions) {
+            for entry in entries.flatten() {
+                if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                    mission_dirs.extend([entry.path(), absolutize(&entry.path())]);
+                }
+            }
+        }
+    }
+    for mission_dir in &mission_dirs {
+        dirs.push(mission_dir.join("runs").join("contract-output"));
+    }
     for mission_dir in [inputs.mission_dir.clone(), absolutize(&inputs.mission_dir)] {
         dirs.push(mission_dir.join("control"));
         if let Some(kranz_dir) = mission_dir
@@ -6563,6 +6589,92 @@ mod tests {
                 .contains(&session_cwd.join(".kranz/signals")),
             "session_cwd .kranz/signals must be write-denied: {:?}",
             write_denies.dirs
+        );
+    }
+
+    #[test]
+    fn output_artefact_deny_dirs_includes_current_and_sibling_mission() {
+        let (repo, mission) = authority_write_fixture();
+        let tmp = tempfile::tempdir().unwrap();
+        let other = repo.path().join(".kranz").join("missions").join("m-other");
+
+        let read_dirs =
+            authority_read_deny_dirs(&inputs(repo.path(), &mission, tmp.path(), vec![]));
+        for base in [mission.clone(), other.clone()] {
+            let raw = base.join("runs").join("contract-output");
+            assert!(
+                read_dirs.contains(&raw),
+                "missing raw runs/contract-output deny for {}: {read_dirs:?}",
+                base.display()
+            );
+            let canonical = absolutize(&raw);
+            assert!(
+                read_dirs.contains(&canonical),
+                "missing canonical runs/contract-output deny for {}: {read_dirs:?}",
+                base.display()
+            );
+        }
+    }
+
+    #[test]
+    fn output_artefact_deny_does_not_newly_deny_ordinary_runs_files() {
+        let (repo, mission) = authority_write_fixture();
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(mission.join("runs").join("r-1.jsonl"), b"{}").unwrap();
+
+        let read_dirs =
+            authority_read_deny_dirs(&inputs(repo.path(), &mission, tmp.path(), vec![]));
+        assert!(
+            !read_dirs
+                .iter()
+                .any(|dir| mission.join("runs").join("r-1.jsonl").starts_with(dir)),
+            "ordinary runs/*.jsonl files must not be read-denied: {read_dirs:?}"
+        );
+        // The precise deny is the contract-output subdirectory, not all of runs/.
+        assert!(
+            !read_dirs.contains(&mission.join("runs")),
+            "the whole runs/ dir must not be newly read-denied: {read_dirs:?}"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn output_artefact_deny_seatbelt_profile_denies_contract_output_subpath() {
+        let (repo, mission) = authority_write_fixture();
+        let tmp = tempfile::tempdir().unwrap();
+        let profile = generate_profile(&inputs(repo.path(), &mission, tmp.path(), vec![]));
+        let expected = format!(
+            "(subpath \"{}\")",
+            escape_sbpl_literal(&absolutize(&mission.join("runs").join("contract-output")))
+        );
+        assert!(
+            profile.contains(&expected),
+            "profile missing read deny for runs/contract-output:\n{profile}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn output_artefact_deny_bwrap_shadows_contract_output() {
+        let (repo, mission) = authority_write_fixture();
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(mission.join("runs").join("contract-output")).unwrap();
+
+        let args = bubblewrap_args(
+            &inputs(repo.path(), &mission, tmp.path(), vec![]),
+            Path::new("/usr/bin/claude"),
+            &[],
+        )
+        .unwrap();
+        let joined = args.join(" ");
+        let expected = format!("--tmpfs {}", absolutize(&mission.join("runs")).display());
+        assert!(
+            joined.contains(&expected),
+            "missing private runs/ view shadowing contract-output: {args:?}"
+        );
+        assert!(
+            !joined.contains("contract-output"),
+            "contract-output must never get a host bind back in: {args:?}"
         );
     }
 
