@@ -550,6 +550,7 @@ fn pinned_events() -> (Vec<kranz_engine::events::Event>, Plan) {
                         level: "must".into(),
                         checker: Some("gate:zz-gate".into()),
                     }),
+                    command_outcome: None,
                 },
             },
         ),

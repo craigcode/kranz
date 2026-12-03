@@ -142,6 +142,7 @@ pub fn citation(pin: &StandardsPin, rule: &PinnedRule) -> RuleCitation {
 /// of the same unchanged diff.
 pub fn failure_finding(pin: &StandardsPin, rule: &PinnedRule, evidence: &str) -> Finding {
     Finding {
+        command_outcome: None,
         subject: format!("flight-rule:{}", rule.id),
         severity: if rule_mode(rule) == RuleMode::Authoritative {
             "critical".to_string()

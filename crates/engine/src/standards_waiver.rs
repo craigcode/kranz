@@ -584,6 +584,7 @@ mod tests {
 
     fn cited_finding(subject: &str, evidence: &str) -> Finding {
         Finding {
+            command_outcome: None,
             subject: subject.to_string(),
             severity: "major".to_string(),
             evidence: evidence.to_string(),
@@ -876,6 +877,7 @@ mod tests {
 
     fn record_finding(id: &str, revision: u64, subject: &str) -> Finding {
         Finding {
+            command_outcome: None,
             subject: subject.to_string(),
             severity: "major".to_string(),
             evidence: format!("evidence for {subject}"),

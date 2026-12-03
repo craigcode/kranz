@@ -65,6 +65,11 @@ pub struct ContractCommandResult {
     pub stderr_truncated: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure_digest: Option<String>,
+    /// Path to the kept, scrubbed stdout/stderr tail artefact under the
+    /// mission's `runs/contract-output/` directory. `None` until a later
+    /// feature writes the artefact and fills this in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artefact_ref: Option<String>,
 }
 
 /// Scrubs `text`, then keeps at most [`TAIL_MAX_BYTES`] bytes from the end,
@@ -205,6 +210,7 @@ pub(crate) fn from_run(
         stdout_truncated,
         stderr_truncated,
         failure_digest,
+        artefact_ref: None,
     }
 }
 
@@ -228,6 +234,7 @@ pub(crate) fn missing_command(assertion_id: &str, stage: CommandStage) -> Contra
         stdout_truncated: false,
         stderr_truncated: false,
         failure_digest: Some(digest),
+        artefact_ref: None,
     }
 }
 
@@ -388,6 +395,19 @@ mod tests {
         assert!(!result.stdout_truncated);
         assert!(!result.stderr_truncated);
         assert_eq!(result.failure_digest, None);
+    }
+
+    #[test]
+    fn finding_outcome_command_result_json_without_artefact_ref_deserializes() {
+        let json = r#"{"assertionId":"a-1","stage":"final-gate"}"#;
+        let result: ContractCommandResult = serde_json::from_str(json).unwrap();
+        assert_eq!(result.artefact_ref, None);
+
+        let value = serde_json::to_value(&result).unwrap();
+        assert!(
+            !value.as_object().unwrap().contains_key("artefactRef"),
+            "a None artefactRef must not appear in the serialized JSON"
+        );
     }
 
     #[test]

@@ -193,6 +193,7 @@ impl MissionEngine {
             None => {
                 for assertion in assertions {
                     findings.push(Finding {
+                        command_outcome: None,
                         subject: assertion.id.clone(),
                         severity: "critical".to_string(),
                         evidence: "verdict turn unparseable; assertion could not be verified"
@@ -413,6 +414,7 @@ fn strict_assertion_findings(assertions: &[&Assertion], verdicts: &[Verdict]) ->
                 ),
             };
             Some(Finding {
+                command_outcome: None,
                 subject: assertion.id.clone(),
                 severity: "critical".to_string(),
                 evidence,

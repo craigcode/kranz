@@ -234,6 +234,7 @@ pub fn validate_source(
 
 fn finding(subject: &str, evidence: String, suggested_fix: &str) -> Finding {
     Finding {
+        command_outcome: None,
         subject: subject.to_string(),
         severity: "critical".to_string(),
         evidence,

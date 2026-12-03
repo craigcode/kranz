@@ -788,6 +788,40 @@ pub struct Finding {
     /// rule provenance is never smuggled into it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rule: Option<RuleCitation>,
+    /// The engine-recorded outcome of the contract command this finding is
+    /// about (exit status/signal, timeout, and the kept-output artefact
+    /// path). Engine-written only: a validator cannot set this on its own
+    /// findings (the engine clears it on every validator-supplied finding
+    /// before folding), so it is always `None` on findings coming from a
+    /// worker or validator report and only ever populated by the engine
+    /// itself. `None` on every finding this field predates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_outcome: Option<CommandOutcome>,
+}
+
+/// The engine-recorded outcome of a contract command a [`Finding`] is about:
+/// exit status or signal, whether the time limit was hit, and the kept
+/// uncommitted-output artefact's path. Engine-written only — see
+/// [`Finding::command_outcome`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommandOutcome {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal: Option<i32>,
+    #[serde(default)]
+    pub timed_out: bool,
+    #[serde(default)]
+    pub could_not_start: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artefact_ref: Option<String>,
+    #[serde(default)]
+    pub printed_nothing: bool,
 }
 
 /// The standards rule a [`Finding`] cites (KRZ-343, design D-H): the join
@@ -2182,6 +2216,7 @@ mod tests {
     #[test]
     fn finding_class_round_trips_through_serde() {
         let finding = Finding {
+            command_outcome: None,
             subject: "a-1".to_string(),
             severity: "major".to_string(),
             evidence: "wrote outside touch-set".to_string(),
@@ -2204,5 +2239,102 @@ mod tests {
         }"#;
         let finding: Finding = serde_json::from_str(json).unwrap();
         assert_eq!(finding.class, "");
+    }
+
+    #[test]
+    fn finding_outcome_absent_on_pre_change_json_deserializes_to_none() {
+        let json = r#"{
+            "subject": "a-1",
+            "severity": "major",
+            "evidence": "it broke"
+        }"#;
+        let finding: Finding = serde_json::from_str(json).unwrap();
+        assert_eq!(finding.command_outcome, None);
+    }
+
+    #[test]
+    fn finding_outcome_none_serializes_without_key() {
+        let finding = Finding {
+            command_outcome: None,
+            subject: "a-1".to_string(),
+            severity: "major".to_string(),
+            evidence: "it broke".to_string(),
+            suggested_fix: String::new(),
+            class: String::new(),
+            rule: None,
+        };
+        let json = serde_json::to_value(&finding).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "subject": "a-1",
+                "severity": "major",
+                "evidence": "it broke",
+                "suggestedFix": "",
+                "class": ""
+            }),
+            "a None commandOutcome must not appear in the serialized JSON"
+        );
+    }
+
+    #[test]
+    fn finding_outcome_populated_round_trips_camel_case() {
+        let outcome = CommandOutcome {
+            exit_code: Some(1),
+            signal: None,
+            timed_out: true,
+            could_not_start: false,
+            limit_secs: Some(30),
+            limit_source: Some("config".to_string()),
+            artefact_ref: Some("runs/contract-output/a-1.txt".to_string()),
+            printed_nothing: true,
+        };
+        let finding = Finding {
+            command_outcome: Some(outcome.clone()),
+            subject: "a-1".to_string(),
+            severity: "major".to_string(),
+            evidence: "it broke".to_string(),
+            suggested_fix: String::new(),
+            class: String::new(),
+            rule: None,
+        };
+        let json = serde_json::to_value(&finding).unwrap();
+        let command_outcome = &json["commandOutcome"];
+        assert_eq!(command_outcome["exitCode"], 1);
+        assert_eq!(command_outcome["timedOut"], true);
+        assert_eq!(
+            command_outcome["artefactRef"],
+            "runs/contract-output/a-1.txt"
+        );
+        assert_eq!(command_outcome["printedNothing"], true);
+        assert!(!command_outcome.as_object().unwrap().contains_key("signal"));
+
+        let round_tripped: Finding = serde_json::from_value(json).unwrap();
+        assert_eq!(round_tripped.command_outcome, Some(outcome));
+    }
+
+    #[test]
+    fn finding_outcome_validator_supplied_json_is_discarded_on_deserialize() {
+        // `command_outcome` has ordinary serde behaviour on `Finding` itself
+        // (it is engine-written only by convention, enforced at the
+        // validator-report parse boundary in `runner::parse_validator_report`,
+        // not by refusing to deserialize the field at all).
+        let json = r#"{
+            "subject": "a-1",
+            "severity": "major",
+            "evidence": "it broke",
+            "commandOutcome": {"exitCode": 1, "artefactRef": "sneaky"}
+        }"#;
+        let finding: Finding = serde_json::from_str(json).unwrap();
+        assert!(finding.command_outcome.is_some());
+
+        let report_json = format!(r#"{{"findings": [{json}], "summary": "s"}}"#);
+        let report = crate::runner::parse_validator_report(&report_json)
+            .expect("validator report should parse");
+        assert_eq!(report.findings.len(), 1);
+        assert_eq!(
+            report.findings[0].command_outcome, None,
+            "a validator-supplied commandOutcome must be discarded"
+        );
     }
 }

@@ -1260,6 +1260,7 @@ mod tests {
                     milestone_id: "ms-1".into(),
                     run_id: "v-1".into(),
                     finding: crate::types::Finding {
+                        command_outcome: None,
                         subject: "a-1".into(),
                         severity: "major".into(),
                         evidence: "broke the rule".into(),

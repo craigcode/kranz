@@ -1064,6 +1064,7 @@ fn fix_cycles_increment_once_per_validation_round() {
                 milestone_id: "ms-1".into(),
                 run_id: "r-v1".into(),
                 finding: Finding {
+                    command_outcome: None,
                     subject: "a-1".into(),
                     severity: "major".into(),
                     evidence: "it broke".into(),
@@ -2406,6 +2407,7 @@ fn interpret(actions: &[Action]) -> Vec<Event> {
                     milestone_id: ms(*m),
                     run_id: id,
                     finding: Finding {
+                        command_outcome: None,
                         subject: "s".into(),
                         severity: "minor".into(),
                         evidence: "e".into(),
@@ -2496,6 +2498,7 @@ fn validation_finding_accepts_reserved_engine_run_id() {
         milestone_id: "ms-1".to_string(),
         run_id: run.to_string(),
         finding: Finding {
+            command_outcome: None,
             subject: "a-1".to_string(),
             severity: "major".to_string(),
             evidence: "command failed".to_string(),
@@ -5189,6 +5192,7 @@ fn command_result_event_for_unknown_milestone_is_rejected() {
                     stdout_truncated: false,
                     stderr_truncated: false,
                     failure_digest: None,
+                    artefact_ref: None,
                 },
             },
         ),

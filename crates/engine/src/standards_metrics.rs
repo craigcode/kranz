@@ -518,6 +518,7 @@ mod tests {
                     milestone_id: "ms-1".to_string(),
                     run_id: crate::reducer::ENGINE_RUN_ID.to_string(),
                     finding: crate::types::Finding {
+                        command_outcome: None,
                         subject: format!("flight-rule:{}", rule.id),
                         severity: "critical".to_string(),
                         evidence: "failed".to_string(),

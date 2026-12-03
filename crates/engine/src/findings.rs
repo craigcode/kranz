@@ -350,6 +350,7 @@ mod tests {
 
     fn finding(subject: &str) -> Finding {
         Finding {
+            command_outcome: None,
             subject: subject.to_string(),
             severity: "major".to_string(),
             evidence: format!("{subject} evidence"),

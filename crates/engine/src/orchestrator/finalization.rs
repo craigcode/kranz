@@ -253,6 +253,7 @@ impl MissionEngine {
                     return Err(error);
                 }
                 findings.push(Finding {
+                    command_outcome: None,
                     subject: assertion.id.clone(),
                     severity: "critical".to_string(),
                     evidence: "assertion has check=command but no command".to_string(),
@@ -285,6 +286,7 @@ impl MissionEngine {
             }
             if run.timed_out {
                 findings.push(Finding {
+                    command_outcome: None,
                     subject: assertion.id.clone(),
                     severity: "critical".to_string(),
                     evidence: scrub::scrub(&format!(
@@ -305,6 +307,7 @@ impl MissionEngine {
                 });
             } else if run.code != Some(0) {
                 findings.push(Finding {
+                    command_outcome: None,
                     subject: assertion.id.clone(),
                     severity: "critical".to_string(),
                     evidence: scrub::scrub(&command_failed_evidence(
@@ -774,6 +777,7 @@ impl MissionEngine {
             let events = EventLog::read_events(self.log.events_path())?;
             for assertion in unexecuted_pty_assertions(&contract, &events) {
                 findings.push(Finding {
+                    command_outcome: None,
                     subject: assertion.id.clone(),
                     severity: "critical".to_string(),
                     evidence: format!(
@@ -799,6 +803,7 @@ impl MissionEngine {
             // command assertion.
             for assertion in failed_pty_assertions(&contract, &events) {
                 findings.push(Finding {
+                    command_outcome: None,
                     subject: assertion.id.clone(),
                     severity: "critical".to_string(),
                     evidence: format!(
@@ -1157,6 +1162,7 @@ mod tests {
             "expected the shell label in the failing-finding evidence: {evidence}"
         );
         let finding = Finding {
+            command_outcome: None,
             subject: "a1".to_string(),
             severity: "critical".to_string(),
             evidence,

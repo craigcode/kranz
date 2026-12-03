@@ -746,6 +746,7 @@ mod tests {
 
     fn finding_with_rule(subject: &str, rule: Option<RuleCitation>) -> crate::types::Finding {
         crate::types::Finding {
+            command_outcome: None,
             subject: subject.to_string(),
             severity: "major".to_string(),
             evidence: "zz evidence".to_string(),

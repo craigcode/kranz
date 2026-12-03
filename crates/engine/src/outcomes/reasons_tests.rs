@@ -60,6 +60,7 @@ fn finding(run_id: &str) -> EventKind {
         milestone_id: "ms-1".into(),
         run_id: run_id.into(),
         finding: Finding {
+            command_outcome: None,
             subject: "authorization".into(),
             severity: "major".into(),
             evidence: "Wrong credential was accepted by the check.".into(),
