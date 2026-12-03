@@ -1037,7 +1037,8 @@ pub(crate) struct AuthorityDirectoryMask {
 /// denied directory whose parent (`runs/`) is too populated with ordinary
 /// transcript files to mask through; see [`authority_directory_masks`].
 fn is_contract_output_dir(path: &Path) -> bool {
-    path.file_name().is_some_and(|name| name == "contract-output")
+    path.file_name()
+        .is_some_and(|name| name == "contract-output")
         && path
             .parent()
             .and_then(Path::file_name)
@@ -6723,11 +6724,7 @@ mod tests {
     fn output_artefact_deny_bwrap_does_not_explode_sibling_runs() {
         let (repo, mission) = authority_write_fixture();
         let tmp = tempfile::tempdir().unwrap();
-        let sibling = repo
-            .path()
-            .join(".kranz")
-            .join("missions")
-            .join("m-other");
+        let sibling = repo.path().join(".kranz").join("missions").join("m-other");
         let sibling_runs = sibling.join("runs");
         std::fs::create_dir_all(sibling_runs.join("contract-output")).unwrap();
         for i in 0..20 {
