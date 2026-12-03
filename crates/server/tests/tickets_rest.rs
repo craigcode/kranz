@@ -832,149 +832,175 @@ impl Drop for FifoRelease {
     }
 }
 
+/// Runs `body` on a dedicated multi-thread runtime whose shutdown is bounded
+/// to 2s. On the mission base code, `draft_async`'s inline synchronous
+/// `config::load` means a worker thread parked in a kernel read on the
+/// config FIFO can outlive the `"must not hang"` timeout panic; the default
+/// `#[tokio::test]` runtime drop waits unboundedly for every worker thread
+/// during unwind, which turns that panic into a hang instead of a failure.
+/// `shutdown_timeout` caps that wait so the panic actually surfaces and the
+/// process exits; any thread still stuck in the kernel read dies with it.
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn draft_once_second_concurrent_request_gets_409_not_a_second_mission() {
-    let Some(dir) = init_git_repo() else {
-        return;
-    };
-    let root = dir.path().to_path_buf();
-    write_ticket(&root, "standalone", NO_BLOCKER_BODY);
-    let fifo_path = make_config_fifo(&root);
-    let mut release_guard = FifoRelease::new(fifo_path);
-
-    let (app, mock) = hosted_app_with_backend(&root, "tok");
-
-    let app1 = app.clone();
-    let first = tokio::spawn(async move {
-        app1.oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/api/tickets/standalone/draft")
-                .header("x-kranz-token", "tok")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-    });
-
-    // Everything before the config-FIFO read (claim, slug validation, state
-    // check, ticket load/consent check) is synchronous and fast; wait for
-    // request 1 to have actually parked in its config read, rather than
-    // hoping a fixed sleep was long enough.
-    release_guard.wait_for_reader();
-
-    let app2 = app.clone();
-    let second_task = tokio::spawn(async move {
-        app2.oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/api/tickets/standalone/draft")
-                .header("x-kranz-token", "tok")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-    });
-    let second = tokio::time::timeout(std::time::Duration::from_secs(5), second_task)
-        .await
-        .expect("second concurrent draft request must not hang")
-        .unwrap()
+fn run_bounded_multi_thread<F: std::future::Future<Output = ()>>(body: F) {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
         .unwrap();
-    assert_eq!(second.status(), StatusCode::CONFLICT);
-
-    release_guard.release();
-
-    let first_response = tokio::time::timeout(std::time::Duration::from_secs(5), first)
-        .await
-        .expect("first draft request must not hang")
-        .unwrap()
-        .unwrap();
-    assert_eq!(first_response.status(), StatusCode::ACCEPTED);
-
-    assert_eq!(
-        kranz_engine::paths::MissionPaths::list_missions(&root).len(),
-        1,
-        "exactly one mission must have been created"
-    );
-    assert!(
-        mock.started_specs().len() <= 1,
-        "at most one backend session must have started"
-    );
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rt.block_on(body)));
+    rt.shutdown_timeout(std::time::Duration::from_secs(2));
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic)
+    }
 }
 
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn draft_once_concurrent_consent_requests_record_exactly_one_consented() {
+#[test]
+fn draft_once_second_concurrent_request_gets_409_not_a_second_mission() {
     let Some(dir) = init_git_repo() else {
         return;
     };
-    let root = dir.path().to_path_buf();
-    write_ticket(&root, "signal-proposal", SIGNAL_PROPOSAL_BODY);
-    let fifo_path = make_config_fifo(&root);
-    let mut release_guard = FifoRelease::new(fifo_path);
+    run_bounded_multi_thread(async move {
+        let root = dir.path().to_path_buf();
+        write_ticket(&root, "standalone", NO_BLOCKER_BODY);
+        let fifo_path = make_config_fifo(&root);
+        let mut release_guard = FifoRelease::new(fifo_path);
 
-    let (app, _mock) = hosted_app_with_backend(&root, "tok");
+        let (app, mock) = hosted_app_with_backend(&root, "tok");
 
-    let app1 = app.clone();
-    let first = tokio::spawn(async move {
-        app1.oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/api/tickets/signal-proposal/draft")
-                .header("content-type", "application/json")
-                .header("x-kranz-token", "tok")
-                .body(Body::from(json!({ "consentSignal": true }).to_string()))
-                .unwrap(),
-        )
-        .await
-    });
-
-    release_guard.wait_for_reader();
-
-    let app2 = app.clone();
-    let second_task = tokio::spawn(async move {
-        app2.oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/api/tickets/signal-proposal/draft")
-                .header("content-type", "application/json")
-                .header("x-kranz-token", "tok")
-                .body(Body::from(json!({ "consentSignal": true }).to_string()))
-                .unwrap(),
-        )
-        .await
-    });
-    let second = tokio::time::timeout(std::time::Duration::from_secs(5), second_task)
-        .await
-        .expect("second concurrent draft request must not hang")
-        .unwrap()
-        .unwrap();
-    assert_eq!(second.status(), StatusCode::CONFLICT);
-
-    release_guard.release();
-
-    let first_response = tokio::time::timeout(std::time::Duration::from_secs(5), first)
-        .await
-        .expect("first draft request must not hang")
-        .unwrap()
-        .unwrap();
-    assert_eq!(first_response.status(), StatusCode::ACCEPTED);
-
-    let entries = kranz_engine::signals::ledger::SignalLedger::read_entries(&root).unwrap();
-    let consented = entries
-        .iter()
-        .filter(|e| {
-            matches!(
-                e.record,
-                kranz_engine::signals::ledger::SignalRecordKind::Consented { .. }
+        let app1 = app.clone();
+        let first = tokio::spawn(async move {
+            app1.oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/tickets/standalone/draft")
+                    .header("x-kranz-token", "tok")
+                    .body(Body::empty())
+                    .unwrap(),
             )
-        })
-        .count();
-    assert_eq!(
-        consented, 1,
-        "exactly one Consented ledger record must exist, got {consented}"
-    );
+            .await
+        });
+
+        // Everything before the config-FIFO read (claim, slug validation, state
+        // check, ticket load/consent check) is synchronous and fast; wait for
+        // request 1 to have actually parked in its config read, rather than
+        // hoping a fixed sleep was long enough.
+        release_guard.wait_for_reader();
+
+        let app2 = app.clone();
+        let second_task = tokio::spawn(async move {
+            app2.oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/tickets/standalone/draft")
+                    .header("x-kranz-token", "tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+        });
+        let second = tokio::time::timeout(std::time::Duration::from_secs(5), second_task)
+            .await
+            .expect("second concurrent draft request must not hang")
+            .unwrap()
+            .unwrap();
+        assert_eq!(second.status(), StatusCode::CONFLICT);
+
+        release_guard.release();
+
+        let first_response = tokio::time::timeout(std::time::Duration::from_secs(5), first)
+            .await
+            .expect("first draft request must not hang")
+            .unwrap()
+            .unwrap();
+        assert_eq!(first_response.status(), StatusCode::ACCEPTED);
+
+        assert_eq!(
+            kranz_engine::paths::MissionPaths::list_missions(&root).len(),
+            1,
+            "exactly one mission must have been created"
+        );
+        assert!(
+            mock.started_specs().len() <= 1,
+            "at most one backend session must have started"
+        );
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn draft_once_concurrent_consent_requests_record_exactly_one_consented() {
+    let Some(dir) = init_git_repo() else {
+        return;
+    };
+    run_bounded_multi_thread(async move {
+        let root = dir.path().to_path_buf();
+        write_ticket(&root, "signal-proposal", SIGNAL_PROPOSAL_BODY);
+        let fifo_path = make_config_fifo(&root);
+        let mut release_guard = FifoRelease::new(fifo_path);
+
+        let (app, _mock) = hosted_app_with_backend(&root, "tok");
+
+        let app1 = app.clone();
+        let first = tokio::spawn(async move {
+            app1.oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/tickets/signal-proposal/draft")
+                    .header("content-type", "application/json")
+                    .header("x-kranz-token", "tok")
+                    .body(Body::from(json!({ "consentSignal": true }).to_string()))
+                    .unwrap(),
+            )
+            .await
+        });
+
+        release_guard.wait_for_reader();
+
+        let app2 = app.clone();
+        let second_task = tokio::spawn(async move {
+            app2.oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/tickets/signal-proposal/draft")
+                    .header("content-type", "application/json")
+                    .header("x-kranz-token", "tok")
+                    .body(Body::from(json!({ "consentSignal": true }).to_string()))
+                    .unwrap(),
+            )
+            .await
+        });
+        let second = tokio::time::timeout(std::time::Duration::from_secs(5), second_task)
+            .await
+            .expect("second concurrent draft request must not hang")
+            .unwrap()
+            .unwrap();
+        assert_eq!(second.status(), StatusCode::CONFLICT);
+
+        release_guard.release();
+
+        let first_response = tokio::time::timeout(std::time::Duration::from_secs(5), first)
+            .await
+            .expect("first draft request must not hang")
+            .unwrap()
+            .unwrap();
+        assert_eq!(first_response.status(), StatusCode::ACCEPTED);
+
+        let entries = kranz_engine::signals::ledger::SignalLedger::read_entries(&root).unwrap();
+        let consented = entries
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e.record,
+                    kranz_engine::signals::ledger::SignalRecordKind::Consented { .. }
+                )
+            })
+            .count();
+        assert_eq!(
+            consented, 1,
+            "exactly one Consented ledger record must exist, got {consented}"
+        );
+    });
 }
 
 // ---------------------------------------------------------------------------
