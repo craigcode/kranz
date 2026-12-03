@@ -595,9 +595,9 @@ pub async fn run_cli(cli: Cli) -> Result<i32> {
         } => {
             refuse_argv_token(token.is_some(), "--token", "--token-file", "KRANZ_TOKEN")?;
             let mission = select_mission(&repo, cli.mission.as_deref())?;
-            let mutation_credential =
+            let mutation_source =
                 resolve_serve_credential(token_file.as_deref(), "KRANZ_TOKEN", "--token-file")?;
-            cmd_release(&repo, &mission, &url, mutation_credential).await
+            cmd_release(&repo, &mission, &url, mutation_source).await
         }
         Command::Config { command } => {
             crate::config_cmd::cmd_config(&repo, command, cli.mission.as_deref())
@@ -2665,15 +2665,15 @@ async fn cmd_serve(
         .parse()
         .map_err(|e| anyhow!("--host '{host}' is not an IP address: {e}"))?;
     refuse_non_loopback_without_insecure_lan(bind, insecure_lan)?;
-    let mutation_credential =
+    let mutation_source =
         resolve_serve_credential(token_file.as_deref(), "KRANZ_TOKEN", "--token-file")?;
-    let mutation_value = mutation_credential.unwrap_or_else(kranz_server::generate_token);
-    let read_credential = resolve_serve_credential(
+    let mutation_value = mutation_source.unwrap_or_else(kranz_server::generate_token);
+    let read_source = resolve_serve_credential(
         read_token_file.as_deref(),
         "KRANZ_READ_TOKEN",
         "--read-token-file",
     )?;
-    let read_value = read_credential.unwrap_or_else(kranz_server::generate_token);
+    let read_value = read_source.unwrap_or_else(kranz_server::generate_token);
     let (token, read_token) = (mutation_value, read_value);
     // Validate before binding, starting workers, printing credentials, or
     // writing token files. The router's compatibility normalization must
