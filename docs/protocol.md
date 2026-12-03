@@ -186,8 +186,12 @@ require a header capability, even on loopback; see [human review packets](review
 ONE exemption: `POST /api/hooks/github` (and its repo-scoped twin) — GitHub
 cannot present the token, so that route authenticates with its own per-repo
 HMAC signature and refuses closed when unconfigured (see §Webhooks).
-The token is generated at serve start (or passed in by the embedding Tauri
-shell) and printed to the operator. `--open` launches the bare URL with no
+The token is generated at serve start (or pinned via `--token-file`/
+`$KRANZ_TOKEN`, or passed in by the embedding Tauri shell) and written to a
+`0600` file; by default serve prints only that file's path, never the value
+— `--show-tokens` prints the value once, at startup. A value on the command
+line is refused: argv is readable by any local process (`ps`,
+`/proc/<pid>/cmdline`). `--open` launches the bare URL with no
 token in it (a URL is argv, and argv is world-readable); the dashboard shows
 a paste-token field when an authenticated request is attempted without one and stores the
 pasted token in sessionStorage. Missing/wrong
@@ -208,8 +212,10 @@ credential left by an ungraceful older serve cannot mask the current token.
 ## Authority: read-only token
 
 Alongside the mutation token, every `kranz serve` mints a second, READ-ONLY
-token (`--read-token` / `$KRANZ_READ_TOKEN` to pin it; generated otherwise)
-and stores it next to the mutation token with the same `0600` discipline:
+token (`--read-token-file` / `$KRANZ_READ_TOKEN` to pin it; generated
+otherwise — a value on `--read-token` directly is refused for the same argv
+reason as the mutation token) and stores it next to the mutation token with
+the same `0600` discipline:
 `<repo>/.kranz/serve.read.token` single-repo, or
 `~/.kranz/serve/<bound-endpoint>.read.token` for an operator-catalog serve.
 Pinned tokens must be non-empty visible ASCII without whitespace, and the read
