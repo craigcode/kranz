@@ -59,6 +59,10 @@ pub(crate) async fn get_ticket(
         .await
 }
 
+/// The consent actor the server assigns to serve-mutated signal records;
+/// callers may never supply their own.
+const SERVE_CONSENT_ACTOR: &str = "serve:mutation-capability";
+
 /// `POST /api/tickets/:slug/draft` — long-running: mirrors `POST
 /// /api/missions/:id/start` by creating the planning mission synchronously
 /// (so a real mission id is available for the response) and spawning the
@@ -67,8 +71,6 @@ pub(crate) async fn get_ticket(
 /// `GET /api/missions/:id/ws` feed and the terminal outcome (Review vs
 /// NeedsContext) via `GET /api/tickets/:slug`. 400 for an invalid slug, 404
 /// for a missing ticket — both checked synchronously before anything spawns.
-const SERVE_CONSENT_ACTOR: &str = "serve:mutation-capability";
-
 pub(crate) async fn draft_ticket(
     State(server): State<Arc<ServerState>>,
     UrlPath(slug): UrlPath<String>,

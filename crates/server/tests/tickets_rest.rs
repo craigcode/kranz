@@ -736,26 +736,99 @@ fn make_config_fifo(root: &Path) -> std::path::PathBuf {
     fifo_path
 }
 
-/// Opens the FIFO for writing from a helper thread (which blocks until the
-/// stalled reader opens its end) and writes an empty config body, releasing
-/// the reader. Bounded: join with a timeout so the test can never hang if
-/// the reader never shows up.
+/// Deterministic handshake with the config FIFO's reader side, plus a
+/// `Drop` guard so an early `assert!`/`.expect()` panic still releases any
+/// stalled reader instead of leaving it (and the test's multi-thread
+/// runtime, which waits for its worker threads on drop) parked forever.
 #[cfg(unix)]
-fn release_config_fifo(fifo_path: std::path::PathBuf) {
-    let handle = std::thread::spawn(move || {
-        std::fs::write(&fifo_path, b"{}").expect("write fifo");
-    });
-    let start = std::time::Instant::now();
-    loop {
-        if handle.is_finished() {
-            handle.join().expect("release fifo thread");
+struct FifoRelease {
+    fifo_path: std::path::PathBuf,
+    writer: Option<std::fs::File>,
+    released: bool,
+}
+
+#[cfg(unix)]
+impl FifoRelease {
+    fn new(fifo_path: std::path::PathBuf) -> Self {
+        Self {
+            fifo_path,
+            writer: None,
+            released: false,
+        }
+    }
+
+    /// Bounded, non-blocking probe for the FIFO's reader side. Opening a
+    /// FIFO for writing fails with `ENXIO` until some process holds it open
+    /// for reading, so success here proves request 1 is actually parked in
+    /// its synchronous `config::load` read — replacing a fixed sleep with a
+    /// wait for the real condition. Keeps the opened writer so `release`
+    /// can reuse it without a second probe.
+    fn wait_for_reader(&mut self) {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(target_os = "macos")]
+        const O_NONBLOCK: i32 = 0x0004;
+        #[cfg(target_os = "linux")]
+        const O_NONBLOCK: i32 = 0o4000;
+
+        let start = std::time::Instant::now();
+        loop {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(O_NONBLOCK)
+                .open(&self.fifo_path)
+            {
+                Ok(file) => {
+                    self.writer = Some(file);
+                    return;
+                }
+                Err(err) => {
+                    assert!(
+                        start.elapsed() < std::time::Duration::from_secs(5),
+                        "request 1 never opened the config FIFO for reading: {err}"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }
+        }
+    }
+
+    /// Writes the config body, releasing the stalled reader. Idempotent, so
+    /// both an explicit call and the `Drop` fallback can call it safely. If
+    /// no writer was probed yet (an early panic before `wait_for_reader`),
+    /// falls back to a bounded helper thread that opens and writes blind —
+    /// best-effort, since this path may itself run during an unwind.
+    fn release(&mut self) {
+        if self.released {
             return;
         }
-        assert!(
-            start.elapsed() < std::time::Duration::from_secs(5),
-            "releasing the config FIFO took too long; the reader never opened it"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        self.released = true;
+        if let Some(mut writer) = self.writer.take() {
+            use std::io::Write;
+            let _ = writer.write_all(b"{}");
+            return;
+        }
+        let fifo_path = self.fifo_path.clone();
+        let handle = std::thread::spawn(move || {
+            let _ = std::fs::write(&fifo_path, b"{}");
+        });
+        let start = std::time::Instant::now();
+        loop {
+            if handle.is_finished() {
+                let _ = handle.join();
+                return;
+            }
+            if start.elapsed() > std::time::Duration::from_secs(5) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for FifoRelease {
+    fn drop(&mut self) {
+        self.release();
     }
 }
 
@@ -768,6 +841,7 @@ async fn draft_once_second_concurrent_request_gets_409_not_a_second_mission() {
     let root = dir.path().to_path_buf();
     write_ticket(&root, "standalone", NO_BLOCKER_BODY);
     let fifo_path = make_config_fifo(&root);
+    let mut release_guard = FifoRelease::new(fifo_path);
 
     let (app, mock) = hosted_app_with_backend(&root, "tok");
 
@@ -785,9 +859,10 @@ async fn draft_once_second_concurrent_request_gets_409_not_a_second_mission() {
     });
 
     // Everything before the config-FIFO read (claim, slug validation, state
-    // check, ticket load/consent check) is synchronous and fast; give
-    // request 1 a head start to reach it before request 2 fires.
-    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    // check, ticket load/consent check) is synchronous and fast; wait for
+    // request 1 to have actually parked in its config read, rather than
+    // hoping a fixed sleep was long enough.
+    release_guard.wait_for_reader();
 
     let second = tokio::time::timeout(
         std::time::Duration::from_secs(5),
@@ -805,7 +880,7 @@ async fn draft_once_second_concurrent_request_gets_409_not_a_second_mission() {
     .unwrap();
     assert_eq!(second.status(), StatusCode::CONFLICT);
 
-    release_config_fifo(fifo_path);
+    release_guard.release();
 
     let first_response = tokio::time::timeout(std::time::Duration::from_secs(5), first)
         .await
@@ -834,6 +909,7 @@ async fn draft_once_concurrent_consent_requests_record_exactly_one_consented() {
     let root = dir.path().to_path_buf();
     write_ticket(&root, "signal-proposal", SIGNAL_PROPOSAL_BODY);
     let fifo_path = make_config_fifo(&root);
+    let mut release_guard = FifoRelease::new(fifo_path);
 
     let (app, _mock) = hosted_app_with_backend(&root, "tok");
 
@@ -851,7 +927,7 @@ async fn draft_once_concurrent_consent_requests_record_exactly_one_consented() {
         .await
     });
 
-    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    release_guard.wait_for_reader();
 
     let second = tokio::time::timeout(
         std::time::Duration::from_secs(5),
@@ -870,7 +946,7 @@ async fn draft_once_concurrent_consent_requests_record_exactly_one_consented() {
     .unwrap();
     assert_eq!(second.status(), StatusCode::CONFLICT);
 
-    release_config_fifo(fifo_path);
+    release_guard.release();
 
     let first_response = tokio::time::timeout(std::time::Duration::from_secs(5), first)
         .await
