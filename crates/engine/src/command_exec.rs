@@ -1552,9 +1552,12 @@ pub(crate) struct ContractCommandRun {
     pub stderr_tail: String,
     /// The last [`ARTEFACT_TAIL_BYTES`] raw (unscrubbed) bytes of stdout, as
     /// lossy UTF-8 — empty when the run never completed (timeout, spawn/wrap
-    /// failure).
+    /// failure). Read by the contract-output artefact writer (not yet wired
+    /// up in this change) rather than by anything here.
+    #[allow(dead_code)]
     pub stdout_long_tail: String,
     /// [`Self::stdout_long_tail`]'s stderr counterpart.
+    #[allow(dead_code)]
     pub stderr_long_tail: String,
     pub duration: std::time::Duration,
 }
@@ -1882,8 +1885,12 @@ async fn run_control_command_bounded(
     };
     let stdout = child.0.stdout.take().expect("stdout is piped");
     let stderr = child.0.stderr.take().expect("stderr is piped");
-    let capture =
-        async { tokio::try_join!(read_stream_tail(stdout, None), read_stream_tail(stderr, None)) };
+    let capture = async {
+        tokio::try_join!(
+            read_stream_tail(stdout, None),
+            read_stream_tail(stderr, None)
+        )
+    };
     tokio::pin!(capture);
     let leader = control_leader_exited(child.0.id().expect("unreaped child has an id"));
     tokio::pin!(leader);
