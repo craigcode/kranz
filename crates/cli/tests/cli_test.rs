@@ -646,7 +646,9 @@ fn parses_release() {
     ])
     .unwrap();
     match cli.command {
-        Command::Release { url, token_file, .. } => {
+        Command::Release {
+            url, token_file, ..
+        } => {
             assert_eq!(url, "http://127.0.0.1:5001");
             assert_eq!(
                 token_file.as_deref(),

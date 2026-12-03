@@ -245,7 +245,12 @@ async fn serve_secret_release_token_argv_refused() {
     assert!(output.stdout.is_empty());
 }
 
-async fn wait_for_url(child: &mut tokio::process::Child) -> (String, tokio::io::Lines<BufReader<tokio::process::ChildStdout>>) {
+async fn wait_for_url(
+    child: &mut tokio::process::Child,
+) -> (
+    String,
+    tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+) {
     let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
     let url = tokio::time::timeout(Duration::from_secs(10), async {
         loop {

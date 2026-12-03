@@ -5,6 +5,12 @@ Notable user-visible changes are documented here. This project follows
 
 ## Unreleased
 
+- Security: `kranz serve --token`/`--read-token` and `kranz release --token`
+  no longer accept a value on the command line (any local process can read
+  argv); use `--token-file`/`--read-token-file` or `$KRANZ_TOKEN`/
+  `$KRANZ_READ_TOKEN` instead. `kranz serve` writes tokens to 0600 files and
+  prints only their paths by default; pass `--show-tokens` to print each
+  value once at startup.
 - Fixed: `kranz serve`'s `/api/hooks/github` and `/api/hooks/sentry` routes
   no longer echo a config-load failure's filesystem path to an unsigned
   caller (the full error still goes to the server's stderr log), and both

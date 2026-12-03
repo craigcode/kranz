@@ -2667,10 +2667,15 @@ async fn cmd_serve(
     refuse_non_loopback_without_insecure_lan(bind, insecure_lan)?;
     let mutation_credential =
         resolve_serve_credential(token_file.as_deref(), "KRANZ_TOKEN", "--token-file")?;
-    let token = mutation_credential.unwrap_or_else(kranz_server::generate_token);
-    let read_credential =
-        resolve_serve_credential(read_token_file.as_deref(), "KRANZ_READ_TOKEN", "--read-token-file")?;
-    let read_token = read_credential.unwrap_or_else(kranz_server::generate_token);
+    let mutation_value = mutation_credential.unwrap_or_else(kranz_server::generate_token);
+    let token = mutation_value;
+    let read_credential = resolve_serve_credential(
+        read_token_file.as_deref(),
+        "KRANZ_READ_TOKEN",
+        "--read-token-file",
+    )?;
+    let read_value = read_credential.unwrap_or_else(kranz_server::generate_token);
+    let read_token = read_value;
     // Validate before binding, starting workers, printing credentials, or
     // writing token files. The router's compatibility normalization must
     // never make the CLI publish a credential different from the active one.
