@@ -94,17 +94,27 @@ pub(crate) async fn draft_ticket(
             .get("tracedFromMission")
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|s| !s.is_empty());
-        if consent_signal {
-            kranz_engine::signals::proposal::consent_signal_proposal(
-                server.host.repo_root(),
-                &slug,
-                SERVE_CONSENT_ACTOR,
-                traced_from_mission,
-                None,
-            )?;
-        } else if let Some(traced) = traced_from_mission {
-            Ticket::seed_traced_from_mission(server.host.repo_root(), &slug, traced)?;
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if consent_signal || traced_from_mission.is_some() {
+            let repo_root = server.host.repo_root().clone();
+            let slug_for_consent = slug.clone();
+            tokio::task::spawn_blocking(move || -> Result<(), ApiError> {
+                if consent_signal {
+                    kranz_engine::signals::proposal::consent_signal_proposal(
+                        &repo_root,
+                        &slug_for_consent,
+                        SERVE_CONSENT_ACTOR,
+                        traced_from_mission.as_deref(),
+                        None,
+                    )?;
+                } else if let Some(traced) = traced_from_mission.as_deref() {
+                    Ticket::seed_traced_from_mission(&repo_root, &slug_for_consent, traced)?;
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|e| ApiError::internal(format!("draft consent task panicked: {e}")))??;
         }
     }
     let mission_id = server.host.draft_async_claimed(&slug, false, claim).await?;
@@ -146,27 +156,35 @@ pub(crate) async fn create_ticket(
         .get("slug")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| ApiError::bad_request("missing required field 'slug'"))?;
+        .ok_or_else(|| ApiError::bad_request("missing required field 'slug'"))?
+        .to_string();
     let title = value
         .get("title")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| ApiError::bad_request("missing required field 'title'"))?;
-    let goal = value.get("goal").and_then(Value::as_str);
-    let context = value.get("context").and_then(Value::as_str);
+        .ok_or_else(|| ApiError::bad_request("missing required field 'title'"))?
+        .to_string();
+    let goal = value.get("goal").and_then(Value::as_str).map(str::to_string);
+    let context = value
+        .get("context")
+        .and_then(Value::as_str)
+        .map(str::to_string);
 
-    Ticket::ensure_valid_slug(slug)
+    Ticket::ensure_valid_slug(&slug)
         .map_err(|e| ApiError::bad_request(format!("invalid ticket slug '{slug}': {e}")))?;
 
-    let path = Ticket::scaffold(server.host.repo_root(), slug, title, goal, context)?;
-    let ticket = Ticket::load(&path).map_err(|e| {
-        ApiError::internal(format!("failed to parse scaffolded ticket '{slug}': {e}"))
-    })?;
+    let repo_root = server.host.repo_root().clone();
+    let summary = tokio::task::spawn_blocking(move || -> Result<Value, ApiError> {
+        let path = Ticket::scaffold(&repo_root, &slug, &title, goal.as_deref(), context.as_deref())?;
+        let ticket = Ticket::load(&path).map_err(|e| {
+            ApiError::internal(format!("failed to parse scaffolded ticket '{slug}': {e}"))
+        })?;
+        Ok(ticket_summary_json(&repo_root, &ticket))
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("create ticket task panicked: {e}")))??;
 
-    Ok((
-        StatusCode::CREATED,
-        Json(ticket_summary_json(server.host.repo_root(), &ticket)),
-    ))
+    Ok((StatusCode::CREATED, Json(summary)))
 }
 
 /// `POST /api/tickets/:slug/approve` — optional body
@@ -199,7 +217,7 @@ pub(crate) async fn approve_ticket(
         ),
         None => None,
     };
-    let approved = server.host.approve_ticket(&slug, force, shown)?;
+    let approved = server.host.approve_ticket(&slug, force, shown).await?;
     Ok(Json(
         json!({ "approved": true, "missionId": approved.mission_id }),
     ))
