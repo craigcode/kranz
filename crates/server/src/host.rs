@@ -655,7 +655,11 @@ impl MissionHost {
     /// blocking pool like the write it undoes. Errors are swallowed — the
     /// caller already has a real error to return, and a failed rollback only
     /// means the ticket needs a manual nudge, never a worse outcome.
-    async fn rollback_draft_state(&self, slug: &str, prior_state: kranz_engine::ticket::TicketState) {
+    async fn rollback_draft_state(
+        &self,
+        slug: &str,
+        prior_state: kranz_engine::ticket::TicketState,
+    ) {
         let repo_root = self.repo_root.clone();
         let slug = slug.to_string();
         let _ = tokio::task::spawn_blocking(move || {

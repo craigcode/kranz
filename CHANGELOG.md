@@ -24,6 +24,10 @@ Notable user-visible changes are documented here. This project follows
   same ticket now start exactly one draft; the losing request gets 409
   before any file or ledger work, closing a check-then-act race between
   the state check and the `Drafting` write.
+- Fixed: `POST /api/tickets/:slug/draft`, `POST /api/tickets`, and
+  `POST /api/tickets/:slug/approve` now do their ticket, config, and git
+  file work on the blocking pool instead of the async runtime worker, so a
+  slow filesystem or git call can no longer stall other in-flight requests.
 - Fixed: `kranz serve` now requires the mutation token on every
   non-GET/HEAD request (PUT, PATCH, DELETE, and any other method), not
   just POST, closing a gap where a tokenless mutation could reach an
