@@ -246,6 +246,8 @@ mod tests {
             could_not_start: None,
             stdout_tail: String::new(),
             stderr_tail: String::new(),
+            stdout_long_tail: String::new(),
+            stderr_long_tail: String::new(),
             duration: Duration::from_millis(100),
         }
     }
