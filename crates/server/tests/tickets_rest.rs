@@ -7,7 +7,7 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
 use kranz_engine::ticket::Ticket;
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::path::Path;
 use std::process::Command;
 use std::sync::Once;
@@ -681,8 +681,7 @@ async fn consent_actor_forged_by_the_client_is_refused_422_and_writes_nothing() 
         0,
         "a refused forged-actor request must not append to the ledger"
     );
-    let ticket =
-        Ticket::load(&Ticket::tickets_dir(dir.path()).join("signal-proposal.md")).unwrap();
+    let ticket = Ticket::load(&Ticket::tickets_dir(dir.path()).join("signal-proposal.md")).unwrap();
     assert!(
         ticket.is_unconsented_signal_proposal(),
         "the ticket must stay unconsented after a refused draft"
@@ -705,7 +704,10 @@ fn ledger_line_count(root: &Path) -> usize {
 fn hosted_app_with_backend(
     repo: &Path,
     token: &str,
-) -> (axum::Router, std::sync::Arc<kranz_engine::backend_mock::MockBackend>) {
+) -> (
+    axum::Router,
+    std::sync::Arc<kranz_engine::backend_mock::MockBackend>,
+) {
     let mock = std::sync::Arc::new(kranz_engine::backend_mock::MockBackend::new());
     let backend: std::sync::Arc<dyn kranz_engine::backend::AgentBackend> = mock.clone();
     let host = kranz_server::MissionHost::with_backend(repo.to_path_buf(), backend);
