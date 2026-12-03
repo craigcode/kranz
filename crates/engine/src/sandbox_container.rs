@@ -3273,4 +3273,61 @@ mod git_mount_tests {
             canonical_mount_root_key(&alias.join("child"))
         );
     }
+
+    /// Same explosion regression as `sandbox::output_artefact_deny_bwrap_does_not_explode_sibling_runs`,
+    /// for the container `--tmpfs` arg builder: a sibling mission with 20
+    /// ordinary transcripts plus a `contract-output` dir must contribute
+    /// exactly one `--tmpfs` for `runs/contract-output` itself, never one
+    /// for the whole sibling `runs/`, and no individual rebinds of its
+    /// transcripts.
+    #[test]
+    fn output_artefact_deny_container_does_not_explode_sibling_runs() {
+        let root = tempfile::tempdir().unwrap();
+        let root = crate::sandbox::absolutize(root.path());
+        let kranz = root.join(".kranz");
+        let mission = kranz.join("missions").join("m-x");
+        std::fs::create_dir_all(mission.join("runs").join("contract-output")).unwrap();
+        let sibling_runs = kranz.join("missions").join("m-other").join("runs");
+        std::fs::create_dir_all(sibling_runs.join("contract-output")).unwrap();
+        for i in 0..20 {
+            std::fs::write(sibling_runs.join(format!("r-{i}.jsonl")), b"{}").unwrap();
+        }
+
+        let inputs = SandboxInputs {
+            enforce: crate::types::SandboxEnforce::Fs,
+            session_cwd: root.clone(),
+            mission_dir: mission.clone(),
+            tmpdir: root.join("scratch"),
+            extra_write: Vec::new(),
+            egress: Vec::new(),
+            validator_read_deny_roots: Vec::new(),
+        };
+        let root_host = container_host_path(&root);
+        let mut args = vec!["-v".to_string(), mount_arg(&root_host, false)];
+        push_authority_masks(&mut args, &inputs);
+
+        let sibling_contract_output = container_host_path(&sibling_runs.join("contract-output"));
+        let sibling_runs_host = container_host_path(&sibling_runs);
+        assert!(
+            args.contains(&format!(
+                "{}:ro,noexec,nosuid,nodev,mode=755",
+                sibling_contract_output
+            )),
+            "missing --tmpfs for sibling's runs/contract-output: {args:?}"
+        );
+        assert!(
+            !args.contains(&format!(
+                "{}:ro,noexec,nosuid,nodev,mode=755",
+                sibling_runs_host
+            )),
+            "sibling's whole runs/ must not become a tmpfs mask root: {args:?}"
+        );
+        for i in 0..20 {
+            let name = format!("r-{i}.jsonl");
+            assert!(
+                !args.iter().any(|arg| arg.ends_with(&name)),
+                "sibling transcript {name} must not be individually rebound: {args:?}"
+            );
+        }
+    }
 }
