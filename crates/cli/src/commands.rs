@@ -560,8 +560,18 @@ pub async fn run_cli(cli: Cli) -> Result<i32> {
             dashboard,
             token,
             read_token,
+            token_file,
+            read_token_file,
+            show_tokens,
             slack,
         } => {
+            refuse_argv_token(token.is_some(), "--token", "--token-file", "KRANZ_TOKEN")?;
+            refuse_argv_token(
+                read_token.is_some(),
+                "--read-token",
+                "--read-token-file",
+                "KRANZ_READ_TOKEN",
+            )?;
             cmd_serve(
                 repo,
                 host,
@@ -571,15 +581,23 @@ pub async fn run_cli(cli: Cli) -> Result<i32> {
                 dev_origins,
                 open,
                 dashboard,
-                token,
-                read_token,
+                token_file,
+                read_token_file,
+                show_tokens,
                 slack,
             )
             .await
         }
-        Command::Release { url, token } => {
+        Command::Release {
+            url,
+            token,
+            token_file,
+        } => {
+            refuse_argv_token(token.is_some(), "--token", "--token-file", "KRANZ_TOKEN")?;
             let mission = select_mission(&repo, cli.mission.as_deref())?;
-            cmd_release(&repo, &mission, &url, token).await
+            let mutation_credential =
+                resolve_serve_credential(token_file.as_deref(), "KRANZ_TOKEN", "--token-file")?;
+            cmd_release(&repo, &mission, &url, mutation_credential).await
         }
         Command::Config { command } => {
             crate::config_cmd::cmd_config(&repo, command, cli.mission.as_deref())
@@ -2586,15 +2604,48 @@ pub(crate) fn effective_require_read_token(bind_is_loopback: bool, read_auth: bo
     !bind_is_loopback || read_auth
 }
 
+/// A token value on the command line sits in argv for the lifetime of the
+/// process, where any local process can read it (`ps`, `/proc/<pid>/cmdline`
+/// — the same disclosure `--open` was already written up to avoid, see the
+/// `if open` block in `cmd_serve`). Refuse before binding, printing, or
+/// writing anything.
+fn refuse_argv_token(present: bool, flag: &str, file_flag: &str, env_name: &str) -> Result<()> {
+    anyhow::ensure!(
+        !present,
+        "{flag} on the command line exposes the value to other local processes \
+         (ps, /proc/<pid>/cmdline); use {file_flag} <PATH> or ${env_name} instead"
+    );
+    Ok(())
+}
+
+/// Resolve a serve credential off argv: a file (one trailing newline/
+/// whitespace stripped) takes precedence over the environment variable.
+/// Never logs or echoes the resolved value; a file read failure names the
+/// flag, not the (possibly partially read) contents.
+fn resolve_serve_credential(
+    file_arg: Option<&Path>,
+    env_name: &str,
+    flag: &str,
+) -> Result<Option<String>> {
+    if let Some(path) = file_arg {
+        let contents = std::fs::read_to_string(path)
+            .with_context(|| format!("reading {flag} '{}'", path.display()))?;
+        return Ok(Some(contents.trim_end().to_string()));
+    }
+    Ok(std::env::var(env_name).ok())
+}
+
 /// Every `POST /api/...` requires the mutation token (protocol "Authority:
-/// mutation token"): generated per serve (or pinned via `--token` for
-/// scripting) and printed for the operator to paste into the dashboard's own
+/// mutation token"): generated per serve (or pinned via `--token-file` for
+/// scripting), written to a 0600 file, and named for the operator to read (or
+/// printed directly with `--show-tokens`) to paste into the dashboard's own
 /// TokenPrompt. `--open` launches the BARE url and hands the browser no
 /// token at all (follow-up review M-10). See the `if open` block below for
 /// why neither token belongs in the opener's argv. The read-only token
-/// (`--read-token` / `$KRANZ_READ_TOKEN`) is generated alongside and stored
-/// in its own file — it authenticates gated GETs and the WS upgrade but
-/// never a mutation, so it is the one safe to hand to dashboards and agents.
+/// (`--read-token-file` / `$KRANZ_READ_TOKEN`) is generated alongside and
+/// stored in its own file — it authenticates gated GETs and the WS upgrade
+/// but never a mutation, so it is the one safe to hand to dashboards and
+/// agents.
 #[allow(clippy::too_many_arguments)]
 async fn cmd_serve(
     repo: PathBuf,
@@ -2605,32 +2656,33 @@ async fn cmd_serve(
     dev_origins: bool,
     open: bool,
     dashboard: Option<PathBuf>,
-    token: Option<String>,
-    read_token: Option<String>,
+    token_file: Option<PathBuf>,
+    read_token_file: Option<PathBuf>,
+    show_tokens: bool,
     slack: bool,
 ) -> Result<i32> {
     let bind: std::net::IpAddr = host
         .parse()
         .map_err(|e| anyhow!("--host '{host}' is not an IP address: {e}"))?;
     refuse_non_loopback_without_insecure_lan(bind, insecure_lan)?;
-    let token = token
-        .or_else(|| std::env::var("KRANZ_TOKEN").ok())
-        .unwrap_or_else(kranz_server::generate_token);
-    let read_token = read_token
-        .or_else(|| std::env::var("KRANZ_READ_TOKEN").ok())
-        .unwrap_or_else(kranz_server::generate_token);
+    let mutation_credential =
+        resolve_serve_credential(token_file.as_deref(), "KRANZ_TOKEN", "--token-file")?;
+    let token = mutation_credential.unwrap_or_else(kranz_server::generate_token);
+    let read_credential =
+        resolve_serve_credential(read_token_file.as_deref(), "KRANZ_READ_TOKEN", "--read-token-file")?;
+    let read_token = read_credential.unwrap_or_else(kranz_server::generate_token);
     // Validate before binding, starting workers, printing credentials, or
     // writing token files. The router's compatibility normalization must
     // never make the CLI publish a credential different from the active one.
     kranz_server::MutationAuthority::new(token.clone())
-        .context("--token / KRANZ_TOKEN is invalid")?;
+        .context("--token-file / KRANZ_TOKEN is invalid")?;
     anyhow::ensure!(
         !read_token.is_empty() && read_token.bytes().all(|byte| byte.is_ascii_graphic()),
-        "--read-token / KRANZ_READ_TOKEN must be non-empty visible ASCII without whitespace"
+        "--read-token-file / KRANZ_READ_TOKEN must be non-empty visible ASCII without whitespace"
     );
     anyhow::ensure!(
         read_token != token,
-        "--read-token / KRANZ_READ_TOKEN must differ from the mutation token"
+        "--read-token-file / KRANZ_READ_TOKEN must differ from the mutation token"
     );
     if !bind.is_loopback() {
         eprintln!(
@@ -2664,6 +2716,12 @@ async fn cmd_serve(
     // One watcher schedules ready repository queues in round-robin order;
     // each run holds a process-wide maxConcurrentRepos permit until it ends.
     multi_host.ensure_auto_work_started();
+
+    // Write the credential files BEFORE printing anything about them: the
+    // path named below must be the path actually written (single-repo vs.
+    // operator catalog).
+    let (token_file, read_token_file, grant_key_file) =
+        write_serve_credential_files(&repo, &multi_host, local_addr, &token, &read_token)?;
 
     // Opt-in Slack bridge, spawned alongside the server and stopped when the
     // process exits. serve_slack is a no-op (logs) when Slack is unconfigured,
@@ -2712,12 +2770,25 @@ async fn cmd_serve(
     };
     let url = format!("http://{display_host}:{}/", local_addr.port());
     println!("kranz server on {url}");
-    println!("mutation token: {token}");
-    println!("read token: {read_token} (GETs/WS only — safe for dashboards and agents)");
+    if show_tokens {
+        println!("mutation token: {token}");
+        println!("read token: {read_token} (GETs/WS only — safe for dashboards and agents)");
+    } else {
+        println!(
+            "mutation token written to {} (0600); rerun with --show-tokens to print it",
+            token_file.display()
+        );
+        println!(
+            "read token written to {} (0600; GETs/WS only — safe for dashboards and agents); \
+             rerun with --show-tokens to print it",
+            read_token_file.display()
+        );
+    }
     if open {
         println!(
             "opening the bare URL; no token rides in the opener's argv. Paste the \
-             mutation token above when the dashboard asks for one"
+             mutation token from {} (or rerun with --show-tokens) when the dashboard asks for one",
+            token_file.display()
         );
     }
     match &dashboard_assets {
@@ -2777,12 +2848,14 @@ async fn cmd_serve(
         }
     };
     let result = serve_multi_with_token_cleanup(
-        &repo,
         multi_host,
         listener,
         static_assets,
         token,
         read_token,
+        token_file,
+        read_token_file,
+        grant_key_file,
         kranz_server::ServeOptions {
             read_auth,
             development_origins: dev_origins,
@@ -2850,35 +2923,46 @@ fn multi_repo_slack_catalog(
     kranz_slack::SlackCatalog::new(repos, affinity_path)
 }
 
+/// Writes the mutation/read-token (and, single-repo only, grant-key) files
+/// for a serve instance, returning the paths actually written so the caller
+/// can name them to the operator before the server starts serving.
+fn write_serve_credential_files(
+    repo: &Path,
+    multi_host: &kranz_server::MultiRepoHost,
+    address: std::net::SocketAddr,
+    token: &str,
+    read_token: &str,
+) -> anyhow::Result<(PathBuf, PathBuf, Option<PathBuf>)> {
+    if multi_host.uses_operator_catalog() {
+        let token_file = write_operator_serve_token(address, token)
+            .context("cannot securely store the operator serve token")?;
+        let read_token_file = write_operator_serve_read_token(address, read_token)
+            .context("cannot securely store the operator serve read token")?;
+        Ok((token_file, read_token_file, None))
+    } else {
+        let token_file =
+            write_serve_token(repo, token).context("cannot securely store the serve token")?;
+        let read_token_file = write_serve_read_token(repo, read_token)
+            .context("cannot securely store the serve read token")?;
+        let grant_key_file = kranz_engine::sgian::rotate_grant_key(repo)
+            .context("cannot securely store the serve grant key")?;
+        Ok((token_file, read_token_file, Some(grant_key_file)))
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn serve_multi_with_token_cleanup(
-    repo: &Path,
     multi_host: Arc<kranz_server::MultiRepoHost>,
     listener: tokio::net::TcpListener,
     static_assets: Option<kranz_server::DashboardStatic>,
     token: String,
     read_token: String,
+    token_file: PathBuf,
+    read_token_file: PathBuf,
+    grant_key_file: Option<PathBuf>,
     options: kranz_server::ServeOptions,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> anyhow::Result<()> {
-    let (token_file, read_token_file, grant_key_file) = if multi_host.uses_operator_catalog() {
-        let address = listener
-            .local_addr()
-            .context("cannot resolve the bound address for operator token storage")?;
-        let token_file = write_operator_serve_token(address, &token)
-            .context("cannot securely store the operator serve token")?;
-        let read_token_file = write_operator_serve_read_token(address, &read_token)
-            .context("cannot securely store the operator serve read token")?;
-        (token_file, read_token_file, None)
-    } else {
-        let token_file =
-            write_serve_token(repo, &token).context("cannot securely store the serve token")?;
-        let read_token_file = write_serve_read_token(repo, &read_token)
-            .context("cannot securely store the serve read token")?;
-        let grant_key_file = kranz_engine::sgian::rotate_grant_key(repo)
-            .context("cannot securely store the serve grant key")?;
-        (token_file, read_token_file, Some(grant_key_file))
-    };
     let result = kranz_server::serve_multi_on_listener_with_options(
         multi_host,
         listener,
@@ -3362,14 +3446,14 @@ async fn cmd_release(
         Err(ReleaseTokenError::Ambiguous) => {
             bail!(
                 "multiple ~/.kranz/serve/<endpoint>.token files match {url}; \
-                 pass --token for the intended serve instead of guessing"
+                 pass --token-file for the intended serve instead of guessing"
             );
         }
         Err(ReleaseTokenError::Absent) => {
             bail!(
-                "no mutation token available — pass --token, set $KRANZ_TOKEN, or use a local URL matching \
+                "no mutation token available — pass --token-file, set $KRANZ_TOKEN, or use a local URL matching \
                  a live ~/.kranz/serve/<endpoint>.token / single-repo .kranz/serve.token \
-                 (the token `kranz serve` prints on startup)"
+                 (the file `kranz serve` writes on startup; pass --show-tokens to print its value)"
             );
         }
     };
@@ -3421,8 +3505,8 @@ async fn cmd_release(
         }
         reqwest::StatusCode::UNAUTHORIZED => {
             eprintln!(
-                "kranz: the token was missing or invalid — check --token / $KRANZ_TOKEN \
-                 against the token `kranz serve` printed on startup"
+                "kranz: the token was missing or invalid — check --token-file / $KRANZ_TOKEN \
+                 against the token file `kranz serve` writes on startup"
             );
             Ok(1)
         }
