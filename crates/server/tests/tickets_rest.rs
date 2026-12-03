@@ -864,20 +864,23 @@ async fn draft_once_second_concurrent_request_gets_409_not_a_second_mission() {
     // hoping a fixed sleep was long enough.
     release_guard.wait_for_reader();
 
-    let second = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        app.clone().oneshot(
+    let app2 = app.clone();
+    let second_task = tokio::spawn(async move {
+        app2.oneshot(
             Request::builder()
                 .method("POST")
                 .uri("/api/tickets/standalone/draft")
                 .header("x-kranz-token", "tok")
                 .body(Body::empty())
                 .unwrap(),
-        ),
-    )
-    .await
-    .expect("second concurrent draft request must not hang")
-    .unwrap();
+        )
+        .await
+    });
+    let second = tokio::time::timeout(std::time::Duration::from_secs(5), second_task)
+        .await
+        .expect("second concurrent draft request must not hang")
+        .unwrap()
+        .unwrap();
     assert_eq!(second.status(), StatusCode::CONFLICT);
 
     release_guard.release();
@@ -929,9 +932,9 @@ async fn draft_once_concurrent_consent_requests_record_exactly_one_consented() {
 
     release_guard.wait_for_reader();
 
-    let second = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        app.clone().oneshot(
+    let app2 = app.clone();
+    let second_task = tokio::spawn(async move {
+        app2.oneshot(
             Request::builder()
                 .method("POST")
                 .uri("/api/tickets/signal-proposal/draft")
@@ -939,11 +942,14 @@ async fn draft_once_concurrent_consent_requests_record_exactly_one_consented() {
                 .header("x-kranz-token", "tok")
                 .body(Body::from(json!({ "consentSignal": true }).to_string()))
                 .unwrap(),
-        ),
-    )
-    .await
-    .expect("second concurrent draft request must not hang")
-    .unwrap();
+        )
+        .await
+    });
+    let second = tokio::time::timeout(std::time::Duration::from_secs(5), second_task)
+        .await
+        .expect("second concurrent draft request must not hang")
+        .unwrap()
+        .unwrap();
     assert_eq!(second.status(), StatusCode::CONFLICT);
 
     release_guard.release();
