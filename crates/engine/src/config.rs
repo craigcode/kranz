@@ -3097,7 +3097,10 @@ mod tests {
         let err = load_layers_with_roles(&[(project, Layer::Project)])
             .expect_err("diskFloorBytes must be refused from the project layer");
         let msg = err.to_string();
-        assert!(msg.contains("diskFloorBytes"), "the refusal must name the key: {msg}");
+        assert!(
+            msg.contains("diskFloorBytes"),
+            "the refusal must name the key: {msg}"
+        );
     }
 
     #[test]
