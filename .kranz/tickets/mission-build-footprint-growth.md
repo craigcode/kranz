@@ -28,6 +28,11 @@ The mission ended Blocked, so its worktree stayed. `kranz abandon` now removes a
 - Do not share one build folder across worktrees and do not change build profiles here. Ticket `mission-build-footprint` left those as later options and they are still out of scope.
 - The primary checkout stays byte-untouched.
 
+## D-X operator decisions (DECIDED 2026-12-03)
+
+- Disk floor during a mission: the engine blocks the milestone with a disk cause when free space falls below the floor. Recording alone is not enough. The block names the size and the path.
+- Removing ignored build output: `kranz abandon` and `kranz clean` may remove it only when the operator passes an explicit flag. They never remove it by default.
+
 ## Acceptance hints
 
 - A mission test shows the size record at a milestone boundary, with a worktree that has grown between two milestones.
