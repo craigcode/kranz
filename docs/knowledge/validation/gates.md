@@ -498,11 +498,31 @@ the finding's evidence but not inlined into it.
 The engine-written finding gains a `commandOutcome` object (`types.rs`):
 `exitCode`, `signal`, `timedOut`, `couldNotStart`, `limitSecs`,
 `limitSource`, `artefactRef` (the `runs/contract-output/...` path above, when
-one was written) and `printedNothing`. This field is engine-written only: a
-validator cannot set it on its own findings — the engine clears any
-validator-supplied `commandOutcome` before folding a report, so it is always
-absent on a finding that came from a worker or validator and only ever
-populated by the engine itself.
+one was written) and `printedNothing`. A validator cannot make its own
+`commandOutcome` stick: the engine discards whatever a validator puts in its
+own report JSON while parsing it (`runner.rs`
+`parse_strict_validator_report_slice`). The engine then attaches the field
+itself, and where depends on the stage. In a validation round
+(`orchestrator.rs` `validation_round`), after the engine runs the due
+contract's commands itself, it sets the failing due assertion's outcome on
+every validator finding whose trimmed subject equals that assertion's id — a
+finding naming a passing assertion, or a different one, keeps
+`commandOutcome: None`. At the final gate (`orchestrator/finalization.rs`
+`final_gate`), the engine's own command-assertion finding carries the
+outcome directly; the missing-command case (an assertion with
+`check: command` and no `command`) sets `couldNotStart: true` with no
+artefact, since there was nothing to run. A not-yet-due assertion's failure
+is the one case with no finding at all: its outcome is recorded on that
+round's `contract.command.result` event only.
+
+A final-gate command-assertion finding's evidence gains a line
+`exit status: <code|signal N|none>; timed out: <yes|no>; full output tail
+kept at <path>` (omitting the `full output tail` clause when no artefact was
+written), plus a printed-nothing note when the command printed nothing on
+either stream. The validator's rendered evidence line for a failing due
+assertion gains `exit status: N; output kept at <path>`. A fix spec
+synthesized from such a finding (`findings.rs` `synthesize_fix_specs`)
+carries the same exit status, timeout flag and artefact path.
 
 ## Recorded contract command results
 
