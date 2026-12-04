@@ -48,6 +48,8 @@ use crate::contract_sweep;
 use crate::control;
 use crate::cost;
 use crate::digest;
+use crate::disk_footprint::{self, FloorCheck};
+use crate::disk_preflight;
 use crate::error::{EngineError, Result};
 use crate::event_log::{EventLog, LockForce};
 use crate::events::{Event, EventKind};
@@ -923,6 +925,46 @@ impl MissionEngine {
     /// ticket.
     pub fn record_decision(&mut self, summary: &str, detail: Option<String>) -> Result<()> {
         self.emit_decision(summary, detail)
+    }
+
+    /// Measure the integration worktree at a milestone boundary (`"start"`
+    /// or `"validation"`), record it as an `orchestrator.decision`, and
+    /// return the measured size plus whether free space on the worktree's
+    /// volume has fallen below the operator floor. Called once at milestone
+    /// start and once at the top of the validation round — never per
+    /// feature or per command, so the time-bounded walk never sits on the
+    /// hot path.
+    fn record_disk_footprint(
+        &mut self,
+        milestone_id: &str,
+        boundary: &str,
+    ) -> Result<(disk_footprint::TreeSize, FloorCheck)> {
+        let path = self.active_repo().root().to_path_buf();
+        let size = disk_footprint::measure_tree(&path, disk_footprint::MILESTONE_WALK_LIMITS);
+        let free = disk_preflight::available_bytes(&path);
+        let floor = disk_footprint::effective_floor(self.state.config.disk_floor_bytes);
+        let path_display = path.display();
+        let free_display = free
+            .map(disk_footprint::render_bytes)
+            .unwrap_or_else(|| "unknown".to_string());
+        let summary = format!(
+            "disk footprint at {milestone_id} {boundary}: worktree {path_display} \
+             {}, {free_display} free on its volume (floor {})",
+            disk_footprint::render_size(size),
+            disk_footprint::render_bytes(floor),
+        );
+        let detail = serde_json::json!({
+            "boundary": boundary,
+            "milestoneId": milestone_id,
+            "worktreePath": path_display.to_string(),
+            "worktreeBytes": size.bytes,
+            "worktreeComplete": size.complete,
+            "freeBytes": free,
+            "floorBytes": floor,
+        })
+        .to_string();
+        self.emit_decision(&summary, Some(detail))?;
+        Ok((size, disk_footprint::check_floor(free, floor)))
     }
 
     /// Choose the backend for a role and return a config clone whose role
@@ -3205,9 +3247,32 @@ impl MissionEngine {
                 let start_sha = self.active_repo().head_sha()?;
                 let milestone_id = self.state.mission.milestones[mi].id.clone();
                 self.emit(EventKind::MilestoneStarted {
-                    milestone_id,
+                    milestone_id: milestone_id.clone(),
                     start_sha,
                 })?;
+                let (size, floor_check) = self.record_disk_footprint(&milestone_id, "start")?;
+                if let FloorCheck::Below {
+                    free_bytes,
+                    floor_bytes,
+                } = floor_check
+                {
+                    let path = self.active_repo().root().display().to_string();
+                    let reason = format!(
+                        "disk floor reached at {milestone_id} start: {} free on the volume of \
+                         {path}, below the {} floor; the mission worktree {path} takes {}. \
+                         Free disk space (for example the build output under {path}) or have \
+                         the operator lower diskFloorBytes (0 disables), then resume.",
+                        disk_footprint::render_bytes(free_bytes),
+                        disk_footprint::render_bytes(floor_bytes),
+                        disk_footprint::render_size(size),
+                    );
+                    self.emit(EventKind::MilestoneBlocked {
+                        block_context: Some(BlockContext::engine(BlockCause::Disk)),
+                        milestone_id,
+                        reason,
+                    })?;
+                    continue;
+                }
             }
 
             // Parallel-within-milestone (roadmap M3), STRICTLY gated: only when
@@ -6266,6 +6331,29 @@ impl MissionEngine {
         self.emit(EventKind::MilestoneValidating {
             milestone_id: milestone_id.clone(),
         })?;
+        let (size, floor_check) = self.record_disk_footprint(&milestone_id, "validation")?;
+        if let FloorCheck::Below {
+            free_bytes,
+            floor_bytes,
+        } = floor_check
+        {
+            let path = self.active_repo().root().display().to_string();
+            let reason = format!(
+                "disk floor reached at {milestone_id} validation: {} free on the volume of \
+                 {path}, below the {} floor; the mission worktree {path} takes {}. \
+                 Free disk space (for example the build output under {path}) or have the \
+                 operator lower diskFloorBytes (0 disables), then resume.",
+                disk_footprint::render_bytes(free_bytes),
+                disk_footprint::render_bytes(floor_bytes),
+                disk_footprint::render_size(size),
+            );
+            self.emit(EventKind::MilestoneBlocked {
+                block_context: Some(BlockContext::engine(BlockCause::Disk)),
+                milestone_id,
+                reason,
+            })?;
+            return Ok(());
+        }
         if let Some(policy) = self.state.mission.reviewer_independence {
             if (policy.scrutiny && self.state.config.skip_scrutiny)
                 || (policy.functional && self.state.config.skip_functional)
