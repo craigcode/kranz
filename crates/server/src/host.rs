@@ -51,7 +51,7 @@ use kranz_engine::queue;
 use kranz_engine::ticket::Ticket;
 use kranz_engine::types::{MissionConfig, MissionStatus, Plan, TokenUsage};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -118,6 +118,12 @@ pub struct MissionHost {
     /// The single tracked background queue drain slot (see
     /// [`MissionHost::drain`]).
     drain: Mutex<DrainSlot>,
+    /// Ticket slugs with an in-flight `POST /api/tickets/:slug/draft`: the
+    /// single-start claim (see [`MissionHost::claim_draft`]) that closes the
+    /// check-then-act race between the `Ticket::read_state` check and the
+    /// `TicketState::Drafting` write in [`MissionHost::draft_async_claimed`].
+    /// Never held across an `.await` — lock, mutate, unlock.
+    draft_claims: Mutex<HashSet<String>>,
     /// Shared by every repository in a [`crate::MultiRepoHost`]. A permit is
     /// held for the complete background mission/drain lifetime, so the
     /// operator's `host.maxConcurrentRepos` is a real spend/load bound.
@@ -202,6 +208,26 @@ fn drain_state_json(state: &DrainState) -> Value {
     })
 }
 
+/// RAII single-start claim on a ticket slug's draft (see
+/// [`MissionHost::claim_draft`]): removes the slug from the host's
+/// `draft_claims` set on drop, whether that is an early return (bad slug,
+/// missing ticket, conflicting state, backend/engine error) or the normal
+/// release once `TicketState::Drafting` is persisted and the mission is
+/// registered.
+pub(crate) struct DraftClaim<'a> {
+    claims: &'a Mutex<HashSet<String>>,
+    slug: String,
+}
+
+impl Drop for DraftClaim<'_> {
+    fn drop(&mut self) {
+        self.claims
+            .lock()
+            .expect("draft claims lock")
+            .remove(&self.slug);
+    }
+}
+
 /// A tracked background drain: the task handle plus the state it shares with
 /// this host. `join.is_finished()` is how [`MissionHost::drain`] decides
 /// whether a tracked drain is still live.
@@ -224,6 +250,19 @@ enum DrainSlot {
     Running(DrainHandle),
 }
 
+/// The markdown file of an existing ticket, found by listing the tickets
+/// directory and matching the file name. The returned path comes from the
+/// directory listing, never from joining the request's slug, so a slug can
+/// only select a file that is already there.
+fn existing_ticket_path(repo_root: &Path, slug: &str) -> Option<PathBuf> {
+    let wanted = format!("{slug}.md");
+    std::fs::read_dir(Ticket::tickets_dir(repo_root))
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| path.file_name().is_some_and(|name| name == wanted.as_str()) && path.is_file())
+}
+
 impl MissionHost {
     /// Host for `repo_root`, discovering the Claude backend on first use.
     pub fn new(repo_root: PathBuf) -> Self {
@@ -233,6 +272,7 @@ impl MissionHost {
             missions: Arc::new(Mutex::new(HashMap::new())),
             sweeper: Mutex::new(None),
             drain: Mutex::new(DrainSlot::Idle),
+            draft_claims: Mutex::new(HashSet::new()),
             global_run_permits: None,
             gate_executor: real_gate_executor(),
             readiness_front_cache: Mutex::new(None),
@@ -249,6 +289,7 @@ impl MissionHost {
             missions: Arc::new(Mutex::new(HashMap::new())),
             sweeper: Mutex::new(None),
             drain: Mutex::new(DrainSlot::Idle),
+            draft_claims: Mutex::new(HashSet::new()),
             global_run_permits: None,
             gate_executor: real_gate_executor(),
             readiness_front_cache: Mutex::new(None),
@@ -270,6 +311,7 @@ impl MissionHost {
             missions: Arc::new(Mutex::new(HashMap::new())),
             sweeper: Mutex::new(None),
             drain: Mutex::new(DrainSlot::Idle),
+            draft_claims: Mutex::new(HashSet::new()),
             global_run_permits: None,
             gate_executor: Arc::new(gate_executor),
             readiness_front_cache: Mutex::new(None),
@@ -288,6 +330,7 @@ impl MissionHost {
             missions: Arc::new(Mutex::new(HashMap::new())),
             sweeper: Mutex::new(None),
             drain: Mutex::new(DrainSlot::Idle),
+            draft_claims: Mutex::new(HashSet::new()),
             global_run_permits: Some(global_run_permits),
             gate_executor: real_gate_executor(),
             readiness_front_cache: Mutex::new(None),
@@ -309,6 +352,7 @@ impl MissionHost {
             missions: Arc::new(Mutex::new(HashMap::new())),
             sweeper: Mutex::new(None),
             drain: Mutex::new(DrainSlot::Idle),
+            draft_claims: Mutex::new(HashSet::new()),
             global_run_permits: Some(global_run_permits),
             gate_executor: real_gate_executor(),
             readiness_front_cache: Mutex::new(None),
@@ -454,50 +498,108 @@ impl MissionHost {
     /// mission id right away. The final outcome (Review vs NeedsContext) is
     /// read back later via `GET /api/tickets/:slug`.
     pub async fn draft_async(&self, slug: &str, then_enqueue: bool) -> Result<String, ApiError> {
-        use kranz_engine::ticket::TicketState;
-        Ticket::ensure_valid_slug(slug)?;
-        let ticket_path = Ticket::tickets_dir(&self.repo_root).join(format!("{slug}.md"));
-        if !ticket_path.is_file() {
-            return Err(ApiError::not_found(format!("ticket '{slug}' not found")));
-        }
-        let prior_state = Ticket::read_state(&self.repo_root, slug);
-        if matches!(
-            prior_state,
-            TicketState::Drafting
-                | TicketState::Queued
-                | TicketState::Running
-                | TicketState::Done
-                | TicketState::Superseded
-                | TicketState::Wontfix
-        ) {
+        let claim = self.claim_draft(slug)?;
+        self.draft_async_claimed(slug, then_enqueue, claim).await
+    }
+
+    /// Takes the per-slug in-flight claim that makes a draft single-start: a
+    /// losing concurrent `POST /api/tickets/:slug/draft` fails here, before
+    /// the state read, with no file or ledger work done. Callers that must
+    /// take the claim before other side effects (`draft_ticket` consents a
+    /// signal proposal before drafting) call this directly and pass the
+    /// claim into [`Self::draft_async_claimed`]; [`Self::draft_async`] and
+    /// `hooks.rs` just take it themselves.
+    pub(crate) fn claim_draft(&self, slug: &str) -> Result<DraftClaim<'_>, ApiError> {
+        let mut claims = self.draft_claims.lock().expect("draft claims lock");
+        if !claims.insert(slug.to_string()) {
             return Err(ApiError::conflict(format!(
-                "ticket '{slug}' cannot be drafted while in state '{prior_state:?}'"
+                "ticket '{slug}' is already being drafted"
             )));
         }
-        let ticket = Ticket::load(&ticket_path)?;
-        ticket
-            .ensure_signal_consented()
-            .map_err(|e| ApiError::conflict(e.to_string()))?;
-        let cfg = config_for_ticket(config::load(&self.repo_root)?, &ticket);
-        Ticket::write_state(&self.repo_root, slug, TicketState::Drafting, None)?;
+        Ok(DraftClaim {
+            claims: &self.draft_claims,
+            slug: slug.to_string(),
+        })
+    }
+
+    /// [`Self::draft_async`]'s body, given an already-taken [`DraftClaim`].
+    /// The claim is held across the check-then-act window (the
+    /// `Ticket::read_state` check through the `TicketState::Drafting` write
+    /// and mission registration) and dropped — releasing the slug — right
+    /// after, or on any earlier error return (rollback included).
+    pub(crate) async fn draft_async_claimed(
+        &self,
+        slug: &str,
+        then_enqueue: bool,
+        claim: DraftClaim<'_>,
+    ) -> Result<String, ApiError> {
+        use kranz_engine::ticket::TicketState;
+
+        // All of this is synchronous filesystem work (slug validation
+        // through the `TicketState::Drafting` write), so it runs off the
+        // tokio worker thread: a stalled read here must not starve other
+        // requests' async progress. `self.backend(..).await` right after
+        // stays async — it is the seam between this blocking segment and
+        // the next one.
+        let repo_root = self.repo_root.clone();
+        let slug_owned = slug.to_string();
+        let (ticket, cfg, prior_state) = tokio::task::spawn_blocking(move || {
+            Ticket::ensure_valid_slug(&slug_owned)?;
+            let Some(ticket_path) = existing_ticket_path(&repo_root, &slug_owned) else {
+                return Err(ApiError::not_found(format!(
+                    "ticket '{slug_owned}' not found"
+                )));
+            };
+            let prior_state = Ticket::read_state(&repo_root, &slug_owned);
+            if matches!(
+                prior_state,
+                TicketState::Drafting
+                    | TicketState::Queued
+                    | TicketState::Running
+                    | TicketState::Done
+                    | TicketState::Superseded
+                    | TicketState::Wontfix
+            ) {
+                return Err(ApiError::conflict(format!(
+                    "ticket '{slug_owned}' cannot be drafted while in state '{prior_state:?}'"
+                )));
+            }
+            let ticket = Ticket::load(&ticket_path)?;
+            ticket
+                .ensure_signal_consented()
+                .map_err(|e| ApiError::conflict(e.to_string()))?;
+            let cfg = config_for_ticket(config::load(&repo_root)?, &ticket);
+            Ticket::write_state(&repo_root, &slug_owned, TicketState::Drafting, None)?;
+            Ok((ticket, cfg, prior_state))
+        })
+        .await
+        .map_err(|e| ApiError::internal(format!("draft prepare task panicked: {e}")))??;
 
         let backend = match self.backend(cfg.claude_binary.as_deref()).await {
             Ok(b) => b,
             Err(e) => {
-                let _ = Ticket::write_state(&self.repo_root, slug, prior_state, None);
+                self.rollback_draft_state(slug, prior_state).await;
                 return Err(e);
             }
         };
-        let engine = match MissionEngine::create(
-            backend,
-            self.repo_root.clone(),
-            &ticket.mission_goal(),
-            cfg,
-        ) {
-            Ok(e) => e,
-            Err(e) => {
-                let _ = Ticket::write_state(&self.repo_root, slug, prior_state, None);
+
+        let repo_root = self.repo_root.clone();
+        let goal = ticket.mission_goal();
+        let engine = match tokio::task::spawn_blocking(move || {
+            MissionEngine::create(backend, repo_root, &goal, cfg)
+        })
+        .await
+        {
+            Ok(Ok(engine)) => engine,
+            Ok(Err(e)) => {
+                self.rollback_draft_state(slug, prior_state).await;
                 return Err(e.into());
+            }
+            Err(join_err) => {
+                self.rollback_draft_state(slug, prior_state).await;
+                return Err(ApiError::internal(format!(
+                    "mission engine create task panicked: {join_err}"
+                )));
             }
         };
         let id = engine.mission_id().to_string();
@@ -507,6 +609,9 @@ impl MissionHost {
             .expect("missions registry lock")
             .insert(id.clone(), new_planning(Arc::clone(&cell)));
         self.ensure_sweeper_started();
+        // The persisted Drafting state now rejects any later concurrent
+        // request itself, so the in-flight claim can release here.
+        drop(claim);
 
         let repo_root = self.repo_root.clone();
         let missions = Arc::clone(&self.missions);
@@ -532,10 +637,10 @@ impl MissionHost {
         Ok(id)
     }
 
-    /// `POST /api/tickets/:slug/approve`: the shared `kranz_engine::deps`
-    /// gate (cycle detection, unsatisfied-blocker refusal) plus the
-    /// enqueue side effects — the exact same core `kranz_cli`'s `kranz
-    /// ticket approve` calls, so the CLI and REST surfaces can never drift.
+    /// The shared `kranz_engine::deps` gate (cycle detection, unsatisfied-
+    /// blocker refusal) plus the enqueue side effects — the exact same core
+    /// `kranz_cli`'s `kranz ticket approve` calls, so the CLI and REST
+    /// surfaces can never drift.
     ///
     /// `reviewed_mission` is the drafted mission the calling surface showed
     /// the operator, if it showed one; a ticket re-drafted since is refused.
@@ -547,6 +652,43 @@ impl MissionHost {
     ) -> Result<deps::ApprovedTicket, ApiError> {
         deps::approve_reviewed_ticket(&self.repo_root, slug, reviewed_mission, force)
             .map_err(ApiError::from)
+    }
+
+    /// `POST /api/tickets/:slug/approve`'s variant of [`Self::approve_ticket`],
+    /// run on the blocking pool because the gate reads several ticket,
+    /// status and event-log files synchronously.
+    pub async fn approve_ticket_on_blocking_pool(
+        &self,
+        slug: &str,
+        force: bool,
+        reviewed_mission: Option<&str>,
+    ) -> Result<deps::ApprovedTicket, ApiError> {
+        let repo_root = self.repo_root.clone();
+        let slug = slug.to_string();
+        let reviewed_mission = reviewed_mission.map(str::to_string);
+        tokio::task::spawn_blocking(move || {
+            deps::approve_reviewed_ticket(&repo_root, &slug, reviewed_mission.as_deref(), force)
+        })
+        .await
+        .map_err(|e| ApiError::internal(format!("approve ticket task panicked: {e}")))?
+        .map_err(ApiError::from)
+    }
+
+    /// Best-effort rollback of the `TicketState::Drafting` write, run on the
+    /// blocking pool like the write it undoes. Errors are swallowed — the
+    /// caller already has a real error to return, and a failed rollback only
+    /// means the ticket needs a manual nudge, never a worse outcome.
+    async fn rollback_draft_state(
+        &self,
+        slug: &str,
+        prior_state: kranz_engine::ticket::TicketState,
+    ) {
+        let repo_root = self.repo_root.clone();
+        let slug = slug.to_string();
+        let _ = tokio::task::spawn_blocking(move || {
+            Ticket::write_state(&repo_root, &slug, prior_state, None)
+        })
+        .await;
     }
 
     /// `POST /api/missions/:id/planning/turn`: one conversational turn. A

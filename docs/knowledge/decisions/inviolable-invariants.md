@@ -56,6 +56,8 @@ the existing child-containment and deny-by-default posture to a new path —
 no fail-closed/fail-open invariant moved, and the deny does not survive
 `dangerouslyAllowAll`, same as every other authority file.
 
+Rechecked 2026-12-03 (UTC) against the serve hardening change in `crates/server/src/lib.rs`: the token gate now requires mutation authority on every protected method that is not GET or HEAD (PUT, PATCH and DELETE included), where it used to name POST only. Read gating is unchanged. No invariant changed.
+
 Rechecked 2026-11-27 (UTC) against the worker deny-grant change in `orchestrator.rs`: a worker is offered a grant to lift a deny rule only for the command whose denial stopped its session (`RunOutcome.stopping_denied_command`), and otherwise the engine records one decision and the run goes to the normal judgement and respawn budget. Nothing this note states changed.
 
 Rechecked 2026-11-25 (UTC) against the milestone tag change (`milestone_tag.rs`, `git_ops.rs`, `orchestrator.rs`, `events.rs`): a milestone completed again after a reopen moves its local `kranz/<mission>/<milestone>` tag to the commit that passed, and `milestone.completed` gained optional `tagCommit`, `retaggedFrom` and `staleTag` fields. The event fields are additive with serde defaults, the engine still writes only local refs, and tagging still cannot fail a mission. No invariant moved.

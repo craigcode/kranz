@@ -25,7 +25,10 @@ kranz serve --dashboard "$PWD/dist" --open  # explicitly serve this trusted buil
 For frontend iteration you can also run `npm run dev` (Vite on
 `http://localhost:5173`) alongside `kranz serve --dev-origins`. Only the
 explicit development launch admits Vite/Tauri dev origins; reads still require
-the printed read-only or mutation token. Release builds use bundled assets.
+the read-only or mutation token (from `--token-file`/`--read-token-file`,
+`$KRANZ_TOKEN`/`$KRANZ_READ_TOKEN`, or the 0600 file `kranz serve` names at
+startup — pass `--show-tokens` to print a value once). Release builds use
+bundled assets.
 
 ## Desktop mode (Tauri)
 

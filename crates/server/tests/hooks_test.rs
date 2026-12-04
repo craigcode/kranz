@@ -895,6 +895,124 @@ fn sentry_post_with_request_id(
     builder.body(Body::from(text)).unwrap()
 }
 
+// ---------------------------------------------------------------------------
+// Pre-authentication config errors must never echo a path (2026-11-10 audit).
+// ---------------------------------------------------------------------------
+
+fn write_project_config(root: &Path, contents: &str) {
+    let kranz = root.join(".kranz");
+    std::fs::create_dir_all(&kranz).unwrap();
+    std::fs::write(kranz.join("config.json"), contents).unwrap();
+}
+
+fn assert_no_path_leak(root: &Path, body: &Value) {
+    let text = body.to_string();
+    let last_component = root.file_name().unwrap().to_string_lossy().to_string();
+    let root_str = root.to_string_lossy().to_string();
+    assert!(
+        !text.contains(&root_str),
+        "body leaked the repo root: {text}"
+    );
+    assert!(
+        !text.contains(&last_component),
+        "body leaked the repo root's last component: {text}"
+    );
+    assert!(
+        !text.to_ascii_lowercase().contains(".kranz"),
+        "body leaked '.kranz': {text}"
+    );
+    assert!(
+        !text.to_ascii_lowercase().contains("config.json"),
+        "body leaked 'config.json': {text}"
+    );
+}
+
+#[tokio::test]
+async fn preauth_hook_config_malformed_json_github() {
+    if !setup() {
+        return;
+    }
+    let (_dir, root) = init_repo();
+    write_project_config(&root, "not json");
+    let app = hook_app(&root, 0);
+
+    let response = app
+        .oneshot(hook_post(
+            "workflow_run",
+            None,
+            &workflow_run_payload("failure", "main"),
+        ))
+        .await
+        .unwrap();
+    assert!(!response.status().is_success());
+    let body = body_json(response).await;
+    assert_no_path_leak(&root, &body);
+}
+
+#[tokio::test]
+async fn preauth_hook_config_malformed_json_sentry() {
+    if !setup() {
+        return;
+    }
+    let (_dir, root) = init_repo();
+    write_project_config(&root, "not json");
+    let app = hook_app(&root, 0);
+
+    let response = app
+        .oneshot(sentry_post(None, "issue", &sentry_payload()))
+        .await
+        .unwrap();
+    assert!(!response.status().is_success());
+    let body = body_json(response).await;
+    assert_no_path_leak(&root, &body);
+}
+
+#[tokio::test]
+async fn preauth_hook_config_global_only_key_github() {
+    if !setup() {
+        return;
+    }
+    let (_dir, root) = init_repo();
+    write_project_config(
+        &root,
+        &json!({ "signals": { "sentry": { "apiBaseUrl": "https://x" } } }).to_string(),
+    );
+    let app = hook_app(&root, 0);
+
+    let response = app
+        .oneshot(hook_post(
+            "workflow_run",
+            None,
+            &workflow_run_payload("failure", "main"),
+        ))
+        .await
+        .unwrap();
+    assert!(!response.status().is_success());
+    let body = body_json(response).await;
+    assert_no_path_leak(&root, &body);
+}
+
+#[tokio::test]
+async fn preauth_hook_config_global_only_key_sentry() {
+    if !setup() {
+        return;
+    }
+    let (_dir, root) = init_repo();
+    write_project_config(
+        &root,
+        &json!({ "signals": { "sentry": { "apiBaseUrl": "https://x" } } }).to_string(),
+    );
+    let app = hook_app(&root, 0);
+
+    let response = app
+        .oneshot(sentry_post(None, "issue", &sentry_payload()))
+        .await
+        .unwrap();
+    assert!(!response.status().is_success());
+    let body = body_json(response).await;
+    assert_no_path_leak(&root, &body);
+}
+
 fn ledger_line_count(root: &Path) -> usize {
     let ledger_path = root.join(".kranz/signals/ledger.jsonl");
     match std::fs::read_to_string(&ledger_path) {

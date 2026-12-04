@@ -16,6 +16,8 @@ anti-vacuity recipe became a visible form) and the inviolable-invariants
 note's kept-output-artefact recheck: no lesson was added, moved or
 retitled, so the curated list is unchanged.
 
+Rechecked 2026-12-03 (UTC) against `.kranz/lessons/index.md`, which gained the m-e031f3 lesson (when a feature touches credential-handling code, tell the worker that the secret scan's keyword rule rejects a line assigning a value to a name containing token, secret, password, credential or api_key). The curated list is unchanged.
+
 Rechecked 2026-11-27 (UTC) against `.kranz/lessons/index.md`, which gained the m-4ad3ae lesson (list a feature spec's verification commands in priority order and have the worker commit once the tests that encode the criteria pass). The curated list is unchanged.
 
 Rechecked 2026-11-25 (UTC) against `.kranz/lessons/index.md`, which gained the m-fbbac4 lesson (pair a prefix `git` allow rule on a read-only role with deny rules for the options that write or run programs). The curated list is unchanged.

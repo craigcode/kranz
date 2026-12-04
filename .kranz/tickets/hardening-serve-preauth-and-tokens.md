@@ -1,4 +1,6 @@
 ---
+state: done
+state-note: "Delivered by mission m-e031f3. Tokens are no longer accepted on the command line; use --token-file, --read-token-file, KRANZ_TOKEN or KRANZ_READ_TOKEN."
 title: Stop kranz serve disclosing paths before authentication and tighten token handling
 priority: 3
 schedule: once

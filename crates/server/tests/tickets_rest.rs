@@ -7,7 +7,7 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
 use kranz_engine::ticket::Ticket;
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::path::Path;
 use std::process::Command;
 use std::sync::Once;
@@ -587,6 +587,429 @@ async fn rest_ticket_mutations_approve_409s_on_a_cycle_even_with_force() {
     assert!(message.contains("cycle-a"), "{message}");
     assert!(message.contains("cycle-b"), "{message}");
     assert!(message.contains("blocked-by cycle"), "{message}");
+}
+
+// ---------------------------------------------------------------------------
+// Server-assigned consent actor (f-2-1)
+// ---------------------------------------------------------------------------
+
+const SIGNAL_PROPOSAL_BODY: &str = "\
+---
+title: Signal proposal
+priority: 1
+signal: sig-rest-1
+signal-proposal: unconsented
+---
+
+## Goal
+Investigate the signal.
+";
+
+#[tokio::test]
+async fn consent_actor_is_assigned_by_the_server() {
+    let Some(dir) = init_git_repo() else {
+        return;
+    };
+    write_ticket(dir.path(), "signal-proposal", SIGNAL_PROPOSAL_BODY);
+
+    let app = hosted_app(dir.path(), "tok");
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/tickets/signal-proposal/draft")
+                .header("content-type", "application/json")
+                .header("x-kranz-token", "tok")
+                .body(Body::from(json!({ "consentSignal": true }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+
+    let signals_response = app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/signals")
+                .header("x-kranz-token", "tok")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(signals_response.status(), StatusCode::OK);
+    let signals_json = body_json(signals_response).await;
+    let signals = signals_json["signals"].as_array().unwrap();
+    let entry = signals
+        .iter()
+        .find(|s| s["ticketSlug"].as_str() == Some("signal-proposal"))
+        .expect("signal entry for the consented ticket");
+    assert_eq!(entry["consentedBy"], "serve:mutation-capability");
+}
+
+#[tokio::test]
+async fn consent_actor_forged_by_the_client_is_refused_422_and_writes_nothing() {
+    let Some(dir) = init_git_repo() else {
+        return;
+    };
+    write_ticket(dir.path(), "signal-proposal", SIGNAL_PROPOSAL_BODY);
+
+    let app = hosted_app(dir.path(), "tok");
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/tickets/signal-proposal/draft")
+                .header("content-type", "application/json")
+                .header("x-kranz-token", "tok")
+                .body(Body::from(
+                    json!({ "consentSignal": true, "actor": "slack:forged" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let json = body_json(response).await;
+    assert_eq!(json["error"], "consent actor is assigned by the server");
+
+    assert_eq!(
+        ledger_line_count(dir.path()),
+        0,
+        "a refused forged-actor request must not append to the ledger"
+    );
+    let ticket = Ticket::load(&Ticket::tickets_dir(dir.path()).join("signal-proposal.md")).unwrap();
+    assert!(
+        ticket.is_unconsented_signal_proposal(),
+        "the ticket must stay unconsented after a refused draft"
+    );
+    assert!(kranz_engine::paths::MissionPaths::list_missions(dir.path()).is_empty());
+}
+
+fn ledger_line_count(root: &Path) -> usize {
+    let ledger_path = root.join(".kranz/signals/ledger.jsonl");
+    match std::fs::read_to_string(&ledger_path) {
+        Ok(contents) => contents.lines().filter(|l| !l.trim().is_empty()).count(),
+        Err(_) => 0,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Single-start draft claim (f-2-1)
+// ---------------------------------------------------------------------------
+
+#[cfg(unix)]
+fn hosted_app_with_backend(
+    repo: &Path,
+    token: &str,
+) -> (
+    axum::Router,
+    std::sync::Arc<kranz_engine::backend_mock::MockBackend>,
+) {
+    let mock = std::sync::Arc::new(kranz_engine::backend_mock::MockBackend::new());
+    let backend: std::sync::Arc<dyn kranz_engine::backend::AgentBackend> = mock.clone();
+    let host = kranz_server::MissionHost::with_backend(repo.to_path_buf(), backend);
+    let app = kranz_server::router_with_host(
+        host,
+        None,
+        kranz_server::MutationAuthority::new(token).unwrap(),
+    );
+    (app, mock)
+}
+
+/// Make `<root>/.kranz/config.json` a FIFO so a draft request's
+/// `config::load` (which runs after the state check and before the
+/// `TicketState::Drafting` write) blocks until a helper thread opens it for
+/// writing. `#[cfg(unix)]`-only: `mkfifo` has no portable Windows equivalent.
+#[cfg(unix)]
+fn make_config_fifo(root: &Path) -> std::path::PathBuf {
+    let kranz_dir = root.join(".kranz");
+    std::fs::create_dir_all(&kranz_dir).unwrap();
+    let fifo_path = kranz_dir.join("config.json");
+    let status = std::process::Command::new("mkfifo")
+        .arg(&fifo_path)
+        .status()
+        .expect("spawn mkfifo");
+    assert!(status.success(), "mkfifo failed");
+    fifo_path
+}
+
+/// Deterministic handshake with the config FIFO's reader side, plus a
+/// `Drop` guard so an early `assert!`/`.expect()` panic still releases any
+/// stalled reader instead of leaving it (and the test's multi-thread
+/// runtime, which waits for its worker threads on drop) parked forever.
+#[cfg(unix)]
+struct FifoRelease {
+    fifo_path: std::path::PathBuf,
+    writer: Option<std::fs::File>,
+    released: bool,
+}
+
+#[cfg(unix)]
+impl FifoRelease {
+    fn new(fifo_path: std::path::PathBuf) -> Self {
+        Self {
+            fifo_path,
+            writer: None,
+            released: false,
+        }
+    }
+
+    /// Bounded, non-blocking probe for the FIFO's reader side. Opening a
+    /// FIFO for writing fails with `ENXIO` until some process holds it open
+    /// for reading, so success here proves request 1 is actually parked in
+    /// its synchronous `config::load` read — replacing a fixed sleep with a
+    /// wait for the real condition. Keeps the opened writer so `release`
+    /// can reuse it without a second probe.
+    fn wait_for_reader(&mut self) {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(target_os = "macos")]
+        const O_NONBLOCK: i32 = 0x0004;
+        #[cfg(target_os = "linux")]
+        const O_NONBLOCK: i32 = 0o4000;
+
+        let start = std::time::Instant::now();
+        loop {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(O_NONBLOCK)
+                .open(&self.fifo_path)
+            {
+                Ok(file) => {
+                    self.writer = Some(file);
+                    return;
+                }
+                Err(err) => {
+                    assert!(
+                        start.elapsed() < std::time::Duration::from_secs(5),
+                        "request 1 never opened the config FIFO for reading: {err}"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }
+        }
+    }
+
+    /// Writes the config body, releasing the stalled reader. Idempotent, so
+    /// both an explicit call and the `Drop` fallback can call it safely. If
+    /// no writer was probed yet (an early panic before `wait_for_reader`),
+    /// falls back to a bounded helper thread that opens and writes blind —
+    /// best-effort, since this path may itself run during an unwind.
+    fn release(&mut self) {
+        if self.released {
+            return;
+        }
+        self.released = true;
+        if let Some(mut writer) = self.writer.take() {
+            use std::io::Write;
+            let _ = writer.write_all(b"{}");
+            return;
+        }
+        let fifo_path = self.fifo_path.clone();
+        let handle = std::thread::spawn(move || {
+            let _ = std::fs::write(&fifo_path, b"{}");
+        });
+        let start = std::time::Instant::now();
+        loop {
+            if handle.is_finished() {
+                let _ = handle.join();
+                return;
+            }
+            if start.elapsed() > std::time::Duration::from_secs(5) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for FifoRelease {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+/// Runs `body` on a dedicated multi-thread runtime whose shutdown is bounded
+/// to 2s. On the mission base code, `draft_async`'s inline synchronous
+/// `config::load` means a worker thread parked in a kernel read on the
+/// config FIFO can outlive the `"must not hang"` timeout panic; the default
+/// `#[tokio::test]` runtime drop waits unboundedly for every worker thread
+/// during unwind, which turns that panic into a hang instead of a failure.
+/// `shutdown_timeout` caps that wait so the panic actually surfaces and the
+/// process exits; any thread still stuck in the kernel read dies with it.
+#[cfg(unix)]
+fn run_bounded_multi_thread<F: std::future::Future<Output = ()>>(body: F) {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .unwrap();
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rt.block_on(body)));
+    rt.shutdown_timeout(std::time::Duration::from_secs(2));
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic)
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn draft_once_second_concurrent_request_gets_409_not_a_second_mission() {
+    let Some(dir) = init_git_repo() else {
+        return;
+    };
+    // `dir` stays owned out here and is removed only after the runtime has
+    // shut down: an accepted draft keeps writing under the repo from a
+    // background task, and removing the directory while that task is still
+    // running can leave it behind.
+    let root = dir.path().to_path_buf();
+    run_bounded_multi_thread(async move {
+        write_ticket(&root, "standalone", NO_BLOCKER_BODY);
+        let fifo_path = make_config_fifo(&root);
+        let mut release_guard = FifoRelease::new(fifo_path);
+
+        let (app, mock) = hosted_app_with_backend(&root, "tok");
+
+        let app1 = app.clone();
+        let first = tokio::spawn(async move {
+            app1.oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/tickets/standalone/draft")
+                    .header("x-kranz-token", "tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+        });
+
+        // Everything before the config-FIFO read (claim, slug validation, state
+        // check, ticket load/consent check) is synchronous and fast; wait for
+        // request 1 to have actually parked in its config read, rather than
+        // hoping a fixed sleep was long enough.
+        release_guard.wait_for_reader();
+
+        let app2 = app.clone();
+        let second_task = tokio::spawn(async move {
+            app2.oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/tickets/standalone/draft")
+                    .header("x-kranz-token", "tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+        });
+        let second = tokio::time::timeout(std::time::Duration::from_secs(5), second_task)
+            .await
+            .expect("second concurrent draft request must not hang")
+            .unwrap()
+            .unwrap();
+        assert_eq!(second.status(), StatusCode::CONFLICT);
+
+        release_guard.release();
+
+        let first_response = tokio::time::timeout(std::time::Duration::from_secs(5), first)
+            .await
+            .expect("first draft request must not hang")
+            .unwrap()
+            .unwrap();
+        assert_eq!(first_response.status(), StatusCode::ACCEPTED);
+
+        assert_eq!(
+            kranz_engine::paths::MissionPaths::list_missions(&root).len(),
+            1,
+            "exactly one mission must have been created"
+        );
+        assert!(
+            mock.started_specs().len() <= 1,
+            "at most one backend session must have started"
+        );
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn draft_once_concurrent_consent_requests_record_exactly_one_consented() {
+    let Some(dir) = init_git_repo() else {
+        return;
+    };
+    // `dir` stays owned out here and is removed only after the runtime has
+    // shut down: an accepted draft keeps writing under the repo from a
+    // background task, and removing the directory while that task is still
+    // running can leave it behind.
+    let root = dir.path().to_path_buf();
+    run_bounded_multi_thread(async move {
+        write_ticket(&root, "signal-proposal", SIGNAL_PROPOSAL_BODY);
+        let fifo_path = make_config_fifo(&root);
+        let mut release_guard = FifoRelease::new(fifo_path);
+
+        let (app, _mock) = hosted_app_with_backend(&root, "tok");
+
+        let app1 = app.clone();
+        let first = tokio::spawn(async move {
+            app1.oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/tickets/signal-proposal/draft")
+                    .header("content-type", "application/json")
+                    .header("x-kranz-token", "tok")
+                    .body(Body::from(json!({ "consentSignal": true }).to_string()))
+                    .unwrap(),
+            )
+            .await
+        });
+
+        release_guard.wait_for_reader();
+
+        let app2 = app.clone();
+        let second_task = tokio::spawn(async move {
+            app2.oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/tickets/signal-proposal/draft")
+                    .header("content-type", "application/json")
+                    .header("x-kranz-token", "tok")
+                    .body(Body::from(json!({ "consentSignal": true }).to_string()))
+                    .unwrap(),
+            )
+            .await
+        });
+        let second = tokio::time::timeout(std::time::Duration::from_secs(5), second_task)
+            .await
+            .expect("second concurrent draft request must not hang")
+            .unwrap()
+            .unwrap();
+        assert_eq!(second.status(), StatusCode::CONFLICT);
+
+        release_guard.release();
+
+        let first_response = tokio::time::timeout(std::time::Duration::from_secs(5), first)
+            .await
+            .expect("first draft request must not hang")
+            .unwrap()
+            .unwrap();
+        assert_eq!(first_response.status(), StatusCode::ACCEPTED);
+
+        let entries = kranz_engine::signals::ledger::SignalLedger::read_entries(&root).unwrap();
+        let consented = entries
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e.record,
+                    kranz_engine::signals::ledger::SignalRecordKind::Consented { .. }
+                )
+            })
+            .count();
+        assert_eq!(
+            consented, 1,
+            "exactly one Consented ledger record must exist, got {consented}"
+        );
+    });
 }
 
 // ---------------------------------------------------------------------------

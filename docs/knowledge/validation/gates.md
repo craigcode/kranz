@@ -89,6 +89,8 @@ commands" and the named-gate list. The anti-vacuity recipe above and in
 AGENTS.md rule 5 was also rewritten to the visible form that prints its
 captured output and checks `cargo`'s own exit status.
 
+Rechecked 2026-12-03 (UTC) against the serve hardening change in `crates/cli/src/commands.rs`: `kranz serve` and `kranz release` refuse a token passed on the command line and read it from `--token-file`, `--read-token-file`, `KRANZ_TOKEN` or `KRANZ_READ_TOKEN`, and serve prints token values only with `--show-tokens`. No gate, gate order or gate signal policy changed.
+
 Rechecked 2026-11-27 (UTC) against `command_result.rs`: every validation-round, not-yet-due and final-gate contract command now also emits an audit-only `contract.command.result` event carrying the exit code or signal, a could-not-start/timed-out marker, the duration, scrubbed byte-bounded stdout/stderr tails and a failure digest. No gate changed: the event drives no verdict.
 
 Rechecked 2026-11-27 (UTC) against the worker deny-grant change in `orchestrator.rs`: a worker is offered a grant to lift a deny rule only for the command whose denial stopped its session (`RunOutcome.stopping_denied_command`), and otherwise the engine records one decision and the run goes to the normal judgement and respawn budget. Nothing this note states changed.

@@ -597,21 +597,40 @@ pub enum Command {
         #[arg(long, value_name = "DIR")]
         dashboard: Option<std::path::PathBuf>,
 
-        /// Pin the mutation token instead of generating one (scripting).
-        /// Every POST /api/... must carry it in the x-kranz-token header.
-        /// Falls back to $KRANZ_TOKEN when unset.
-        #[arg(long, value_name = "TOKEN")]
+        /// Refused: a token on the command line sits in argv, which any local
+        /// process can read (`ps`, `/proc/<pid>/cmdline`). Use --token-file or
+        /// $KRANZ_TOKEN instead. Kept hidden so the refusal has a clear flag
+        /// name to point back at.
+        #[arg(long, value_name = "TOKEN", hide = true)]
         token: Option<String>,
 
-        /// Pin the read-only token instead of generating one (falls back to
-        /// $KRANZ_READ_TOKEN). Authenticates /api GETs and the WS upgrade
-        /// only — never mutations — so it is the token safe to hand to
-        /// dashboards and agents. Stored next to serve.token at
-        /// .kranz/serve.read.token (operator catalog:
+        /// Refused: see --token above. Use --read-token-file or
+        /// $KRANZ_READ_TOKEN instead.
+        #[arg(long, value_name = "TOKEN", hide = true)]
+        read_token: Option<String>,
+
+        /// Pin the mutation token instead of generating one (scripting), read
+        /// from a file instead of argv. Every POST /api/... must carry it in
+        /// the x-kranz-token header. One trailing newline/whitespace is
+        /// stripped. Falls back to $KRANZ_TOKEN, then a generated token.
+        #[arg(long, value_name = "PATH")]
+        token_file: Option<std::path::PathBuf>,
+
+        /// Pin the read-only token instead of generating one, read from a
+        /// file instead of argv (falls back to $KRANZ_READ_TOKEN).
+        /// Authenticates /api GETs and the WS upgrade only — never mutations
+        /// — so it is the token safe to hand to dashboards and agents. Stored
+        /// next to serve.token at .kranz/serve.read.token (operator catalog:
         /// `~/.kranz/serve/<endpoint>.read.token`). Must be non-empty visible
         /// ASCII without whitespace and differ from the mutation token.
-        #[arg(long, value_name = "TOKEN")]
-        read_token: Option<String>,
+        #[arg(long, value_name = "PATH")]
+        read_token_file: Option<std::path::PathBuf>,
+
+        /// Print the mutation and read tokens at startup. Off by default:
+        /// tokens are written to a 0600 file instead and only the file path
+        /// is printed.
+        #[arg(long)]
+        show_tokens: bool,
 
         /// Also run the Slack bridge (Socket Mode). Requires bot/app tokens +
         /// channel in ~/.kranz/config.json or KRANZ_SLACK_* env vars; a no-op
@@ -632,9 +651,17 @@ pub enum Command {
         #[arg(long, default_value = "http://127.0.0.1:4560")]
         url: String,
 
-        /// Mutation token printed by `kranz serve` (falls back to $KRANZ_TOKEN)
-        #[arg(long, value_name = "TOKEN")]
+        /// Refused: see `kranz serve --token`. Use --token-file or
+        /// $KRANZ_TOKEN instead. Kept hidden so the refusal has a clear flag
+        /// name to point back at.
+        #[arg(long, value_name = "TOKEN", hide = true)]
         token: Option<String>,
+
+        /// Mutation token file written by `kranz serve` (falls back to
+        /// $KRANZ_TOKEN, then the token files `kranz serve` discovers
+        /// automatically). One trailing newline/whitespace is stripped.
+        #[arg(long, value_name = "PATH")]
+        token_file: Option<std::path::PathBuf>,
     },
 
     /// Tail mission event logs and export OpenTelemetry spans over OTLP HTTP.
@@ -1188,11 +1215,17 @@ mod tests {
     }
 
     #[test]
-    fn serve_parses_read_token_flag() {
-        let cli = Cli::try_parse_from(["kranz", "serve", "--read-token", "ro-123"]).unwrap();
+    fn serve_parses_read_token_file_flag() {
+        let cli =
+            Cli::try_parse_from(["kranz", "serve", "--read-token-file", "/tmp/ro.token"]).unwrap();
         match cli.command {
-            Command::Serve { read_token, .. } => {
-                assert_eq!(read_token.as_deref(), Some("ro-123"))
+            Command::Serve {
+                read_token_file, ..
+            } => {
+                assert_eq!(
+                    read_token_file.as_deref(),
+                    Some(std::path::Path::new("/tmp/ro.token"))
+                )
             }
             other => panic!("expected Serve, got {other:?}"),
         }

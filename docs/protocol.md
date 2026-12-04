@@ -90,7 +90,8 @@ index.html).
 
 Read-only routes re-parse `.kranz/tickets/<slug>.md` from disk on every
 request (no cache, matching the rest of this crate). Both `POST` routes are
-mutation-token gated like every other `POST` (see §Authority below), and
+mutation-token gated like every other non-GET/HEAD request (see §Authority
+below), and
 every route validates `:slug` at the route boundary before touching the
 filesystem — an invalid slug (bad chars, traversal) is `400`, never a
 filesystem error.
@@ -130,7 +131,10 @@ draft parks for review like a plain fix label and the ticket records
 inside the local `hooks` object to enable your own comment triggers.
 Workflow-failure triggers remain independent of this comment allowlist, but
 must originate in the receiving repository; a fork's matching branch name
-does not authorize a draft.
+does not authorize a draft. A malformed or operator-only-key config, from
+either webhook route, never echoes its filesystem path (or any config
+content) back to the caller — the response is a fixed, generic error and the
+full error goes to the server's own log.
 In a multi-repository
 serve the repo-scoped twin `/api/repos/:repoId/hooks/github` verifies against
 THAT repository's config and identity. CI-failure triggers are capped: at most `hooks.ciDraftsPerHour` new tickets (default 3) are drafted per rolling hour, and a further failing run is answered `429` with `outcome: "rate-limited"`. The project file may lower that number and may not raise it.
@@ -159,7 +163,7 @@ started — the event log is the source of truth).
 | `POST /api/missions/:id/abandon` | optional body `{"reason":"..."}` → the engine's canonical abandon (terminal-refusing, `mission.abandoned` recorded, then the mission's leftover worktrees that hold only committed files removed) → `200 {"abandoned":true}`. A mission hosted here is taken out of the registry first (an idle engine is dropped; a running task is aborted and awaited). A lock held by a foreign process → `409` — the web never force-steals |
 | `POST /api/missions/:id/delete` | optional body `{"all":true}` → removes a TERMINAL mission's directory and, first, its leftover worktrees that hold only committed files, mirroring `kranz clean`: Failed/Abandoned (and planning husks) delete by default; Complete needs `"all":true` (completed missions feed the cost-calibration corpus); live missions and live locks → `409`. POST (not the DELETE verb) so the mutation-token gate applies by construction → `200 {"deleted":true}` |
 | `POST /api/missions/:id/release` | un-hosts an idle in-planning mission: drops the engine from the registry and frees its single-writer lock so an external runner (a terminal `kranz plan`, `kranz work`) can take over → `200 {"released":true}`. `409` while a planning turn is in flight (the web never force-steals). `404` for an unknown mission. POST so the mutation-token gate applies by construction; idempotent — calling it on a mission that is not currently hosted still returns `200 {"released":true}`. Prefer the repo-scoped form `POST /api/repos/:repoId/missions/:id/release`; `kranz release` authenticates `GET /api/repos`, maps the selected root against that live catalog, and refuses an unmatched/empty catalog before posting. The unscoped path remains a migration alias only |
-| `POST /api/queue/drain` | runs the queue's drain/claim/skip loop (`kranz_engine::work::drain_queue`) as a background task on the serve process — just ANOTHER dispatcher, arbitrating against an external `kranz work` process through the queue claim files and the events.jsonl single-writer lock exactly as today (no new locking) → `200 {"live":bool,"currentMissionId":string|null,"ran":[string],"parked":[string]}`. IDEMPOTENT while a drain is live: a second call while the tracked drain task has not finished returns that live drain's current state instead of spawning a second one. An empty queue settles `live:false` quickly. `409` when a multi-repository serve's `host.maxConcurrentRepos` budget is saturated. Gated by the mutation token like every other POST |
+| `POST /api/queue/drain` | runs the queue's drain/claim/skip loop (`kranz_engine::work::drain_queue`) as a background task on the serve process — just ANOTHER dispatcher, arbitrating against an external `kranz work` process through the queue claim files and the events.jsonl single-writer lock exactly as today (no new locking) → `200 {"live":bool,"currentMissionId":string|null,"ran":[string],"parked":[string]}`. IDEMPOTENT while a drain is live: a second call while the tracked drain task has not finished returns that live drain's current state instead of spawning a second one. An empty queue settles `live:false` quickly. `409` when a multi-repository serve's `host.maxConcurrentRepos` budget is saturated. Gated by the mutation token like every other non-GET/HEAD request |
 | `GET /api/queue` | the queue front-to-back, who (if anyone) currently holds the busy lock, and this host's own drain tracker → `200 {"entries":[{"missionId","ticketSlug"?,"priority","seq","readiness"?}],"busyWith":string|null,"drain":{"live":bool,"currentMissionId":string|null,"ran":[string],"parked":[string]},"maxConcurrentReposAvailable"?,"maxConcurrentReposSaturated"?}`. Each entry's `readiness` is the same shape as `GET /api/missions/:id/readiness` (best-effort; omitted when the probe fails). The optional `maxConcurrentRepos*` fields appear only when the host participates in a multi-repository `host.maxConcurrentRepos` budget — agents use `maxConcurrentReposSaturated:true` to distinguish "queue empty / autoWork idle" from "global cap blocking drains". Tokenless — read-only |
 
 Hosted-engine rules: planning endpoints serialize per mission (one turn at a
@@ -171,8 +175,10 @@ observable/resumable from anywhere.
 
 ## Authority: mutation token
 
-Every `POST /api/...` requires the per-serve session token via the
-`x-kranz-token` header. CLI serving requires authentication for GET/HEAD and
+Every `/api/...` request whose method is other than GET/HEAD — POST, PUT,
+PATCH, DELETE, and any other method — requires the per-serve session token
+via the `x-kranz-token` header; the read-only token (see below) is never
+accepted for them. CLI serving requires authentication for GET/HEAD and
 WebSocket upgrades on every bind, including loopback, using either the mutation
 token or the separate read-only token described below. `/api/health` remains
 public. `--read-auth` is retained as a compatibility flag and is enabled by
@@ -183,8 +189,12 @@ require a header capability, even on loopback; see [human review packets](review
 ONE exemption: `POST /api/hooks/github` (and its repo-scoped twin) — GitHub
 cannot present the token, so that route authenticates with its own per-repo
 HMAC signature and refuses closed when unconfigured (see §Webhooks).
-The token is generated at serve start (or passed in by the embedding Tauri
-shell) and printed to the operator. `--open` launches the bare URL with no
+The token is generated at serve start (or pinned via `--token-file`/
+`$KRANZ_TOKEN`, or passed in by the embedding Tauri shell) and written to a
+`0600` file; by default serve prints only that file's path, never the value
+— `--show-tokens` prints the value once, at startup. A value on the command
+line is refused: argv is readable by any local process (`ps`,
+`/proc/<pid>/cmdline`). `--open` launches the bare URL with no
 token in it (a URL is argv, and argv is world-readable); the dashboard shows
 a paste-token field when an authenticated request is attempted without one and stores the
 pasted token in sessionStorage. Missing/wrong
@@ -205,8 +215,10 @@ credential left by an ungraceful older serve cannot mask the current token.
 ## Authority: read-only token
 
 Alongside the mutation token, every `kranz serve` mints a second, READ-ONLY
-token (`--read-token` / `$KRANZ_READ_TOKEN` to pin it; generated otherwise)
-and stores it next to the mutation token with the same `0600` discipline:
+token (`--read-token-file` / `$KRANZ_READ_TOKEN` to pin it; generated
+otherwise — a value on `--read-token` directly is refused for the same argv
+reason as the mutation token) and stores it next to the mutation token with
+the same `0600` discipline:
 `<repo>/.kranz/serve.read.token` single-repo, or
 `~/.kranz/serve/<bound-endpoint>.read.token` for an operator-catalog serve.
 Pinned tokens must be non-empty visible ASCII without whitespace, and the read

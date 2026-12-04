@@ -76,7 +76,11 @@ kranz serve --open                # Mission Control dashboard (browser)
 ```
 
 `kranz serve` uses its embedded dashboard and requires a read-only or mutation
-token for API reads. Paste the printed token when prompted. Repository files
+token for API reads. By default it writes each token to a 0600 file and
+prints the file's path (never the value); pass `--show-tokens` to print the
+values instead, or pin them yourself with `--token-file`/`--read-token-file`
+or `$KRANZ_TOKEN`/`$KRANZ_READ_TOKEN`. Paste the token from that file (or
+printed by `--show-tokens`) when prompted. Repository files
 are never selected as dashboard code automatically. To develop a trusted local
 build, run `npm ci && npm run build` in `apps/dashboard`, then explicitly select
 it with `kranz serve --dashboard /absolute/path/to/apps/dashboard/dist` (or
