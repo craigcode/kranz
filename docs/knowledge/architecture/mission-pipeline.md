@@ -2,8 +2,9 @@
 title: Mission pipeline & event-sourced core
 owner: agent
 freshness: check-on-touch
-last_verified: 2026-11-27
+last_verified: 2026-12-03
 verified_against:
+  - crates/engine/src/command_output.rs
   - crates/engine/src/contract_timeout.rs
   - crates/engine/src/contract_lint.rs
   - crates/engine/src/contract_scope.rs
@@ -43,6 +44,18 @@ verified_against:
   - crates/engine/tests/reducer_test.rs
   - docs/design.md
 ---
+
+Rechecked 2026-12-03 (UTC) against the kept-output artefact for failed
+contract commands (new `command_output.rs`, `command_exec.rs`, `types.rs`,
+`event_log.rs`, `orchestrator.rs`, `orchestrator/finalization.rs`,
+`findings.rs`, `events.rs`, `tests/reducer_test.rs`): on a non-pass contract
+`command` assertion, the engine writes a scrubbed, size-bounded stdout/stderr
+tail to an uncommitted `runs/contract-output/` file and records its path on
+the engine-written `Finding.commandOutcome` and on `contract.command.result`'s
+`artefactRef`; `event_log.rs` now also creates the `runs/contract-output/`
+directory alongside `runs/` itself. The pipeline stages, their order and the
+event-sourced core described here are unchanged — this is new evidence
+attached to the existing finding/event shapes, not a new stage.
 
 Rechecked 2026-11-27 (UTC) against the worker deny-grant change in `orchestrator.rs`: a worker is offered a grant to lift a deny rule only for the command whose denial stopped its session (`RunOutcome.stopping_denied_command`), and otherwise the engine records one decision and the run goes to the normal judgement and respawn budget. Nothing this note states changed.
 

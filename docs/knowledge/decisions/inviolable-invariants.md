@@ -2,8 +2,10 @@
 title: Inviolable invariants
 owner: agent
 freshness: check-on-touch
-last_verified: 2026-11-27
+last_verified: 2026-12-03
 verified_against:
+  - crates/engine/src/command_output.rs
+  - crates/engine/src/permissions.rs
   - crates/engine/src/contract_timeout.rs
   - crates/engine/src/contract_lint.rs
   - crates/engine/src/contract_scope.rs
@@ -39,6 +41,17 @@ verified_against:
   - crates/engine/src/scrub.rs
   - crates/engine/src/types.rs
 ---
+
+Rechecked 2026-12-03 (UTC) against the kept-output artefact for failed
+contract commands (new `command_output.rs`, `permissions.rs`, `sandbox.rs`,
+`sandbox_container.rs`, `types.rs`, `event_log.rs`, `orchestrator.rs`,
+`orchestrator/finalization.rs`): a failing contract `command` assertion's
+fuller stdout/stderr tail is now written to an uncommitted
+`runs/contract-output/` file, read-denied in every sandbox profile and by
+an agent permission deny, created before any session spawns. This extends
+the existing child-containment and deny-by-default posture to a new path —
+no fail-closed/fail-open invariant moved, and the deny does not survive
+`dangerouslyAllowAll`, same as every other authority file.
 
 Rechecked 2026-11-27 (UTC) against the worker deny-grant change in `orchestrator.rs`: a worker is offered a grant to lift a deny rule only for the command whose denial stopped its session (`RunOutcome.stopping_denied_command`), and otherwise the engine records one decision and the run goes to the normal judgement and respawn budget. Nothing this note states changed.
 

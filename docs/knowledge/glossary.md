@@ -2,8 +2,9 @@
 title: Glossary
 owner: mixed
 freshness: check-on-touch
-last_verified: 2026-11-27
+last_verified: 2026-12-03
 verified_against:
+  - crates/engine/src/command_output.rs
   - crates/engine/src/contract_timeout.rs
   - crates/engine/src/contract_lint.rs
   - crates/engine/src/contract_scope.rs
@@ -26,6 +27,14 @@ verified_against:
   - crates/slack/src/format.rs
   - AGENTS.md
 ---
+
+Rechecked 2026-12-03 (UTC) against the kept-output artefact for failed
+contract commands (new `command_output.rs`, `types.rs`, `orchestrator.rs`,
+`event_log.rs`, `events.rs`): a non-pass contract `command` assertion now
+gets a scrubbed, size-bounded stdout/stderr tail written to
+`runs/contract-output/`, named on the engine-written `Finding.commandOutcome`
+and on `contract.command.result`'s new `artefactRef`. No term defined here
+changed meaning.
 
 Rechecked 2026-11-27 (UTC) against the worker deny-grant change in `orchestrator.rs`: a worker is offered a grant to lift a deny rule only for the command whose denial stopped its session (`RunOutcome.stopping_denied_command`), and otherwise the engine records one decision and the run goes to the normal judgement and respawn budget. Nothing this note states changed.
 
