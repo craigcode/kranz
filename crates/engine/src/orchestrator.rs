@@ -11690,6 +11690,7 @@ pub(crate) mod tests {
     /// runtime-patchable `diskFloorBytes` control-inbox command allows an
     /// operator to do mid-milestone — must still block, and must do so
     /// before any validator worker is spawned.
+    #[cfg(unix)]
     #[tokio::test]
     async fn disk_floor_breached_only_at_validation_blocks_the_milestone() {
         let Some((_dir, root)) = lessons_test_repo() else {
