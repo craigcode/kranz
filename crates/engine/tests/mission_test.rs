@@ -13625,3 +13625,414 @@ async fn command_result_final_gate_records_failing_assertion() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Kept failed command output (feature f-2-4): a failing contract command
+// assertion's scrubbed, size-bounded tail lands under
+// `<mission_dir>/runs/contract-output/`, and the engine-written finding
+// records the exit status/signal, whether the limit was hit, and points at
+// it. unix-gated: every scenario scripts `sh`.
+// ---------------------------------------------------------------------------
+
+/// A final-gate run of a failing command assertion must leave a
+/// `validation.finding` whose `commandOutcome` names the exit code and a
+/// `file:` artefact ref that resolves to a kept tail containing the failing
+/// line, and the matching `contract.command.result` event must carry the
+/// same artefact ref. Scripting copied from
+/// `assertion_due_final_gate_fails_scoped_assertion` above.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn contract_output_final_gate_failure_keeps_tail() {
+    if !setup() {
+        return;
+    }
+    let (_dir, root) = init_repo();
+
+    let contract = vec![assertion(
+        "a-1",
+        "the build succeeds",
+        Some("printf 'ok line\\n'; printf 'FAILED-TEST-LINE in foo::bar\\n' >&2; exit 3"),
+    )];
+
+    let backend = Arc::new(MockBackend::with_scripts(vec![
+        worker_pass(),
+        orch_script(vec![
+            dirty_tree_commit_as_is(),
+            judgement("complete", ""),
+            waive_reply("a-1", "command not runnable in this environment"),
+            dirty_tree_commit_as_is(),
+            judgement("complete", ""),
+            waive_reply("a-1", "still not runnable"),
+        ]),
+        worker_pass(),
+    ]));
+
+    let cfg = MissionConfig {
+        max_fix_cycles_per_milestone: 1,
+        ..test_cfg()
+    };
+    let mut engine = make_engine(&backend, &root, cfg);
+    engine.approve_plan(simple_plan(1, contract)).unwrap();
+
+    let status = timeout(TEST_TIMEOUT, engine.run())
+        .await
+        .expect("run must not hang")
+        .unwrap();
+    assert_eq!(status, MissionStatus::Blocked);
+
+    let paths = engine.paths().clone();
+    drop(engine);
+    let events = read_log(&paths);
+
+    let finding = events
+        .iter()
+        .find_map(|e| match &e.kind {
+            EventKind::ValidationFinding { finding, .. } if finding.subject == "a-1" => {
+                Some(finding.clone())
+            }
+            _ => None,
+        })
+        .expect("a critical command-assertion finding for a-1");
+    let outcome = finding
+        .command_outcome
+        .clone()
+        .expect("finding carries a command outcome");
+    assert_eq!(outcome.exit_code, Some(3));
+    assert!(!outcome.timed_out);
+    let artefact_ref = outcome
+        .artefact_ref
+        .clone()
+        .expect("finding carries an artefact ref");
+
+    let path = match kranz_engine::gate_results::resolve_artefact(&paths.mission_dir(), &artefact_ref)
+    {
+        kranz_engine::gate_results::ArtefactResolution::Resolved { path } => path,
+        other => panic!("expected the artefact ref to resolve: {other:?}"),
+    };
+    let contents = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        contents.contains("FAILED-TEST-LINE in foo::bar"),
+        "{contents}"
+    );
+
+    let result_ref = events
+        .iter()
+        .find_map(|e| match &e.kind {
+            EventKind::ContractCommandResult { result, .. }
+                if result.assertion_id == "a-1"
+                    && result.stage == kranz_engine::command_result::CommandStage::FinalGate =>
+            {
+                Some(result.artefact_ref.clone())
+            }
+            _ => None,
+        })
+        .flatten()
+        .expect("final-gate contract.command.result carries the artefact ref");
+    assert_eq!(result_ref, artefact_ref);
+}
+
+/// A final-gate command assertion that exceeds its `timeoutSecs` limit must
+/// leave a finding whose `commandOutcome.timedOut` is true, naming the
+/// resolved limit, with "timed out" in the evidence.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn contract_output_timeout_says_so() {
+    if !setup() {
+        return;
+    }
+    let (_dir, root) = init_repo();
+
+    let mut scoped = assertion("a-1", "the build succeeds", Some("sleep 10"));
+    scoped.timeout_secs = Some(1);
+    let contract = vec![scoped];
+
+    let backend = Arc::new(MockBackend::with_scripts(vec![
+        worker_pass(),
+        orch_script(vec![
+            dirty_tree_commit_as_is(),
+            judgement("complete", ""),
+            waive_reply("a-1", "command not runnable in this environment"),
+            dirty_tree_commit_as_is(),
+            judgement("complete", ""),
+            waive_reply("a-1", "still not runnable"),
+        ]),
+        worker_pass(),
+    ]));
+
+    let cfg = MissionConfig {
+        max_fix_cycles_per_milestone: 1,
+        ..test_cfg()
+    };
+    let mut engine = make_engine(&backend, &root, cfg);
+    engine.approve_plan(simple_plan(1, contract)).unwrap();
+
+    let status = timeout(TEST_TIMEOUT, engine.run())
+        .await
+        .expect("run must not hang")
+        .unwrap();
+    assert_ne!(
+        status,
+        MissionStatus::Complete,
+        "a timed-out command assertion must never let the mission complete"
+    );
+
+    let paths = engine.paths().clone();
+    drop(engine);
+    let events = read_log(&paths);
+    let finding = events
+        .iter()
+        .find_map(|e| match &e.kind {
+            EventKind::ValidationFinding { finding, .. } if finding.subject == "a-1" => {
+                Some(finding.clone())
+            }
+            _ => None,
+        })
+        .expect("a critical command-assertion finding for a-1");
+    let outcome = finding
+        .command_outcome
+        .expect("finding carries a command outcome");
+    assert!(outcome.timed_out);
+    assert_eq!(outcome.limit_secs, Some(1));
+    assert!(
+        finding.evidence.contains("timed out"),
+        "{}",
+        finding.evidence
+    );
+}
+
+/// A failing contract command that prints a secret-shaped string (built at
+/// runtime from pieces, so the literal never appears whole in this test's
+/// source) must have it scrubbed from the stored kept-output artefact, while
+/// the ordinary failure marker survives.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn contract_output_secret_scrubbed() {
+    if !setup() {
+        return;
+    }
+    let (_dir, root) = init_repo();
+
+    let secret_command = "a=sk-ant; b=api03; aaa=$(printf '%040d' 0 | tr '0' 'A'); \
+         printf '%s-%s-%s\\n' \"$a\" \"$b\" \"$aaa\"; \
+         printf 'FAILED-TEST-LINE\\n' >&2; exit 1";
+    let contract = vec![assertion("a-1", "the build succeeds", Some(secret_command))];
+
+    let backend = Arc::new(MockBackend::with_scripts(vec![
+        worker_pass(),
+        orch_script(vec![
+            dirty_tree_commit_as_is(),
+            judgement("complete", ""),
+            waive_reply("a-1", "command not runnable in this environment"),
+            dirty_tree_commit_as_is(),
+            judgement("complete", ""),
+            waive_reply("a-1", "still not runnable"),
+        ]),
+        worker_pass(),
+    ]));
+
+    let cfg = MissionConfig {
+        max_fix_cycles_per_milestone: 1,
+        ..test_cfg()
+    };
+    let mut engine = make_engine(&backend, &root, cfg);
+    engine.approve_plan(simple_plan(1, contract)).unwrap();
+
+    let status = timeout(TEST_TIMEOUT, engine.run())
+        .await
+        .expect("run must not hang")
+        .unwrap();
+    assert_eq!(status, MissionStatus::Blocked);
+
+    let paths = engine.paths().clone();
+    drop(engine);
+    let events = read_log(&paths);
+    let finding = events
+        .iter()
+        .find_map(|e| match &e.kind {
+            EventKind::ValidationFinding { finding, .. } if finding.subject == "a-1" => {
+                Some(finding.clone())
+            }
+            _ => None,
+        })
+        .expect("a critical command-assertion finding for a-1");
+    let artefact_ref = finding
+        .command_outcome
+        .and_then(|outcome| outcome.artefact_ref)
+        .expect("finding carries an artefact ref");
+    let path = match kranz_engine::gate_results::resolve_artefact(&paths.mission_dir(), &artefact_ref)
+    {
+        kranz_engine::gate_results::ArtefactResolution::Resolved { path } => path,
+        other => panic!("expected the artefact ref to resolve: {other:?}"),
+    };
+    let contents = std::fs::read_to_string(&path).unwrap();
+    let raw_run: String = std::iter::repeat('A').take(40).collect();
+    assert!(
+        !contents.contains(&raw_run),
+        "the secret-shaped run must be scrubbed: {contents}"
+    );
+    assert!(contents.contains("FAILED-TEST-LINE"), "{contents}");
+}
+
+/// In a validation round, only the validator finding naming the failing
+/// command assertion gets a `commandOutcome` — a finding naming an unrelated
+/// subject (here a plain feature validation criterion, not a command
+/// assertion) keeps `commandOutcome: None`. Scripting copied from
+/// `waive_completes_milestone` above (plus the double-waive final-gate tail
+/// used by the other `contract_output_` scenarios, since waiving the
+/// validation round's finding does not satisfy the final gate's own re-run
+/// of the still-failing command assertion).
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn contract_output_validator_finding_gets_outcome() {
+    if !setup() {
+        return;
+    }
+    let (_dir, root) = init_repo();
+
+    let contract = vec![assertion(
+        "a-fail",
+        "the build succeeds",
+        Some("printf 'FAILED-TEST-LINE\\n' >&2; exit 3"),
+    )];
+
+    let findings = json!([
+        {
+            "subject": "a-fail",
+            "severity": "major",
+            "evidence": "still failing",
+            "suggestedFix": ""
+        },
+        {
+            "subject": "part 1 works",
+            "severity": "minor",
+            "evidence": "cosmetic nit, unrelated to the command assertion",
+            "suggestedFix": ""
+        }
+    ]);
+    let multi_waive = json!({
+        "fixFeatures": [],
+        "waived": [
+            { "subject": "a-fail", "reason": "not worth a fix cycle" },
+            { "subject": "part 1 works", "reason": "cosmetic; ignore" }
+        ],
+        "summary": "waiving both findings"
+    })
+    .to_string();
+
+    let backend = Arc::new(MockBackend::with_scripts(vec![
+        worker_pass(),
+        orch_script(vec![
+            dirty_tree_commit_as_is(),
+            judgement("complete", ""),
+            multi_waive,
+            waive_reply("a-fail", "command not runnable in this environment"),
+            waive_reply("a-fail", "still not runnable"),
+        ]),
+        validator_with(findings),
+        worker_pass(),
+    ]));
+
+    let cfg = MissionConfig {
+        skip_functional: false,
+        max_fix_cycles_per_milestone: 1,
+        ..test_cfg()
+    };
+    let mut engine = make_engine(&backend, &root, cfg);
+    engine.approve_plan(simple_plan(1, contract)).unwrap();
+
+    let status = timeout(TEST_TIMEOUT, engine.run())
+        .await
+        .expect("run must not hang")
+        .unwrap();
+    assert_eq!(status, MissionStatus::Blocked);
+
+    let paths = engine.paths().clone();
+    drop(engine);
+    let events = read_log(&paths);
+
+    let fail_finding = events
+        .iter()
+        .find_map(|e| match &e.kind {
+            EventKind::ValidationFinding { finding, .. } if finding.subject == "a-fail" => {
+                Some(finding.clone())
+            }
+            _ => None,
+        })
+        .expect("a validation.finding naming the failing assertion");
+    assert!(
+        fail_finding.command_outcome.is_some(),
+        "the finding naming the failing assertion must carry a commandOutcome"
+    );
+
+    let other_finding = events
+        .iter()
+        .find_map(|e| match &e.kind {
+            EventKind::ValidationFinding { finding, .. } if finding.subject == "part 1 works" => {
+                Some(finding.clone())
+            }
+            _ => None,
+        })
+        .expect("a validation.finding naming the unrelated subject");
+    assert!(
+        other_finding.command_outcome.is_none(),
+        "a finding naming a different subject must keep commandOutcome: None"
+    );
+}
+
+/// After a mission runs (and blocks on a kept-output artefact), nothing
+/// under the mission's `runs/` directory is tracked by git — worker and
+/// validator sandboxes never get it, and it must never land in history
+/// either.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn contract_output_runs_not_tracked() {
+    if !setup() {
+        return;
+    }
+    let (_dir, root) = init_repo();
+
+    let contract = vec![assertion(
+        "a-1",
+        "the build succeeds",
+        Some("printf 'FAILED-TEST-LINE\\n' >&2; exit 3"),
+    )];
+
+    let backend = Arc::new(MockBackend::with_scripts(vec![
+        worker_pass(),
+        orch_script(vec![
+            dirty_tree_commit_as_is(),
+            judgement("complete", ""),
+            waive_reply("a-1", "command not runnable in this environment"),
+            dirty_tree_commit_as_is(),
+            judgement("complete", ""),
+            waive_reply("a-1", "still not runnable"),
+        ]),
+        worker_pass(),
+    ]));
+
+    let cfg = MissionConfig {
+        max_fix_cycles_per_milestone: 1,
+        ..test_cfg()
+    };
+    let mut engine = make_engine(&backend, &root, cfg);
+    engine.approve_plan(simple_plan(1, contract)).unwrap();
+
+    let status = timeout(TEST_TIMEOUT, engine.run())
+        .await
+        .expect("run must not hang")
+        .unwrap();
+    assert_eq!(status, MissionStatus::Blocked);
+
+    let paths = engine.paths().clone();
+    assert!(
+        paths.runs_dir().join("contract-output").is_dir(),
+        "the kept-output artefact directory must actually exist on disk"
+    );
+    drop(engine);
+
+    let tracked = raw_git(&root, &["ls-files"]);
+    assert!(
+        !tracked.lines().any(|line| line.contains("/runs/")),
+        "no file under runs/ must be tracked by git: {tracked}"
+    );
+}
