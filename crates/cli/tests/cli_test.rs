@@ -2730,9 +2730,11 @@ fn disk_footprint_abandon_fixture() -> (tempfile::TempDir, String, PathBuf, u64)
     assert!(git(repo_path, &["config", "user.name", "kranz-test"])
         .status
         .success());
-    assert!(git(repo_path, &["config", "user.email", "test@kranz.local"])
-        .status
-        .success());
+    assert!(
+        git(repo_path, &["config", "user.email", "test@kranz.local"])
+            .status
+            .success()
+    );
     fs::write(repo_path.join("README.md"), "seed\n").unwrap();
     fs::write(repo_path.join(".gitignore"), ".kranz/\n").unwrap();
     assert!(git(repo_path, &["add", "-A"]).status.success());
@@ -2756,7 +2758,11 @@ fn disk_footprint_abandon_fixture() -> (tempfile::TempDir, String, PathBuf, u64)
             "HEAD",
         ],
     );
-    assert!(added.status.success(), "{}", String::from_utf8_lossy(&added.stderr));
+    assert!(
+        added.status.success(),
+        "{}",
+        String::from_utf8_lossy(&added.stderr)
+    );
 
     fs::write(integration.join(".gitignore"), "build-output/\n").unwrap();
     assert!(git(&integration, &["add", ".gitignore"]).status.success());
@@ -2779,7 +2785,12 @@ fn disk_footprint_abandon_prints_ignored_size_and_keeps_the_worktree() {
 
     let child_tmp = tempfile::tempdir().expect("create child tempdir");
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_kranz"))
-        .args(["--repo", repo_root.to_str().unwrap(), "abandon", &mission_id])
+        .args([
+            "--repo",
+            repo_root.to_str().unwrap(),
+            "abandon",
+            &mission_id,
+        ])
         .env("TMPDIR", child_tmp.path())
         .env("TEMP", child_tmp.path())
         .env("TMP", child_tmp.path())
@@ -2804,7 +2815,10 @@ fn disk_footprint_abandon_prints_ignored_size_and_keeps_the_worktree() {
     );
     assert!(integration.is_dir(), "worktree directory is kept");
     assert!(
-        integration.join("build-output").join("artifact.bin").is_file(),
+        integration
+            .join("build-output")
+            .join("artifact.bin")
+            .is_file(),
         "ignored file is kept without --remove-ignored"
     );
 }

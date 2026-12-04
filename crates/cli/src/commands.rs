@@ -2389,20 +2389,21 @@ pub fn cmd_abandon(
     } else {
         kranz_engine::git_ops::IgnoredPolicy::Keep
     };
-    let worktrees = mission_catalog::abandon_mission_with(repo, mission_id, reason, force_lock, policy)
-        .map_err(|e| {
-            if matches!(e, kranz_engine::error::EngineError::LockHeld(_)) {
-                anyhow!(
-                    "cannot abandon mission '{mission_id}' — an engine still holds its lock. \
+    let worktrees =
+        mission_catalog::abandon_mission_with(repo, mission_id, reason, force_lock, policy)
+            .map_err(|e| {
+                if matches!(e, kranz_engine::error::EngineError::LockHeld(_)) {
+                    anyhow!(
+                        "cannot abandon mission '{mission_id}' — an engine still holds its lock. \
                  Stop the running `kranz run` first. If the holder is a crashed leftover, \
                  pass --force-lock (steals unless the holder is provably alive); a provably \
                  LIVE holder that you have verified to be a zombie or foreign process \
                  additionally requires --dangerously-steal-live-lock.\n  (underlying: {e})"
-                )
-            } else {
-                anyhow::Error::new(e).context(format!("abandoning mission '{mission_id}'"))
-            }
-        })?;
+                    )
+                } else {
+                    anyhow::Error::new(e).context(format!("abandoning mission '{mission_id}'"))
+                }
+            })?;
     report_worktree_cleanup(mission_id, &worktrees, true);
     Ok(())
 }
