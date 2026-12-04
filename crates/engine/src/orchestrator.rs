@@ -944,14 +944,13 @@ impl MissionEngine {
         let free = disk_preflight::available_bytes(&path);
         let floor = disk_footprint::effective_floor(self.state.config.disk_floor_bytes);
         let path_display = path.display();
-        let free_display = free
-            .map(disk_footprint::render_bytes)
-            .unwrap_or_else(|| "unknown".to_string());
-        let summary = format!(
-            "disk footprint at {milestone_id} {boundary}: worktree {path_display} \
-             {}, {free_display} free on its volume (floor {})",
-            disk_footprint::render_size(size),
-            disk_footprint::render_bytes(floor),
+        let summary = disk_footprint::footprint_summary(
+            milestone_id,
+            boundary,
+            &path_display.to_string(),
+            size,
+            free,
+            floor,
         );
         let detail = serde_json::json!({
             "boundary": boundary,
@@ -3257,14 +3256,13 @@ impl MissionEngine {
                 } = floor_check
                 {
                     let path = self.active_repo().root().display().to_string();
-                    let reason = format!(
-                        "disk floor reached at {milestone_id} start: {} free on the volume of \
-                         {path}, below the {} floor; the mission worktree {path} takes {}. \
-                         Free disk space (for example the build output under {path}) or have \
-                         the operator lower diskFloorBytes (0 disables), then resume.",
-                        disk_footprint::render_bytes(free_bytes),
-                        disk_footprint::render_bytes(floor_bytes),
-                        disk_footprint::render_size(size),
+                    let reason = disk_footprint::floor_block_reason(
+                        &milestone_id,
+                        "start",
+                        &path,
+                        size,
+                        free_bytes,
+                        floor_bytes,
                     );
                     self.emit(EventKind::MilestoneBlocked {
                         block_context: Some(BlockContext::engine(BlockCause::Disk)),
@@ -6338,14 +6336,13 @@ impl MissionEngine {
         } = floor_check
         {
             let path = self.active_repo().root().display().to_string();
-            let reason = format!(
-                "disk floor reached at {milestone_id} validation: {} free on the volume of \
-                 {path}, below the {} floor; the mission worktree {path} takes {}. \
-                 Free disk space (for example the build output under {path}) or have the \
-                 operator lower diskFloorBytes (0 disables), then resume.",
-                disk_footprint::render_bytes(free_bytes),
-                disk_footprint::render_bytes(floor_bytes),
-                disk_footprint::render_size(size),
+            let reason = disk_footprint::floor_block_reason(
+                &milestone_id,
+                "validation",
+                &path,
+                size,
+                free_bytes,
+                floor_bytes,
             );
             self.emit(EventKind::MilestoneBlocked {
                 block_context: Some(BlockContext::engine(BlockCause::Disk)),

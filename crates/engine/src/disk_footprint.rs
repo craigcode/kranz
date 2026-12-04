@@ -211,6 +211,65 @@ pub fn render_size(size: TreeSize) -> String {
     }
 }
 
+/// The exact, existing operator surface named in [`floor_block_reason`]'s
+/// remedy: the REST control route, which accepts an arbitrary
+/// `config-change` patch (unlike the Slack/CLI `config role` surfaces, which
+/// only reshape a role's model). Kept as one constant so the reason and its
+/// test agree on the wording.
+pub const DISK_FLOOR_OPERATOR_COMMAND: &str =
+    "POST /api/missions/<id>/control with body {\"kind\":\"config-change\",\"patch\":\
+     {\"diskFloorBytes\":<bytes>}}";
+
+/// Build the `MilestoneBlocked` reason for a disk-floor block, shared by
+/// both the milestone-start and validation-round call sites. Names the free
+/// space, the floor, the worktree path and its exact byte size, a working
+/// remedy (free space, or an operator command that lowers `diskFloorBytes`
+/// on THIS running mission), and that editing the config file only affects
+/// future missions.
+pub fn floor_block_reason(
+    milestone_id: &str,
+    boundary: &str,
+    path: &str,
+    size: TreeSize,
+    free_bytes: u64,
+    floor_bytes: u64,
+) -> String {
+    format!(
+        "disk floor reached at {milestone_id} {boundary}: {} free on the volume of {path}, \
+         below the {} floor; the mission worktree {path} takes {}. Free disk space (for \
+         example the build output under {path}), or have the operator lower this mission's \
+         diskFloorBytes (0 disables) with `{DISK_FLOOR_OPERATOR_COMMAND}`, then resume. \
+         Editing the config file only affects new missions, not this running one.",
+        render_bytes(free_bytes),
+        render_bytes(floor_bytes),
+        render_size(size),
+    )
+}
+
+/// Build the `orchestrator.decision` summary recorded at a milestone
+/// boundary. The free-space and floor figures come BEFORE the (potentially
+/// long) worktree path, so they survive `DECISION_SUMMARY_MAX` truncation.
+/// The `disk footprint at {milestone_id} {boundary}:` prefix is matched by
+/// existing mission tests and must not change.
+pub fn footprint_summary(
+    milestone_id: &str,
+    boundary: &str,
+    path: &str,
+    size: TreeSize,
+    free: Option<u64>,
+    floor_bytes: u64,
+) -> String {
+    let free_display = free
+        .map(render_bytes)
+        .unwrap_or_else(|| "unknown".to_string());
+    format!(
+        "disk footprint at {milestone_id} {boundary}: worktree {}, {free_display} free on its \
+         volume (floor {}); path {path}",
+        render_size(size),
+        render_bytes(floor_bytes),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -342,6 +401,44 @@ mod tests {
                 complete: false
             }),
             "at least 512.0 KiB (524288 bytes)"
+        );
+    }
+
+    #[test]
+    fn disk_footprint_block_reason_names_figures_path_and_remedy() {
+        let path = format!("/tmp/{}", "a".repeat(120));
+        let size = TreeSize {
+            bytes: 12_345,
+            complete: true,
+        };
+        let reason = floor_block_reason("ms-1", "start", &path, size, 1_000, 5_000_000_000);
+
+        assert!(reason.contains(&path), "{reason}");
+        assert!(reason.contains("(12345 bytes)"), "{reason}");
+        assert!(reason.contains("(1000 bytes)"), "{reason}");
+        assert!(reason.contains("(5000000000 bytes)"), "{reason}");
+        assert!(reason.contains("floor"), "{reason}");
+        assert!(reason.contains("diskFloorBytes"), "{reason}");
+        assert!(reason.contains(DISK_FLOOR_OPERATOR_COMMAND), "{reason}");
+        assert!(reason.contains("resume"), "{reason}");
+    }
+
+    #[test]
+    fn disk_footprint_summary_keeps_figures_before_a_long_path() {
+        let path = format!("/tmp/{}", "b".repeat(120));
+        let size = TreeSize {
+            bytes: 1_048_576,
+            complete: true,
+        };
+        let summary =
+            footprint_summary("ms-1", "start", &path, size, Some(2_000_000), 5_000_000_000);
+
+        let head: String = summary.chars().take(200).collect();
+        assert!(head.contains("(2000000 bytes)"), "{head}");
+        assert!(head.contains("(5000000000 bytes)"), "{head}");
+        assert!(
+            summary.starts_with("disk footprint at ms-1 start:"),
+            "{summary}"
         );
     }
 }

@@ -567,8 +567,9 @@ const CONFIG_TRUST_RULES: &[ConfigTrustRule] = &[
     ),
     ConfigTrustRule::operator_only(
         "diskFloorBytes",
-        PatchClass::Never,
-        "it sets the free-space floor below which the engine blocks a mission; a repository could switch the safeguard off",
+        PatchClass::Runtime,
+        "it sets the free-space floor below which the engine blocks a mission; a repository \
+         may not set it, but the operator may change it on a running mission",
     ),
 ];
 
@@ -3101,6 +3102,17 @@ mod tests {
             msg.contains("diskFloorBytes"),
             "the refusal must name the key: {msg}"
         );
+    }
+
+    #[test]
+    fn disk_footprint_floor_key_is_runtime_patchable_by_the_operator() {
+        let merged = apply_validated_patch_from(
+            &MissionConfig::default(),
+            &serde_json::json!({ "diskFloorBytes": 0 }),
+            PatchSource::Inbox,
+        )
+        .expect("diskFloorBytes must be runtime-patchable from the control inbox");
+        assert_eq!(merged.disk_floor_bytes, Some(0));
     }
 
     #[test]
