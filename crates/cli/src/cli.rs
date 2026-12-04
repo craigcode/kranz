@@ -281,12 +281,13 @@ pub enum Command {
     /// Appends `mission.abandoned` to the event log. Git branches, tags, and
     /// the deliverable are left untouched. The mission's leftover worktree
     /// directories are then removed where they hold only committed files;
-    /// one holding a modified, untracked or ignored file is kept and its path
-    /// printed, and none is removed when the lock had to be taken over from
-    /// an engine that did not release it. A mission that
-    /// is already terminal (Complete/Failed/Abandoned) is rejected. If a live
-    /// engine still holds the mission lock, stop it first; --force-lock
-    /// steals only a lock whose holder is not provably alive, and
+    /// one holding a modified, untracked or ignored file is kept and its
+    /// path, and the size of any ignored files it holds, printed; none is
+    /// removed when the lock had to be taken over from an engine that did
+    /// not release it. A mission that is already terminal
+    /// (Complete/Failed/Abandoned) is rejected. If a live engine still holds
+    /// the mission lock, stop it first; --force-lock steals only a lock
+    /// whose holder is not provably alive, and
     /// --dangerously-steal-live-lock steals even a live one.
     Abandon {
         /// The mission id (defaults to the global --mission / auto-selection)
@@ -295,6 +296,14 @@ pub enum Command {
         /// Why the mission is being retired (recorded on the event)
         #[arg(long, value_name = "TEXT")]
         reason: Option<String>,
+
+        /// Also remove a kept worktree whose only uncommitted content is
+        /// files git ignores (build output, but also e.g. a local .env).
+        /// A worktree with a modified or untracked file is always kept
+        /// regardless of this flag. Without it, nothing uncommitted is ever
+        /// removed.
+        #[arg(long)]
+        remove_ignored: bool,
     },
 
     /// Remove stale mission directories under .kranz/missions/.
@@ -305,8 +314,9 @@ pub enum Command {
     /// cleaned. Mission directories are removed, and with each the mission's
     /// leftover worktree directories that hold only committed files; a
     /// worktree holding a modified, untracked or ignored file is kept and
-    /// its path printed. Git branches and tags are never touched, and only
-    /// the removed missions' own lines leave the missions index.md.
+    /// its path, and the size of any ignored files it holds, printed. Git
+    /// branches and tags are never touched, and only the removed missions'
+    /// own lines leave the missions index.md.
     Clean {
         /// Skip the confirmation prompt (assume yes)
         #[arg(long)]
@@ -315,6 +325,14 @@ pub enum Command {
         /// Also remove Complete missions (kept by default for review)
         #[arg(long)]
         all: bool,
+
+        /// Also remove a kept worktree whose only uncommitted content is
+        /// files git ignores (build output, but also e.g. a local .env).
+        /// A worktree with a modified or untracked file is always kept
+        /// regardless of this flag. Without it, nothing uncommitted is ever
+        /// removed.
+        #[arg(long)]
+        remove_ignored: bool,
     },
 
     /// Work with mission tickets (the backlog): list, show, new, queue

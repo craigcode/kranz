@@ -430,16 +430,24 @@ pub async fn run_cli(cli: Cli) -> Result<i32> {
             Ok(0)
         }
         Command::Lessons { command } => dispatch_lessons(&repo, command),
-        Command::Abandon { id, reason } => {
+        Command::Abandon {
+            id,
+            reason,
+            remove_ignored,
+        } => {
             // A positional id wins over the global --mission; otherwise fall
             // back to the usual auto-selection.
             let mission = select_mission(&repo, id.as_deref().or(cli.mission.as_deref()))?;
             let reason = reason.as_deref().unwrap_or("abandoned by operator");
-            cmd_abandon(&repo, &mission, reason, lock_force)?;
+            cmd_abandon(&repo, &mission, reason, lock_force, remove_ignored)?;
             println!("mission {mission} ABANDONED ({reason})");
             Ok(0)
         }
-        Command::Clean { yes, all } => cmd_clean(&repo, yes, all),
+        Command::Clean {
+            yes,
+            all,
+            remove_ignored,
+        } => cmd_clean(&repo, yes, all, remove_ignored),
         Command::Ticket { command } => dispatch_ticket(&repo, command, cli.mission.as_deref()),
         Command::Draft {
             slug,
@@ -2373,9 +2381,15 @@ pub fn cmd_abandon(
     mission_id: &str,
     reason: &str,
     force_lock: LockForce,
+    remove_ignored: bool,
 ) -> Result<()> {
     require_mission(repo, mission_id)?;
-    let worktrees = mission_catalog::abandon_mission(repo, mission_id, reason, force_lock)
+    let policy = if remove_ignored {
+        kranz_engine::git_ops::IgnoredPolicy::Remove
+    } else {
+        kranz_engine::git_ops::IgnoredPolicy::Keep
+    };
+    let worktrees = mission_catalog::abandon_mission_with(repo, mission_id, reason, force_lock, policy)
         .map_err(|e| {
             if matches!(e, kranz_engine::error::EngineError::LockHeld(_)) {
                 anyhow!(
@@ -2401,17 +2415,34 @@ fn report_worktree_cleanup(
     cleanup: &kranz_engine::orchestrator::MissionWorktreeCleanup,
     show_removed: bool,
 ) {
+    use kranz_engine::disk_footprint::render_size;
+
     if show_removed {
         for path in &cleanup.removed {
-            println!("removed worktree {}", path.display());
+            match cleanup.removed_ignored.iter().find(|(p, _)| p == path) {
+                Some((_, size)) => println!(
+                    "removed worktree {} (discarded {} of ignored files)",
+                    path.display(),
+                    render_size(*size)
+                ),
+                None => println!("removed worktree {}", path.display()),
+            }
         }
     }
     for (path, reason) in &cleanup.kept {
-        eprintln!(
-            "kranz: kept worktree {} of {mission_id}: {}",
-            path.display(),
-            reason.trim()
-        );
+        match cleanup.kept_ignored.iter().find(|(p, _)| p == path) {
+            Some((_, size)) => eprintln!(
+                "kranz: kept worktree {} ({} of ignored files) of {mission_id}: {}",
+                path.display(),
+                render_size(*size),
+                reason.trim()
+            ),
+            None => eprintln!(
+                "kranz: kept worktree {} of {mission_id}: {}",
+                path.display(),
+                reason.trim()
+            ),
+        }
     }
     if let Some(reason) = &cleanup.not_attempted {
         eprintln!("kranz: left the worktrees of {mission_id} in place: {reason}");
@@ -2480,7 +2511,7 @@ pub fn render_clean_listing(entries: &[CleanEntry]) -> String {
 /// committed files. Branches and tags are never touched, and each removed
 /// mission's own `missions/index.md` line is pruned while every other line is
 /// left intact.
-fn cmd_clean(repo: &Path, yes: bool, all: bool) -> Result<i32> {
+fn cmd_clean(repo: &Path, yes: bool, all: bool, remove_ignored: bool) -> Result<i32> {
     let entries = select_cleanable(repo, all);
     if entries.is_empty() {
         print!("{}", render_clean_listing(&entries));
@@ -2504,7 +2535,7 @@ fn cmd_clean(repo: &Path, yes: bool, all: bool) -> Result<i32> {
         return Ok(0);
     }
 
-    let removed = remove_missions(repo, &entries, true);
+    let removed = remove_missions(repo, &entries, true, remove_ignored);
     println!(
         "cleaned {} mission director{}",
         removed.len(),
@@ -2520,7 +2551,17 @@ fn cmd_clean(repo: &Path, yes: bool, all: bool) -> Result<i32> {
 /// files (see [`mission_catalog::remove_worktrees_of_terminal_mission`]).
 /// Returns the ids actually removed; `verbose` echoes each removal. Removal
 /// failures are reported on stderr and skipped, never aborting the batch.
-pub fn remove_missions(repo: &Path, entries: &[CleanEntry], verbose: bool) -> Vec<String> {
+pub fn remove_missions(
+    repo: &Path,
+    entries: &[CleanEntry],
+    verbose: bool,
+    remove_ignored: bool,
+) -> Vec<String> {
+    let policy = if remove_ignored {
+        kranz_engine::git_ops::IgnoredPolicy::Remove
+    } else {
+        kranz_engine::git_ops::IgnoredPolicy::Keep
+    };
     let mut removed = Vec::new();
     for e in entries {
         let paths = MissionPaths::new(repo, &e.id);
@@ -2536,7 +2577,8 @@ pub fn remove_missions(repo: &Path, entries: &[CleanEntry], verbose: bool) -> Ve
         // The mission directory is the only record that ties this mission's
         // worktrees to it, so they are dealt with first. A worktree holding
         // anything that is in no commit is kept and named.
-        let worktrees = mission_catalog::remove_worktrees_of_terminal_mission(repo, &e.id);
+        let worktrees =
+            mission_catalog::remove_worktrees_of_terminal_mission_with(repo, &e.id, policy);
         report_worktree_cleanup(&e.id, &worktrees, verbose);
         let dir = paths.mission_dir();
         match std::fs::remove_dir_all(&dir) {
