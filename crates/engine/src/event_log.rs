@@ -523,6 +523,7 @@ impl EventLog {
         // open — an append through a symlink would write another repo's tree.
         let mission_dir = paths.open_mission_dir_nofollow(true)?;
         crate::paths::create_real_subdir(&mission_dir, "runs", &paths.runs_dir())?;
+        crate::command_output::ensure_contract_output_dir(&paths.runs_dir())?;
         crate::paths::create_real_subdir(&mission_dir, "control", &paths.control_dir())?;
         ensure_absent_or_regular_at(&mission_dir, "events.jsonl.lock", &paths.lock_file())?;
         ensure_absent_or_regular_at(&mission_dir, "events.jsonl", &paths.events_file())?;

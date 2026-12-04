@@ -2,7 +2,7 @@
 title: Lessons — curated index
 owner: mixed
 freshness: check-on-touch
-last_verified: 2026-12-03
+last_verified: 2026-12-04
 verified_against:
   - .kranz/lessons/index.md
   - crates/engine/src/lessons.rs
@@ -10,6 +10,11 @@ verified_against:
   - AGENTS.md
   - docs/knowledge/decisions/inviolable-invariants.md
 ---
+
+Rechecked 2026-12-04 (UTC) against `AGENTS.md`'s rule 5 change (the
+anti-vacuity recipe became a visible form) and the inviolable-invariants
+note's kept-output-artefact recheck: no lesson was added, moved or
+retitled, so the curated list is unchanged.
 
 Rechecked 2026-12-03 (UTC) against `.kranz/lessons/index.md`, which gained the m-e031f3 lesson (when a feature touches credential-handling code, tell the worker that the secret scan's keyword rule rejects a line assigning a value to a name containing token, secret, password, credential or api_key). The curated list is unchanged.
 

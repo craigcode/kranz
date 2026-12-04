@@ -1954,6 +1954,7 @@ mod tests {
             confirm_run_id: "run-frontier".to_string(),
             confirmed: vec!["a1".to_string()],
             disagreements: vec![Finding {
+                command_outcome: None,
                 subject: "a2".to_string(),
                 severity: "major".to_string(),
                 evidence: "frontier sees a failure the local pass missed".to_string(),
@@ -2089,6 +2090,7 @@ mod tests {
             stdout_truncated: false,
             stderr_truncated: false,
             failure_digest: Some("sha256:deadbeef".to_string()),
+            artefact_ref: None,
         };
         let event = EventKind::ContractCommandResult {
             milestone_id: "ms-1".to_string(),

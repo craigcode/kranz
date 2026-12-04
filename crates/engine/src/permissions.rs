@@ -52,6 +52,11 @@ const KNOWN_TOOLS: &[&str] = &[
 ///   writing there should not be able to fill the inbox with quarantine
 ///   fodder, and the deny rule states the boundary where a reader will look
 ///   for it.
+/// - `.kranz/missions/**/runs/contract-output/**` is the scrubbed,
+///   size-bounded tail of a failed contract command's stdout/stderr
+///   ([`crate::command_output`]). It exists precisely so a worker or
+///   validator can be steered away from swallowing their own command
+///   output; a session that could read it back would defeat that purpose.
 ///
 /// This is the barrier under the DEFAULT posture, where `sandbox.enforce` is
 /// `off` and there is no OS containment at all. It is the agent CLI enforcing
@@ -65,6 +70,9 @@ const AUTHORITY_DENY: &[&str] = &[
     "Read(.kranz/missions/**/control/**)",
     "Edit(.kranz/missions/**/control/**)",
     "Write(.kranz/missions/**/control/**)",
+    "Read(.kranz/missions/**/runs/contract-output/**)",
+    "Edit(.kranz/missions/**/runs/contract-output/**)",
+    "Write(.kranz/missions/**/runs/contract-output/**)",
     "Read(.kranz/serve.token)",
     "Edit(.kranz/serve.token)",
     "Write(.kranz/serve.token)",
@@ -742,6 +750,44 @@ mod tests {
             "the authority deny is not liftable: {:?}",
             lifted.disallowed_tools
         );
+    }
+
+    /// `AUTHORITY_DENY` must deny `runs/contract-output/**` for worker and
+    /// both validator roles: the whole point of the artefact is to hold
+    /// debugging detail the authors are steered away from swallowing, which
+    /// a session reading it back would defeat.
+    #[test]
+    fn output_artefact_deny_authority_deny_has_contract_output_rule() {
+        for rule in [
+            "Read(.kranz/missions/**/runs/contract-output/**)",
+            "Edit(.kranz/missions/**/runs/contract-output/**)",
+            "Write(.kranz/missions/**/runs/contract-output/**)",
+        ] {
+            assert!(
+                AUTHORITY_DENY.contains(&rule),
+                "AUTHORITY_DENY missing `{rule}`"
+            );
+        }
+    }
+
+    #[test]
+    fn output_artefact_deny_for_role_covers_worker_and_validators() {
+        let cfg = MissionConfig::default();
+        for role in [
+            Role::Worker,
+            Role::ValidatorScrutiny,
+            Role::ValidatorFunctional,
+        ] {
+            let profile = for_role(role, &cfg, &[], &[], &[]);
+            assert!(
+                profile
+                    .disallowed_tools
+                    .iter()
+                    .any(|r| r == "Read(.kranz/missions/**/runs/contract-output/**)"),
+                "{role:?} must deny reading runs/contract-output: {:?}",
+                profile.disallowed_tools
+            );
+        }
     }
 
     /// The escape hatch stays an escape hatch: `dangerouslyAllowAll` clears

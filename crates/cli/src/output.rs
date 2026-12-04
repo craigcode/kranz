@@ -2743,6 +2743,7 @@ mod tests {
                     milestone_id: "ms-1".into(),
                     run_id: "v-1".into(),
                     finding: kranz_engine::types::Finding {
+                        command_outcome: None,
                         subject: "a-1".into(),
                         severity: "major".into(),
                         evidence: "the rule failed".into(),

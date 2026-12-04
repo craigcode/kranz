@@ -1065,7 +1065,13 @@ fn parse_strict_validator_report_slice(slice: &str) -> Option<ValidatorReport> {
     if !map.keys().all(|k| k == "findings" || k == "summary") {
         return None;
     }
-    serde_json::from_value(value).ok()
+    let mut report: ValidatorReport = serde_json::from_value(value).ok()?;
+    // `commandOutcome` is engine-written only (see `Finding::command_outcome`);
+    // a validator's own report JSON can never set it on its findings.
+    for finding in &mut report.findings {
+        finding.command_outcome = None;
+    }
+    Some(report)
 }
 
 /// [`parse_report`] for [`ValidatorReport`], hardened against vacuous

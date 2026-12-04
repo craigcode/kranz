@@ -2,7 +2,7 @@
 title: Tracked vs runtime files
 owner: human
 freshness: check-on-touch
-last_verified: 2026-11-18
+last_verified: 2026-12-04
 verified_against:
   - AGENTS.md
   - crates/engine/src/workspace_contract.rs
@@ -12,6 +12,18 @@ verified_against:
   - crates/engine/src/hook_status.rs
   - crates/engine/src/migrate_state.rs
 ---
+
+Rechecked 2026-12-04 (UTC) by an agent under the human-note rule in
+`CONVENTIONS.md`: the commit landing `AGENTS.md`'s change recorded at
+2026-12-04 UTC (past midnight); nothing further changed.
+
+Rechecked 2026-12-03 (UTC) by an agent under the human-note rule in
+`CONVENTIONS.md`: `AGENTS.md` rule 5's anti-vacuity recipe changed from a
+quiet `cargo test ... | grep -qE ...` pipe to a visible form that captures
+and prints the output and checks `cargo`'s own exit status before grepping
+it. The tracked and gitignored-runtime file lists this note states
+(`runs/` already covers the new `runs/contract-output/` kept-output
+artefact directory) are unchanged.
 
 Rechecked 2026-11-18 (UTC) by an agent under the human-note rule in `CONVENTIONS.md`: `AGENTS.md`'s Even G2 command line now runs `scripts/check-npm-audit.py` in place of `npm audit --audit-level=high`. Nothing this note states changed.
 

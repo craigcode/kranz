@@ -329,13 +329,32 @@ fn next_fix_cycle(milestone: &Milestone) -> u32 {
 pub(crate) fn synthesize_fix_specs(findings: Vec<&Finding>) -> Vec<FixFeatureSpec> {
     findings
         .into_iter()
-        .map(|f| FixFeatureSpec {
-            title: format!("Fix finding: {}", f.subject),
-            spec: format!(
+        .map(|f| {
+            let mut spec = format!(
                 "Address this validation finding.\nEvidence: {}\nSuggested fix: {}",
                 f.evidence, f.suggested_fix
-            ),
-            validation_criteria: vec![format!("finding '{}' no longer reproduces", f.subject)],
+            );
+            if let Some(outcome) = &f.command_outcome {
+                let exit_status = if let Some(code) = outcome.exit_code {
+                    code.to_string()
+                } else if let Some(signal) = outcome.signal {
+                    format!("signal {signal}")
+                } else {
+                    "none".to_string()
+                };
+                spec.push_str(&format!(
+                    "\nCommand outcome: exit status {exit_status}; timed out: {}",
+                    if outcome.timed_out { "yes" } else { "no" }
+                ));
+                if let Some(artefact_ref) = &outcome.artefact_ref {
+                    spec.push_str(&format!("; full output tail kept at {artefact_ref}"));
+                }
+            }
+            FixFeatureSpec {
+                title: format!("Fix finding: {}", f.subject),
+                spec,
+                validation_criteria: vec![format!("finding '{}' no longer reproduces", f.subject)],
+            }
         })
         .collect()
 }
@@ -350,6 +369,7 @@ mod tests {
 
     fn finding(subject: &str) -> Finding {
         Finding {
+            command_outcome: None,
             subject: subject.to_string(),
             severity: "major".to_string(),
             evidence: format!("{subject} evidence"),
@@ -357,6 +377,42 @@ mod tests {
             class: String::new(),
             rule: None,
         }
+    }
+
+    #[test]
+    fn synthesize_fix_specs_includes_command_outcome_artefact() {
+        let mut f = finding("flaky-test");
+        f.command_outcome = Some(CommandOutcome {
+            exit_code: Some(3),
+            signal: None,
+            timed_out: false,
+            could_not_start: false,
+            limit_secs: Some(60),
+            limit_source: Some("default".to_string()),
+            artefact_ref: Some("file:runs/contract-output/ms-1-flaky-test.txt".to_string()),
+            printed_nothing: false,
+        });
+
+        let specs = synthesize_fix_specs(vec![&f]);
+
+        assert_eq!(specs.len(), 1);
+        assert!(
+            specs[0].spec.contains("exit status 3"),
+            "expected exit status in spec: {}",
+            specs[0].spec
+        );
+        assert!(
+            specs[0].spec.contains("timed out: no"),
+            "expected timed-out flag in spec: {}",
+            specs[0].spec
+        );
+        assert!(
+            specs[0]
+                .spec
+                .contains("file:runs/contract-output/ms-1-flaky-test.txt"),
+            "expected artefact path in spec: {}",
+            specs[0].spec
+        );
     }
 
     #[tokio::test]

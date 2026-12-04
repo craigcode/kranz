@@ -6017,6 +6017,7 @@ impl MissionEngine {
     /// receiver is captured by the async future for its whole lifetime, and
     /// `&MissionEngine` is not Send (MissionEngine is not Sync), which would
     /// make run()'s future non-Send for spawn-based drivers.
+    #[allow(clippy::too_many_arguments)]
     async fn run_contract_commands_for_validation(
         contract: &[Assertion],
         root: &std::path::Path,
@@ -6024,7 +6025,13 @@ impl MissionEngine {
         sandbox: &crate::command_exec::GateSandbox,
         shell: &crate::contract_shell::HostShell,
         config: &MissionConfig,
-    ) -> Option<(String, Vec<crate::command_result::ContractCommandResult>)> {
+        runs_dir: std::path::PathBuf,
+        milestone_id: &str,
+    ) -> Option<(
+        String,
+        Vec<crate::command_result::ContractCommandResult>,
+        HashMap<String, CommandOutcome>,
+    )> {
         let command_assertions: Vec<Assertion> = contract
             .iter()
             .filter(|a| a.check == AssertionCheck::Command)
@@ -6035,6 +6042,7 @@ impl MissionEngine {
         }
         let mut rendered = String::new();
         let mut records = Vec::new();
+        let mut outcomes: HashMap<String, CommandOutcome> = HashMap::new();
         for assertion in command_assertions {
             let id = &assertion.id;
             match assertion.command.as_deref() {
@@ -6060,19 +6068,58 @@ impl MissionEngine {
                     } else {
                         "FAIL".to_string()
                     };
+                    let failed = run.timed_out || run.code != Some(0);
+                    // Kept output (feature f-2-3): a failing due assertion's
+                    // scrubbed, size-bounded tail lands under
+                    // runs/contract-output/ — a path worker and validator
+                    // sandboxes never get — and the finding/record below
+                    // carry only the mission-relative pointer.
+                    let artefact_rel = if failed {
+                        crate::command_output::write_failed_output(
+                            &runs_dir,
+                            milestone_id,
+                            crate::command_result::CommandStage::Validation,
+                            id,
+                            &run,
+                            limit.secs,
+                        )
+                    } else {
+                        None
+                    };
+                    let artefact_ref = artefact_rel.as_deref().map(gate_results::file_artefact_ref);
                     // The verdict line is the engine's. The output is whatever
                     // the mission's own code printed, so it goes in a fence.
                     let tail =
                         crate::presentation::fence_command_output(&scrub::scrub(&run.output));
-                    rendered.push_str(&format!(
-                        "- [{id}] `{command}` → {verdict} (shell: {})\n{tail}",
+                    let mut line = format!(
+                        "- [{id}] `{command}` → {verdict} (shell: {})",
                         shell.label()
-                    ));
-                    records.push(crate::command_result::from_run(
+                    );
+                    if let Some(rel) = artefact_rel.as_deref() {
+                        line.push_str(&format!(
+                            "; {}",
+                            crate::command_output::validation_outcome_suffix(&run, rel)
+                        ));
+                        outcomes.insert(
+                            id.clone(),
+                            crate::command_output::command_outcome(
+                                &run,
+                                limit.secs,
+                                limit.source.label(),
+                                artefact_ref.clone(),
+                            ),
+                        );
+                    }
+                    line.push('\n');
+                    rendered.push_str(&line);
+                    rendered.push_str(&tail);
+                    let mut record = crate::command_result::from_run(
                         id,
                         crate::command_result::CommandStage::Validation,
                         &run,
-                    ));
+                    );
+                    record.artefact_ref = artefact_ref;
+                    records.push(record);
                 }
                 None => {
                     rendered.push_str(&format!(
@@ -6085,7 +6132,7 @@ impl MissionEngine {
                 }
             }
         }
-        Some((rendered, records))
+        Some((rendered, records, outcomes))
     }
 
     /// Run a NOT-YET-DUE contract's command assertions engine-side with the
@@ -6094,6 +6141,7 @@ impl MissionEngine {
     /// return per-assertion verdicts instead of a rendered evidence block:
     /// a not-due result never joins `contract_results`, it only feeds the
     /// round's `validation.assertion.notdue` events.
+    #[allow(clippy::too_many_arguments)]
     async fn run_contract_commands_notdue(
         contract: &[Assertion],
         root: &std::path::Path,
@@ -6101,6 +6149,8 @@ impl MissionEngine {
         sandbox: &crate::command_exec::GateSandbox,
         shell: &crate::contract_shell::HostShell,
         config: &MissionConfig,
+        runs_dir: std::path::PathBuf,
+        milestone_id: &str,
     ) -> (
         Vec<(String, bool, String)>,
         Vec<crate::command_result::ContractCommandResult>,
@@ -6137,11 +6187,30 @@ impl MissionEngine {
                         );
                     }
                     let ok = !run.timed_out && run.code == Some(0);
-                    records.push(crate::command_result::from_run(
+                    // A not-due failure's kept output is recorded on the
+                    // contract.command.result EVENT only — a not-due result
+                    // never becomes a finding, so there is no finding to
+                    // carry a commandOutcome.
+                    let artefact_rel = if !ok {
+                        crate::command_output::write_failed_output(
+                            &runs_dir,
+                            milestone_id,
+                            crate::command_result::CommandStage::ValidationNotdue,
+                            &id,
+                            &run,
+                            limit.secs,
+                        )
+                    } else {
+                        None
+                    };
+                    let artefact_ref = artefact_rel.as_deref().map(gate_results::file_artefact_ref);
+                    let mut record = crate::command_result::from_run(
                         &id,
                         crate::command_result::CommandStage::ValidationNotdue,
                         &run,
-                    ));
+                    );
+                    record.artefact_ref = artefact_ref;
+                    records.push(record);
                     results.push((id, ok, detail));
                 }
                 None => {
@@ -6263,6 +6332,11 @@ impl MissionEngine {
             .collect();
 
         let mut findings: Vec<(String, Finding)> = Vec::new();
+        // Engine-written command outcomes for failing DUE command
+        // assertions (feature f-2-3): keyed by assertion id, applied to
+        // every validator finding whose trimmed subject matches, below —
+        // after findings are collected and before they are emitted.
+        let mut due_command_outcomes: HashMap<String, CommandOutcome> = HashMap::new();
 
         // Engine-run contract commands (validator repair 3/5): executed once
         // here — bounded, process-tree-killed, scrubbed, in the cleared
@@ -6286,10 +6360,18 @@ impl MissionEngine {
                 &gate_sandbox,
                 &shell,
                 &self.state.config,
+                self.paths.runs_dir(),
+                &milestone_id,
             )
             .await;
-            let rendered = due_outcome.as_ref().map(|(text, _)| text.clone());
-            for record in due_outcome.map(|(_, records)| records).unwrap_or_default() {
+            let rendered = due_outcome.as_ref().map(|(text, _, _)| text.clone());
+            if let Some((_, _, outcomes)) = &due_outcome {
+                due_command_outcomes = outcomes.clone();
+            }
+            for record in due_outcome
+                .map(|(_, records, _)| records)
+                .unwrap_or_default()
+            {
                 if let Err(error) = self.emit(EventKind::ContractCommandResult {
                     milestone_id: milestone_id.clone(),
                     result: record,
@@ -6385,6 +6467,8 @@ impl MissionEngine {
                     &gate_sandbox,
                     &shell,
                     &self.state.config,
+                    self.paths.runs_dir(),
+                    &milestone_id,
                 )
                 .await;
                 for record in notdue_records {
@@ -6852,7 +6936,21 @@ impl MissionEngine {
             findings.into_iter().partition::<Vec<_>, _>(|(_, finding)| {
                 !notdue_due_milestone.contains_key(finding.subject.trim())
             });
-        let findings = due_findings;
+        // Wire the engine-written command outcome into every finding that
+        // names a failing DUE command assertion (feature f-2-3) — BEFORE
+        // emission, so the validation.finding event already carries it. A
+        // finding naming a passing assertion or a different one keeps
+        // `command_outcome: None` — `due_command_outcomes` only has entries
+        // for assertions that failed.
+        let findings: Vec<(String, Finding)> = due_findings
+            .into_iter()
+            .map(|(run_id, mut finding)| {
+                if let Some(outcome) = due_command_outcomes.get(finding.subject.trim()) {
+                    finding.command_outcome = Some(outcome.clone());
+                }
+                (run_id, finding)
+            })
+            .collect();
 
         for (run_id, finding) in &notdue_findings {
             let due_milestone_id = notdue_due_milestone
@@ -17523,13 +17621,16 @@ pub(crate) mod tests {
             false,
             &[root.path().to_path_buf()],
         );
-        let (rendered, _records) = MissionEngine::run_contract_commands_for_validation(
+        let runs_dir = tempfile::tempdir().unwrap();
+        let (rendered, _records, _outcomes) = MissionEngine::run_contract_commands_for_validation(
             &contract,
             root.path(),
             &env,
             &sandbox,
             &shell,
             &MissionConfig::default(),
+            runs_dir.path().to_path_buf(),
+            "ms-1",
         )
         .await
         .expect("one command assertion renders a line");
@@ -17573,13 +17674,16 @@ pub(crate) mod tests {
             false,
             &[root.path().to_path_buf()],
         );
-        let (rendered, records) = MissionEngine::run_contract_commands_for_validation(
+        let runs_dir = tempfile::tempdir().unwrap();
+        let (rendered, records, _outcomes) = MissionEngine::run_contract_commands_for_validation(
             &contract,
             root.path(),
             &env,
             &sandbox,
             &shell,
             &MissionConfig::default(),
+            runs_dir.path().to_path_buf(),
+            "ms-1",
         )
         .await
         .expect("two command assertions render lines");
@@ -17624,6 +17728,7 @@ pub(crate) mod tests {
             false,
             &[root.path().to_path_buf()],
         );
+        let runs_dir = tempfile::tempdir().unwrap();
         let (_results, records) = MissionEngine::run_contract_commands_notdue(
             &contract,
             root.path(),
@@ -17631,6 +17736,8 @@ pub(crate) mod tests {
             &sandbox,
             &shell,
             &MissionConfig::default(),
+            runs_dir.path().to_path_buf(),
+            "ms-1",
         )
         .await;
 
@@ -17639,6 +17746,216 @@ pub(crate) mod tests {
         assert_eq!(
             records[0].stage,
             crate::command_result::CommandStage::ValidationNotdue
+        );
+    }
+
+    // ---------------------------------------------------------------------------
+    // feature f-2-3: kept output and command outcome wired into
+    // `validation_round` — mirrors the final-gate coverage in
+    // `orchestrator/finalization.rs`.
+    // ---------------------------------------------------------------------------
+
+    #[cfg(unix)]
+    fn failed_output_round_engine(
+        other_finding_subject: Option<&str>,
+    ) -> Option<(tempfile::TempDir, MissionEngine)> {
+        let (dir, root) = lessons_test_repo()?;
+        let mut scripts = vec![match other_finding_subject {
+            Some(subject) => tier_escalation_finding_script(subject),
+            None => clean_validator_script(),
+        }];
+        if other_finding_subject.is_some() {
+            scripts.push(tier_escalation_orch_script(1));
+        }
+        let mock = Arc::new(crate::backend_mock::MockBackend::with_scripts(scripts));
+        let backend: Arc<dyn AgentBackend> = mock;
+        let cfg = MissionConfig {
+            skip_scrutiny: true,
+            worker_isolation: WorkerIsolation::Checkout,
+            validator_allow_uncontained_degrade: true,
+            ..MissionConfig::default()
+        };
+        let mut engine = MissionEngine::create(backend, &root, "goal", cfg).unwrap();
+        engine.state.mission.validation_contract = vec![
+            Assertion {
+                id: "a-cmd".to_string(),
+                statement: "exits zero".to_string(),
+                check: AssertionCheck::Command,
+                command: Some("printf 'FAILED-ROUND-LINE\\n' >&2; exit 3".to_string()),
+                milestone: None,
+                negative_control: None,
+                timeout_secs: None,
+                pty_script: None,
+            },
+            Assertion {
+                id: "a-notdue".to_string(),
+                statement: "runs later".to_string(),
+                check: AssertionCheck::Command,
+                command: Some("printf 'NOTDUE-ROUND-LINE\\n' >&2; exit 7".to_string()),
+                milestone: Some("milestone two".to_string()),
+                negative_control: None,
+                timeout_secs: None,
+                pty_script: None,
+            },
+        ];
+        engine.state.mission.milestones.push(Milestone {
+            id: "ms-1".to_string(),
+            title: "milestone one".to_string(),
+            features: vec![],
+            status: MilestoneStatus::Active,
+            fix_cycles: 0,
+            start_sha: Some(engine.repo.head_sha().unwrap()),
+            validator_guidance: None,
+        });
+        engine.state.mission.milestones.push(Milestone {
+            id: "ms-2".to_string(),
+            title: "milestone two".to_string(),
+            features: vec![],
+            status: MilestoneStatus::Active,
+            fix_cycles: 0,
+            start_sha: None,
+            validator_guidance: None,
+        });
+        Some((dir, engine))
+    }
+
+    #[cfg(unix)]
+    fn failed_output_round_command_result(
+        engine: &MissionEngine,
+        assertion_id: &str,
+    ) -> crate::command_result::ContractCommandResult {
+        EventLog::read_events(&engine.paths.events_file())
+            .unwrap()
+            .into_iter()
+            .find_map(|e| match e.kind {
+                EventKind::ContractCommandResult { result, .. }
+                    if result.assertion_id == assertion_id =>
+                {
+                    Some(result)
+                }
+                _ => None,
+            })
+            .expect("a contract.command.result event was emitted")
+    }
+
+    #[cfg(unix)]
+    fn failed_output_round_finding(engine: &MissionEngine, subject: &str) -> Option<Finding> {
+        EventLog::read_events(&engine.paths.events_file())
+            .unwrap()
+            .into_iter()
+            .find_map(|e| match e.kind {
+                EventKind::ValidationFinding { finding, .. } if finding.subject == subject => {
+                    Some(finding)
+                }
+                _ => None,
+            })
+    }
+
+    /// A failing due command assertion writes a scrubbed, size-bounded tail
+    /// to a contract-output artefact and the round's `contract.command.result`
+    /// event for it carries the artefact ref.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failed_output_round_due_failure_writes_artefact_and_event_ref() {
+        let Some((_dir, mut engine)) = failed_output_round_engine(None) else {
+            return;
+        };
+        engine.validation_round(0).await.unwrap();
+
+        let result = failed_output_round_command_result(&engine, "a-cmd");
+        assert_eq!(result.exit_code, Some(3));
+        let artefact_ref = result
+            .artefact_ref
+            .clone()
+            .expect("failing due command result carries an artefact ref");
+        let rel = artefact_ref
+            .strip_prefix("file:")
+            .expect("artefact ref is a file: reference");
+        let artefact_path = engine.paths.mission_dir().join(rel);
+        assert!(
+            artefact_path.exists(),
+            "expected the kept output artefact to exist at {artefact_path:?}"
+        );
+        let contents = std::fs::read_to_string(&artefact_path).unwrap();
+        assert!(contents.contains("FAILED-ROUND-LINE"), "{contents}");
+    }
+
+    /// A scripted validator finding whose subject equals the failing due
+    /// assertion id is emitted with the engine-written command outcome,
+    /// carrying the same exit code and artefact ref as the command's own
+    /// event.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failed_output_round_finding_matching_subject_gets_outcome() {
+        let Some((_dir, mut engine)) = failed_output_round_engine(Some("a-cmd")) else {
+            return;
+        };
+        engine.validation_round(0).await.unwrap();
+
+        let result = failed_output_round_command_result(&engine, "a-cmd");
+        let expected_ref = result
+            .artefact_ref
+            .clone()
+            .expect("failing due command result carries an artefact ref");
+
+        let finding = failed_output_round_finding(&engine, "a-cmd")
+            .expect("a finding naming the failing assertion was emitted");
+        let outcome = finding
+            .command_outcome
+            .expect("finding carries a command outcome");
+        assert_eq!(outcome.exit_code, Some(3));
+        assert!(!outcome.timed_out);
+        assert_eq!(outcome.artefact_ref, Some(expected_ref));
+    }
+
+    /// A finding naming a different assertion id than the one that failed
+    /// gets no command outcome.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failed_output_round_finding_other_subject_has_no_outcome() {
+        let Some((_dir, mut engine)) = failed_output_round_engine(Some("a-elsewhere")) else {
+            return;
+        };
+        engine.validation_round(0).await.unwrap();
+
+        let finding = failed_output_round_finding(&engine, "a-elsewhere")
+            .expect("the scripted finding was emitted");
+        assert!(
+            finding.command_outcome.is_none(),
+            "a finding naming an unrelated assertion must not carry the \
+             a-cmd command outcome: {:?}",
+            finding.command_outcome
+        );
+    }
+
+    /// A failing NOT-YET-DUE command assertion's `contract.command.result`
+    /// event carries the artefact ref, but it never becomes a finding (so
+    /// there is nothing to carry a command outcome).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failed_output_round_notdue_failure_event_only_no_finding() {
+        let Some((_dir, mut engine)) = failed_output_round_engine(None) else {
+            return;
+        };
+        engine.validation_round(0).await.unwrap();
+
+        let result = failed_output_round_command_result(&engine, "a-notdue");
+        let artefact_ref = result
+            .artefact_ref
+            .clone()
+            .expect("failing not-due command result carries an artefact ref");
+        let rel = artefact_ref
+            .strip_prefix("file:")
+            .expect("artefact ref is a file: reference");
+        let artefact_path = engine.paths.mission_dir().join(rel);
+        assert!(
+            artefact_path.exists(),
+            "expected the not-due kept output artefact to exist at {artefact_path:?}"
+        );
+
+        assert!(
+            failed_output_round_finding(&engine, "a-notdue").is_none(),
+            "a not-due failure must never become a validation.finding"
         );
     }
 }

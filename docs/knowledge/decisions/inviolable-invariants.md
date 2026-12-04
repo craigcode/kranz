@@ -2,8 +2,10 @@
 title: Inviolable invariants
 owner: agent
 freshness: check-on-touch
-last_verified: 2026-12-03
+last_verified: 2026-12-04
 verified_against:
+  - crates/engine/src/command_output.rs
+  - crates/engine/src/permissions.rs
   - crates/engine/src/contract_timeout.rs
   - crates/engine/src/contract_lint.rs
   - crates/engine/src/contract_scope.rs
@@ -39,6 +41,20 @@ verified_against:
   - crates/engine/src/scrub.rs
   - crates/engine/src/types.rs
 ---
+
+Rechecked 2026-12-04 (UTC): the commit landing this note's changes recorded
+at 2026-12-04 UTC (past midnight); nothing further changed.
+
+Rechecked 2026-12-03 (UTC) against the kept-output artefact for failed
+contract commands (new `command_output.rs`, `permissions.rs`, `sandbox.rs`,
+`sandbox_container.rs`, `types.rs`, `event_log.rs`, `orchestrator.rs`,
+`orchestrator/finalization.rs`): a failing contract `command` assertion's
+fuller stdout/stderr tail is now written to an uncommitted
+`runs/contract-output/` file, read-denied in every sandbox profile and by
+an agent permission deny, created before any session spawns. This extends
+the existing child-containment and deny-by-default posture to a new path —
+no fail-closed/fail-open invariant moved, and the deny does not survive
+`dangerouslyAllowAll`, same as every other authority file.
 
 Rechecked 2026-12-03 (UTC) against the serve hardening change in `crates/server/src/lib.rs`: the token gate now requires mutation authority on every protected method that is not GET or HEAD (PUT, PATCH and DELETE included), where it used to name POST only. Read gating is unchanged. No invariant changed.
 

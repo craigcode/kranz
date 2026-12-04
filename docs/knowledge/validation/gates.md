@@ -2,8 +2,10 @@
 title: Mission gates and deterministic safety nets
 owner: agent
 freshness: check-on-touch
-last_verified: 2026-12-03
+last_verified: 2026-12-04
 verified_against:
+  - crates/engine/src/command_output.rs
+  - crates/engine/src/permissions.rs
   - crates/engine/src/contract_timeout.rs
   - crates/engine/src/contract_lint.rs
   - crates/engine/src/contract_scope.rs
@@ -67,6 +69,25 @@ verified_against:
   - crates/engine/src/git_ops.rs
   - crates/engine/src/command_result.rs
 ---
+
+Rechecked 2026-12-04 (UTC): the commit landing this note's changes recorded
+at 2026-12-04 UTC (past midnight), after the previous recheck below was
+dated in local time; nothing further changed.
+
+Rechecked 2026-12-03 (UTC) against `command_output.rs` (new), `command_exec.rs`,
+`sandbox.rs`/`permissions.rs`, `types.rs`, `command_result.rs`, `orchestrator.rs`/
+`orchestrator/finalization.rs`, `findings.rs`, `contract_gates.rs`,
+`contract_sweep.rs`, `event_log.rs`, `runner.rs`, `judgement.rs` and
+`sandbox_container.rs`: on a non-pass contract `command` assertion, the engine
+now keeps a scrubbed, 64-KiB-per-stream tail of that run's stdout/stderr
+under `runs/contract-output/`, denied to worker/validator sandboxes;
+`Finding` gained an engine-written-only `commandOutcome`, cleared from any
+validator-supplied report (`runner.rs`); `contract.command.result` gained
+`artefactRef`; and a new advisory `swallowed-output` gate was added to
+`contract_gates.rs`. Documented above in "Kept output of failed contract
+commands" and the named-gate list. The anti-vacuity recipe above and in
+AGENTS.md rule 5 was also rewritten to the visible form that prints its
+captured output and checks `cargo`'s own exit status.
 
 Rechecked 2026-12-03 (UTC) against the serve hardening change in `crates/cli/src/commands.rs`: `kranz serve` and `kranz release` refuse a token passed on the command line and read it from `--token-file`, `--read-token-file`, `KRANZ_TOKEN` or `KRANZ_READ_TOKEN`, and serve prints token values only with `--show-tokens`. No gate, gate order or gate signal policy changed.
 
@@ -351,11 +372,27 @@ filter matching **zero** tests (which passes vacuously as `0 passed`). Write
 it as ([AGENTS.md](../../../AGENTS.md) rule 5):
 
 ```bash
-cargo test --workspace <filter> 2>&1 | grep -qE 'test result: ok\. [1-9]'
+out=$(cargo test --workspace <filter> 2>&1); rc=$?; printf '%s\n' "$out"; [ "$rc" -eq 0 ] && printf '%s\n' "$out" | grep -qE 'test result: ok\. [1-9]'
 ```
 
 The `[1-9]` forces at least one passing test. Before shipping the filter, also
 confirm it does not collide with a pre-existing test name.
+
+**Why the visible form, not the old pipe.** The older
+`cargo test --workspace <filter> 2>&1 | grep -qE 'test result: ok\. [1-9]'`
+form prints nothing on its own stdout/stderr (the `grep -q` swallows
+`cargo`'s output), and it ignores `cargo`'s own exit status: the pipeline's
+exit code is `grep`'s, so an earlier test binary's `ok. 1 passed` can satisfy
+the grep and mask a later binary's failure in the same `cargo test`
+invocation. The m-7886d9 incident hit exactly this: a later crate's failure
+was masked by an earlier crate's passing summary line. The visible form
+above captures the combined output once, always prints it, and only greps
+it after confirming `cargo` itself exited zero — so the gate's own evidence
+is never swallowed and a later failure can't hide behind an earlier pass.
+See also the [`swallowed-output` gate](#which-shell-runs-a-contract-command)
+below, which flags assertions shaped like the old pipe, and
+[Kept output of failed contract commands](#kept-output-of-failed-contract-commands)
+for where a failing run's output ends up regardless.
 
 ## Which shell runs a contract command
 
@@ -402,9 +439,18 @@ POSIX syntax points at the contract, not at the work.
 
 **The `host-shell-syntax` gate.** The named contract gates
 (`contract_gates.rs`) are `vacuous-filter`, `wrong-polarity`,
-`host-shell-syntax`, `passes-on-base` (approval only) and `env-sensitive`.
-All are advisory: they record a verdict in the approval decision, in plan.md
-and at the final gate, and never refuse approval or add findings.
+`host-shell-syntax`, `passes-on-base` (approval only), `env-sensitive` and
+`swallowed-output`. All are advisory: they record a verdict in the approval
+decision, in plan.md and at the final gate, and never refuse approval or add
+findings. `swallowed-output` flags an assertion shape that leaves no
+evidence on failure — a command whose own stdout/stderr never reaches the
+gate's own stdout or stderr, such as `NAME=$(cmd 2>&1) && printf '%s' "$NAME"
+| grep -q …` (captured but never printed) or `cmd 2>&1 | grep -qE …` (piped
+straight into a quiet grep with nothing captured anywhere). See
+[Kept output of failed contract commands](#kept-output-of-failed-contract-commands)
+below for why this matters: that artefact is the only evidence a reviewer
+gets on a failing run, and these shapes throw even that away before it is
+captured.
 `host-shell-syntax` is judged against the shell the mission's validation and
 final-gate commands will run under, which is not always the shell the approval
 lint used. Under `sh` it always passes. Under `cmd` it fails and names the
@@ -420,6 +466,66 @@ The anti-vacuity form above single-quotes its grep pattern, so it is flagged
 on a Windows host that resolves to `cmd`. Install Git for Windows, or write
 the check with double quotes only.
 
+## Kept output of failed contract commands
+
+When a contract `command` assertion does not pass — at a validation round
+(due or not-yet-due) or at the final gate — the engine keeps a fuller tail of
+that run's stdout and stderr than the 1500-char-per-stream capture it already
+has. The fuller tail is scrubbed and then bounded to 64 KiB per stream,
+keeping the end (scrub-then-bound, so a secret can never straddle the cut
+and leak half of itself), and written to an uncommitted file at
+`runs/contract-output/<milestone>-<stage>-<assertion>-<n>.log`
+(`command_output.rs`) under the mission directory. The file's header records
+the exit code or signal, whether the run timed out (and the limit and its
+source), the duration, and a note when the command printed nothing on either
+stream. `<n>` starts at 1 and increments so a re-run of the same assertion at
+the same stage never overwrites an earlier round's evidence.
+
+This is runtime state, not a repo artefact: `runs/` is gitignored and never
+committed (see [Tracked vs runtime files](../operations/tracked-vs-runtime.md)).
+Worker and validator sandboxes cannot read it — `runs/contract-output/**` is
+read-denied in every sandbox profile and by an agent permission deny
+(`sandbox.rs`, `permissions.rs`), and the directory is created before any
+session spawns so the deny always has something to cover. Under
+`enforce: off` with `dangerouslyAllowAll` nothing prevents the read — the
+same limit that applies to every other authority file kranz denies by
+default.
+
+The finding text itself keeps its existing 1500-char-per-stream tail
+unchanged, so the event log and anything shown to the validator reveal
+nothing beyond what a finding already carried; the fuller artefact is purely
+an on-disk debugging aid for a human or the final-gate judgement, named in
+the finding's evidence but not inlined into it.
+
+The engine-written finding gains a `commandOutcome` object (`types.rs`):
+`exitCode`, `signal`, `timedOut`, `couldNotStart`, `limitSecs`,
+`limitSource`, `artefactRef` (the `runs/contract-output/...` path above, when
+one was written) and `printedNothing`. A validator cannot make its own
+`commandOutcome` stick: the engine discards whatever a validator puts in its
+own report JSON while parsing it (`runner.rs`
+`parse_strict_validator_report_slice`). The engine then attaches the field
+itself, and where depends on the stage. In a validation round
+(`orchestrator.rs` `validation_round`), after the engine runs the due
+contract's commands itself, it sets the failing due assertion's outcome on
+every validator finding whose trimmed subject equals that assertion's id — a
+finding naming a passing assertion, or a different one, keeps
+`commandOutcome: None`. At the final gate (`orchestrator/finalization.rs`
+`final_gate`), the engine's own command-assertion finding carries the
+outcome directly; the missing-command case (an assertion with
+`check: command` and no `command`) sets `couldNotStart: true` with no
+artefact, since there was nothing to run. A not-yet-due assertion's failure
+is the one case with no finding at all: its outcome is recorded on that
+round's `contract.command.result` event only.
+
+A final-gate command-assertion finding's evidence gains a line
+`exit status: <code|signal N|none>; timed out: <yes|no>; full output tail
+kept at <path>` (omitting the `full output tail` clause when no artefact was
+written), plus a printed-nothing note when the command printed nothing on
+either stream. The validator's rendered evidence line for a failing due
+assertion gains `exit status: N; output kept at <path>`. A fix spec
+synthesized from such a finding (`findings.rs` `synthesize_fix_specs`)
+carries the same exit status, timeout flag and artefact path.
+
 ## Recorded contract command results
 
 Every validation-round, not-yet-due and final-gate contract command the
@@ -427,8 +533,10 @@ engine runs also emits an audit-only `contract.command.result` event into
 the mission's event log (`command_result.rs`). Its fields: `milestoneId`,
 `assertionId`, `stage`, `passed`, `exitCode`, `signal`, `timedOut`,
 `couldNotStart`, `startError`, `durationMs`, `stdoutTail`, `stderrTail`,
-`stdoutTruncated`/`stderrTruncated`, and `failureDigest`. The event changes
-no verdict and nothing the validator is shown.
+`stdoutTruncated`/`stderrTruncated`, `failureDigest`, and (on a non-pass, when
+the engine wrote one) `artefactRef` — the `runs/contract-output/...` path of
+the fuller kept-output artefact above. The event changes no verdict and
+nothing the validator is shown.
 
 `stage` is one of three wire values: `validation` (a due assertion run in a
 milestone validation round), `validation-notdue` (an assertion scoped to a

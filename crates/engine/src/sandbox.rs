@@ -971,8 +971,34 @@ pub(crate) fn authority_read_deny_paths(inputs: &SandboxInputs) -> Vec<PathBuf> 
 ///   nothing against the agent it is meant to exclude). Denied for writes
 ///   too ([`authority_write_denies`]): a session that can replace the key
 ///   can re-sign whatever it likes.
+/// - `<mission_dir>/runs/contract-output/`, current AND every sibling
+///   mission under the same `missions/` parent — the scrubbed,
+///   size-bounded tail of a failed contract command's stdout/stderr
+///   ([`crate::command_output`]). `runs/` itself stays broadly readable
+///   (transcripts a worker may legitimately want to see); only the
+///   artefact subdirectory is denied, because its whole purpose is to hold
+///   debugging detail that the lint the assertion is steering authors away
+///   from swallowing must stay out of the sandboxed session that produced
+///   it.
 pub(crate) fn authority_read_deny_dirs(inputs: &SandboxInputs) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
+    let mut mission_dirs = vec![inputs.mission_dir.clone(), absolutize(&inputs.mission_dir)];
+    if let Some(missions) = inputs
+        .mission_dir
+        .parent()
+        .filter(|path| path.ends_with("missions"))
+    {
+        if let Ok(entries) = std::fs::read_dir(missions) {
+            for entry in entries.flatten() {
+                if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                    mission_dirs.extend([entry.path(), absolutize(&entry.path())]);
+                }
+            }
+        }
+    }
+    for mission_dir in &mission_dirs {
+        dirs.push(mission_dir.join("runs").join("contract-output"));
+    }
     for mission_dir in [inputs.mission_dir.clone(), absolutize(&inputs.mission_dir)] {
         dirs.push(mission_dir.join("control"));
         if let Some(kranz_dir) = mission_dir
@@ -1007,6 +1033,18 @@ pub(crate) struct AuthorityDirectoryMask {
     pub visible_entries: Vec<PathBuf>,
 }
 
+/// True for `.../runs/contract-output`, current or sibling mission. The one
+/// denied directory whose parent (`runs/`) is too populated with ordinary
+/// transcript files to mask through; see [`authority_directory_masks`].
+fn is_contract_output_dir(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|name| name == "contract-output")
+        && path
+            .parent()
+            .and_then(Path::file_name)
+            .is_some_and(|name| name == "runs")
+}
+
 pub(crate) fn authority_directory_masks(inputs: &SandboxInputs) -> Vec<AuthorityDirectoryMask> {
     let files: std::collections::BTreeSet<_> = authority_read_deny_paths(inputs)
         .into_iter()
@@ -1023,11 +1061,27 @@ pub(crate) fn authority_directory_masks(inputs: &SandboxInputs) -> Vec<Authority
     // Hide denied subdirectories through their parent's private namespace.
     // This also works when control/ or hook-status/ does not yet exist under
     // a read-only mission bind; setup need not mkdir in the host directory.
+    //
+    // `runs/contract-output` is the one exception: its parent is `runs/`,
+    // which a mission accumulates dozens of transcript files in over its
+    // history, and masking through the parent would rebind every one of
+    // them (and every sibling mission's `runs/`) one by one. Mask the
+    // directory itself instead whenever it already exists as a real
+    // directory (never a symlink — masking a symlink's target here would
+    // not seal the link itself); when it does not exist there is nothing
+    // to read and nothing to mask.
     for dir in &dirs {
-        if !roots.contains(dir) {
-            if let Some(parent) = dir.parent() {
-                roots.insert(parent.to_path_buf());
+        if roots.contains(dir) {
+            continue;
+        }
+        if is_contract_output_dir(dir) {
+            if std::fs::symlink_metadata(dir).is_ok_and(|metadata| metadata.is_dir()) {
+                roots.insert(dir.clone());
             }
+            continue;
+        }
+        if let Some(parent) = dir.parent() {
+            roots.insert(parent.to_path_buf());
         }
     }
     let writable = write_allowlist(inputs);
@@ -6564,6 +6618,147 @@ mod tests {
             "session_cwd .kranz/signals must be write-denied: {:?}",
             write_denies.dirs
         );
+    }
+
+    #[test]
+    fn output_artefact_deny_dirs_includes_current_and_sibling_mission() {
+        let (repo, mission) = authority_write_fixture();
+        let tmp = tempfile::tempdir().unwrap();
+        let other = repo.path().join(".kranz").join("missions").join("m-other");
+
+        let read_dirs =
+            authority_read_deny_dirs(&inputs(repo.path(), &mission, tmp.path(), vec![]));
+        for base in [mission.clone(), other.clone()] {
+            let raw = base.join("runs").join("contract-output");
+            assert!(
+                read_dirs.contains(&raw),
+                "missing raw runs/contract-output deny for {}: {read_dirs:?}",
+                base.display()
+            );
+            let canonical = absolutize(&raw);
+            assert!(
+                read_dirs.contains(&canonical),
+                "missing canonical runs/contract-output deny for {}: {read_dirs:?}",
+                base.display()
+            );
+        }
+    }
+
+    #[test]
+    fn output_artefact_deny_does_not_newly_deny_ordinary_runs_files() {
+        let (repo, mission) = authority_write_fixture();
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(mission.join("runs").join("r-1.jsonl"), b"{}").unwrap();
+
+        let read_dirs =
+            authority_read_deny_dirs(&inputs(repo.path(), &mission, tmp.path(), vec![]));
+        assert!(
+            !read_dirs
+                .iter()
+                .any(|dir| mission.join("runs").join("r-1.jsonl").starts_with(dir)),
+            "ordinary runs/*.jsonl files must not be read-denied: {read_dirs:?}"
+        );
+        // The precise deny is the contract-output subdirectory, not all of runs/.
+        assert!(
+            !read_dirs.contains(&mission.join("runs")),
+            "the whole runs/ dir must not be newly read-denied: {read_dirs:?}"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn output_artefact_deny_seatbelt_profile_denies_contract_output_subpath() {
+        let (repo, mission) = authority_write_fixture();
+        let tmp = tempfile::tempdir().unwrap();
+        let profile = generate_profile(&inputs(repo.path(), &mission, tmp.path(), vec![]));
+        let expected = format!(
+            "(subpath \"{}\")",
+            escape_sbpl_literal(&absolutize(&mission.join("runs").join("contract-output")))
+        );
+        assert!(
+            profile.contains(&expected),
+            "profile missing read deny for runs/contract-output:\n{profile}"
+        );
+    }
+
+    /// `runs/contract-output` is masked directly, NOT through its parent
+    /// `runs/`: masking through the parent would force every ordinary
+    /// transcript file in `runs/` to be individually rebound
+    /// (`--ro-bind-try`) to stay visible, which explodes with mission
+    /// history. The directory itself gets a self-contained `--tmpfs` with
+    /// no rebinds.
+    #[test]
+    fn output_artefact_deny_bwrap_shadows_contract_output() {
+        let (repo, mission) = authority_write_fixture();
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(mission.join("runs").join("contract-output")).unwrap();
+
+        let args = bubblewrap_args(
+            &inputs(repo.path(), &mission, tmp.path(), vec![]),
+            Path::new("/usr/bin/claude"),
+            &[],
+        )
+        .unwrap();
+        let contract_output = absolutize(&mission.join("runs").join("contract-output"));
+        let contract_output = contract_output.display().to_string();
+        let runs = absolutize(&mission.join("runs")).display().to_string();
+        assert!(
+            args.windows(2)
+                .any(|w| w[0] == "--tmpfs" && w[1] == contract_output),
+            "missing direct --tmpfs mask on runs/contract-output itself: {args:?}"
+        );
+        assert!(
+            !args.windows(2).any(|w| w[0] == "--tmpfs" && w[1] == runs),
+            "runs/ itself must not be tmpfs-masked just to hide contract-output: {args:?}"
+        );
+    }
+
+    /// Regression for the explosion defect: masking `runs/contract-output`
+    /// through its parent `runs/` would force a `--ro-bind-try` for every
+    /// one of a sibling mission's ordinary `runs/*.jsonl` transcript files,
+    /// and this repo accumulates many sibling missions over time. The fix
+    /// masks the directory itself, so a sibling with 20 transcripts and a
+    /// `contract-output` dir contributes exactly one `--tmpfs` and zero
+    /// rebinds of its own files.
+    #[test]
+    fn output_artefact_deny_bwrap_does_not_explode_sibling_runs() {
+        let (repo, mission) = authority_write_fixture();
+        let tmp = tempfile::tempdir().unwrap();
+        let sibling = repo.path().join(".kranz").join("missions").join("m-other");
+        let sibling_runs = sibling.join("runs");
+        std::fs::create_dir_all(sibling_runs.join("contract-output")).unwrap();
+        for i in 0..20 {
+            std::fs::write(sibling_runs.join(format!("r-{i}.jsonl")), b"{}").unwrap();
+        }
+
+        let args = bubblewrap_args(
+            &inputs(repo.path(), &mission, tmp.path(), vec![]),
+            Path::new("/usr/bin/claude"),
+            &[],
+        )
+        .unwrap();
+        let sibling_contract_output = absolutize(&sibling_runs.join("contract-output"))
+            .display()
+            .to_string();
+        let sibling_runs_display = absolutize(&sibling_runs).display().to_string();
+        assert!(
+            args.windows(2)
+                .any(|w| w[0] == "--tmpfs" && w[1] == sibling_contract_output),
+            "missing --tmpfs for sibling's runs/contract-output: {args:?}"
+        );
+        assert!(
+            !args
+                .windows(2)
+                .any(|w| w[0] == "--tmpfs" && w[1] == sibling_runs_display),
+            "sibling's whole runs/ must not become a tmpfs mask root: {args:?}"
+        );
+        for i in 0..20 {
+            let name = format!("r-{i}.jsonl");
+            assert!(
+                !args.iter().any(|arg| arg.ends_with(&name)),
+                "sibling transcript {name} must not be individually rebound: {args:?}"
+            );
+        }
     }
 
     #[test]

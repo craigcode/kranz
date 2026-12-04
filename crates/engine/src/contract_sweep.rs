@@ -250,6 +250,7 @@ pub fn path_findings(touch_set: &[String], changes: &[AttributedChange<'_>]) -> 
         match touch_set_includes(touch_set, change.path) {
             Ok(true) => {}
             Ok(false) => findings.push(Finding {
+                command_outcome: None,
                 subject: change.path.to_string(),
                 severity: "major".to_string(),
                 evidence: format!(
@@ -264,6 +265,7 @@ pub fn path_findings(touch_set: &[String], changes: &[AttributedChange<'_>]) -> 
                 rule: None,
             }),
             Err(e) => findings.push(Finding {
+                command_outcome: None,
                 subject: change.path.to_string(),
                 severity: "major".to_string(),
                 evidence: format!(
@@ -299,6 +301,7 @@ pub fn primary_checkout_finding(
         format!("primary checkout moved from '{branch_at_start}' to '{current_branch}'")
     };
     Some(Finding {
+        command_outcome: None,
         subject: PRIMARY_CHECKOUT_SUBJECT.to_string(),
         severity: "critical".to_string(),
         evidence,

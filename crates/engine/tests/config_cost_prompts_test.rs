@@ -447,6 +447,7 @@ fn mission_a_events() -> Vec<EventKind> {
                 suggested_fix: "fix it".into(),
                 class: String::new(),
                 rule: None,
+                command_outcome: None,
             },
         },
         // First fix-feature after milestone.validating: fix cycle #1.

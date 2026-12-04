@@ -1666,6 +1666,7 @@ mod tests {
             reviewer_independence: None,
         };
         let finding = |rule: &PinnedRule| Finding {
+            command_outcome: None,
             subject: format!("flight-rule:{}", rule.id),
             severity: "critical".to_string(),
             evidence: format!("{} failed with exact evidence", rule.id),

@@ -103,7 +103,7 @@ pub const SCHEMA_STANDARDS: u32 = 4;
 /// External evaluator declarations, additive to the schema-4 contract.
 pub const SCHEMA_EVALUATORS: u32 = 5;
 
-/// Engine gate names a pack gate may never claim. The first four are the
+/// Engine gate names a pack gate may never claim. The first six are the
 /// contract-defect floor gates ([`crate::contract_gates`]); `merge-gate-suite`
 /// is the repo-owned merge gate ([`crate::merge_gate::MergeSuiteGate`]).
 /// Sharing a name would make a pack verdict indistinguishable from a floor
@@ -112,8 +112,10 @@ pub const SCHEMA_EVALUATORS: u32 = 5;
 pub const RESERVED_GATE_NAMES: &[&str] = &[
     crate::contract_gates::VACUOUS_FILTER,
     crate::contract_gates::WRONG_POLARITY,
+    crate::contract_gates::HOST_SHELL_SYNTAX,
     crate::contract_gates::PASSES_ON_BASE,
     crate::contract_gates::ENV_SENSITIVE,
+    crate::contract_gates::SWALLOWED_OUTPUT,
     "merge-gate-suite",
 ];
 
@@ -1147,6 +1149,77 @@ kind = "local-dir"
             let (_tmp, dir) = pack_dir_with(&manifest, &[]);
             let err = Pack::load(&dir).expect_err("must fail");
             assert!(err.contains("reserved for an engine floor gate"), "{err}");
+        }
+    }
+
+    #[test]
+    fn swallowed_output_name_is_reserved_for_packs() {
+        let manifest =
+            "[pack]\nname = \"x\"\nschema = 3\n\n[[gate]]\nname = \"swallowed-output\"\ncommand = \"true\"\n";
+        let (_tmp, dir) = pack_dir_with(manifest, &[]);
+        let err = Pack::load(&dir).expect_err("must fail");
+        assert!(err.contains("reserved for an engine floor gate"), "{err}");
+    }
+
+    /// Regression for the gap this ticket closes: a floor gate added to
+    /// `contract_gates` but forgotten in `RESERVED_GATE_NAMES` used to load
+    /// silently. This builds the ACTUAL registered gate set — both with an
+    /// approval-time lint report (registering `passes-on-base` too) and
+    /// without (the final-gate surface) — rather than looping over
+    /// `RESERVED_GATE_NAMES` itself, so a future floor gate that's left out
+    /// of the reserved list fails this test instead of loading silently.
+    #[test]
+    fn pack_contract_every_registered_contract_gate_name_is_reserved() {
+        use crate::contract_gates::contract_gate_reports;
+        use crate::contract_lint::{AssertionLint, AssertionLintOutcome, ContractLintReport};
+        use crate::contract_shell::HostShell;
+        use crate::types::{Assertion, AssertionCheck};
+
+        fn command_assertion(id: &str, command: &str) -> Assertion {
+            Assertion {
+                id: id.to_string(),
+                statement: format!("statement for {id}"),
+                check: AssertionCheck::Command,
+                command: Some(command.to_string()),
+                milestone: None,
+                negative_control: None,
+                timeout_secs: None,
+                pty_script: None,
+            }
+        }
+
+        let tree_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("crates/engine has a workspace root two levels up")
+            .to_path_buf();
+        let contract = vec![command_assertion("a1", "true")];
+        let lint = ContractLintReport {
+            results: vec![AssertionLint {
+                id: "a1".to_string(),
+                command: "true".to_string(),
+                outcome: AssertionLintOutcome::PassedOnBase,
+                output_tail: String::new(),
+                shell_label: "sh".to_string(),
+            }],
+            tree_clean_at_base: true,
+        };
+        let shell = HostShell::bare_sh();
+        let mut names: HashSet<String> =
+            contract_gate_reports(&contract, Some(&lint), &tree_root, &shell)
+                .into_iter()
+                .map(|r| r.name)
+                .collect();
+        names.extend(
+            contract_gate_reports(&contract, None, &tree_root, &shell)
+                .into_iter()
+                .map(|r| r.name),
+        );
+        for name in &names {
+            assert!(
+                RESERVED_GATE_NAMES.contains(&name.as_str()),
+                "contract gate `{name}` is registered but missing from RESERVED_GATE_NAMES: {RESERVED_GATE_NAMES:?}"
+            );
         }
     }
 

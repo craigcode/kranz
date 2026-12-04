@@ -145,6 +145,13 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 /// Tail kept from a failed contract command's output.
 const COMMAND_OUTPUT_TAIL: usize = 1500;
 
+/// Raw (unscrubbed, non-truncated-to-chars) per-stream tail kept for the
+/// contract-output artefact — much longer than [`COMMAND_OUTPUT_TAIL`] so a
+/// failing test's panic is still visible. Only the contract path
+/// (`run_contract_command_timed`) requests this; every other caller of the
+/// bounded runner keeps today's `COMMAND_OUTPUT_TAIL * 4`-byte bound.
+pub(crate) const ARTEFACT_TAIL_BYTES: usize = 64 * 1024;
+
 /// Hard cap on one contract `command` assertion at the final gate.
 pub(crate) const COMMAND_TIMEOUT: Duration = Duration::from_secs(600);
 
@@ -463,14 +470,17 @@ pub(crate) async fn run_bounded_argv(
     env: &HashMap<String, String>,
     raw_tail: Option<&str>,
 ) -> (Option<i32>, String) {
-    run_bounded_argv_core(cwd, program, args, timeout, env, raw_tail)
+    run_bounded_argv_core(cwd, program, args, timeout, env, raw_tail, false)
         .await
         .into_code_output()
 }
 
 /// [`run_bounded_argv`]'s core, additionally reporting whether the run ended
 /// in a timeout — used by [`run_contract_command_timed`] to produce a typed
-/// [`ContractCommandRun`].
+/// [`ContractCommandRun`]. `want_artefact_tail` requests the much larger
+/// [`ARTEFACT_TAIL_BYTES`] raw per-stream tail alongside the usual
+/// `COMMAND_OUTPUT_TAIL`-bounded one; every caller except the contract path
+/// passes `false` and keeps today's memory bound.
 async fn run_bounded_argv_core(
     cwd: &std::path::Path,
     program: &std::path::Path,
@@ -478,6 +488,7 @@ async fn run_bounded_argv_core(
     timeout: Duration,
     env: &HashMap<String, String>,
     raw_tail: Option<&str>,
+    want_artefact_tail: bool,
 ) -> BoundedOutcome {
     let mut cmd = tokio::process::Command::new(program);
     #[cfg(windows)]
@@ -492,7 +503,12 @@ async fn run_bounded_argv_core(
         cmd.args(args);
     }
     cmd.env_clear();
-    run_command_bounded_core(configure_bounded_child(cmd, cwd, env), timeout).await
+    run_command_bounded_core(
+        configure_bounded_child(cmd, cwd, env),
+        timeout,
+        want_artefact_tail,
+    )
+    .await
 }
 
 // ---------------------------------------------------------------------------
@@ -1534,6 +1550,15 @@ pub(crate) struct ContractCommandRun {
     pub could_not_start: Option<String>,
     pub stdout_tail: String,
     pub stderr_tail: String,
+    /// The last [`ARTEFACT_TAIL_BYTES`] raw (unscrubbed) bytes of stdout, as
+    /// lossy UTF-8 — empty when the run never completed (timeout, spawn/wrap
+    /// failure). Read by the contract-output artefact writer (not yet wired
+    /// up in this change) rather than by anything here.
+    #[allow(dead_code)]
+    pub stdout_long_tail: String,
+    /// [`Self::stdout_long_tail`]'s stderr counterpart.
+    #[allow(dead_code)]
+    pub stderr_long_tail: String,
     pub duration: std::time::Duration,
 }
 
@@ -1570,6 +1595,8 @@ pub(crate) async fn run_contract_command_timed(
                 could_not_start: Some(message),
                 stdout_tail: String::new(),
                 stderr_tail: String::new(),
+                stdout_long_tail: String::new(),
+                stderr_long_tail: String::new(),
                 duration: started.elapsed(),
             };
         }
@@ -1585,23 +1612,44 @@ pub(crate) async fn run_contract_command_timed(
         timeout,
         &client_env,
         wrapped.raw_tail.as_deref(),
+        true,
     )
     .await;
     let timed_out = outcome.timed_out();
-    let (signal, stdout_tail, stderr_tail, could_not_start) = match &outcome {
-        BoundedOutcome::Completed {
-            signal,
-            stdout,
-            stderr,
-            ..
-        } => (*signal, stdout.clone(), stderr.clone(), None),
-        BoundedOutcome::CouldNotStart(message) => {
-            (None, String::new(), String::new(), Some(message.clone()))
-        }
-        BoundedOutcome::Failed(_) | BoundedOutcome::TimedOut(_) => {
-            (None, String::new(), String::new(), None)
-        }
-    };
+    let (signal, stdout_tail, stderr_tail, stdout_long_tail, stderr_long_tail, could_not_start) =
+        match &outcome {
+            BoundedOutcome::Completed {
+                signal,
+                stdout,
+                stderr,
+                stdout_long_tail,
+                stderr_long_tail,
+                ..
+            } => (
+                *signal,
+                stdout.clone(),
+                stderr.clone(),
+                stdout_long_tail.clone(),
+                stderr_long_tail.clone(),
+                None,
+            ),
+            BoundedOutcome::CouldNotStart(message) => (
+                None,
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                Some(message.clone()),
+            ),
+            BoundedOutcome::Failed(_) | BoundedOutcome::TimedOut(_) => (
+                None,
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                None,
+            ),
+        };
     let (code, output) = outcome.into_code_output();
     if code.is_none() {
         if let Some((program, args)) = wrapped.timeout_teardown {
@@ -1624,6 +1672,8 @@ pub(crate) async fn run_contract_command_timed(
         could_not_start,
         stdout_tail,
         stderr_tail,
+        stdout_long_tail,
+        stderr_long_tail,
         duration: started.elapsed(),
     }
 }
@@ -1697,6 +1747,8 @@ pub(crate) fn run_contract_command_timed_blocking(
                         could_not_start: Some(message),
                         stdout_tail: String::new(),
                         stderr_tail: String::new(),
+                        stdout_long_tail: String::new(),
+                        stderr_long_tail: String::new(),
                         duration: Duration::ZERO,
                     };
                 }
@@ -1715,6 +1767,8 @@ pub(crate) fn run_contract_command_timed_blocking(
                 could_not_start: Some(message),
                 stdout_tail: String::new(),
                 stderr_tail: String::new(),
+                stdout_long_tail: String::new(),
+                stderr_long_tail: String::new(),
                 duration: Duration::ZERO,
             }
         })
@@ -1831,7 +1885,12 @@ async fn run_control_command_bounded(
     };
     let stdout = child.0.stdout.take().expect("stdout is piped");
     let stderr = child.0.stderr.take().expect("stderr is piped");
-    let capture = async { tokio::try_join!(read_stream_tail(stdout), read_stream_tail(stderr)) };
+    let capture = async {
+        tokio::try_join!(
+            read_stream_tail(stdout, None),
+            read_stream_tail(stderr, None)
+        )
+    };
     tokio::pin!(capture);
     let leader = control_leader_exited(child.0.id().expect("unreaped child has an id"));
     tokio::pin!(leader);
@@ -1896,7 +1955,7 @@ async fn run_control_command_bounded(
         Ok(status) => status,
         Err(error) => return (None, format!("control reap failed: {error}")),
     };
-    let (stdout, stderr) = match drained {
+    let ((stdout, _), (stderr, _)) = match drained {
         Ok(output) => output,
         Err(error) => return (None, error),
     };
@@ -1970,6 +2029,9 @@ enum BoundedOutcome {
         stdout: String,
         stderr: String,
         output: String,
+        /// Empty unless the caller requested `want_artefact_tail`.
+        stdout_long_tail: String,
+        stderr_long_tail: String,
     },
     /// `cmd.spawn()` itself failed — the process never started.
     CouldNotStart(String),
@@ -2010,7 +2072,7 @@ async fn run_command_bounded(
     cmd: tokio::process::Command,
     timeout: Duration,
 ) -> (Option<i32>, String) {
-    run_command_bounded_core(cmd, timeout)
+    run_command_bounded_core(cmd, timeout, false)
         .await
         .into_code_output()
 }
@@ -2018,6 +2080,7 @@ async fn run_command_bounded(
 async fn run_command_bounded_core(
     cmd: tokio::process::Command,
     timeout: Duration,
+    want_artefact_tail: bool,
 ) -> BoundedOutcome {
     let mut cmd = cmd;
     let mut child = match cmd.spawn() {
@@ -2054,8 +2117,12 @@ async fn run_command_bounded_core(
         None => None,
     };
 
+    let long_max_bytes = want_artefact_tail.then_some(ARTEFACT_TAIL_BYTES);
     let execution = async {
-        let (stdout, stderr) = tokio::join!(read_stream_tail(stdout), read_stream_tail(stderr));
+        let (stdout, stderr) = tokio::join!(
+            read_stream_tail(stdout, long_max_bytes),
+            read_stream_tail(stderr, long_max_bytes)
+        );
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         if let Some(pid) = leader_pid {
             control_leader_exited(pid)
@@ -2096,7 +2163,7 @@ async fn run_command_bounded_core(
             let _ = child.0.wait().await;
             BoundedOutcome::Failed(error)
         }
-        Ok(Ok((stdout, stderr))) => {
+        Ok(Ok(((stdout, stdout_long_tail), (stderr, stderr_long_tail)))) => {
             #[cfg(unix)]
             crate::backend_claude::kill_unreaped_group(&child.0);
             let status = match child.0.wait().await {
@@ -2116,17 +2183,29 @@ async fn run_command_bounded_core(
                 stdout,
                 stderr,
                 output: tail_chars(combined.trim_end(), COMMAND_OUTPUT_TAIL),
+                stdout_long_tail,
+                stderr_long_tail,
             }
         }
     }
 }
 
-async fn read_stream_tail<R>(mut reader: R) -> std::io::Result<String>
+/// Drains `reader` to EOF, keeping the last `COMMAND_OUTPUT_TAIL` chars
+/// (today's bound, always computed) and, when `long_max_bytes` is `Some`,
+/// also the last `long_max_bytes` RAW bytes as lossy UTF-8 — the contract
+/// path's artefact tail. Both are maintained as bounded sliding buffers over
+/// the single read loop, so memory stays bounded however much the child
+/// prints regardless of which tails are requested.
+async fn read_stream_tail<R>(
+    mut reader: R,
+    long_max_bytes: Option<usize>,
+) -> std::io::Result<(String, String)>
 where
     R: AsyncRead + Unpin,
 {
-    let max_bytes = COMMAND_OUTPUT_TAIL * 4;
-    let mut tail = Vec::with_capacity(max_bytes);
+    let short_max_bytes = COMMAND_OUTPUT_TAIL * 4;
+    let mut short_tail = Vec::with_capacity(short_max_bytes);
+    let mut long_tail: Vec<u8> = Vec::with_capacity(long_max_bytes.unwrap_or(0));
     // Heap-allocated: an inline array would sit in every command future's
     // state across the await (stdout + stderr), bloating the hosted stack.
     let mut chunk = vec![0u8; 8192];
@@ -2135,21 +2214,35 @@ where
         if read == 0 {
             break;
         }
-        if read >= max_bytes {
-            tail.clear();
-            tail.extend_from_slice(&chunk[read - max_bytes..read]);
-            continue;
+        push_bounded_tail(&mut short_tail, &chunk[..read], short_max_bytes);
+        if let Some(max) = long_max_bytes {
+            push_bounded_tail(&mut long_tail, &chunk[..read], max);
         }
-        let excess = tail.len().saturating_add(read).saturating_sub(max_bytes);
-        if excess > 0 {
-            tail.drain(..excess);
-        }
-        tail.extend_from_slice(&chunk[..read]);
     }
-    Ok(tail_chars(
-        &String::from_utf8_lossy(&tail),
-        COMMAND_OUTPUT_TAIL,
-    ))
+    let short = tail_chars(&String::from_utf8_lossy(&short_tail), COMMAND_OUTPUT_TAIL);
+    let long = if long_max_bytes.is_some() {
+        String::from_utf8_lossy(&long_tail).into_owned()
+    } else {
+        String::new()
+    };
+    Ok((short, long))
+}
+
+/// Appends `data` to `tail`, keeping only the last `max_bytes` bytes —
+/// the sliding-tail discipline shared by the short and long per-stream
+/// buffers.
+fn push_bounded_tail(tail: &mut Vec<u8>, data: &[u8], max_bytes: usize) {
+    let read = data.len();
+    if read >= max_bytes {
+        tail.clear();
+        tail.extend_from_slice(&data[read - max_bytes..]);
+        return;
+    }
+    let excess = tail.len().saturating_add(read).saturating_sub(max_bytes);
+    if excess > 0 {
+        tail.drain(..excess);
+    }
+    tail.extend_from_slice(data);
 }
 
 /// Execute one repository-owned merge gate with the same process-tree timeout
@@ -2699,6 +2792,121 @@ mod tests {
             run.stderr_tail
         );
         assert!(run.duration > Duration::ZERO);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failed_output_stdout_long_tail_keeps_the_marker_within_the_artefact_bound() {
+        let shell = crate::contract_shell::HostShell {
+            kind: crate::contract_shell::ShellKind::Sh,
+            program: std::path::PathBuf::from("sh"),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let env = HashMap::new();
+
+        let run = run_contract_command_timed(
+            dir.path(),
+            "yes kranz-filler-line | head -c 204800; echo FAIL-MARKER-END",
+            Duration::from_secs(10),
+            &env,
+            &GateSandbox::Disabled,
+            &shell,
+        )
+        .await;
+        assert_eq!(run.code, Some(0));
+        assert!(
+            run.stdout_long_tail.ends_with("FAIL-MARKER-END\n")
+                || run.stdout_long_tail.ends_with("FAIL-MARKER-END"),
+            "{}",
+            run.stdout_long_tail
+        );
+        assert!(
+            run.stdout_long_tail.len() <= ARTEFACT_TAIL_BYTES,
+            "long tail was {} bytes",
+            run.stdout_long_tail.len()
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failed_output_stderr_long_tail_kept_separately_from_stdout() {
+        let shell = crate::contract_shell::HostShell {
+            kind: crate::contract_shell::ShellKind::Sh,
+            program: std::path::PathBuf::from("sh"),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let env = HashMap::new();
+
+        let run = run_contract_command_timed(
+            dir.path(),
+            "yes kranz-filler-line | head -c 204800 1>&2; \
+             echo FAIL-MARKER-END 1>&2; echo kranz-out-marker",
+            Duration::from_secs(10),
+            &env,
+            &GateSandbox::Disabled,
+            &shell,
+        )
+        .await;
+        assert_eq!(run.code, Some(0));
+        assert!(
+            run.stderr_long_tail.contains("FAIL-MARKER-END"),
+            "{}",
+            run.stderr_long_tail
+        );
+        assert!(
+            !run.stdout_long_tail.contains("FAIL-MARKER-END"),
+            "{}",
+            run.stdout_long_tail
+        );
+        assert!(
+            run.stdout_long_tail.contains("kranz-out-marker"),
+            "{}",
+            run.stdout_long_tail
+        );
+        assert!(
+            !run.stderr_long_tail.contains("kranz-out-marker"),
+            "{}",
+            run.stderr_long_tail
+        );
+        assert!(run.stderr_long_tail.len() <= ARTEFACT_TAIL_BYTES);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failed_output_stdout_tail_and_output_still_respect_command_output_tail() {
+        let shell = crate::contract_shell::HostShell {
+            kind: crate::contract_shell::ShellKind::Sh,
+            program: std::path::PathBuf::from("sh"),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let env = HashMap::new();
+
+        let run = run_contract_command_timed(
+            dir.path(),
+            "yes kranz-filler-line | head -c 204800; echo FAIL-MARKER-END",
+            Duration::from_secs(10),
+            &env,
+            &GateSandbox::Disabled,
+            &shell,
+        )
+        .await;
+        assert_eq!(run.code, Some(0));
+        assert!(
+            run.stdout_tail.chars().count() <= COMMAND_OUTPUT_TAIL,
+            "stdout_tail was {} chars",
+            run.stdout_tail.chars().count()
+        );
+        assert!(
+            run.output.chars().count() <= COMMAND_OUTPUT_TAIL,
+            "output was {} chars",
+            run.output.chars().count()
+        );
+        assert!(
+            run.stdout_long_tail.len() > run.stdout_tail.len(),
+            "long tail ({}) should be larger than the short tail ({})",
+            run.stdout_long_tail.len(),
+            run.stdout_tail.len()
+        );
     }
 
     #[tokio::test]

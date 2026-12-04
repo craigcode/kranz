@@ -64,8 +64,11 @@ kranz work                      # drain the queue (run missions)
 4. **kranz never pushes by default.** A human pushes reviewed work; the only
    exception is the human-invoked `kranz exec --push`. See docs/knowledge/decisions/inviolable-invariants.md.
 5. **Anti-vacuity in contract commands:** write test-gate checks as
-   `cargo test --workspace <filter> 2>&1 | grep -qE 'test result: ok\. [1-9]'`.
-   The `[1-9]` guards against a filter that matches **zero** tests passing
+   `out=$(cargo test --workspace <filter> 2>&1); rc=$?; printf '%s\n' "$out"; [ "$rc" -eq 0 ] && printf '%s\n' "$out" | grep -qE 'test result: ok\. [1-9]'`.
+   Capture, print and check `cargo`'s own exit status first — the older
+   `... | grep -qE ...` pipe form prints nothing and ignores cargo's exit
+   code, so an earlier binary's `ok. 1 passed` can mask a later binary's
+   failure in the same run. The `[1-9]` guards against a filter that matches **zero** tests passing
    vacuously ("0 passed"). A nonzero count can ALSO be vacuous: a filter
    substring that collides with a pre-existing passing test (m-66aff8's a3 —
    `refus` matched `dirty_tracked_tree_is_refused_...`, gating green with

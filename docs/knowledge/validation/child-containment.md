@@ -2,7 +2,7 @@
 title: Child containment (children are hostile by default)
 owner: human
 freshness: check-on-touch
-last_verified: 2026-11-27
+last_verified: 2026-12-04
 verified_against:
   - AGENTS.md
   - crates/engine/src/agent_env.rs
@@ -16,6 +16,22 @@ verified_against:
   - crates/engine/src/validator_snapshot.rs
   - docs/acp-containment.md
 ---
+
+Rechecked 2026-12-04 (UTC) by an agent under the human-note rule in
+`CONVENTIONS.md`: the commit landing the changes below recorded at
+2026-12-04 UTC (past midnight); nothing further changed.
+
+Rechecked 2026-12-03 (UTC) by an agent under the human-note rule in
+`CONVENTIONS.md`: `command_exec.rs` now keeps a 64 KiB raw (unscrubbed)
+per-stream tail of a contract command's output for a non-pass run, consumed
+by a new artefact writer (`command_output.rs`, not yet in this note's
+citation list) that scrubs it and writes it to an uncommitted
+`runs/contract-output/` file; `sandbox.rs` now read-denies that directory in
+every sandbox profile, created before any session spawns. The joined
+output string, child spawn, the armed process-group kill, the fail-closed
+gate sandbox wrap and the shell wrap are unchanged, and the deny-by-default
+posture this note describes is reinforced, not altered. Nothing this note
+states changed.
 
 Rechecked 2026-11-27 (UTC) by an agent under the human-note rule in
 `CONVENTIONS.md`: `command_exec.rs` now reports each contract command's signal,
