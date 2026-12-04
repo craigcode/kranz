@@ -2922,8 +2922,6 @@ fn render_args(args: &[OsString]) -> String {
         .join(" ")
 }
 
-/// Best error detail available: stderr, falling back to stdout (git prints
-/// e.g. "nothing to commit" on stdout).
 /// Whether a worktree-removal check that finds only ignored content (build
 /// output, a local environment file, a log) keeps it or discards it.
 /// `Keep` (the default) is today's behaviour: nothing that is not committed
@@ -3013,6 +3011,8 @@ fn measure_ignored_entries(worktree: &Path, rel_paths: &[&str]) -> TreeSize {
     }
 }
 
+/// Best error detail available: stderr, falling back to stdout (git prints
+/// e.g. "nothing to commit" on stdout).
 fn failure_detail(out: &Output) -> String {
     let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
     let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
