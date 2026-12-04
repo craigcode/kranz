@@ -72,3 +72,4 @@ Approved plans, newest last.
 - 2026-11-27 · [m-e031f3](m-e031f3/plan.md) — Close the six 2026-11-10 review items for `kranz serve`, all confirmed against current code. Requests sent before authen… [truncated] · [report](m-e031f3/report.md)
 - 2026-11-27 · [m-59089f](m-59089f/plan.md) — Every engine-run contract command (validation round, not-yet-due run, final gate) leaves a machine-readable contract.com… [truncated] · [report](m-59089f/report.md)
 - 2026-11-27 · [m-bb5321](m-bb5321/plan.md) — When a contract command assertion fails, at a validation round or at the final gate, the engine keeps a scrubbed, size-b… [truncated] · [report](m-bb5321/report.md)
+- 2026-12-04 · [m-8b9251](m-8b9251/plan.md) — Make a mission's build output visible and bounded: record the integration worktree's size and the free space on its volu… [truncated]
