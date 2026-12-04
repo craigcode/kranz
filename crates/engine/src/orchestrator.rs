@@ -895,19 +895,6 @@ impl MissionEngine {
         for audit in &audits {
             reducer::apply(&mut self.state, audit)?;
         }
-        // Every `MilestoneStarted` emitter (the main loop's Pending branch,
-        // and the workspace gate's gate-block path which starts a Pending
-        // milestone before blocking it on a gate failure) must leave exactly
-        // one start-boundary disk `orchestrator.decision` behind (f-1-3).
-        // Hooking it here, centrally, means a gate-started milestone — whose
-        // later unblock folds it straight to Active, skipping the main
-        // loop's own Pending branch entirely — still gets its start-boundary
-        // record and floor check, without each emitter having to remember to
-        // call it.
-        if let EventKind::MilestoneStarted { milestone_id, .. } = &event.kind {
-            let milestone_id = milestone_id.clone();
-            self.record_start_disk_footprint_and_maybe_block(&milestone_id)?;
-        }
         let snapshot = reducer::write_snapshot(&self.state, &self.paths.state_file());
         if stream_delta && audits.is_empty() {
             if let Err(e) = snapshot {
@@ -947,7 +934,7 @@ impl MissionEngine {
     /// start and once at the top of the validation round — never per
     /// feature or per command, so the time-bounded walk never sits on the
     /// hot path.
-    pub(crate) fn record_disk_footprint(
+    fn record_disk_footprint(
         &mut self,
         milestone_id: &str,
         boundary: &str,
@@ -977,41 +964,6 @@ impl MissionEngine {
         .to_string();
         self.emit_decision(&summary, Some(detail))?;
         Ok((size, disk_footprint::check_floor(free, floor)))
-    }
-
-    /// Start-boundary disk accounting shared by every `MilestoneStarted`
-    /// emitter (the main loop's Pending branch and the workspace gate's
-    /// `block_with_gate_reason`, f-1-3): record the footprint and, when free
-    /// space has fallen below the operator floor, block the milestone with a
-    /// disk cause. Returns `true` when it blocked, so the caller skips its
-    /// own next step for this tick.
-    pub(crate) fn record_start_disk_footprint_and_maybe_block(
-        &mut self,
-        milestone_id: &str,
-    ) -> Result<bool> {
-        let (size, floor_check) = self.record_disk_footprint(milestone_id, "start")?;
-        if let FloorCheck::Below {
-            free_bytes,
-            floor_bytes,
-        } = floor_check
-        {
-            let path = self.active_repo().root().display().to_string();
-            let reason = disk_footprint::floor_block_reason(
-                milestone_id,
-                "start",
-                &path,
-                size,
-                free_bytes,
-                floor_bytes,
-            );
-            self.emit(EventKind::MilestoneBlocked {
-                block_context: Some(BlockContext::engine(BlockCause::Disk)),
-                milestone_id: milestone_id.to_string(),
-                reason,
-            })?;
-            return Ok(true);
-        }
-        Ok(false)
     }
 
     /// Choose the backend for a role and return a config clone whose role
@@ -3294,14 +3246,29 @@ impl MissionEngine {
                 let start_sha = self.active_repo().head_sha()?;
                 let milestone_id = self.state.mission.milestones[mi].id.clone();
                 self.emit(EventKind::MilestoneStarted {
-                    milestone_id,
+                    milestone_id: milestone_id.clone(),
                     start_sha,
                 })?;
-                // `emit` above already recorded the start-boundary disk
-                // footprint and, on a floor breach, appended the
-                // `MilestoneBlocked` itself — re-check status rather than
-                // recording a second time.
-                if self.state.mission.milestones[mi].status == MilestoneStatus::Blocked {
+                let (size, floor_check) = self.record_disk_footprint(&milestone_id, "start")?;
+                if let FloorCheck::Below {
+                    free_bytes,
+                    floor_bytes,
+                } = floor_check
+                {
+                    let path = self.active_repo().root().display().to_string();
+                    let reason = disk_footprint::floor_block_reason(
+                        &milestone_id,
+                        "start",
+                        &path,
+                        size,
+                        free_bytes,
+                        floor_bytes,
+                    );
+                    self.emit(EventKind::MilestoneBlocked {
+                        block_context: Some(BlockContext::engine(BlockCause::Disk)),
+                        milestone_id,
+                        reason,
+                    })?;
                     continue;
                 }
             }
@@ -11789,71 +11756,6 @@ pub(crate) mod tests {
             blocked.0.contains("ms-1 validation"),
             "reason must name the validation boundary: {}",
             blocked.0
-        );
-    }
-
-    /// f-1-3: the workspace gate's `block_with_gate_reason` starts a Pending
-    /// milestone itself (so the event stream keeps `milestone.started`
-    /// preceding any block/unblock cycle) and never goes through the main
-    /// loop's own Pending branch for this milestone — a later unblock folds
-    /// it straight to Active. Before the fix that path's `MilestoneStarted`
-    /// carried no disk accounting at all: no `orchestrator.decision` with
-    /// the footprint, no start-time floor check. Exercise exactly that path
-    /// directly and confirm the start-boundary record now always happens,
-    /// centrally, off the `MilestoneStarted` emission itself.
-    #[tokio::test]
-    async fn gate_started_milestone_still_gets_one_start_boundary_disk_decision() {
-        let Some((_dir, root)) = lessons_test_repo() else {
-            return;
-        };
-        let mock = Arc::new(crate::backend_mock::MockBackend::with_scripts(vec![]));
-        let backend: Arc<dyn AgentBackend> = mock;
-        let cfg = MissionConfig {
-            skip_functional: true,
-            worker_isolation: WorkerIsolation::Checkout,
-            ..MissionConfig::default()
-        };
-        let mut engine = MissionEngine::create(backend, &root, "goal", cfg).unwrap();
-        engine.state.mission.milestones.push(Milestone {
-            id: "ms-1".to_string(),
-            title: "m".to_string(),
-            features: vec![],
-            status: MilestoneStatus::Pending,
-            fix_cycles: 0,
-            start_sha: None,
-            validator_guidance: None,
-        });
-
-        // This is the gate's own entry point (workspace_gate.rs), not the
-        // main loop — the exact path the finding named as the gap.
-        let status = engine
-            .block_with_gate_reason("workspace gate: bootstrap command 1/1 failed".to_string())
-            .unwrap();
-        assert_eq!(status, Some(MissionStatus::Blocked));
-
-        let events = EventLog::read_events(&engine.paths.events_file()).expect("read events");
-        assert!(
-            events
-                .iter()
-                .any(|e| matches!(&e.kind, EventKind::MilestoneStarted { milestone_id, .. } if milestone_id == "ms-1")),
-            "the gate path must still emit milestone.started: {:?}",
-            events.iter().map(|e| &e.kind).collect::<Vec<_>>()
-        );
-
-        let decisions: Vec<_> = events
-            .iter()
-            .filter_map(|e| match &e.kind {
-                EventKind::OrchestratorDecision { summary, .. } => Some(summary.clone()),
-                _ => None,
-            })
-            .filter(|summary| summary.contains("disk footprint at ms-1 start"))
-            .collect();
-        assert_eq!(
-            decisions.len(),
-            1,
-            "exactly one start-boundary disk orchestrator.decision must be recorded, \
-             even when the milestone was started by the workspace gate's block path: {:?}",
-            events.iter().map(|e| &e.kind).collect::<Vec<_>>()
         );
     }
 
