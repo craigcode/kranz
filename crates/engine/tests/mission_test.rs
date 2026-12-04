@@ -13704,11 +13704,11 @@ async fn contract_output_final_gate_failure_keeps_tail() {
         .clone()
         .expect("finding carries an artefact ref");
 
-    let path = match kranz_engine::gate_results::resolve_artefact(&paths.mission_dir(), &artefact_ref)
-    {
-        kranz_engine::gate_results::ArtefactResolution::Resolved { path } => path,
-        other => panic!("expected the artefact ref to resolve: {other:?}"),
-    };
+    let path =
+        match kranz_engine::gate_results::resolve_artefact(&paths.mission_dir(), &artefact_ref) {
+            kranz_engine::gate_results::ArtefactResolution::Resolved { path } => path,
+            other => panic!("expected the artefact ref to resolve: {other:?}"),
+        };
     let contents = std::fs::read_to_string(&path).unwrap();
     assert!(
         contents.contains("FAILED-TEST-LINE in foo::bar"),
@@ -13859,13 +13859,13 @@ async fn contract_output_secret_scrubbed() {
         .command_outcome
         .and_then(|outcome| outcome.artefact_ref)
         .expect("finding carries an artefact ref");
-    let path = match kranz_engine::gate_results::resolve_artefact(&paths.mission_dir(), &artefact_ref)
-    {
-        kranz_engine::gate_results::ArtefactResolution::Resolved { path } => path,
-        other => panic!("expected the artefact ref to resolve: {other:?}"),
-    };
+    let path =
+        match kranz_engine::gate_results::resolve_artefact(&paths.mission_dir(), &artefact_ref) {
+            kranz_engine::gate_results::ArtefactResolution::Resolved { path } => path,
+            other => panic!("expected the artefact ref to resolve: {other:?}"),
+        };
     let contents = std::fs::read_to_string(&path).unwrap();
-    let raw_run: String = std::iter::repeat('A').take(40).collect();
+    let raw_run: String = "A".repeat(40);
     assert!(
         !contents.contains(&raw_run),
         "the secret-shaped run must be scrubbed: {contents}"
@@ -13926,10 +13926,13 @@ async fn contract_output_validator_finding_gets_outcome() {
             judgement("complete", ""),
             multi_waive,
             waive_reply("a-fail", "command not runnable in this environment"),
+            dirty_tree_commit_as_is(),
+            judgement("complete", ""),
             waive_reply("a-fail", "still not runnable"),
         ]),
         validator_with(findings),
         worker_pass(),
+        validator_with(json!([])),
     ]));
 
     let cfg = MissionConfig {
