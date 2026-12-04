@@ -395,6 +395,8 @@ fn worktree_cfg() -> MissionConfig {
         // explicitly so the same fixtures can run on uncontainable Windows
         // without changing the production fail-closed default.
         validator_allow_uncontained_degrade: true,
+        // The disk-footprint check must not depend on host free space.
+        disk_floor_bytes: Some(0),
         ..MissionConfig::default()
     }
 }
@@ -405,6 +407,7 @@ fn checkout_cfg() -> MissionConfig {
         skip_functional: true,
         worker_isolation: WorkerIsolation::Checkout,
         validator_allow_uncontained_degrade: true,
+        disk_floor_bytes: Some(0),
         ..MissionConfig::default()
     }
 }

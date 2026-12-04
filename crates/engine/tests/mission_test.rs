@@ -214,6 +214,9 @@ fn test_cfg() -> MissionConfig {
         // has no containment tier, so opt in explicitly rather than weakening
         // the production fail-closed default.
         validator_allow_uncontained_degrade: true,
+        // The disk-footprint check must not depend on how much free space
+        // happens to exist on whatever host or CI runner runs this suite.
+        disk_floor_bytes: Some(0),
         ..MissionConfig::default()
     }
 }
@@ -14160,6 +14163,46 @@ async fn disk_footprint_records_worktree_growth_between_milestones() {
         "at least one validation-boundary decision record expected"
     );
 
+    // The disk footprint at ms-1's validation boundary must be recorded
+    // BEFORE any validator worker is spawned for that round, not merely
+    // exist somewhere in the log.
+    let ms1_validation_seq = events
+        .iter()
+        .find(|e| {
+            matches!(
+                &e.kind,
+                EventKind::OrchestratorDecision { summary, .. }
+                    if summary.starts_with("disk footprint at ms-1 validation:")
+            )
+        })
+        .map(|e| e.seq)
+        .expect("ms-1 validation-boundary decision record expected");
+
+    let ms1_validating_seq = events
+        .iter()
+        .find(|e| matches!(&e.kind, EventKind::MilestoneValidating { milestone_id } if milestone_id == "ms-1"))
+        .map(|e| e.seq)
+        .expect("milestone.validating for ms-1 expected");
+
+    let first_ms1_validator_spawn_seq = events
+        .iter()
+        .find(|e| {
+            e.seq > ms1_validating_seq
+                && matches!(
+                    &e.kind,
+                    EventKind::WorkerSpawned { role, .. }
+                        if matches!(role, Role::ValidatorScrutiny | Role::ValidatorFunctional)
+                )
+        })
+        .map(|e| e.seq)
+        .expect("a validator worker.spawned after ms-1's milestone.validating expected");
+
+    assert!(
+        ms1_validation_seq < first_ms1_validator_spawn_seq,
+        "disk footprint at ms-1 validation (seq {ms1_validation_seq}) must be recorded before the \
+         first validator is spawned (seq {first_ms1_validator_spawn_seq})"
+    );
+
     let ms1_detail = &ms1_start[0].1;
     let ms2_detail = &ms2_start[0].1;
 
@@ -14185,6 +14228,72 @@ async fn disk_footprint_records_worktree_growth_between_milestones() {
             "freeBytes must be a number on unix: {ms1_detail:?}"
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn disk_footprint_records_the_integration_worktree_in_worktree_mode() {
+    if !setup() {
+        return;
+    }
+    let (_dir, root) = init_repo();
+
+    let backend = Arc::new(MockBackend::with_scripts(vec![
+        worker_pass(),
+        orch_script(vec![
+            dirty_tree_commit_as_is(),
+            judgement("complete", ""),
+            no_lesson(),
+        ]),
+    ]));
+
+    let cfg = MissionConfig {
+        worker_isolation: WorkerIsolation::Worktree,
+        disk_floor_bytes: Some(0),
+        ..test_cfg()
+    };
+    let mut engine = make_engine(&backend, &root, cfg);
+    engine.approve_plan(simple_plan(1, vec![])).unwrap();
+    let mission_id = engine.mission_id().to_string();
+
+    let status = timeout(TEST_TIMEOUT, engine.run())
+        .await
+        .expect("run must not hang")
+        .unwrap();
+    assert_eq!(status, MissionStatus::Complete);
+
+    let paths = engine.paths().clone();
+    drop(engine);
+    let events = read_log(&paths);
+
+    let ms1_start = disk_decisions(&events, "disk footprint at ms-1 start");
+    assert_eq!(ms1_start.len(), 1, "exactly one ms-1 start decision");
+    let detail = &ms1_start[0].1;
+
+    // The integration worktree may already have been torn down by the time
+    // the mission finishes, so compare the recorded and expected paths as
+    // given rather than via `fs::canonicalize` (which requires the path to
+    // still exist). Both sides are built from the same `root` and mission id
+    // via the same temp-dir-based naming scheme, so they are already
+    // directly comparable without canonicalization.
+    let recorded_path = PathBuf::from(detail["worktreePath"].as_str().unwrap());
+    let expected_path = kranz_engine::orchestrator::mission_worktree_path(&root, &mission_id);
+
+    assert_eq!(
+        recorded_path, expected_path,
+        "ms-1 start worktreePath must be the mission's integration worktree"
+    );
+
+    let canonical_root = std::fs::canonicalize(&root).expect("canonicalize repo root");
+    assert_ne!(
+        recorded_path, canonical_root,
+        "worktree-mode measurement must not fall back to the repo root"
+    );
+
+    let worktree_bytes = detail["worktreeBytes"].as_u64().unwrap();
+    assert!(
+        worktree_bytes > 0,
+        "integration worktree must have a positive byte count: {detail:?}"
+    );
 }
 
 #[cfg(unix)]
