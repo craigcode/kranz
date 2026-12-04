@@ -329,13 +329,35 @@ fn next_fix_cycle(milestone: &Milestone) -> u32 {
 pub(crate) fn synthesize_fix_specs(findings: Vec<&Finding>) -> Vec<FixFeatureSpec> {
     findings
         .into_iter()
-        .map(|f| FixFeatureSpec {
-            title: format!("Fix finding: {}", f.subject),
-            spec: format!(
+        .map(|f| {
+            let mut spec = format!(
                 "Address this validation finding.\nEvidence: {}\nSuggested fix: {}",
                 f.evidence, f.suggested_fix
-            ),
-            validation_criteria: vec![format!("finding '{}' no longer reproduces", f.subject)],
+            );
+            if let Some(outcome) = &f.command_outcome {
+                let exit_status = if let Some(code) = outcome.exit_code {
+                    code.to_string()
+                } else if let Some(signal) = outcome.signal {
+                    format!("signal {signal}")
+                } else {
+                    "none".to_string()
+                };
+                spec.push_str(&format!(
+                    "\nCommand outcome: exit status {exit_status}; timed out: {}",
+                    if outcome.timed_out { "yes" } else { "no" }
+                ));
+                if let Some(artefact_ref) = &outcome.artefact_ref {
+                    spec.push_str(&format!("; full output tail kept at {artefact_ref}"));
+                }
+            }
+            FixFeatureSpec {
+                title: format!("Fix finding: {}", f.subject),
+                spec,
+                validation_criteria: vec![format!(
+                    "finding '{}' no longer reproduces",
+                    f.subject
+                )],
+            }
         })
         .collect()
 }

@@ -10,6 +10,35 @@ fn command_failed_evidence(shell_label: &str, command: &str, output: &str) -> St
     format!("command failed (shell: {shell_label}): {command}\n{output}")
 }
 
+/// The `exit status: ...; timed out: ...[; full output tail kept at ...]`
+/// line appended to a final-gate command-assertion finding's evidence.
+fn command_outcome_evidence_line(
+    run: &crate::command_exec::ContractCommandRun,
+    artefact_rel: Option<&str>,
+) -> String {
+    let exit_status = if let Some(code) = run.code {
+        code.to_string()
+    } else if let Some(signal) = run.signal {
+        format!("signal {signal}")
+    } else {
+        "none".to_string()
+    };
+    let timed_out = if run.timed_out { "yes" } else { "no" };
+    match artefact_rel {
+        Some(rel) => {
+            format!("exit status: {exit_status}; timed out: {timed_out}; full output tail kept at {rel}")
+        }
+        None => format!("exit status: {exit_status}; timed out: {timed_out}"),
+    }
+}
+
+/// The note appended to a finding's evidence when the command's own stdout
+/// and stderr were empty — most often because the command captured its own
+/// output (`out=$(...)`) or ran a silent check (`grep -q`).
+const PRINTED_NOTHING_NOTE: &str = "the command printed nothing on stdout or stderr; its \
+     output may have been captured by the command itself (for example out=$(...) or \
+     grep -q); see gates.md for a visible form.";
+
 impl MissionEngine {
     pub(super) fn block_reviewer_independence(
         &mut self,
@@ -253,7 +282,16 @@ impl MissionEngine {
                     return Err(error);
                 }
                 findings.push(Finding {
-                    command_outcome: None,
+                    command_outcome: Some(CommandOutcome {
+                        exit_code: None,
+                        signal: None,
+                        timed_out: false,
+                        could_not_start: true,
+                        limit_secs: None,
+                        limit_source: None,
+                        artefact_ref: None,
+                        printed_nothing: false,
+                    }),
                     subject: assertion.id.clone(),
                     severity: "critical".to_string(),
                     evidence: "assertion has check=command but no command".to_string(),
@@ -273,48 +311,96 @@ impl MissionEngine {
                 &contract_shell,
             )
             .await;
+            let failed = run.timed_out || run.code != Some(0);
+            let artefact_rel = if failed {
+                crate::command_output::write_failed_output(
+                    &self.paths.runs_dir(),
+                    &final_gate_milestone_id,
+                    crate::command_result::CommandStage::FinalGate,
+                    &assertion.id,
+                    &run,
+                    limit.secs,
+                )
+            } else {
+                None
+            };
+            let artefact_ref = artefact_rel.as_deref().map(gate_results::file_artefact_ref);
+
+            let mut result = crate::command_result::from_run(
+                &assertion.id,
+                crate::command_result::CommandStage::FinalGate,
+                &run,
+            );
+            result.artefact_ref = artefact_ref.clone();
             if let Err(error) = self.emit(EventKind::ContractCommandResult {
                 milestone_id: final_gate_milestone_id.clone(),
-                result: crate::command_result::from_run(
-                    &assertion.id,
-                    crate::command_result::CommandStage::FinalGate,
-                    &run,
-                ),
+                result,
             }) {
                 gate_sandbox.cleanup()?;
                 return Err(error);
             }
+
+            let printed_nothing = run.stdout_long_tail.is_empty()
+                && run.stderr_long_tail.is_empty()
+                && !run.timed_out
+                && run.could_not_start.is_none();
+            let command_outcome = Some(CommandOutcome {
+                exit_code: run.code,
+                signal: run.signal,
+                timed_out: run.timed_out,
+                could_not_start: run.could_not_start.is_some(),
+                limit_secs: Some(limit.secs),
+                limit_source: Some(limit.source.label().to_string()),
+                artefact_ref: artefact_ref.clone(),
+                printed_nothing,
+            });
+            let outcome_line = command_outcome_evidence_line(&run, artefact_rel.as_deref());
+
             if run.timed_out {
+                let mut evidence = format!(
+                    "command timed out after {secs}s (limit for {id}: {secs}s from {source}; \
+                     raise it with the assertion's timeoutSecs or the operator's \
+                     contractCommandTimeoutSecs in ~/.kranz/config.json, at most 14400s) — \
+                     the command did not finish; no failure was observed (shell: {shell}): \
+                     {command}\n{output}",
+                    secs = limit.secs,
+                    id = assertion.id,
+                    source = limit.source.label(),
+                    shell = contract_shell.label(),
+                    output = run.output,
+                );
+                evidence.push('\n');
+                evidence.push_str(&outcome_line);
+                if printed_nothing {
+                    evidence.push('\n');
+                    evidence.push_str(PRINTED_NOTHING_NOTE);
+                }
                 findings.push(Finding {
-                    command_outcome: None,
+                    command_outcome,
                     subject: assertion.id.clone(),
                     severity: "critical".to_string(),
-                    evidence: scrub::scrub(&format!(
-                        "command timed out after {secs}s (limit for {id}: {secs}s from {source}; \
-                         raise it with the assertion's timeoutSecs or the operator's \
-                         contractCommandTimeoutSecs in ~/.kranz/config.json, at most 14400s) — \
-                         the command did not finish; no failure was observed (shell: {shell}): \
-                         {command}\n{output}",
-                        secs = limit.secs,
-                        id = assertion.id,
-                        source = limit.source.label(),
-                        shell = contract_shell.label(),
-                        output = run.output,
-                    )),
+                    evidence: scrub::scrub(&evidence),
                     suggested_fix: String::new(),
                     class: "command-assertion".to_string(),
                     rule: None,
                 });
             } else if run.code != Some(0) {
+                let mut evidence = command_failed_evidence(
+                    &contract_shell.label(),
+                    command,
+                    &run.output,
+                );
+                evidence.push('\n');
+                evidence.push_str(&outcome_line);
+                if printed_nothing {
+                    evidence.push('\n');
+                    evidence.push_str(PRINTED_NOTHING_NOTE);
+                }
                 findings.push(Finding {
-                    command_outcome: None,
+                    command_outcome,
                     subject: assertion.id.clone(),
                     severity: "critical".to_string(),
-                    evidence: scrub::scrub(&command_failed_evidence(
-                        &contract_shell.label(),
-                        command,
-                        &run.output,
-                    )),
+                    evidence: scrub::scrub(&evidence),
                     suggested_fix: String::new(),
                     class: "command-assertion".to_string(),
                     rule: None,
@@ -1172,5 +1258,191 @@ mod tests {
         };
         assert!(finding.evidence.contains("shell: sh"));
         assert_eq!(finding.class, "command-assertion");
+    }
+
+    #[cfg(unix)]
+    fn failed_output_final_plan(command: &str, timeout_secs: Option<u64>) -> Plan {
+        Plan {
+            goal: "g".into(),
+            validation_contract: vec![Assertion {
+                id: "a-cmd".to_string(),
+                statement: "command runs".to_string(),
+                check: AssertionCheck::Command,
+                command: Some(command.to_string()),
+                milestone: None,
+                negative_control: None,
+                timeout_secs,
+                pty_script: None,
+            }],
+            milestones: vec![PlanMilestone {
+                title: "m".into(),
+                features: vec![PlanFeature {
+                    title: "f".into(),
+                    spec: "s".into(),
+                    validation_criteria: vec![],
+                }],
+            }],
+            considered_alternatives: None,
+            command_grants: vec![],
+            touch_set: vec!["delivered.txt".to_string()],
+            standards_manifest: None,
+            reviewer_independence: None,
+        }
+    }
+
+    /// Drives a fresh mission through approval and one milestone completion
+    /// so the test can call `final_gate()` with a single failing command
+    /// assertion pending. Returns the owning `TempDir` alongside the engine
+    /// so the repo it points at outlives the caller's use of `engine`.
+    #[cfg(unix)]
+    fn failed_output_final_engine(
+        command: &str,
+        timeout_secs: Option<u64>,
+    ) -> Option<(tempfile::TempDir, MissionEngine)> {
+        let (dir, root) = crate::orchestrator::tests::lessons_test_repo()?;
+        let backend: Arc<dyn AgentBackend> = Arc::new(crate::backend_mock::MockBackend::with_scripts(
+            vec![crate::judgement::lesson_orch_script("NONE")],
+        ));
+        let mut engine =
+            MissionEngine::create(backend, &root, "goal", MissionConfig::default()).unwrap();
+        engine
+            .approve_plan(failed_output_final_plan(command, timeout_secs))
+            .unwrap();
+        engine.primary_branch_at_start = Some("main".into());
+        engine.active_tree = Some(engine.setup_mission_worktree().unwrap());
+        engine
+            .emit(EventKind::MilestoneStarted {
+                milestone_id: "ms-1".into(),
+                start_sha: engine.active_repo().head_sha().unwrap(),
+            })
+            .unwrap();
+        let delivered = engine.active_root().join("delivered.txt");
+        std::fs::write(&delivered, "real deliverable\n").unwrap();
+        let revision = engine
+            .active_repo()
+            .commit_paths(&[&delivered], "[f-1-1] deliver")
+            .unwrap();
+        engine
+            .emit(EventKind::FeatureCompleted {
+                feature_id: "f-1-1".into(),
+                commits: vec![revision],
+            })
+            .unwrap();
+        engine
+            .emit(EventKind::MilestoneCompleted {
+                milestone_id: "ms-1".into(),
+                tag: None,
+                tag_commit: None,
+                retagged_from: None,
+                stale_tag: None,
+            })
+            .unwrap();
+        Some((dir, engine))
+    }
+
+    #[cfg(unix)]
+    fn failed_output_final_command_finding(engine: &MissionEngine) -> Finding {
+        EventLog::read_events(&engine.paths.events_file())
+            .unwrap()
+            .into_iter()
+            .find_map(|e| match e.kind {
+                EventKind::ValidationFinding { finding, .. } if finding.subject == "a-cmd" => {
+                    Some(finding)
+                }
+                _ => None,
+            })
+            .expect("a command-assertion finding was emitted")
+    }
+
+    #[cfg(unix)]
+    fn failed_output_final_command_result(
+        engine: &MissionEngine,
+    ) -> crate::command_result::ContractCommandResult {
+        EventLog::read_events(&engine.paths.events_file())
+            .unwrap()
+            .into_iter()
+            .find_map(|e| match e.kind {
+                EventKind::ContractCommandResult { result, .. }
+                    if result.assertion_id == "a-cmd" =>
+                {
+                    Some(result)
+                }
+                _ => None,
+            })
+            .expect("a contract.command.result event was emitted")
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failed_output_final_exit_code_and_artefact() {
+        let Some((_dir, mut engine)) = failed_output_final_engine(
+            "printf 'FAILED-TEST-LINE\\n' >&2; exit 3",
+            None,
+        ) else {
+            return;
+        };
+        engine.final_gate().await.unwrap();
+
+        let finding = failed_output_final_command_finding(&engine);
+        let outcome = finding
+            .command_outcome
+            .clone()
+            .expect("finding carries a command outcome");
+        assert_eq!(outcome.exit_code, Some(3));
+        assert!(!outcome.timed_out);
+        let artefact_ref = outcome
+            .artefact_ref
+            .clone()
+            .expect("finding carries an artefact ref");
+        let rel = artefact_ref
+            .strip_prefix("file:")
+            .expect("artefact ref is a file: reference");
+        let artefact_path = engine.paths.mission_dir().join(rel);
+        assert!(
+            artefact_path.exists(),
+            "expected the kept output artefact to exist at {artefact_path:?}"
+        );
+        let contents = std::fs::read_to_string(&artefact_path).unwrap();
+        assert!(contents.contains("FAILED-TEST-LINE"), "{contents}");
+
+        let result = failed_output_final_command_result(&engine);
+        assert_eq!(result.artefact_ref, Some(artefact_ref));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failed_output_final_timed_out() {
+        let Some((_dir, mut engine)) = failed_output_final_engine("sleep 5", Some(1)) else {
+            return;
+        };
+        engine.final_gate().await.unwrap();
+
+        let finding = failed_output_final_command_finding(&engine);
+        let outcome = finding
+            .command_outcome
+            .expect("finding carries a command outcome");
+        assert!(outcome.timed_out);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failed_output_final_printed_nothing() {
+        let Some((_dir, mut engine)) =
+            failed_output_final_engine("out=$(echo hidden); false", None)
+        else {
+            return;
+        };
+        engine.final_gate().await.unwrap();
+
+        let finding = failed_output_final_command_finding(&engine);
+        let outcome = finding
+            .command_outcome
+            .expect("finding carries a command outcome");
+        assert!(outcome.printed_nothing);
+        assert!(
+            finding.evidence.contains("printed nothing"),
+            "{}",
+            finding.evidence
+        );
     }
 }

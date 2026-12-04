@@ -11,11 +11,6 @@
 //! half of itself) — worker and validator sandboxes don't get `runs/`, so
 //! this is where the lint-resistant debugging detail lives.
 
-//! Not yet wired into the orchestrator (a later feature does that), so
-//! every item here is currently reachable only from this module's own
-//! tests — hence the blanket `dead_code` allow.
-#![allow(dead_code)]
-
 use crate::command_exec::{ContractCommandRun, ARTEFACT_TAIL_BYTES};
 use crate::command_result::CommandStage;
 use std::io::Write;
