@@ -250,6 +250,19 @@ enum DrainSlot {
     Running(DrainHandle),
 }
 
+/// The markdown file of an existing ticket, found by listing the tickets
+/// directory and matching the file name. The returned path comes from the
+/// directory listing, never from joining the request's slug, so a slug can
+/// only select a file that is already there.
+fn existing_ticket_path(repo_root: &Path, slug: &str) -> Option<PathBuf> {
+    let wanted = format!("{slug}.md");
+    std::fs::read_dir(Ticket::tickets_dir(repo_root))
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| path.file_name().is_some_and(|name| name == wanted.as_str()) && path.is_file())
+}
+
 impl MissionHost {
     /// Host for `repo_root`, discovering the Claude backend on first use.
     pub fn new(repo_root: PathBuf) -> Self {
@@ -532,12 +545,11 @@ impl MissionHost {
         let slug_owned = slug.to_string();
         let (ticket, cfg, prior_state) = tokio::task::spawn_blocking(move || {
             Ticket::ensure_valid_slug(&slug_owned)?;
-            let ticket_path = Ticket::tickets_dir(&repo_root).join(format!("{slug_owned}.md"));
-            if !ticket_path.is_file() {
+            let Some(ticket_path) = existing_ticket_path(&repo_root, &slug_owned) else {
                 return Err(ApiError::not_found(format!(
                     "ticket '{slug_owned}' not found"
                 )));
-            }
+            };
             let prior_state = Ticket::read_state(&repo_root, &slug_owned);
             if matches!(
                 prior_state,
