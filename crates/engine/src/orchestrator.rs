@@ -11684,6 +11684,80 @@ pub(crate) mod tests {
         );
     }
 
+    /// The validation-boundary floor check (orchestrator.rs:6332-6356) is a
+    /// distinct code path from the milestone-start one: a floor that is
+    /// clear at start but raised before validation — exactly what the
+    /// runtime-patchable `diskFloorBytes` control-inbox command allows an
+    /// operator to do mid-milestone — must still block, and must do so
+    /// before any validator worker is spawned.
+    #[tokio::test]
+    async fn disk_floor_breached_only_at_validation_blocks_the_milestone() {
+        let Some((_dir, root)) = lessons_test_repo() else {
+            return;
+        };
+        let mock = Arc::new(crate::backend_mock::MockBackend::with_scripts(vec![]));
+        let backend: Arc<dyn AgentBackend> = mock;
+        let cfg = MissionConfig {
+            skip_functional: true,
+            worker_isolation: WorkerIsolation::Checkout,
+            disk_floor_bytes: Some(0),
+            ..MissionConfig::default()
+        };
+        let mut engine = MissionEngine::create(backend, &root, "goal", cfg).unwrap();
+        engine.state.mission.milestones.push(Milestone {
+            id: "ms-1".to_string(),
+            title: "m".to_string(),
+            features: vec![],
+            status: MilestoneStatus::Active,
+            fix_cycles: 0,
+            start_sha: Some(engine.repo.head_sha().unwrap()),
+            validator_guidance: None,
+        });
+
+        // Floor was clear at milestone start; simulate the operator raising
+        // it mid-milestone (same effect as an applied `ConfigChanged` patch)
+        // so only the validation-boundary check trips.
+        engine.state.config.disk_floor_bytes = Some(u64::MAX);
+
+        engine.validation_round(0).await.unwrap();
+
+        assert_eq!(
+            engine.state.mission.milestones[0].status,
+            MilestoneStatus::Blocked
+        );
+
+        let events = EventLog::read_events(&engine.paths.events_file()).expect("read events");
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(&e.kind, EventKind::WorkerSpawned { .. })),
+            "no validator must be spawned once validation blocks on disk: {:?}",
+            events.iter().map(|e| &e.kind).collect::<Vec<_>>()
+        );
+
+        let blocked = events
+            .iter()
+            .find_map(|e| match &e.kind {
+                EventKind::MilestoneBlocked {
+                    milestone_id,
+                    reason,
+                    block_context,
+                } if milestone_id == "ms-1" => Some((reason.clone(), *block_context)),
+                _ => None,
+            })
+            .expect("milestone.blocked for ms-1");
+        assert_eq!(
+            blocked.1,
+            Some(BlockContext::engine(BlockCause::Disk)),
+            "block context must be the engine disk cause"
+        );
+        assert!(
+            blocked.0.contains("ms-1 validation"),
+            "reason must name the validation boundary: {}",
+            blocked.0
+        );
+    }
+
     // ---------------------------------------------------------------------------
     // validator immutability: snapshot isolation + tripwire
     // (ticket validator-immutability-proof and its snapshot follow-up)
