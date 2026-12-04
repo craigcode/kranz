@@ -13,8 +13,75 @@
 
 use crate::command_exec::{ContractCommandRun, ARTEFACT_TAIL_BYTES};
 use crate::command_result::CommandStage;
+use crate::types::CommandOutcome;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+
+/// The exit-status label used in command-outcome evidence lines: the exit
+/// code, or `signal N` when the process was killed by a signal, or `none`
+/// when neither is known (e.g. a timeout with no code).
+pub(crate) fn exit_status_label(run: &ContractCommandRun) -> String {
+    if let Some(code) = run.code {
+        code.to_string()
+    } else if let Some(signal) = run.signal {
+        format!("signal {signal}")
+    } else {
+        "none".to_string()
+    }
+}
+
+/// Builds the engine-written [`CommandOutcome`] for a completed contract
+/// command run: exit status/signal, whether it timed out or could not
+/// start, the resolved timeout, and (when the run failed) the kept-output
+/// artefact path.
+pub(crate) fn command_outcome(
+    run: &ContractCommandRun,
+    limit_secs: u64,
+    limit_source: &str,
+    artefact_ref: Option<String>,
+) -> CommandOutcome {
+    let printed_nothing = run.stdout_long_tail.is_empty()
+        && run.stderr_long_tail.is_empty()
+        && !run.timed_out
+        && run.could_not_start.is_none();
+    CommandOutcome {
+        exit_code: run.code,
+        signal: run.signal,
+        timed_out: run.timed_out,
+        could_not_start: run.could_not_start.is_some(),
+        limit_secs: Some(limit_secs),
+        limit_source: Some(limit_source.to_string()),
+        artefact_ref,
+        printed_nothing,
+    }
+}
+
+/// The `exit status: ...; timed out: ...[; full output tail kept at ...]`
+/// line appended to a final-gate command-assertion finding's evidence.
+pub(crate) fn command_outcome_evidence_line(
+    run: &ContractCommandRun,
+    artefact_rel: Option<&str>,
+) -> String {
+    let exit_status = exit_status_label(run);
+    let timed_out = if run.timed_out { "yes" } else { "no" };
+    match artefact_rel {
+        Some(rel) => format!(
+            "exit status: {exit_status}; timed out: {timed_out}; full output tail kept at {rel}"
+        ),
+        None => format!("exit status: {exit_status}; timed out: {timed_out}"),
+    }
+}
+
+/// The `exit status: ...; output kept at ...` suffix appended to a
+/// validation-round evidence line for a failing command assertion: the
+/// functional validator cannot read the kept-output artefact, but the line
+/// tells it which assertion the tail belongs to.
+pub(crate) fn validation_outcome_suffix(run: &ContractCommandRun, artefact_rel: &str) -> String {
+    format!(
+        "exit status: {}; output kept at {artefact_rel}",
+        exit_status_label(run)
+    )
+}
 
 /// The directory under `runs_dir` that holds contract-command output
 /// artefacts.

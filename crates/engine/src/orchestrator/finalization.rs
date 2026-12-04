@@ -10,28 +10,6 @@ fn command_failed_evidence(shell_label: &str, command: &str, output: &str) -> St
     format!("command failed (shell: {shell_label}): {command}\n{output}")
 }
 
-/// The `exit status: ...; timed out: ...[; full output tail kept at ...]`
-/// line appended to a final-gate command-assertion finding's evidence.
-fn command_outcome_evidence_line(
-    run: &crate::command_exec::ContractCommandRun,
-    artefact_rel: Option<&str>,
-) -> String {
-    let exit_status = if let Some(code) = run.code {
-        code.to_string()
-    } else if let Some(signal) = run.signal {
-        format!("signal {signal}")
-    } else {
-        "none".to_string()
-    };
-    let timed_out = if run.timed_out { "yes" } else { "no" };
-    match artefact_rel {
-        Some(rel) => {
-            format!("exit status: {exit_status}; timed out: {timed_out}; full output tail kept at {rel}")
-        }
-        None => format!("exit status: {exit_status}; timed out: {timed_out}"),
-    }
-}
-
 /// The note appended to a finding's evidence when the command's own stdout
 /// and stderr were empty — most often because the command captured its own
 /// output (`out=$(...)`) or ran a silent check (`grep -q`).
@@ -340,21 +318,18 @@ impl MissionEngine {
                 return Err(error);
             }
 
-            let printed_nothing = run.stdout_long_tail.is_empty()
-                && run.stderr_long_tail.is_empty()
-                && !run.timed_out
-                && run.could_not_start.is_none();
-            let command_outcome = Some(CommandOutcome {
-                exit_code: run.code,
-                signal: run.signal,
-                timed_out: run.timed_out,
-                could_not_start: run.could_not_start.is_some(),
-                limit_secs: Some(limit.secs),
-                limit_source: Some(limit.source.label().to_string()),
-                artefact_ref: artefact_ref.clone(),
-                printed_nothing,
-            });
-            let outcome_line = command_outcome_evidence_line(&run, artefact_rel.as_deref());
+            let command_outcome = Some(crate::command_output::command_outcome(
+                &run,
+                limit.secs,
+                limit.source.label(),
+                artefact_ref.clone(),
+            ));
+            let printed_nothing = command_outcome
+                .as_ref()
+                .expect("just constructed above")
+                .printed_nothing;
+            let outcome_line =
+                crate::command_output::command_outcome_evidence_line(&run, artefact_rel.as_deref());
 
             if run.timed_out {
                 let mut evidence = format!(
