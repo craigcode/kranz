@@ -17,15 +17,16 @@ use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
+use kranz_engine::error::EngineError;
 use kranz_engine::git_ops::GitRepo;
-use kranz_engine::hooks::{self, Trigger, TriggerDraft};
+use kranz_engine::hooks::{self, HooksConfig, Trigger, TriggerDraft};
 use kranz_engine::signals::proposal::{ingest_verified_signal, IngestResult};
 use kranz_engine::signals::sentry::SentrySignalSource;
 use kranz_engine::signals::source::{DropReason, ReplayCache};
 use kranz_engine::signals::triage::SignalsConfig;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 static SENTRY_REPLAY_CACHE: OnceLock<Mutex<ReplayCache>> = OnceLock::new();
@@ -49,7 +50,7 @@ pub(crate) async fn github_hook(
         .unwrap_or("")
         .to_string();
 
-    let cfg = hooks::load_hooks(&repo_root).map_err(ApiError::from)?;
+    let cfg = load_hooks_config(repo_root.clone()).await?;
 
     // Absent secret ⇒ refuse closed, never open-accept.
     let Some(secret) = cfg.secret.as_deref().filter(|s| !s.is_empty()) else {
@@ -86,13 +87,18 @@ pub(crate) async fn github_hook(
         .map_err(|e| ApiError::bad_request(format!("webhook body is not valid JSON: {e}")))?;
 
     // No cross-repo triggers: the payload's repository.full_name must match
-    // the served repo's origin identity.
-    let served = served_full_name(&repo_root)?.ok_or_else(|| {
-        ApiError::forbidden(
-            "cannot establish the served repository's GitHub full_name (origin remote \
-             missing or not a github.com URL); refusing webhooks closed",
-        )
-    })?;
+    // the served repo's origin identity. Opening the repo and reading its
+    // remote shells out to git, which is blocking work.
+    let git_root = repo_root.clone();
+    let served = tokio::task::spawn_blocking(move || served_full_name(&git_root))
+        .await
+        .map_err(|error| ApiError::internal(format!("git lookup task failed: {error}")))??
+        .ok_or_else(|| {
+            ApiError::forbidden(
+                "cannot establish the served repository's GitHub full_name (origin remote \
+                 missing or not a github.com URL); refusing webhooks closed",
+            )
+        })?;
     match hooks::repo_full_name_from_payload(&payload) {
         Some(claimed) if claimed.eq_ignore_ascii_case(&served) => {}
         other => {
@@ -123,8 +129,21 @@ pub(crate) async fn github_hook(
     };
 
     // Each CI-failure draft starts a paid planner session; a burst of failing
-    // runs gets the first few and a clear refusal after that.
-    if !hooks::ci_draft_allowed(&repo_root, &trigger, &cfg) {
+    // runs gets the first few and a clear refusal after that. Both the rate
+    // check and the ticket write are blocking filesystem work.
+    let blocking_root = repo_root.clone();
+    let blocking_trigger = trigger.clone();
+    let blocking_cfg = cfg.clone();
+    let draft_outcome = tokio::task::spawn_blocking(move || {
+        if !hooks::ci_draft_allowed(&blocking_root, &blocking_trigger, &blocking_cfg) {
+            return Ok(None);
+        }
+        hooks::draft_trigger_ticket(&blocking_root, &blocking_trigger).map(Some)
+    })
+    .await
+    .map_err(|error| ApiError::internal(format!("draft task failed: {error}")))??;
+
+    let Some(draft_outcome) = draft_outcome else {
         decision_trigger(
             &trigger,
             "rate-limited",
@@ -140,9 +159,9 @@ pub(crate) async fn github_hook(
                 ),
             })),
         ));
-    }
+    };
 
-    match hooks::draft_trigger_ticket(&repo_root, &trigger).map_err(ApiError::from)? {
+    match draft_outcome {
         TriggerDraft::Duplicate { slug } => {
             decision_trigger(
                 &trigger,
@@ -177,6 +196,36 @@ pub(crate) async fn github_hook(
             ))
         }
     }
+}
+
+/// Load the repo's `hooks` config off the blocking pool, and never let a
+/// config-load failure answer with the path the engine's error names: an
+/// UNSIGNED request must not learn the repo's filesystem layout from a
+/// malformed or operator-only `.kranz/config.json`. The status stays what it
+/// was before this boundary existed (400); the full engine error — path and
+/// all — goes to stderr for the operator running `kranz serve`.
+async fn load_hooks_config(repo_root: PathBuf) -> Result<HooksConfig, ApiError> {
+    tokio::task::spawn_blocking(move || hooks::load_hooks(&repo_root))
+        .await
+        .map_err(|error| ApiError::internal(format!("hook config task failed: {error}")))?
+        .map_err(|error| hook_config_error(&error))
+}
+
+/// [`load_hooks_config`]'s counterpart for the Sentry route's `signals`
+/// config.
+async fn load_signals_config(repo_root: PathBuf) -> Result<SignalsConfig, ApiError> {
+    tokio::task::spawn_blocking(move || SignalsConfig::load(&repo_root))
+        .await
+        .map_err(|error| ApiError::internal(format!("hook config task failed: {error}")))?
+        .map_err(|error| hook_config_error(&error))
+}
+
+/// A webhook config-load failure never reaches the client with the engine's
+/// path-bearing message; the client gets a fixed, path-free body and the
+/// operator gets the real error on stderr.
+fn hook_config_error(error: &EngineError) -> ApiError {
+    eprintln!("kranz serve: hook configuration error: {error}");
+    ApiError::bad_request("hook configuration is invalid; see the kranz serve log")
 }
 
 /// The served repository's `owner/repo`, derived from its `origin` remote.
@@ -234,7 +283,7 @@ pub(crate) async fn sentry_hook(
     body: Bytes,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     let repo_root = server.host.repo_root().clone();
-    let signals_cfg = SignalsConfig::load(&repo_root).map_err(ApiError::from)?;
+    let signals_cfg = load_signals_config(repo_root.clone()).await?;
     let sentry_cfg = signals_cfg.sentry.clone().unwrap_or_default();
     // Refuse before anything else when the operator never configured this
     // source: an unconfigured repo must not gain a `.kranz/signals/` tree or
@@ -342,5 +391,141 @@ pub(crate) async fn sentry_hook(
                 "candidateMissions": proposal.candidate_missions,
             })),
         )),
+    }
+}
+
+/// Deterministic proof that `github_hook`/`sentry_hook` load their config off
+/// the blocking pool: on a `current_thread` runtime, a request whose config
+/// file is a FIFO must not starve a concurrent probe task. On the
+/// pre-fix code (a synchronous `std::fs::read_to_string` on the single
+/// runtime worker thread) the open-for-read call wedges that thread before
+/// the probe's timer is ever polled, so the probe never arrives.
+#[cfg(all(test, unix))]
+mod blocking_pool_tests {
+    use super::*;
+    use crate::{router_with_host, MissionHost, MutationAuthority};
+    use axum::body::Body;
+    use axum::http::Request;
+    use kranz_engine::backend::AgentBackend;
+    use kranz_engine::backend_mock::MockBackend;
+    use std::io::Write;
+    use std::process::Command;
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
+    use tower::ServiceExt;
+
+    /// A temp repo whose `.kranz/config.json` is a FIFO: a config-load read
+    /// blocks there until someone writes to the other end.
+    fn fifo_repo() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let root = dir.path().to_path_buf();
+        let kranz = root.join(".kranz");
+        std::fs::create_dir_all(&kranz).expect("create .kranz");
+        let fifo = kranz.join("config.json");
+        let status = Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("spawn mkfifo");
+        assert!(status.success(), "mkfifo failed");
+        (dir, root, fifo)
+    }
+
+    /// Opens `fifo` for write and writes a tiny valid JSON body, unblocking
+    /// whichever side (fixed or buggy) is reading it. Run on its own thread
+    /// so a handler that never opened the FIFO cannot hang the caller; the
+    /// caller bounds how long it waits for this to finish.
+    fn release_fifo(fifo: std::path::PathBuf) -> mpsc::Receiver<()> {
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            if let Ok(mut file) = std::fs::OpenOptions::new().write(true).open(&fifo) {
+                let _ = file.write_all(b"{}");
+            }
+            let _ = tx.send(());
+        });
+        rx
+    }
+
+    /// Drives `request` through the real router on a dedicated
+    /// `current_thread` runtime, probing after 50ms whether that runtime's
+    /// single worker thread is still responsive. Always releases the FIFO
+    /// afterward (bounded) so neither the handler's task nor the runtime
+    /// thread can hang the test. Returns whether the probe made it through.
+    fn probe_while_blocked_on_fifo(
+        root: std::path::PathBuf,
+        fifo: std::path::PathBuf,
+        request: Request<Body>,
+    ) -> bool {
+        let (probe_tx, probe_rx) = mpsc::channel::<()>();
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("build current_thread runtime");
+            rt.block_on(async move {
+                let backend: std::sync::Arc<dyn AgentBackend> =
+                    std::sync::Arc::new(MockBackend::with_scripts(vec![]));
+                let host = MissionHost::with_backend(root, backend);
+                let authority = MutationAuthority::new("tok").unwrap();
+                let app = router_with_host(host, None, authority);
+                let handler_task = tokio::spawn(async move {
+                    let _ = app.oneshot(request).await;
+                });
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                let _ = probe_tx.send(());
+                // Bounded: the test always releases the FIFO shortly after
+                // the probe either arrives or times out, which lets this
+                // complete well inside the deadline.
+                let _ = tokio::time::timeout(Duration::from_secs(5), handler_task).await;
+            });
+            let _ = done_tx.send(());
+        });
+
+        let probe_arrived = probe_rx.recv_timeout(Duration::from_secs(5)).is_ok();
+
+        // Always release the FIFO, regardless of the probe outcome, from a
+        // helper thread bounded by its own timeout.
+        let release_rx = release_fifo(fifo);
+        let _ = release_rx.recv_timeout(Duration::from_secs(5));
+
+        // Bound the wait for the runtime thread too.
+        let _ = done_rx.recv_timeout(Duration::from_secs(5));
+
+        probe_arrived
+    }
+
+    #[test]
+    fn blocking_pool_hook_github_config_load_does_not_starve_the_runtime() {
+        let (_dir, root, fifo) = fifo_repo();
+        let request = Request::builder()
+            .method("POST")
+            .uri("/api/hooks/github")
+            .header("content-type", "application/json")
+            .header("x-github-event", "workflow_run")
+            .body(Body::from(json!({}).to_string()))
+            .unwrap();
+        assert!(
+            probe_while_blocked_on_fifo(root, fifo, request),
+            "probe task never ran while github_hook read its FIFO config; \
+             config load is not on the blocking pool"
+        );
+    }
+
+    #[test]
+    fn blocking_pool_hook_sentry_config_load_does_not_starve_the_runtime() {
+        let (_dir, root, fifo) = fifo_repo();
+        let request = Request::builder()
+            .method("POST")
+            .uri("/api/hooks/sentry")
+            .header("content-type", "application/json")
+            .header("sentry-hook-resource", "issue")
+            .body(Body::from(json!({}).to_string()))
+            .unwrap();
+        assert!(
+            probe_while_blocked_on_fifo(root, fifo, request),
+            "probe task never ran while sentry_hook read its FIFO config; \
+             config load is not on the blocking pool"
+        );
     }
 }

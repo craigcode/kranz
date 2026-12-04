@@ -2,7 +2,7 @@
 title: Inviolable invariants
 owner: agent
 freshness: check-on-touch
-last_verified: 2026-11-27
+last_verified: 2026-12-03
 verified_against:
   - crates/engine/src/contract_timeout.rs
   - crates/engine/src/contract_lint.rs
@@ -39,6 +39,8 @@ verified_against:
   - crates/engine/src/scrub.rs
   - crates/engine/src/types.rs
 ---
+
+Rechecked 2026-12-03 (UTC) against the serve hardening change in `crates/server/src/lib.rs`: the token gate now requires mutation authority on every protected method that is not GET or HEAD (PUT, PATCH and DELETE included), where it used to name POST only. Read gating is unchanged. No invariant changed.
 
 Rechecked 2026-11-27 (UTC) against the worker deny-grant change in `orchestrator.rs`: a worker is offered a grant to lift a deny rule only for the command whose denial stopped its session (`RunOutcome.stopping_denied_command`), and otherwise the engine records one decision and the run goes to the normal judgement and respawn budget. Nothing this note states changed.
 

@@ -603,10 +603,14 @@ fn parses_serve() {
         }
         other => panic!("expected Serve, got {other:?}"),
     }
-    // --token pins the mutation token (scripting).
-    let cli = Cli::try_parse_from(["kranz", "serve", "--token", "sesame"]).unwrap();
+    // --token-file pins the mutation token to a file instead of argv.
+    let cli =
+        Cli::try_parse_from(["kranz", "serve", "--token-file", "/tmp/mutation.token"]).unwrap();
     match cli.command {
-        Command::Serve { token, .. } => assert_eq!(token.as_deref(), Some("sesame")),
+        Command::Serve { token_file, .. } => assert_eq!(
+            token_file.as_deref(),
+            Some(std::path::Path::new("/tmp/mutation.token"))
+        ),
         other => panic!("expected Serve, got {other:?}"),
     }
 }
@@ -615,9 +619,14 @@ fn parses_serve() {
 fn parses_release() {
     let cli = Cli::try_parse_from(["kranz", "release"]).unwrap();
     match cli.command {
-        Command::Release { ref url, ref token } => {
+        Command::Release {
+            ref url,
+            ref token,
+            ref token_file,
+        } => {
             assert_eq!(url, "http://127.0.0.1:4560");
             assert!(token.is_none());
+            assert!(token_file.is_none());
         }
         other => panic!("expected Release, got {other:?}"),
     }
@@ -632,14 +641,19 @@ fn parses_release() {
         "release",
         "--url",
         "http://127.0.0.1:5001",
-        "--token",
-        "sesame",
+        "--token-file",
+        "/tmp/release.token",
     ])
     .unwrap();
     match cli.command {
-        Command::Release { url, token } => {
+        Command::Release {
+            url, token_file, ..
+        } => {
             assert_eq!(url, "http://127.0.0.1:5001");
-            assert_eq!(token.as_deref(), Some("sesame"));
+            assert_eq!(
+                token_file.as_deref(),
+                Some(std::path::Path::new("/tmp/release.token"))
+            );
         }
         other => panic!("expected Release, got {other:?}"),
     }

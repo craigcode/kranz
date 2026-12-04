@@ -2,7 +2,7 @@
 title: Slack /kranz command surface
 owner: agent
 freshness: check-on-touch
-last_verified: 2026-11-23
+last_verified: 2026-12-04
 verified_against:
   - crates/slack/src/catalog.rs
   - crates/slack/src/inbound.rs
@@ -17,6 +17,8 @@ verified_against:
   - crates/engine/src/planning.rs
   - 'command: cargo test -p kranz-slack'
 ---
+
+Rechecked 2026-12-04 (UTC) against the serve hardening change in `crates/server/src/host.rs`: the draft route now finds the ticket file by listing the tickets directory instead of building a path from the request slug, a ticket draft request now takes a single-start claim so two simultaneous requests start one draft, the signal-consent actor is assigned by the server, and the ticket mutation routes do their file and git work on the blocking pool. `MissionHost::approve_ticket` keeps its synchronous form. No Slack command, routing rule or reply changed.
 
 Rechecked 2026-11-23 (UTC) against the configurable contract-command
 timeout: `bridge.rs`'s touch is one existing `Assertion` test literal

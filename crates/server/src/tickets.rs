@@ -59,6 +59,10 @@ pub(crate) async fn get_ticket(
         .await
 }
 
+/// The consent actor the server assigns to serve-mutated signal records;
+/// callers may never supply their own.
+const SERVE_CONSENT_ACTOR: &str = "serve:mutation-capability";
+
 /// `POST /api/tickets/:slug/draft` — long-running: mirrors `POST
 /// /api/missions/:id/start` by creating the planning mission synchronously
 /// (so a real mission id is available for the response) and spawning the
@@ -74,8 +78,14 @@ pub(crate) async fn draft_ticket(
 ) -> Result<impl IntoResponse, ApiError> {
     Ticket::ensure_valid_slug(&slug)
         .map_err(|e| ApiError::bad_request(format!("invalid ticket slug '{slug}': {e}")))?;
+    let claim = server.host.claim_draft(&slug)?;
     if !body.is_empty() && !body.iter().all(|b| b.is_ascii_whitespace()) {
         let value = crate::host::parse_body(&body)?;
+        if value.get("actor").is_some() {
+            return Err(ApiError::unprocessable(
+                "consent actor is assigned by the server",
+            ));
+        }
         let consent_signal = value
             .get("consentSignal")
             .and_then(Value::as_bool)
@@ -84,26 +94,30 @@ pub(crate) async fn draft_ticket(
             .get("tracedFromMission")
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let actor = value
-            .get("actor")
-            .and_then(Value::as_str)
-            .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or("dashboard:operator");
-        if consent_signal {
-            kranz_engine::signals::proposal::consent_signal_proposal(
-                server.host.repo_root(),
-                &slug,
-                actor,
-                traced_from_mission,
-                None,
-            )?;
-        } else if let Some(traced) = traced_from_mission {
-            Ticket::seed_traced_from_mission(server.host.repo_root(), &slug, traced)?;
+            .map(str::to_string);
+        if consent_signal || traced_from_mission.is_some() {
+            let repo_root = server.host.repo_root().clone();
+            let slug_for_consent = slug.clone();
+            tokio::task::spawn_blocking(move || -> Result<(), ApiError> {
+                if consent_signal {
+                    kranz_engine::signals::proposal::consent_signal_proposal(
+                        &repo_root,
+                        &slug_for_consent,
+                        SERVE_CONSENT_ACTOR,
+                        traced_from_mission.as_deref(),
+                        None,
+                    )?;
+                } else if let Some(traced) = traced_from_mission.as_deref() {
+                    Ticket::seed_traced_from_mission(&repo_root, &slug_for_consent, traced)?;
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|e| ApiError::internal(format!("draft consent task panicked: {e}")))??;
         }
     }
-    let mission_id = server.host.draft_async(&slug, false).await?;
+    let mission_id = server.host.draft_async_claimed(&slug, false, claim).await?;
     Ok((
         StatusCode::ACCEPTED,
         Json(json!({ "missionId": mission_id })),
@@ -142,27 +156,44 @@ pub(crate) async fn create_ticket(
         .get("slug")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| ApiError::bad_request("missing required field 'slug'"))?;
+        .ok_or_else(|| ApiError::bad_request("missing required field 'slug'"))?
+        .to_string();
     let title = value
         .get("title")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| ApiError::bad_request("missing required field 'title'"))?;
-    let goal = value.get("goal").and_then(Value::as_str);
-    let context = value.get("context").and_then(Value::as_str);
+        .ok_or_else(|| ApiError::bad_request("missing required field 'title'"))?
+        .to_string();
+    let goal = value
+        .get("goal")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let context = value
+        .get("context")
+        .and_then(Value::as_str)
+        .map(str::to_string);
 
-    Ticket::ensure_valid_slug(slug)
+    Ticket::ensure_valid_slug(&slug)
         .map_err(|e| ApiError::bad_request(format!("invalid ticket slug '{slug}': {e}")))?;
 
-    let path = Ticket::scaffold(server.host.repo_root(), slug, title, goal, context)?;
-    let ticket = Ticket::load(&path).map_err(|e| {
-        ApiError::internal(format!("failed to parse scaffolded ticket '{slug}': {e}"))
-    })?;
+    let repo_root = server.host.repo_root().clone();
+    let summary = tokio::task::spawn_blocking(move || -> Result<Value, ApiError> {
+        let path = Ticket::scaffold(
+            &repo_root,
+            &slug,
+            &title,
+            goal.as_deref(),
+            context.as_deref(),
+        )?;
+        let ticket = Ticket::load(&path).map_err(|e| {
+            ApiError::internal(format!("failed to parse scaffolded ticket '{slug}': {e}"))
+        })?;
+        Ok(ticket_summary_json(&repo_root, &ticket))
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("create ticket task panicked: {e}")))??;
 
-    Ok((
-        StatusCode::CREATED,
-        Json(ticket_summary_json(server.host.repo_root(), &ticket)),
-    ))
+    Ok((StatusCode::CREATED, Json(summary)))
 }
 
 /// `POST /api/tickets/:slug/approve` — optional body
@@ -195,7 +226,10 @@ pub(crate) async fn approve_ticket(
         ),
         None => None,
     };
-    let approved = server.host.approve_ticket(&slug, force, shown)?;
+    let approved = server
+        .host
+        .approve_ticket_on_blocking_pool(&slug, force, shown)
+        .await?;
     Ok(Json(
         json!({ "approved": true, "missionId": approved.mission_id }),
     ))
@@ -1089,5 +1123,209 @@ Ship the thing.
         assert_eq!(show_response.status(), StatusCode::OK);
         let json = body_json(show_response).await;
         assert!(json["merged"].is_null());
+    }
+}
+
+/// Deterministic proof that the ticket mutation handlers load their
+/// blocking-pool-bound file (config for draft, the `.status` sidecar for
+/// create, the ticket `.md` for approve) off the tokio worker thread: on a
+/// `current_thread` runtime, a probe task must still make progress while the
+/// handler is stalled reading a FIFO standing in for that file. On
+/// unfixed code (a synchronous read inline in the async handler) the FIFO's
+/// open-for-read call wedges the runtime's single worker thread before the
+/// probe's timer is ever polled, so the probe never arrives. Mirrors the
+/// FIFO technique in `hooks.rs`'s `blocking_pool_tests`, duplicated here
+/// since that module is private to `hooks.rs`.
+#[cfg(all(test, unix))]
+mod blocking_pool_tests {
+    use super::*;
+    use crate::{router_with_host, MissionHost, MutationAuthority};
+    use axum::body::Body;
+    use axum::http::Request;
+    use kranz_engine::backend::AgentBackend;
+    use kranz_engine::backend_mock::MockBackend;
+    use std::io::Write;
+    use std::process::Command;
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
+    use tower::ServiceExt;
+
+    /// Turns `path` into a FIFO (creating parent directories as needed): a
+    /// read there blocks until someone writes to the other end.
+    fn make_fifo(path: &std::path::Path) {
+        std::fs::create_dir_all(path.parent().unwrap()).expect("create parent dir");
+        let status = Command::new("mkfifo")
+            .arg(path)
+            .status()
+            .expect("spawn mkfifo");
+        assert!(status.success(), "mkfifo failed");
+    }
+
+    /// Opens `fifo` for write and writes `content`, unblocking whichever side
+    /// is reading it. Run on its own thread so a handler that never opened
+    /// the FIFO cannot hang the caller; the caller bounds how long it waits
+    /// for this to finish.
+    fn release_fifo(fifo: std::path::PathBuf, content: &'static [u8]) -> mpsc::Receiver<()> {
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            if let Ok(mut file) = std::fs::OpenOptions::new().write(true).open(&fifo) {
+                let _ = file.write_all(content);
+            }
+            let _ = tx.send(());
+        });
+        rx
+    }
+
+    /// Drives `request` through the real router on a dedicated
+    /// `current_thread` runtime, probing after 50ms whether that runtime's
+    /// single worker thread is still responsive. Always releases the FIFO
+    /// afterward (bounded) so neither the handler's task nor the runtime
+    /// thread can hang the test. Returns whether the probe made it through.
+    fn probe_while_blocked_on_fifo(
+        root: std::path::PathBuf,
+        fifo: std::path::PathBuf,
+        fifo_content: &'static [u8],
+        request: Request<Body>,
+    ) -> bool {
+        let (probe_tx, probe_rx) = mpsc::channel::<()>();
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("build current_thread runtime");
+            rt.block_on(async move {
+                let backend: std::sync::Arc<dyn AgentBackend> =
+                    std::sync::Arc::new(MockBackend::with_scripts(vec![]));
+                let host = MissionHost::with_backend(root, backend);
+                let authority = MutationAuthority::new("tok").unwrap();
+                let app = router_with_host(host, None, authority);
+                let handler_task = tokio::spawn(async move {
+                    let _ = app.oneshot(request).await;
+                });
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                let _ = probe_tx.send(());
+                // Bounded: the test always releases the FIFO shortly after
+                // the probe either arrives or times out, which lets this
+                // complete well inside the deadline.
+                let _ = tokio::time::timeout(Duration::from_secs(5), handler_task).await;
+            });
+            let _ = done_tx.send(());
+        });
+
+        let probe_arrived = probe_rx.recv_timeout(Duration::from_secs(5)).is_ok();
+
+        // Always release the FIFO, regardless of the probe outcome, from a
+        // helper thread bounded by its own timeout.
+        let release_rx = release_fifo(fifo, fifo_content);
+        let _ = release_rx.recv_timeout(Duration::from_secs(5));
+
+        // Bound the wait for the runtime thread too.
+        let _ = done_rx.recv_timeout(Duration::from_secs(5));
+
+        probe_arrived
+    }
+
+    const DRAFT_TICKET_BODY: &str = "\
+---
+title: Blocking pool draft
+priority: 2
+---
+
+## Goal
+Ship it.
+";
+
+    #[test]
+    fn blocking_pool_ticket_draft_config_load_does_not_starve_the_runtime() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().to_path_buf();
+        let tickets_dir = Ticket::tickets_dir(&root);
+        std::fs::create_dir_all(&tickets_dir).unwrap();
+        std::fs::write(tickets_dir.join("standalone.md"), DRAFT_TICKET_BODY).unwrap();
+        let fifo = root.join(".kranz").join("config.json");
+        make_fifo(&fifo);
+
+        let request = Request::builder()
+            .method("POST")
+            .uri("/api/tickets/standalone/draft")
+            .header(crate::TOKEN_HEADER, "tok")
+            .body(Body::empty())
+            .unwrap();
+        assert!(
+            probe_while_blocked_on_fifo(root, fifo, b"{}", request),
+            "probe task never ran while draft_ticket read its FIFO config; \
+             draft's blocking segment is not on the blocking pool"
+        );
+    }
+
+    #[test]
+    fn blocking_pool_ticket_create_status_sidecar_read_does_not_starve_the_runtime() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().to_path_buf();
+        let tickets_dir = Ticket::tickets_dir(&root);
+        std::fs::create_dir_all(&tickets_dir).unwrap();
+        // Pre-create the NEW ticket's `.status` sidecar as a FIFO.
+        // `Ticket::scaffold` only ever creates/writes the `.md` file, so this
+        // is untouched until `ticket_summary_json`'s `Ticket::read_state`
+        // reads it while building the 201 response.
+        let fifo = tickets_dir.join("new-thing.status");
+        make_fifo(&fifo);
+
+        let request = Request::builder()
+            .method("POST")
+            .uri("/api/tickets")
+            .header("content-type", "application/json")
+            .header(crate::TOKEN_HEADER, "tok")
+            .body(Body::from(
+                json!({"slug": "new-thing", "title": "New Thing"}).to_string(),
+            ))
+            .unwrap();
+        assert!(
+            probe_while_blocked_on_fifo(root, fifo, br#"{"state":"new"}"#, request),
+            "probe task never ran while create_ticket read its FIFO status sidecar; \
+             create's blocking segment is not on the blocking pool"
+        );
+    }
+
+    const APPROVE_TICKET_BODY: &str = "\
+---
+title: Blocking pool approve
+priority: 2
+---
+
+## Goal
+Ship it.
+";
+
+    #[test]
+    fn blocking_pool_ticket_approve_ticket_file_read_does_not_starve_the_runtime() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().to_path_buf();
+        let tickets_dir = Ticket::tickets_dir(&root);
+        std::fs::create_dir_all(&tickets_dir).unwrap();
+        std::fs::write(
+            tickets_dir.join("standalone.status"),
+            r#"{"state":"review"}"#,
+        )
+        .unwrap();
+        // The ticket `.md` itself is the FIFO: `deps::approve_reviewed_ticket`
+        // -> `deps::approve_ticket` calls `Ticket::load` on it before any
+        // other file access.
+        let fifo = tickets_dir.join("standalone.md");
+        make_fifo(&fifo);
+
+        let request = Request::builder()
+            .method("POST")
+            .uri("/api/tickets/standalone/approve")
+            .header(crate::TOKEN_HEADER, "tok")
+            .body(Body::empty())
+            .unwrap();
+        assert!(
+            probe_while_blocked_on_fifo(root, fifo, APPROVE_TICKET_BODY.as_bytes(), request),
+            "probe task never ran while approve_ticket read its FIFO ticket file; \
+             approve's blocking segment is not on the blocking pool"
+        );
     }
 }

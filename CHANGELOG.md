@@ -5,6 +5,35 @@ Notable user-visible changes are documented here. This project follows
 
 ## Unreleased
 
+- Security: `kranz serve --token`/`--read-token` and `kranz release --token`
+  no longer accept a value on the command line (any local process can read
+  argv); use `--token-file`/`--read-token-file` or `$KRANZ_TOKEN`/
+  `$KRANZ_READ_TOKEN` instead. `kranz serve` writes tokens to 0600 files and
+  prints only their paths by default; pass `--show-tokens` to print each
+  value once at startup.
+- Fixed: `kranz serve`'s `/api/hooks/github` and `/api/hooks/sentry` routes
+  no longer echo a config-load failure's filesystem path to an unsigned
+  caller (the full error still goes to the server's stderr log), and both
+  routes now do their config, git, and ticket-draft file work on the
+  blocking pool instead of the async runtime worker.
+- Fixed: `POST /api/tickets/:slug/draft` now assigns the signal-consent
+  actor itself (`serve:mutation-capability`) instead of trusting an
+  `actor` field in the request body; a body carrying `actor` gets 422
+  and writes nothing to the ledger or the ticket.
+- Fixed: two concurrent `POST /api/tickets/:slug/draft` requests for the
+  same ticket now start exactly one draft; the losing request gets 409
+  before any file or ledger work, closing a check-then-act race between
+  the state check and the `Drafting` write.
+- Fixed: `POST /api/tickets/:slug/draft`, `POST /api/tickets`, and
+  `POST /api/tickets/:slug/approve` now do their ticket, config, and git
+  file work on the blocking pool instead of the async runtime worker, so a
+  slow filesystem or git call can no longer stall other in-flight requests.
+- Fixed: `kranz serve` now requires the mutation token on every
+  non-GET/HEAD request (PUT, PATCH, DELETE, and any other method), not
+  just POST, closing a gap where a tokenless mutation could reach an
+  unavailable repository's 503 handler before authentication; that
+  handler's `detail` field no longer embeds the repository's filesystem
+  path, which is instead logged to stderr at startup.
 - Added: each contract command the engine runs (validation round,
   not-yet-due run, final gate) now leaves a `contract.command.result`
   event in the mission's event log, carrying the exit code or signal, a

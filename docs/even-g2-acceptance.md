@@ -99,8 +99,8 @@ KRANZ_API_TARGET=http://127.0.0.1:4561 npm run dev
 ```
 
 Generate a new QR with the live URL (remove `?demo=1`). Paste this disposable
-serve instance's mutation token (printed in its startup terminal) into the phone
-companion's password field.
+serve instance's mutation token (read from the 0600 file named at startup, or
+printed once with `--show-tokens`) into the phone companion's password field.
 Never put it in the QR, a screenshot, a command line or this receipt. If the
 host exposes several repositories, use `?repo=<disposable-repo-id>` and verify
 that exact identity on the decision and confirmation screens.

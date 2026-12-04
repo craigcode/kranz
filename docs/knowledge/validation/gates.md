@@ -2,7 +2,7 @@
 title: Mission gates and deterministic safety nets
 owner: agent
 freshness: check-on-touch
-last_verified: 2026-11-27
+last_verified: 2026-12-03
 verified_against:
   - crates/engine/src/contract_timeout.rs
   - crates/engine/src/contract_lint.rs
@@ -67,6 +67,8 @@ verified_against:
   - crates/engine/src/git_ops.rs
   - crates/engine/src/command_result.rs
 ---
+
+Rechecked 2026-12-03 (UTC) against the serve hardening change in `crates/cli/src/commands.rs`: `kranz serve` and `kranz release` refuse a token passed on the command line and read it from `--token-file`, `--read-token-file`, `KRANZ_TOKEN` or `KRANZ_READ_TOKEN`, and serve prints token values only with `--show-tokens`. No gate, gate order or gate signal policy changed.
 
 Rechecked 2026-11-27 (UTC) against `command_result.rs`: every validation-round, not-yet-due and final-gate contract command now also emits an audit-only `contract.command.result` event carrying the exit code or signal, a could-not-start/timed-out marker, the duration, scrubbed byte-bounded stdout/stderr tails and a failure digest. No gate changed: the event drives no verdict.
 

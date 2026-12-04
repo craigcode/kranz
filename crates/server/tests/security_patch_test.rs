@@ -3,7 +3,9 @@
 use axum::body::{Body, Bytes};
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
-use kranz_server::{MissionHost, MultiRepoHost, MutationAuthority};
+use kranz_server::{
+    HostConfig, MissionHost, MultiRepoHost, MutationAuthority, RepoConfig, RepoSlackConfig,
+};
 use serde_json::Value;
 use std::sync::Arc;
 use std::time::Duration;
@@ -211,4 +213,143 @@ async fn security_patch_header_exchange_never_grants_mutation_authority() {
             }
         }
     }
+}
+
+fn repo_config(id: &str, root: std::path::PathBuf) -> RepoConfig {
+    RepoConfig {
+        id: id.to_string(),
+        root,
+        display_name: None,
+        group: None,
+        pinned: false,
+        slack: RepoSlackConfig::default(),
+    }
+}
+
+/// Router over a single unavailable (nonexistent-root) repository, with read
+/// auth armed (the `true` in the last position) so the 2026-11-10 review's
+/// "tokenless mutation reaches the unavailable-repo handler" defect is
+/// exercised the same way real `kranz serve` runs it.
+fn unavailable_repo_app(
+    repo_id: &str,
+    missing_root: &std::path::Path,
+    default_repo: bool,
+) -> axum::Router {
+    kranz_engine::test_dirs::remove_git_config_at_exit();
+    let multi = Arc::new(
+        MultiRepoHost::from_config(HostConfig {
+            default_repo: default_repo.then(|| repo_id.to_string()),
+            max_concurrent_repos: 1,
+            repos: vec![repo_config(repo_id, missing_root.to_path_buf())],
+        })
+        .unwrap(),
+    );
+    kranz_server::router_with_multi_repo_host_and_addr(
+        multi,
+        None,
+        MutationAuthority::new(DUMMY_MUTATION).unwrap(),
+        None,
+        true,
+        true,
+    )
+}
+
+fn no_path_leak(body: &[u8], missing_root: &std::path::Path) {
+    let text = String::from_utf8_lossy(body);
+    let root_str = missing_root.to_string_lossy();
+    assert!(
+        !text.contains(root_str.as_ref()),
+        "response leaked the repository root: {text}"
+    );
+    let leaf = missing_root.file_name().unwrap().to_str().unwrap();
+    assert!(
+        !text.contains(leaf),
+        "response leaked the repository root's final component: {text}"
+    );
+}
+
+#[tokio::test]
+async fn preauth_repo_tokenless_mutations_to_scoped_routes_are_401_without_path() {
+    let temp = tempfile::tempdir().unwrap();
+    let missing_root = temp.path().join("missing-repo");
+    let app = unavailable_repo_app("gone", &missing_root, false);
+
+    for method in ["PUT", "PATCH", "DELETE"] {
+        for uri in ["/api/repos/gone", "/api/repos/gone/queue"] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(uri)
+                        .header("host", "127.0.0.1:4560")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::UNAUTHORIZED,
+                "{method} {uri}"
+            );
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            no_path_leak(&body, &missing_root);
+        }
+    }
+}
+
+#[tokio::test]
+async fn preauth_repo_tokenless_mutations_to_unscoped_default_repo_are_401() {
+    let temp = tempfile::tempdir().unwrap();
+    let missing_root = temp.path().join("missing-default");
+    let app = unavailable_repo_app("gone", &missing_root, true);
+
+    for method in ["PUT", "PATCH", "DELETE"] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri("/api/queue")
+                    .header("host", "127.0.0.1:4560")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::UNAUTHORIZED,
+            "{method} /api/queue"
+        );
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        no_path_leak(&body, &missing_root);
+    }
+}
+
+#[tokio::test]
+async fn preauth_repo_authenticated_get_still_reports_category_without_path() {
+    let temp = tempfile::tempdir().unwrap();
+    let missing_root = temp.path().join("missing-get");
+    let app = unavailable_repo_app("gone", &missing_root, false);
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/repos/gone")
+                .header("host", "127.0.0.1:4560")
+                .header("x-kranz-token", DUMMY_MUTATION)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let json: Value = serde_json::from_slice(&body).unwrap();
+    let detail = json["detail"].as_str().unwrap();
+    assert!(detail.contains("does not exist"), "{detail}");
+    no_path_leak(&body, &missing_root);
 }
