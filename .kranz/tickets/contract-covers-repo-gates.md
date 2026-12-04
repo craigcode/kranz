@@ -12,9 +12,8 @@ A mission cannot end COMPLETE while failing a check the repository runs on every
 
 A mission's verdict is only as wide as its contract. The contract is drafted per ticket, and nothing checks it against what the repository's own CI requires.
 
-Seen on this workspace between 2026-11-27 and 2026-12-03, in three missions in a row. Each ended COMPLETE with every assertion passing, and each carried a defect that a standard check caught afterwards:
+Seen on this workspace on 2026-12-03, in two missions in a row. Each ended COMPLETE with every assertion passing, and each carried a defect that a standard check caught afterwards:
 
-- m-59089f: none found, but its contract ran filtered tests only.
 - m-e031f3 (13 of 13 assertions, full workspace suite included): a doc comment that fails `cargo doc` with warnings denied, a test helper that is dead code on Windows, and a test that left a directory behind in the temp folder. CI rejected all three.
 - m-bb5321 (12 of 12 assertions): its contract ran `cargo fmt`, `cargo clippy` and filtered tests, never the whole workspace suite. It added a contract gate and left two existing tests that assert the exact gate ladder failing. It also failed the strict doc build.
 
