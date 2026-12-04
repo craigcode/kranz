@@ -598,7 +598,7 @@ pub enum Command {
         dashboard: Option<std::path::PathBuf>,
 
         /// Refused: a token on the command line sits in argv, which any local
-        /// process can read (ps, /proc/<pid>/cmdline). Use --token-file or
+        /// process can read (`ps`, `/proc/<pid>/cmdline`). Use --token-file or
         /// $KRANZ_TOKEN instead. Kept hidden so the refusal has a clear flag
         /// name to point back at.
         #[arg(long, value_name = "TOKEN", hide = true)]
