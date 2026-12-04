@@ -6,13 +6,16 @@
 //! ([`cleanable_class`]) — lifecycle helpers kept deliberately OUTSIDE the
 //! run loop, touching neither orchestrator sessions nor worker turns.
 
+use crate::disk_footprint::{render_size, TreeSize};
 use crate::error::{EngineError, Result};
 use crate::event_log::{EventLog, LockForce};
 use crate::events::EventKind;
+use crate::git_ops::IgnoredPolicy;
 use crate::orchestrator::{canonical_root, MissionWorktreeCleanup};
 use crate::paths::MissionPaths;
 use crate::reducer;
 use crate::types::MissionStatus;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -144,6 +147,22 @@ pub fn abandon_mission(
     reason: &str,
     force: LockForce,
 ) -> Result<MissionWorktreeCleanup> {
+    abandon_mission_with(repo_root, mission_id, reason, force, IgnoredPolicy::Keep)
+}
+
+/// [`abandon_mission`] generalized with an [`IgnoredPolicy`]: under
+/// [`IgnoredPolicy::Remove`] a worktree whose only uncommitted content is
+/// ignored files (passed with `--remove-ignored`) is removed instead of
+/// kept. Everything else — the terminal-status check, the lock handling,
+/// the ticket reconcile, the lock-takeover rule that skips cleanup entirely
+/// — is identical under either policy.
+pub fn abandon_mission_with(
+    repo_root: impl Into<PathBuf>,
+    mission_id: &str,
+    reason: &str,
+    force: LockForce,
+    policy: IgnoredPolicy,
+) -> Result<MissionWorktreeCleanup> {
     let repo_root = canonical_root(repo_root.into());
     let paths = MissionPaths::new(&repo_root, mission_id);
 
@@ -207,7 +226,7 @@ pub fn abandon_mission(
             ..Default::default()
         }
     } else {
-        crate::orchestrator::remove_clean_mission_worktrees(&repo_root, mission_id)
+        crate::orchestrator::remove_mission_worktrees(&repo_root, mission_id, policy)
     };
     log_worktree_cleanup("abandon", mission_id, &cleanup);
     // `log` drops here: buffer flushed, lock released.
@@ -227,6 +246,18 @@ pub fn remove_worktrees_of_terminal_mission(
     repo_root: &Path,
     mission_id: &str,
 ) -> MissionWorktreeCleanup {
+    remove_worktrees_of_terminal_mission_with(repo_root, mission_id, IgnoredPolicy::Keep)
+}
+
+/// [`remove_worktrees_of_terminal_mission`] generalized with an
+/// [`IgnoredPolicy`]: under [`IgnoredPolicy::Remove`] a worktree whose only
+/// uncommitted content is ignored files is removed instead of kept. The
+/// lock-file 'not attempted' rule applies unchanged under either policy.
+pub fn remove_worktrees_of_terminal_mission_with(
+    repo_root: &Path,
+    mission_id: &str,
+    policy: IgnoredPolicy,
+) -> MissionWorktreeCleanup {
     let paths = MissionPaths::new(repo_root, mission_id);
     let cleanup = if std::fs::symlink_metadata(paths.lock_file()).is_ok() {
         MissionWorktreeCleanup {
@@ -238,29 +269,58 @@ pub fn remove_worktrees_of_terminal_mission(
             ..Default::default()
         }
     } else {
-        crate::orchestrator::remove_clean_mission_worktrees(repo_root, mission_id)
+        crate::orchestrator::remove_mission_worktrees(repo_root, mission_id, policy)
     };
     log_worktree_cleanup("delete", mission_id, &cleanup);
     cleanup
 }
 
 fn log_worktree_cleanup(action: &str, mission_id: &str, cleanup: &MissionWorktreeCleanup) {
+    let removed_ignored: HashMap<&PathBuf, &TreeSize> = cleanup
+        .removed_ignored
+        .iter()
+        .map(|(path, size)| (path, size))
+        .collect();
+    let kept_ignored: HashMap<&PathBuf, &TreeSize> = cleanup
+        .kept_ignored
+        .iter()
+        .map(|(path, size)| (path, size))
+        .collect();
     for path in &cleanup.removed {
-        tracing::info!(
-            mission_id,
-            action,
-            path = %path.display(),
-            "removed a mission worktree that held only committed files"
-        );
+        match removed_ignored.get(path) {
+            Some(size) => tracing::info!(
+                mission_id,
+                action,
+                path = %path.display(),
+                discarded_ignored = %render_size(**size),
+                "removed a mission worktree that held only committed and ignored files"
+            ),
+            None => tracing::info!(
+                mission_id,
+                action,
+                path = %path.display(),
+                "removed a mission worktree that held only committed files"
+            ),
+        }
     }
     for (path, reason) in &cleanup.kept {
-        tracing::warn!(
-            mission_id,
-            action,
-            path = %path.display(),
-            reason = %reason.trim(),
-            "kept a mission worktree"
-        );
+        match kept_ignored.get(path) {
+            Some(size) => tracing::warn!(
+                mission_id,
+                action,
+                path = %path.display(),
+                reason = %reason.trim(),
+                ignored = %render_size(**size),
+                "kept a mission worktree"
+            ),
+            None => tracing::warn!(
+                mission_id,
+                action,
+                path = %path.display(),
+                reason = %reason.trim(),
+                "kept a mission worktree"
+            ),
+        }
     }
     if let Some(reason) = &cleanup.not_attempted {
         tracing::warn!(

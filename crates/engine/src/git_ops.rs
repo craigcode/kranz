@@ -8,12 +8,14 @@
 //! All failures surface as [`EngineError::Git`] with the command context and
 //! whatever git printed, so mission logs show *why* a git step failed.
 
+use crate::disk_footprint::{measure_tree, TreeSize, WalkLimits, CLEANUP_WALK_LIMITS};
 use crate::error::{EngineError, Result};
 use crate::scrub;
 use crate::types::TokenUsage;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::time::Instant;
 
 #[path = "git_process.rs"]
 pub(crate) mod process;
@@ -2291,23 +2293,89 @@ impl GitRepo {
     /// `Ok(None)` means the worktree was removed. `Ok(Some(reason))` means
     /// it was left exactly as it was.
     pub fn remove_worktree_if_clean(&self, path: &Path) -> Result<Option<String>> {
-        let status = GitRepo::open(path)?.probe(&["status", "--porcelain", "--ignored"])?;
+        match self.remove_worktree_with_policy(path, IgnoredPolicy::Keep)? {
+            WorktreeRemoval::Removed { .. } => Ok(None),
+            WorktreeRemoval::Kept { reason, .. } => Ok(Some(reason)),
+        }
+    }
+
+    /// [`Self::remove_worktree_if_clean`] generalized with an [`IgnoredPolicy`].
+    ///
+    /// `git status --porcelain=v1 --ignored -z` is run in the worktree and
+    /// its NUL-separated entries classified: a modified, untracked or
+    /// conflicted entry (anything but `!! `) always keeps the worktree,
+    /// under either policy. An entry git ignores (build output, a local
+    /// environment file, a log) is measured with [`measure_tree`], the
+    /// walks across every ignored entry sharing ONE overall deadline from
+    /// [`CLEANUP_WALK_LIMITS`] so a worktree with many ignored paths cannot
+    /// multiply the time budget.
+    ///
+    /// Under [`IgnoredPolicy::Keep`] any ignored entry keeps the worktree,
+    /// same as before this policy existed. Under [`IgnoredPolicy::Remove`]
+    /// a worktree whose entries are ALL ignored proceeds to
+    /// `git worktree remove <path>`, run WITHOUT `--force` exactly as the
+    /// Keep path always has, so git itself still refuses a worktree that
+    /// gained a modified or untracked file, or that is locked, since the
+    /// status probe. Only an ignored file created in that short interval
+    /// can be lost. No branch is touched under either policy.
+    pub fn remove_worktree_with_policy(
+        &self,
+        path: &Path,
+        policy: IgnoredPolicy,
+    ) -> Result<WorktreeRemoval> {
+        let status =
+            GitRepo::open(path)?.probe(&["status", "--porcelain=v1", "--ignored", "-z"])?;
         if !status.status.success() {
-            return Ok(Some(failure_detail(&status)));
+            return Ok(WorktreeRemoval::Kept {
+                reason: failure_detail(&status),
+                ignored: None,
+            });
         }
-        let held: Vec<&[u8]> = status
-            .stdout
-            .split(|byte| *byte == b'\n')
-            .filter(|line| !line.is_empty())
+        let entries = parse_status_entries_z(&status.stdout);
+        if entries.is_empty() {
+            return Ok(match self.worktree_remove(path)? {
+                None => WorktreeRemoval::Removed {
+                    discarded_ignored: None,
+                },
+                Some(reason) => WorktreeRemoval::Kept {
+                    reason,
+                    ignored: None,
+                },
+            });
+        }
+        let non_ignored = entries.iter().filter(|(s, _)| s != "!!").count();
+        let ignored_paths: Vec<&str> = entries
+            .iter()
+            .filter(|(s, _)| s == "!!")
+            .map(|(_, p)| p.as_str())
             .collect();
-        if let Some(first) = held.first() {
-            let holds = held.len();
-            let first = String::from_utf8_lossy(first);
-            return Ok(Some(format!(
-                "it holds {holds} modified, untracked or ignored path(s) that are in no commit; the first is `{}`",
-                first.trim_end_matches('\r')
-            )));
+        let ignored_size = if ignored_paths.is_empty() {
+            None
+        } else {
+            Some(measure_ignored_entries(path, &ignored_paths))
+        };
+        if non_ignored > 0 || policy == IgnoredPolicy::Keep {
+            let holds = entries.len();
+            let (first_status, first_path) = &entries[0];
+            return Ok(WorktreeRemoval::Kept {
+                reason: format!(
+                    "it holds {holds} modified, untracked or ignored path(s) that are in no commit; the first is `{first_status} {first_path}`"
+                ),
+                ignored: ignored_size,
+            });
         }
+        Ok(match self.worktree_remove(path)? {
+            None => WorktreeRemoval::Removed {
+                discarded_ignored: ignored_size,
+            },
+            Some(reason) => WorktreeRemoval::Kept {
+                reason,
+                ignored: ignored_size,
+            },
+        })
+    }
+
+    fn worktree_remove(&self, path: &Path) -> Result<Option<String>> {
         let args: Vec<OsString> = vec![
             "worktree".into(),
             "remove".into(),
@@ -2856,6 +2924,95 @@ fn render_args(args: &[OsString]) -> String {
 
 /// Best error detail available: stderr, falling back to stdout (git prints
 /// e.g. "nothing to commit" on stdout).
+/// Whether a worktree-removal check that finds only ignored content (build
+/// output, a local environment file, a log) keeps it or discards it.
+/// `Keep` (the default) is today's behaviour: nothing that is not committed
+/// is ever removed. `Remove` is an explicit operator opt-in, carried by
+/// `--remove-ignored`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum IgnoredPolicy {
+    #[default]
+    Keep,
+    Remove,
+}
+
+/// What [`GitRepo::remove_worktree_with_policy`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorktreeRemoval {
+    /// The worktree was removed via `git worktree remove` (no `--force`).
+    /// `discarded_ignored` is the size of whatever ignored content went
+    /// with it, measured before removal.
+    Removed { discarded_ignored: Option<TreeSize> },
+    /// The worktree was left exactly as it was, with the reason. `ignored`
+    /// is the size of any ignored content it holds, measured regardless of
+    /// why it was kept.
+    Kept {
+        reason: String,
+        ignored: Option<TreeSize>,
+    },
+}
+
+/// Parse `git status --porcelain=v1 --ignored -z` output into
+/// `(status, path)` pairs. Entries are NUL-separated; a rename or copy
+/// entry (`X` or `Y` of the two-char status is `R` or `C`) is followed by a
+/// second NUL-terminated field, the origin path, which is consumed and
+/// dropped since it plays no part in a worktree-removal decision.
+fn parse_status_entries_z(data: &[u8]) -> Vec<(String, String)> {
+    let fields: Vec<&[u8]> = data.split(|b| *b == 0).collect();
+    let mut entries = Vec::new();
+    let mut i = 0;
+    while i < fields.len() {
+        let field = fields[i];
+        i += 1;
+        if field.len() < 3 {
+            continue;
+        }
+        let text = String::from_utf8_lossy(field).into_owned();
+        let status = text[..2].to_string();
+        let path = text[3..].to_string();
+        let is_rename_or_copy = status.contains('R') || status.contains('C');
+        entries.push((status, path));
+        if is_rename_or_copy {
+            i += 1; // Drop the origin-path field that follows.
+        }
+    }
+    entries
+}
+
+/// Sum [`measure_tree`] across every ignored entry in a worktree, all
+/// drawing from ONE overall deadline so a worktree with many ignored paths
+/// cannot multiply [`CLEANUP_WALK_LIMITS`]'s time budget. `complete` is
+/// false if any individual walk was cut short, or if the shared deadline
+/// ran out before every entry could be measured.
+fn measure_ignored_entries(worktree: &Path, rel_paths: &[&str]) -> TreeSize {
+    let start = Instant::now();
+    let mut total = 0u64;
+    let mut complete = true;
+    for rel in rel_paths {
+        let elapsed = start.elapsed();
+        if elapsed >= CLEANUP_WALK_LIMITS.deadline {
+            complete = false;
+            break;
+        }
+        let remaining = CLEANUP_WALK_LIMITS.deadline - elapsed;
+        let size = measure_tree(
+            &worktree.join(rel.trim_end_matches('/')),
+            WalkLimits {
+                deadline: remaining,
+                max_entries: CLEANUP_WALK_LIMITS.max_entries,
+            },
+        );
+        total = total.saturating_add(size.bytes);
+        if !size.complete {
+            complete = false;
+        }
+    }
+    TreeSize {
+        bytes: total,
+        complete,
+    }
+}
+
 fn failure_detail(out: &Output) -> String {
     let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
     let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();

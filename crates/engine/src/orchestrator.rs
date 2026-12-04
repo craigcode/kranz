@@ -48,14 +48,16 @@ use crate::contract_sweep;
 use crate::control;
 use crate::cost;
 use crate::digest;
-use crate::disk_footprint::{self, FloorCheck};
+use crate::disk_footprint::{self, FloorCheck, TreeSize};
 use crate::disk_preflight;
 use crate::error::{EngineError, Result};
 use crate::event_log::{EventLog, LockForce};
 use crate::events::{Event, EventKind};
 use crate::findings::{synthesize_fix_specs, FindingsConversion, FixFeatureSpec};
 use crate::gate_results;
-use crate::git_ops::{with_kranz_trailers, CommitInfo, GitRepo, KranzCommitMetadata};
+use crate::git_ops::{
+    with_kranz_trailers, CommitInfo, GitRepo, IgnoredPolicy, KranzCommitMetadata, WorktreeRemoval,
+};
 use crate::judgement::{lesson_provenance_clean, JudgementOutcome};
 use crate::knowledge::{self, KnowledgeQuery};
 use crate::mission_catalog::{is_terminal_status, mark_mission_index_report};
@@ -8933,13 +8935,20 @@ fn repo_worktree_namespace(repo_root: &std::path::Path) -> String {
         .collect()
 }
 
-/// What [`remove_clean_mission_worktrees`] did.
+/// What [`remove_clean_mission_worktrees`] / [`remove_mission_worktrees`] did.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct MissionWorktreeCleanup {
     /// Worktree directories that were removed.
     pub removed: Vec<PathBuf>,
     /// Worktree directories left in place, each with the reason.
     pub kept: Vec<(PathBuf, String)>,
+    /// Kept worktrees that hold ignored files, with their measured size.
+    /// A subset of `kept`: every path here also appears there.
+    pub kept_ignored: Vec<(PathBuf, TreeSize)>,
+    /// Worktrees removed under [`IgnoredPolicy::Remove`] whose only
+    /// uncommitted content was ignored files, with the size discarded with
+    /// them. A subset of `removed`: every path here also appears there.
+    pub removed_ignored: Vec<(PathBuf, TreeSize)>,
     /// Set when no worktree was looked at, with the reason. `removed` and
     /// `kept` are then empty, and the mission may still have worktrees.
     pub not_attempted: Option<String>,
@@ -8980,6 +8989,19 @@ pub struct MissionWorktreeCleanup {
 pub fn remove_clean_mission_worktrees(
     repo_root: &std::path::Path,
     mission_id: &str,
+) -> MissionWorktreeCleanup {
+    remove_mission_worktrees(repo_root, mission_id, IgnoredPolicy::Keep)
+}
+
+/// [`remove_clean_mission_worktrees`] generalized with an [`IgnoredPolicy`].
+/// Under [`IgnoredPolicy::Remove`] a worktree whose only uncommitted
+/// content is ignored files is removed instead of kept; everything else —
+/// which worktrees are even considered, how a modified or untracked file
+/// keeps one, that no branch is ever deleted — is unchanged.
+pub fn remove_mission_worktrees(
+    repo_root: &std::path::Path,
+    mission_id: &str,
+    policy: IgnoredPolicy,
 ) -> MissionWorktreeCleanup {
     let mut cleanup = MissionWorktreeCleanup::default();
     let Ok(repo) = GitRepo::open(repo_root) else {
@@ -9030,9 +9052,19 @@ pub fn remove_clean_mission_worktrees(
             // provably ours, so not ours to remove or to report.
             continue;
         }
-        match repo.remove_worktree_if_clean(&path) {
-            Ok(None) => cleanup.removed.push(path),
-            Ok(Some(reason)) => cleanup.kept.push((path, reason)),
+        match repo.remove_worktree_with_policy(&path, policy) {
+            Ok(WorktreeRemoval::Removed { discarded_ignored }) => {
+                if let Some(size) = discarded_ignored {
+                    cleanup.removed_ignored.push((path.clone(), size));
+                }
+                cleanup.removed.push(path);
+            }
+            Ok(WorktreeRemoval::Kept { reason, ignored }) => {
+                if let Some(size) = ignored {
+                    cleanup.kept_ignored.push((path.clone(), size));
+                }
+                cleanup.kept.push((path, reason));
+            }
             Err(error) => cleanup.kept.push((path, error.to_string())),
         }
     }
