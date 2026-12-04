@@ -1,4 +1,6 @@
 ---
+state: done
+state-note: "Delivered by mission m-bb5321. Failed contract command output is kept under the mission's runs/contract-output/ directory, which sandboxes cannot read."
 title: Keep the output of a failed contract command
 priority: 2
 schedule: once
@@ -31,6 +33,10 @@ The contract commands run in `run_contract_commands_for_validation` in `crates/e
 - Bound the stored size. Keep the tail, since test failures print last.
 - Contract files change additively only.
 - The artefact is runtime state. It is not committed and must not be readable from inside a worker or validator sandbox beyond what the finding text already shows.
+
+## D-X operator decision (DECIDED 2026-11-28: D-X1)
+
+For assertions that swallow their own output, the operator chose D-X1: an advisory contract-lint gate plus documentation of a visible form. The gate does not recover the inner output itself (D-X2), and no contract field was added (D-X3).
 
 ## Acceptance hints
 
