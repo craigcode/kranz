@@ -1284,7 +1284,6 @@ mod tests {
         .to_string();
         let backend: Arc<dyn AgentBackend> =
             Arc::new(crate::backend_mock::MockBackend::with_scripts(vec![
-                crate::judgement::lesson_orch_script("NONE"),
                 crate::judgement::lesson_orch_script(&fix_decision),
             ]));
         let mut engine =
@@ -1365,6 +1364,8 @@ mod tests {
             return;
         };
         engine.final_gate().await.unwrap();
+        // A failed final gate keeps the mission worktree; the test owns it.
+        engine.teardown_mission_worktree();
 
         let finding = failed_output_final_command_finding(&engine);
         let outcome = finding
@@ -1399,6 +1400,8 @@ mod tests {
             return;
         };
         engine.final_gate().await.unwrap();
+        // A failed final gate keeps the mission worktree; the test owns it.
+        engine.teardown_mission_worktree();
 
         let finding = failed_output_final_command_finding(&engine);
         let outcome = finding
@@ -1416,6 +1419,8 @@ mod tests {
             return;
         };
         engine.final_gate().await.unwrap();
+        // A failed final gate keeps the mission worktree; the test owns it.
+        engine.teardown_mission_worktree();
 
         let finding = failed_output_final_command_finding(&engine);
         let outcome = finding
