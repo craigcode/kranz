@@ -10970,8 +10970,10 @@ pub(crate) mod tests {
             return;
         };
 
-        let mut cfg = MissionConfig::default();
-        cfg.disk_floor_bytes = Some(0);
+        let mut cfg = MissionConfig {
+            disk_floor_bytes: Some(0),
+            ..MissionConfig::default()
+        };
         cfg.validator_scrutiny.backend = Some("codex".to_string());
         cfg.skip_functional = true;
         cfg.validator_allow_uncontained_degrade = true;
@@ -11040,8 +11042,10 @@ pub(crate) mod tests {
             return;
         };
 
-        let mut cfg = MissionConfig::default();
-        cfg.disk_floor_bytes = Some(0);
+        let mut cfg = MissionConfig {
+            disk_floor_bytes: Some(0),
+            ..MissionConfig::default()
+        };
         cfg.validator_scrutiny.backend = Some("droid".to_string());
         cfg.skip_functional = true;
         cfg.validator_allow_uncontained_degrade = true;
@@ -15051,8 +15055,10 @@ pub(crate) mod tests {
 
     #[cfg(unix)]
     fn codex_scrutiny_cfg() -> MissionConfig {
-        let mut cfg = MissionConfig::default();
-        cfg.disk_floor_bytes = Some(0);
+        let mut cfg = MissionConfig {
+            disk_floor_bytes: Some(0),
+            ..MissionConfig::default()
+        };
         cfg.validator_scrutiny.backend = Some("codex".to_string());
         cfg.skip_functional = true;
         // The codex backend cannot apply the resolved sandbox profile, so
@@ -15505,8 +15511,10 @@ pub(crate) mod tests {
 
     #[cfg(unix)]
     fn droid_scrutiny_cfg() -> MissionConfig {
-        let mut cfg = MissionConfig::default();
-        cfg.disk_floor_bytes = Some(0);
+        let mut cfg = MissionConfig {
+            disk_floor_bytes: Some(0),
+            ..MissionConfig::default()
+        };
         cfg.validator_scrutiny.backend = Some("droid".to_string());
         cfg.skip_functional = true;
         // The droid backend cannot apply the resolved sandbox profile, so
@@ -15973,8 +15981,10 @@ pub(crate) mod tests {
 
     #[cfg(unix)]
     fn kimi_scrutiny_cfg() -> MissionConfig {
-        let mut cfg = MissionConfig::default();
-        cfg.disk_floor_bytes = Some(0);
+        let mut cfg = MissionConfig {
+            disk_floor_bytes: Some(0),
+            ..MissionConfig::default()
+        };
         cfg.validator_scrutiny.backend = Some("kimi".to_string());
         cfg.skip_functional = true;
         // The kimi backend cannot apply the resolved sandbox profile, so
