@@ -22,6 +22,10 @@ This follows from a deliberate rule. `docs/knowledge/validation/gates.md` says a
 - Read `docs/knowledge/validation/gates.md` and `docs/knowledge/decisions/inviolable-invariants.md` before changing the final gate.
 - The timeout itself is ticket `contract-command-timeout`. This ticket covers what the operator is told and offered.
 
+## D-X operator decision (DECIDED 2026-12-03: no attestation)
+
+A human attestation does not settle a final-gate command failure. The final gate reruns the command and fails closed. The mission is told plainly that abandoning is the way out. The attestation acceptance hint below does not apply.
+
 ## Acceptance hints
 
 - A mission test: a command assertion fails, the operator's guidance leads to `unblock-skip-findings`, and the event log records that the final gate will rerun that command.
