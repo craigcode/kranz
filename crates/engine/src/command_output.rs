@@ -5,7 +5,7 @@
 //! That's too little to debug a real failure from. This module writes the
 //! fuller [`crate::command_exec::ARTEFACT_TAIL_BYTES`]-bounded raw tail
 //! (`stdout_long_tail` / `stderr_long_tail` on
-//! [`ContractCommandRun`](crate::command_exec::ContractCommandRun)) to an
+//! [`crate::command_exec::ContractCommandRun`]) to an
 //! uncommitted file under `<runs_dir>/contract-output/`, scrubbed the same
 //! way (scrub-then-bound, so a secret can never straddle the cut and leak
 //! half of itself) — worker and validator sandboxes don't get `runs/`, so

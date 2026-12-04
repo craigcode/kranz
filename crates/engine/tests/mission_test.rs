@@ -10026,6 +10026,12 @@ async fn gate_result_events_record_the_approval_ladder() {
                 "pass".to_string(),
                 "contract gate env-sensitive".to_string()
             ),
+            (
+                "swallowed-output".to_string(),
+                5,
+                "pass".to_string(),
+                "contract gate swallowed-output".to_string()
+            ),
         ],
         "one gate.result per approval gate, in pipeline order"
     );
@@ -10143,6 +10149,7 @@ async fn gate_result_events_record_the_final_gate_ladder() {
             ("wrong-polarity".to_string(), 1, "fail".to_string()),
             ("host-shell-syntax".to_string(), 2, "pass".to_string()),
             ("env-sensitive".to_string(), 3, "pass".to_string()),
+            ("swallowed-output".to_string(), 4, "pass".to_string()),
         ],
         "the final-gate floor, in pipeline order, passes and failures alike"
     );
