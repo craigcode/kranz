@@ -45,6 +45,29 @@
 //!   rather than the tree: `$HOME`/`~`/absolute user paths, wall-clock `date`
 //!   comparisons, or unproxied network tools (`curl`/`wget`) in the command
 //!   text.
+//! - **`swallowed-output`** — an assertion shape that leaves no evidence on
+//!   failure: `NAME=$(cmd 2>&1) && printf '%s' "$NAME" | grep -q …` captures
+//!   `cmd`'s output into `NAME` but only ever prints it piped into the next
+//!   stage, and `cmd 2>&1 | grep -qE …` sends `cmd`'s output straight into a
+//!   quiet grep with nothing captured anywhere. Either way, a failing run's
+//!   stdout/stderr never reaches the gate's own stdout or stderr, so the
+//!   scrubbed tail the engine keeps alongside the finding (runs under
+//!   `runs/contract-output/`) is the ONLY evidence a reviewer gets — and
+//!   these shapes throw even that away before it is captured. The
+//!   recommended visible form prints the capture unconditionally and keeps
+//!   the original exit status: `out=$(cmd 2>&1); rc=$?; printf '%s\n'
+//!   "$out"; [ "$rc" -eq 0 ] && printf '%s\n' "$out" | grep -qE 'test
+//!   result: ok\. [1-9]'`. KNOWN FALSE NEGATIVES (the conservative-pass
+//!   posture): `export NAME=$(cmd)` (the assignment word is `export`, not
+//!   `NAME=…`), a print nested inside a `$(...)` the flat lexer cannot see
+//!   into, and any shape split across `;`-separated *statements* that this
+//!   module's flat word/segment view cannot join back into one pipeline.
+//!   KNOWN FALSE POSITIVES: a direct `grep -q pattern file` at the end of an
+//!   unrelated `&&`/`;` chain reads a FILE, not a captured command's output,
+//!   but is still flagged when something earlier in the command happens to
+//!   pipe into it; a `tee` whose target is not actually stderr or a durable
+//!   file still exempts the gate (the heuristic only checks that `tee` ran,
+//!   not its target).
 //!
 //! WHY the analysis is deliberately conservative: these gates run over
 //! model-authored shell without a parser, so every rule only fires on a
@@ -82,6 +105,7 @@ pub const WRONG_POLARITY: &str = "wrong-polarity";
 pub const HOST_SHELL_SYNTAX: &str = "host-shell-syntax";
 pub const PASSES_ON_BASE: &str = "passes-on-base";
 pub const ENV_SENSITIVE: &str = "env-sensitive";
+pub const SWALLOWED_OUTPUT: &str = "swallowed-output";
 
 /// One command assertion reduced to what the static gates inspect.
 #[derive(Debug, Clone)]
@@ -107,7 +131,8 @@ fn command_checks(contract: &[Assertion]) -> Vec<CommandCheck> {
 
 /// Build and evaluate the contract-gate pipeline, returning one
 /// [`GateReport`] per registered gate in ticket order (vacuous-filter,
-/// wrong-polarity, host-shell-syntax, passes-on-base, env-sensitive).
+/// wrong-polarity, host-shell-syntax, passes-on-base, env-sensitive,
+/// swallowed-output).
 ///
 /// `lint` is the approval-time base-tree lint report when it exists
 /// (approve time); the `passes-on-base` gate is only registered then — at
@@ -179,7 +204,11 @@ pub(crate) fn register_contract_gates(
             results: lint.results.clone(),
         }));
     }
-    pipeline.register(Box::new(EnvSensitiveGate { checks }));
+    pipeline
+        .register(Box::new(EnvSensitiveGate {
+            checks: checks.clone(),
+        }))
+        .register(Box::new(SwallowedOutputGate { checks }));
 }
 
 /// Names of the gates that failed, in pipeline order — the defect-class
@@ -861,6 +890,174 @@ fn invocation_word(text: &str) -> &str {
 }
 
 // ---------------------------------------------------------------------------
+// swallowed-output
+// ---------------------------------------------------------------------------
+
+/// The `swallowed-output` gate: command text whose own stdout/stderr never
+/// surfaces a captured command's output on failure (see the module docs).
+struct SwallowedOutputGate {
+    checks: Vec<CommandCheck>,
+}
+
+impl Gate for SwallowedOutputGate {
+    fn name(&self) -> &str {
+        SWALLOWED_OUTPUT
+    }
+    fn kind(&self) -> GateKind {
+        GateKind::Deterministic
+    }
+    fn evaluate(&self) -> GateOutcome {
+        outcome_from_findings(SWALLOWED_OUTPUT, swallowed_output_findings(&self.checks))
+    }
+}
+
+/// The visible form named in every finding — prints the capture
+/// unconditionally and keeps the original exit status.
+const VISIBLE_FORM: &str = "out=$(cmd 2>&1); rc=$?; printf '%s\\n' \"$out\"; \
+     [ \"$rc\" -eq 0 ] && printf '%s\\n' \"$out\" | grep -qE 'test result: ok\\. [1-9]'";
+
+/// Per-assertion findings for the swallowed-output class: (a) a variable
+/// assigned from a command substitution that is never printed outside a
+/// pipe, and (b) a final top-level pipeline ending in a quiet grep with no
+/// earlier `tee` and no printed capture anywhere in the command. See the
+/// module docs for known false positives/negatives of this heuristic.
+fn swallowed_output_findings(checks: &[CommandCheck]) -> Vec<String> {
+    let mut findings = Vec::new();
+    for check in checks {
+        let words = lex(&check.command);
+        let segs = segments(&words);
+        let mut reasons: Vec<String> = Vec::new();
+
+        for seg in &segs {
+            let Some(first) = seg.words.first() else {
+                continue;
+            };
+            let Some(var) = assigned_var_from_substitution(&first.text) else {
+                continue;
+            };
+            let printed = segs.iter().any(|s| top_level_print_references(s, var));
+            if !printed {
+                reasons.push(format!(
+                    "captures `${var}` from a command substitution but never prints it \
+                     outside a pipe — a failure leaves no evidence"
+                ));
+            }
+        }
+
+        if trailing_quiet_grep_swallows_output(&segs) {
+            reasons.push(
+                "the final pipeline ends in a quiet grep with no earlier `tee` and no \
+                 printed capture of the command's output — a failure leaves no evidence"
+                    .to_string(),
+            );
+        }
+
+        for reason in reasons {
+            findings.push(format!(
+                "[{}] {reason}; use the visible form instead: `{VISIBLE_FORM}`: `{}`",
+                check.id, check.command
+            ));
+        }
+    }
+    findings
+}
+
+/// If `word` is a top-level assignment from a command substitution
+/// (`NAME=$(` or `` NAME=` ``), return the variable name. `export NAME=$(…)`
+/// is a known false negative — the assignment word there is `export`, not
+/// `NAME=…` (see the module docs).
+fn assigned_var_from_substitution(word: &str) -> Option<&str> {
+    let eq = word.find('=')?;
+    let name = &word[..eq];
+    let mut chars = name.chars();
+    let first = chars.next()?;
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return None;
+    }
+    if !chars.all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return None;
+    }
+    let rest = &word[eq + 1..];
+    (rest.starts_with("$(") || rest.starts_with('`')).then_some(name)
+}
+
+/// Whether `seg` is a top-level `printf`/`echo` statement (not piped
+/// onward) that names `$var`/`${var}` among its words.
+fn top_level_print_references(seg: &Segment, var: &str) -> bool {
+    if seg.op_after.as_deref() == Some("|") {
+        return false;
+    }
+    let Some(first) = seg.words.first() else {
+        return false;
+    };
+    if first.text != "printf" && first.text != "echo" {
+        return false;
+    }
+    let dollar = format!("${var}");
+    let braced = format!("${{{var}}}");
+    seg.words
+        .iter()
+        .any(|w| w.text == dollar || w.text == braced)
+}
+
+/// Whether `seg` is a top-level (not piped onward) `printf`/`echo`
+/// statement, regardless of what it prints — the generic "something was
+/// printed" exemption the trailing-quiet-grep signal checks for.
+fn is_top_level_print(seg: &Segment) -> bool {
+    if seg.op_after.as_deref() == Some("|") {
+        return false;
+    }
+    seg.words
+        .first()
+        .is_some_and(|w| w.text == "printf" || w.text == "echo")
+}
+
+/// Whether a grep invocation's arguments request quiet/silent mode:
+/// `--quiet`/`--silent`, or any short-flag bundle containing `q` (`-q`,
+/// `-qE`, `-Eq`, a lone `-q` alongside `-s`, …).
+fn grep_is_quiet(args: &[Word]) -> bool {
+    args.iter().any(|w| {
+        if w.text == "--quiet" || w.text == "--silent" {
+            return true;
+        }
+        if w.text.starts_with("--") {
+            return false;
+        }
+        w.text.starts_with('-') && w.text.len() > 1 && w.text[1..].contains('q')
+    })
+}
+
+/// Rule (b): the final top-level pipeline's last stage is a quiet grep,
+/// nothing earlier `tee`s the stream to stderr/a file, and nothing earlier
+/// prints the captured output at the top level.
+fn trailing_quiet_grep_swallows_output(segs: &[Segment]) -> bool {
+    if segs.len() < 2 {
+        return false;
+    }
+    let last = &segs[segs.len() - 1];
+    if segs[segs.len() - 2].op_after.as_deref() != Some("|") {
+        return false;
+    }
+    let Some(args) = grep_invocation_args(&last.words) else {
+        return false;
+    };
+    if !grep_is_quiet(args) {
+        return false;
+    }
+    let earlier = &segs[..segs.len() - 1];
+    if earlier
+        .iter()
+        .any(|s| s.words.first().is_some_and(|w| w.text == "tee"))
+    {
+        return false;
+    }
+    if segs.iter().any(is_top_level_print) {
+        return false;
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
 // Minimal shell-word lexer
 // ---------------------------------------------------------------------------
 //
@@ -1387,7 +1584,7 @@ mod tests {
             &workspace_root(),
             &HostShell::bare_sh(),
         );
-        assert_eq!(reports.len(), 5, "{reports:?}");
+        assert_eq!(reports.len(), 6, "{reports:?}");
         for report in reports {
             if report.name == VACUOUS_FILTER {
                 assert!(report.outcome.score.is_some(), "the scored gate scores");
@@ -1536,6 +1733,100 @@ mod tests {
         ];
         let findings = env_sensitive_findings(&checks);
         assert!(findings.is_empty(), "{findings:?}");
+    }
+
+    // ---- swallowed-output ------------------------------------------------
+
+    /// The captured-but-unprinted shape: `out` is assigned from a command
+    /// substitution but only ever printed INTO a pipe, so a failure leaves
+    /// no evidence.
+    #[test]
+    fn swallowed_output_flags_captured_but_unprinted_variable() {
+        let checks = vec![check(
+            "a1",
+            r#"out=$(cargo test 2>&1) && printf '%s' "$out" | grep -q x"#,
+        )];
+        let findings = swallowed_output_findings(&checks);
+        assert!(findings.iter().any(|f| f.contains("[a1]")), "{findings:?}");
+        assert!(
+            findings.iter().any(|f| f.contains("never prints it")),
+            "{findings:?}"
+        );
+    }
+
+    /// The trailing quiet-grep shape: `cmd`'s output goes straight into a
+    /// quiet grep with nothing captured or printed anywhere.
+    #[test]
+    fn swallowed_output_flags_trailing_quiet_grep() {
+        let checks = vec![check(
+            "a2",
+            "cargo test --workspace f 2>&1 | grep -qE 'test result: ok\\. [1-9]'",
+        )];
+        let findings = swallowed_output_findings(&checks);
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert!(findings[0].contains("[a2]"), "{findings:?}");
+        assert!(findings[0].contains("quiet grep"), "{findings:?}");
+    }
+
+    /// The documented visible form must pass: it prints the capture
+    /// unconditionally (outside any pipe) before the quiet grep runs.
+    #[test]
+    fn swallowed_output_passes_visible_form() {
+        let checks = vec![check(
+            "a3",
+            r#"out=$(cargo test 2>&1); rc=$?; printf '%s\n' "$out"; [ "$rc" -eq 0 ] && printf '%s\n' "$out" | grep -qE 'test result: ok\. [1-9]'"#,
+        )];
+        let findings = swallowed_output_findings(&checks);
+        assert!(findings.is_empty(), "{findings:?}");
+    }
+
+    /// A plain command with no capture and no grep at all must pass.
+    #[test]
+    fn swallowed_output_passes_plain_command() {
+        let checks = vec![check("a4", "cargo fmt --all --check")];
+        let findings = swallowed_output_findings(&checks);
+        assert!(findings.is_empty(), "{findings:?}");
+    }
+
+    /// A `tee` to stderr before the quiet grep exempts it — the output is
+    /// visible via the tee even though grep itself stays quiet.
+    #[test]
+    fn swallowed_output_passes_tee_before_quiet_grep() {
+        let checks = vec![check("a5", "cmd 2>&1 | tee /dev/stderr | grep -q x")];
+        let findings = swallowed_output_findings(&checks);
+        assert!(findings.is_empty(), "{findings:?}");
+    }
+
+    /// The gate is advisory: a plan whose only issue is a flagged assertion
+    /// still approves (the pipeline reports the fail, nothing more), and no
+    /// `AssertionLint`-style finding is added at the final gate — the gate
+    /// never does more than record its own verdict.
+    #[test]
+    fn swallowed_output_gate_is_advisory_only() {
+        let contract = vec![command_assertion(
+            "a6",
+            "cargo test --workspace f 2>&1 | grep -qE 'test result: ok\\. [1-9]'",
+        )];
+        let reports =
+            contract_gate_reports(&contract, None, &workspace_root(), &HostShell::bare_sh());
+        let gate = reports
+            .iter()
+            .find(|r| r.name == SWALLOWED_OUTPUT)
+            .expect("registered");
+        assert!(!gate.outcome.passed(), "{gate:?}");
+        // The outcome carries only the gate's own verdict/detail — no
+        // separate finding type exists for it to add.
+        assert!(gate.outcome.artefact.detail.is_some());
+    }
+
+    /// The gate name appears in the registered gate list.
+    #[test]
+    fn swallowed_output_name_appears_in_registered_gate_list() {
+        let contract = vec![command_assertion("a7", "true")];
+        let reports =
+            contract_gate_reports(&contract, None, &workspace_root(), &HostShell::bare_sh());
+        let names: Vec<&str> = reports.iter().map(|r| r.name.as_str()).collect();
+        assert!(names.contains(&SWALLOWED_OUTPUT), "{names:?}");
     }
 
     // ---- host-shell-syntax ----------------------------------------------
@@ -1706,19 +1997,26 @@ mod tests {
                 WRONG_POLARITY,
                 HOST_SHELL_SYNTAX,
                 PASSES_ON_BASE,
-                ENV_SENSITIVE
+                ENV_SENSITIVE,
+                SWALLOWED_OUTPUT,
             ]
         );
         assert!(reports.iter().all(|r| r.kind == GateKind::Deterministic));
 
+        // a1's `2>&1 | grep -q …` pipeline is also the swallowed-output
+        // trailing-quiet-grep shape — both classes name the same assertion.
         let failed = failed_gate_names(&reports);
-        assert_eq!(failed, vec![VACUOUS_FILTER, PASSES_ON_BASE]);
+        assert_eq!(
+            failed,
+            vec![VACUOUS_FILTER, PASSES_ON_BASE, SWALLOWED_OUTPUT]
+        );
 
         let rendered = render_gate_verdicts(&reports);
         assert!(rendered.contains("vacuous-filter: FAIL"), "{rendered}");
         assert!(rendered.contains("wrong-polarity: PASS"), "{rendered}");
         assert!(rendered.contains("passes-on-base: FAIL"), "{rendered}");
         assert!(rendered.contains("env-sensitive: PASS"), "{rendered}");
+        assert!(rendered.contains("swallowed-output: FAIL"), "{rendered}");
 
         // Without a lint report (the final-gate surface) passes-on-base is
         // not registered.
@@ -1731,7 +2029,8 @@ mod tests {
                 VACUOUS_FILTER,
                 WRONG_POLARITY,
                 HOST_SHELL_SYNTAX,
-                ENV_SENSITIVE
+                ENV_SENSITIVE,
+                SWALLOWED_OUTPUT,
             ]
         );
 
@@ -1756,7 +2055,7 @@ mod tests {
             .map(|(i, g)| command_assertion(&format!("g{}", i + 1), &g.command))
             .collect();
         let reports = contract_gate_reports(&contract, None, &root, &HostShell::bare_sh());
-        assert_eq!(reports.len(), 4, "{reports:?}");
+        assert_eq!(reports.len(), 5, "{reports:?}");
         let failed = failed_gate_names(&reports);
         assert!(
             failed.is_empty(),
@@ -1769,7 +2068,11 @@ mod tests {
     /// exercise (`true`/`false`, the m-0c885b `grep -L` shape, the
     /// secret-scan probe) are all well-formed for the STATIC gates — the
     /// `grep -L` polarity bug is the passes-on-base class's job, not a
-    /// static signal.
+    /// static signal. `a7`'s `env | grep -c … | grep -q '^0$'` IS the
+    /// swallowed-output trailing-quiet-grep shape (a genuine new finding
+    /// from this ticket, not a regression in the other gates), so it is
+    /// checked separately below rather than folded into the "all pass"
+    /// assertion.
     #[test]
     fn contract_gate_existing_lint_fixtures_pass_static_gates() {
         let root = workspace_root();
@@ -1778,16 +2081,24 @@ mod tests {
             command_assertion("a2", "false"),
             command_assertion("a3", "sleep 5"),
             command_assertion("a6", r#"grep -L '^name = "tokio"' Cargo.lock"#),
-            command_assertion(
-                "a7",
-                "test -z \"$GH_TOKEN\" && env | grep -c hunter2-lint | grep -q '^0$'",
-            ),
         ];
         let reports = contract_gate_reports(&contract, None, &root, &HostShell::bare_sh());
         let failed = failed_gate_names(&reports);
         assert!(
             failed.is_empty(),
             "existing lint fixtures must pass the static gates: {failed:?}\n{}",
+            render_gate_verdicts(&reports)
+        );
+
+        let a7 = vec![command_assertion(
+            "a7",
+            "test -z \"$GH_TOKEN\" && env | grep -c hunter2-lint | grep -q '^0$'",
+        )];
+        let reports = contract_gate_reports(&a7, None, &root, &HostShell::bare_sh());
+        assert_eq!(
+            failed_gate_names(&reports),
+            vec![SWALLOWED_OUTPUT],
+            "{}",
             render_gate_verdicts(&reports)
         );
     }
