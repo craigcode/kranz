@@ -353,10 +353,7 @@ pub(crate) fn synthesize_fix_specs(findings: Vec<&Finding>) -> Vec<FixFeatureSpe
             FixFeatureSpec {
                 title: format!("Fix finding: {}", f.subject),
                 spec,
-                validation_criteria: vec![format!(
-                    "finding '{}' no longer reproduces",
-                    f.subject
-                )],
+                validation_criteria: vec![format!("finding '{}' no longer reproduces", f.subject)],
             }
         })
         .collect()
@@ -380,6 +377,42 @@ mod tests {
             class: String::new(),
             rule: None,
         }
+    }
+
+    #[test]
+    fn synthesize_fix_specs_includes_command_outcome_artefact() {
+        let mut f = finding("flaky-test");
+        f.command_outcome = Some(CommandOutcome {
+            exit_code: Some(3),
+            signal: None,
+            timed_out: false,
+            could_not_start: false,
+            limit_secs: Some(60),
+            limit_source: Some("default".to_string()),
+            artefact_ref: Some("file:runs/contract-output/ms-1-flaky-test.txt".to_string()),
+            printed_nothing: false,
+        });
+
+        let specs = synthesize_fix_specs(vec![&f]);
+
+        assert_eq!(specs.len(), 1);
+        assert!(
+            specs[0].spec.contains("exit status 3"),
+            "expected exit status in spec: {}",
+            specs[0].spec
+        );
+        assert!(
+            specs[0].spec.contains("timed out: no"),
+            "expected timed-out flag in spec: {}",
+            specs[0].spec
+        );
+        assert!(
+            specs[0]
+                .spec
+                .contains("file:runs/contract-output/ms-1-flaky-test.txt"),
+            "expected artefact path in spec: {}",
+            specs[0].spec
+        );
     }
 
     #[tokio::test]

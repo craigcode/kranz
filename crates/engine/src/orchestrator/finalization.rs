@@ -385,11 +385,8 @@ impl MissionEngine {
                     rule: None,
                 });
             } else if run.code != Some(0) {
-                let mut evidence = command_failed_evidence(
-                    &contract_shell.label(),
-                    command,
-                    &run.output,
-                );
+                let mut evidence =
+                    command_failed_evidence(&contract_shell.label(), command, &run.output);
                 evidence.push('\n');
                 evidence.push_str(&outcome_line);
                 if printed_nothing {
@@ -1300,9 +1297,21 @@ mod tests {
         timeout_secs: Option<u64>,
     ) -> Option<(tempfile::TempDir, MissionEngine)> {
         let (dir, root) = crate::orchestrator::tests::lessons_test_repo()?;
-        let backend: Arc<dyn AgentBackend> = Arc::new(crate::backend_mock::MockBackend::with_scripts(
-            vec![crate::judgement::lesson_orch_script("NONE")],
-        ));
+        let fix_decision = serde_json::json!({
+            "fixFeatures": [{
+                "title": "fix a-cmd",
+                "spec": "repair the a-cmd contract command",
+                "validationCriteria": ["a-cmd passes"]
+            }],
+            "waived": [],
+            "summary": "fix the failing command assertion"
+        })
+        .to_string();
+        let backend: Arc<dyn AgentBackend> =
+            Arc::new(crate::backend_mock::MockBackend::with_scripts(vec![
+                crate::judgement::lesson_orch_script("NONE"),
+                crate::judgement::lesson_orch_script(&fix_decision),
+            ]));
         let mut engine =
             MissionEngine::create(backend, &root, "goal", MissionConfig::default()).unwrap();
         engine
@@ -1375,10 +1384,9 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn failed_output_final_exit_code_and_artefact() {
-        let Some((_dir, mut engine)) = failed_output_final_engine(
-            "printf 'FAILED-TEST-LINE\\n' >&2; exit 3",
-            None,
-        ) else {
+        let Some((_dir, mut engine)) =
+            failed_output_final_engine("printf 'FAILED-TEST-LINE\\n' >&2; exit 3", None)
+        else {
             return;
         };
         engine.final_gate().await.unwrap();
