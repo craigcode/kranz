@@ -701,6 +701,7 @@ fn ledger_line_count(root: &Path) -> usize {
 // Single-start draft claim (f-2-1)
 // ---------------------------------------------------------------------------
 
+#[cfg(unix)]
 fn hosted_app_with_backend(
     repo: &Path,
     token: &str,
@@ -860,8 +861,12 @@ fn draft_once_second_concurrent_request_gets_409_not_a_second_mission() {
     let Some(dir) = init_git_repo() else {
         return;
     };
+    // `dir` stays owned out here and is removed only after the runtime has
+    // shut down: an accepted draft keeps writing under the repo from a
+    // background task, and removing the directory while that task is still
+    // running can leave it behind.
+    let root = dir.path().to_path_buf();
     run_bounded_multi_thread(async move {
-        let root = dir.path().to_path_buf();
         write_ticket(&root, "standalone", NO_BLOCKER_BODY);
         let fifo_path = make_config_fifo(&root);
         let mut release_guard = FifoRelease::new(fifo_path);
@@ -933,8 +938,12 @@ fn draft_once_concurrent_consent_requests_record_exactly_one_consented() {
     let Some(dir) = init_git_repo() else {
         return;
     };
+    // `dir` stays owned out here and is removed only after the runtime has
+    // shut down: an accepted draft keeps writing under the repo from a
+    // background task, and removing the directory while that task is still
+    // running can leave it behind.
+    let root = dir.path().to_path_buf();
     run_bounded_multi_thread(async move {
-        let root = dir.path().to_path_buf();
         write_ticket(&root, "signal-proposal", SIGNAL_PROPOSAL_BODY);
         let fifo_path = make_config_fifo(&root);
         let mut release_guard = FifoRelease::new(fifo_path);
