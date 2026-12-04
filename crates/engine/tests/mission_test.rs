@@ -14147,11 +14147,13 @@ async fn disk_footprint_records_worktree_growth_between_milestones() {
 
     let validation_decisions: Vec<_> = events
         .iter()
-        .filter(|e| matches!(
-            &e.kind,
-            EventKind::OrchestratorDecision { summary, .. }
-                if summary.starts_with("disk footprint at ") && summary.contains(" validation:")
-        ))
+        .filter(|e| {
+            matches!(
+                &e.kind,
+                EventKind::OrchestratorDecision { summary, .. }
+                    if summary.starts_with("disk footprint at ") && summary.contains(" validation:")
+            )
+        })
         .collect();
     assert!(
         !validation_decisions.is_empty(),
@@ -14251,7 +14253,10 @@ async fn disk_footprint_floor_above_free_space_blocks_the_milestone() {
     assert!(
         !events.iter().any(|e| matches!(
             &e.kind,
-            EventKind::WorkerSpawned { role: Role::Worker, .. }
+            EventKind::WorkerSpawned {
+                role: Role::Worker,
+                ..
+            }
         )),
         "no worker must be spawned once the milestone is blocked on disk"
     );
