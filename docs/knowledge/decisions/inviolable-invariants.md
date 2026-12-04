@@ -2,7 +2,7 @@
 title: Inviolable invariants
 owner: agent
 freshness: check-on-touch
-last_verified: 2026-12-03
+last_verified: 2026-12-04
 verified_against:
   - crates/engine/src/command_output.rs
   - crates/engine/src/permissions.rs
@@ -41,6 +41,9 @@ verified_against:
   - crates/engine/src/scrub.rs
   - crates/engine/src/types.rs
 ---
+
+Rechecked 2026-12-04 (UTC): the commit landing this note's changes recorded
+at 2026-12-04 UTC (past midnight); nothing further changed.
 
 Rechecked 2026-12-03 (UTC) against the kept-output artefact for failed
 contract commands (new `command_output.rs`, `permissions.rs`, `sandbox.rs`,

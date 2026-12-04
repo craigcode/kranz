@@ -2,7 +2,7 @@
 title: Child containment (children are hostile by default)
 owner: human
 freshness: check-on-touch
-last_verified: 2026-12-03
+last_verified: 2026-12-04
 verified_against:
   - AGENTS.md
   - crates/engine/src/agent_env.rs
@@ -16,6 +16,10 @@ verified_against:
   - crates/engine/src/validator_snapshot.rs
   - docs/acp-containment.md
 ---
+
+Rechecked 2026-12-04 (UTC) by an agent under the human-note rule in
+`CONVENTIONS.md`: the commit landing the changes below recorded at
+2026-12-04 UTC (past midnight); nothing further changed.
 
 Rechecked 2026-12-03 (UTC) by an agent under the human-note rule in
 `CONVENTIONS.md`: `command_exec.rs` now keeps a 64 KiB raw (unscrubbed)

@@ -2,7 +2,7 @@
 title: Mission gates and deterministic safety nets
 owner: agent
 freshness: check-on-touch
-last_verified: 2026-12-03
+last_verified: 2026-12-04
 verified_against:
   - crates/engine/src/command_output.rs
   - crates/engine/src/permissions.rs
@@ -69,6 +69,10 @@ verified_against:
   - crates/engine/src/git_ops.rs
   - crates/engine/src/command_result.rs
 ---
+
+Rechecked 2026-12-04 (UTC): the commit landing this note's changes recorded
+at 2026-12-04 UTC (past midnight), after the previous recheck below was
+dated in local time; nothing further changed.
 
 Rechecked 2026-12-03 (UTC) against `command_output.rs` (new), `command_exec.rs`,
 `sandbox.rs`/`permissions.rs`, `types.rs`, `command_result.rs`, `orchestrator.rs`/

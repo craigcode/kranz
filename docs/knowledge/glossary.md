@@ -2,7 +2,7 @@
 title: Glossary
 owner: mixed
 freshness: check-on-touch
-last_verified: 2026-12-03
+last_verified: 2026-12-04
 verified_against:
   - crates/engine/src/command_output.rs
   - crates/engine/src/contract_timeout.rs
@@ -27,6 +27,9 @@ verified_against:
   - crates/slack/src/format.rs
   - AGENTS.md
 ---
+
+Rechecked 2026-12-04 (UTC): the commit landing this note's changes recorded
+at 2026-12-04 UTC (past midnight); nothing further changed.
 
 Rechecked 2026-12-03 (UTC) against the kept-output artefact for failed
 contract commands (new `command_output.rs`, `types.rs`, `orchestrator.rs`,

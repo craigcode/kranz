@@ -2,7 +2,7 @@
 title: Tracked vs runtime files
 owner: human
 freshness: check-on-touch
-last_verified: 2026-12-03
+last_verified: 2026-12-04
 verified_against:
   - AGENTS.md
   - crates/engine/src/workspace_contract.rs
@@ -12,6 +12,10 @@ verified_against:
   - crates/engine/src/hook_status.rs
   - crates/engine/src/migrate_state.rs
 ---
+
+Rechecked 2026-12-04 (UTC) by an agent under the human-note rule in
+`CONVENTIONS.md`: the commit landing `AGENTS.md`'s change recorded at
+2026-12-04 UTC (past midnight); nothing further changed.
 
 Rechecked 2026-12-03 (UTC) by an agent under the human-note rule in
 `CONVENTIONS.md`: `AGENTS.md` rule 5's anti-vacuity recipe changed from a
