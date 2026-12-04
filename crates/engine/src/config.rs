@@ -565,6 +565,11 @@ const CONFIG_TRUST_RULES: &[ConfigTrustRule] = &[
         PatchClass::Never,
         "it sets how long engine-run contract commands may run before they are killed",
     ),
+    ConfigTrustRule::operator_only(
+        "diskFloorBytes",
+        PatchClass::Never,
+        "it sets the free-space floor below which the engine blocks a mission; a repository could switch the safeguard off",
+    ),
 ];
 
 fn config_trust_rule(normalized: &str) -> Option<&'static ConfigTrustRule> {
@@ -3078,6 +3083,21 @@ mod tests {
             msg.contains("contractCommandTimeoutSecs"),
             "the refusal must name the key: {msg}"
         );
+    }
+
+    #[test]
+    fn disk_footprint_floor_key_is_refused_from_the_project_layer() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project.json");
+        std::fs::write(
+            &project,
+            serde_json::json!({ "diskFloorBytes": 1024 }).to_string(),
+        )
+        .unwrap();
+        let err = load_layers_with_roles(&[(project, Layer::Project)])
+            .expect_err("diskFloorBytes must be refused from the project layer");
+        let msg = err.to_string();
+        assert!(msg.contains("diskFloorBytes"), "the refusal must name the key: {msg}");
     }
 
     #[test]

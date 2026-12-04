@@ -46,6 +46,9 @@ pub enum BlockCause {
     Validation,
     Authentication,
     Operator,
+    /// Free disk space on the mission worktree's volume fell below the
+    /// operator's disk floor.
+    Disk,
     #[default]
     #[serde(other)]
     Unknown,
@@ -1847,6 +1850,12 @@ pub struct MissionConfig {
     /// long engine-run contract commands may run before they are killed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub contract_command_timeout_secs: Option<u64>,
+    /// Free-space floor in bytes below which the engine blocks a mission at
+    /// a milestone boundary, measured on the integration worktree's volume.
+    /// Absent means `disk_footprint::DEFAULT_DISK_FLOOR_BYTES` (5 GiB); 0
+    /// disables the check. Operator-only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_floor_bytes: Option<u64>,
 }
 
 impl Default for MissionConfig {
@@ -1942,6 +1951,7 @@ impl Default for MissionConfig {
             grant_request_timeout_secs: None,
             agent_command_timeout_secs: None,
             contract_command_timeout_secs: None,
+            disk_floor_bytes: None,
         }
     }
 }

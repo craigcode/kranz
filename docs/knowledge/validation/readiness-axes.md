@@ -37,8 +37,8 @@ kranz-native:
    event-derived measurements of approval-time contract-lint pass rate,
    validation-finding waivers per mission, and the milestone.blocked cause
    histogram (grant / secret-scan / contract-bug / fix-cycle-cap /
-   untrusted-validator / validator-tamper / other), folded from mission event
-   logs.
+   untrusted-validator / validator-tamper / disk / other), folded from
+   mission event logs.
 
 The second axis exists because the evidence says so: every hard bite in the
 validator-repair era (m-9e4ef3's five blocks, the a7 hang, the m-66aff8

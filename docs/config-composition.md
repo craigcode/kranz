@@ -307,6 +307,15 @@ neither can strip a safety floor, so they are not findings:
   600-second default; every value is clamped to 1..=14400 regardless of
   source (`crates/engine/src/contract_timeout.rs`). Validation rounds and
   the final gate resolve and enforce the same limit.
+- **`diskFloorBytes`**: the free-space floor, in bytes, on the integration
+  worktree's volume. Absent means
+  `disk_footprint::DEFAULT_DISK_FLOOR_BYTES` (5 GiB); `0` disables the
+  check. Operator-only — refused from the project layer and from runtime
+  `config-change` patches (`crates/engine/src/config.rs`'s
+  `CONFIG_TRUST_RULES`), since a repository could otherwise switch off its
+  own disk safeguard. Checked at milestone boundaries
+  (`crates/engine/src/disk_footprint.rs`); falling below the floor blocks
+  the milestone with `BlockCause::Disk`.
 
 ## Findings and dispositions
 
