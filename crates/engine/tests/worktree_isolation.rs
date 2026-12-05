@@ -395,6 +395,8 @@ fn worktree_cfg() -> MissionConfig {
         // explicitly so the same fixtures can run on uncontainable Windows
         // without changing the production fail-closed default.
         validator_allow_uncontained_degrade: true,
+        // The disk-footprint check must not depend on host free space.
+        disk_floor_bytes: Some(0),
         ..MissionConfig::default()
     }
 }
@@ -405,6 +407,7 @@ fn checkout_cfg() -> MissionConfig {
         skip_functional: true,
         worker_isolation: WorkerIsolation::Checkout,
         validator_allow_uncontained_degrade: true,
+        disk_floor_bytes: Some(0),
         ..MissionConfig::default()
     }
 }
@@ -2780,4 +2783,178 @@ fn mission_worktree_cleanup_outside_a_repository_is_a_no_op() {
     let cleanup =
         kranz_engine::orchestrator::remove_clean_mission_worktrees(dir.path(), "m-abc123");
     assert_eq!(cleanup, Default::default());
+}
+
+/// Create a worktree whose only uncommitted content is `N` bytes of ignored
+/// build output under `build-output/`: `.gitignore` is committed first, so
+/// the output itself never enters the index.
+fn add_ignored_output_worktree(
+    root: &std::path::Path,
+    base: &std::path::Path,
+    name: &str,
+    branch: &str,
+    bytes: usize,
+) -> PathBuf {
+    let path = add_test_worktree(root, base, name, branch);
+    std::fs::write(path.join(".gitignore"), "build-output/\n").unwrap();
+    raw_git(&path, &["add", ".gitignore"]);
+    raw_git(&path, &["commit", "-m", "ignore build-output"]);
+    std::fs::create_dir_all(path.join("build-output")).unwrap();
+    std::fs::write(path.join("build-output").join("out.bin"), vec![0u8; bytes]).unwrap();
+    path
+}
+
+/// By default, abandon leaves a worktree holding only ignored output exactly
+/// as it was, and reports the exact byte size of that output.
+#[tokio::test(flavor = "multi_thread")]
+async fn disk_footprint_abandon_keeps_ignored_output_and_reports_its_size() {
+    let Some((_dir, root)) = mission_init_repo() else {
+        return;
+    };
+    let backend: Arc<dyn AgentBackend> = Arc::new(MockBackend::new());
+    let engine = MissionEngine::create(backend, &root, GOAL, worktree_cfg()).expect("create");
+    let mission_id = engine.mission_id().to_string();
+    drop(engine);
+
+    let elsewhere = tempfile::tempdir().unwrap();
+    let base = elsewhere.path().to_path_buf();
+    const N: usize = 12_345;
+    let worktree = add_ignored_output_worktree(
+        &root,
+        &base,
+        &mission_worktree_name(&root, &mission_id, "f-1-1"),
+        &format!("kranz/wt/{mission_id}/f-1-1"),
+        N,
+    );
+    let worktree_canon = std::fs::canonicalize(&worktree).unwrap();
+
+    let cleanup = kranz_engine::mission_catalog::abandon_mission(
+        &root,
+        &mission_id,
+        "stop",
+        kranz_engine::event_log::LockForce::No,
+    )
+    .expect("abandon");
+
+    assert_eq!(cleanup.removed, Vec::<PathBuf>::new(), "{cleanup:?}");
+    assert_eq!(cleanup.kept.len(), 1, "{cleanup:?}");
+    assert_eq!(cleanup.kept_ignored.len(), 1, "{cleanup:?}");
+    let (kept_path, size) = &cleanup.kept_ignored[0];
+    // The worktree still exists, so resolve the reported path before
+    // comparing: git reports `C:/...` on Windows and canonicalize gives a
+    // verbatim `\\?\` path.
+    assert_eq!(std::fs::canonicalize(kept_path).unwrap(), worktree_canon);
+    assert_eq!(size.bytes, N as u64, "{size:?}");
+    assert!(size.complete, "{size:?}");
+    assert!(worktree.is_dir(), "the worktree directory must survive");
+    assert_eq!(
+        std::fs::metadata(worktree.join("build-output").join("out.bin"))
+            .unwrap()
+            .len(),
+        N as u64,
+        "the ignored output must be untouched"
+    );
+    assert!(is_registered_worktree(&root, &worktree));
+}
+
+/// Under `IgnoredPolicy::Remove`, a worktree whose only uncommitted content
+/// is ignored output is removed via `git worktree remove` (no `--force`),
+/// its branch survives, and the discarded size is reported.
+#[tokio::test(flavor = "multi_thread")]
+async fn disk_footprint_remove_ignored_policy_removes_an_ignored_only_worktree() {
+    let Some((_dir, root)) = mission_init_repo() else {
+        return;
+    };
+    let backend: Arc<dyn AgentBackend> = Arc::new(MockBackend::new());
+    let engine = MissionEngine::create(backend, &root, GOAL, worktree_cfg()).expect("create");
+    let mission_id = engine.mission_id().to_string();
+    drop(engine);
+
+    let elsewhere = tempfile::tempdir().unwrap();
+    let base = elsewhere.path().to_path_buf();
+    const N: usize = 7_000;
+    let branch = format!("kranz/wt/{mission_id}/f-1-1");
+    let worktree = add_ignored_output_worktree(
+        &root,
+        &base,
+        &mission_worktree_name(&root, &mission_id, "f-1-1"),
+        &branch,
+        N,
+    );
+    // Compared by directory name: the worktree is gone afterwards, so its
+    // path cannot be resolved, and git's `C:/...` form on Windows is not the
+    // verbatim form canonicalize gives.
+    let worktree_name = worktree.file_name().unwrap().to_owned();
+
+    let cleanup = kranz_engine::mission_catalog::abandon_mission_with(
+        &root,
+        &mission_id,
+        "stop",
+        kranz_engine::event_log::LockForce::No,
+        kranz_engine::git_ops::IgnoredPolicy::Remove,
+    )
+    .expect("abandon");
+
+    assert_eq!(cleanup.kept, Vec::new(), "{cleanup:?}");
+    assert_eq!(cleanup.removed.len(), 1, "{cleanup:?}");
+    assert_eq!(
+        cleanup.removed[0].file_name(),
+        Some(worktree_name.as_os_str()),
+        "{cleanup:?}"
+    );
+    assert_eq!(cleanup.removed_ignored.len(), 1, "{cleanup:?}");
+    let (removed_path, size) = &cleanup.removed_ignored[0];
+    assert_eq!(removed_path.file_name(), Some(worktree_name.as_os_str()));
+    assert_eq!(size.bytes, N as u64, "{size:?}");
+    assert!(size.complete, "{size:?}");
+    assert!(!worktree.exists(), "the worktree directory must be gone");
+    assert!(!is_registered_worktree(&root, &worktree));
+    let branches = raw_git(&root, &["branch", "--list", "--format=%(refname:short)"]);
+    assert!(
+        branches.lines().any(|line| line == branch),
+        "branch {branch} must survive: {branches}"
+    );
+}
+
+/// Under `IgnoredPolicy::Remove`, a worktree that also holds an untracked
+/// file is still kept unchanged: the untracked file is not ours to lose.
+#[tokio::test(flavor = "multi_thread")]
+async fn disk_footprint_remove_ignored_policy_still_keeps_untracked_or_modified_work() {
+    let Some((_dir, root)) = mission_init_repo() else {
+        return;
+    };
+    let backend: Arc<dyn AgentBackend> = Arc::new(MockBackend::new());
+    let engine = MissionEngine::create(backend, &root, GOAL, worktree_cfg()).expect("create");
+    let mission_id = engine.mission_id().to_string();
+    drop(engine);
+
+    let elsewhere = tempfile::tempdir().unwrap();
+    let base = elsewhere.path().to_path_buf();
+    let worktree = add_ignored_output_worktree(
+        &root,
+        &base,
+        &mission_worktree_name(&root, &mission_id, "f-1-1"),
+        &format!("kranz/wt/{mission_id}/f-1-1"),
+        1_000,
+    );
+    std::fs::write(worktree.join("uncommitted.txt"), "only copy\n").unwrap();
+
+    let cleanup = kranz_engine::mission_catalog::abandon_mission_with(
+        &root,
+        &mission_id,
+        "stop",
+        kranz_engine::event_log::LockForce::No,
+        kranz_engine::git_ops::IgnoredPolicy::Remove,
+    )
+    .expect("abandon");
+
+    assert_eq!(cleanup.removed, Vec::<PathBuf>::new(), "{cleanup:?}");
+    assert_eq!(cleanup.kept.len(), 1, "{cleanup:?}");
+    assert!(worktree.is_dir());
+    assert_eq!(
+        std::fs::read_to_string(worktree.join("uncommitted.txt")).unwrap(),
+        "only copy\n",
+        "the untracked file must be untouched"
+    );
+    assert!(is_registered_worktree(&root, &worktree));
 }

@@ -76,6 +76,20 @@ fn reason_fold(events: &[Event]) -> MissionReasons {
 }
 
 #[test]
+fn disk_footprint_disk_block_is_an_environment_prerequisite() {
+    let log = events(vec![
+        created(),
+        approved(),
+        block(Some(BlockContext::engine(BlockCause::Disk))),
+    ]);
+    let reasons = reason_fold(&log);
+    assert_eq!(
+        reasons.observations[0].category,
+        Category::EnvironmentPrerequisite
+    );
+}
+
+#[test]
 fn outcome_reasons_preserve_typed_causes_repair_history_and_current_state() {
     let log = events(vec![
         created(),

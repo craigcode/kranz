@@ -110,6 +110,28 @@ fn load_points_at_project_config_under_repo_root() {
     assert_eq!(cfg.worker.model, "kranz-test-model");
 }
 
+/// The 5 GiB disk floor is the loaded config's default, not the compiled-in
+/// one: a config built in code has no floor, so a test that runs a mission
+/// does not depend on the host's free space.
+#[test]
+fn load_applies_the_default_disk_floor_and_keeps_an_explicit_zero() {
+    assert_eq!(MissionConfig::default().disk_floor_bytes, None);
+    assert_eq!(kranz_engine::disk_footprint::effective_floor(None), 0);
+
+    let repo = tempfile::tempdir().unwrap();
+    let kranz_dir = repo.path().join(".kranz");
+    std::fs::create_dir_all(&kranz_dir).unwrap();
+    let loaded = config::load(repo.path()).unwrap();
+    // A real ~/.kranz/config.json may set its own floor; without one the
+    // default applies. Either way a loaded config always carries a value.
+    assert!(loaded.disk_floor_bytes.is_some());
+
+    let explicit = repo.path().join("operator.json");
+    std::fs::write(&explicit, r#"{ "diskFloorBytes": 0 }"#).unwrap();
+    let cfg = config::load_layers(&[explicit]).unwrap();
+    assert_eq!(cfg.disk_floor_bytes, Some(0));
+}
+
 #[test]
 fn unparseable_config_file_is_a_config_error_naming_the_file() {
     let dir = tempfile::tempdir().unwrap();

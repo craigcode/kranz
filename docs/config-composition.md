@@ -307,6 +307,18 @@ neither can strip a safety floor, so they are not findings:
   600-second default; every value is clamped to 1..=14400 regardless of
   source (`crates/engine/src/contract_timeout.rs`). Validation rounds and
   the final gate resolve and enforce the same limit.
+- **`diskFloorBytes`**: the free-space floor, in bytes, on the integration
+  worktree's volume. When no config file sets it, `config::load` applies
+  `disk_footprint::DEFAULT_DISK_FLOOR_BYTES` (5 GiB); `0` disables the
+  check. A config built in code without the key has no floor. Refused from the project layer (a repository could otherwise
+  switch off its own disk safeguard), but runtime-patchable by an operator
+  on a running mission (`PatchClass::Runtime` in
+  `crates/engine/src/config.rs`'s `CONFIG_TRUST_RULES`) through
+  `POST /api/missions/<id>/control` with body
+  `{"kind":"config-change","patch":{"diskFloorBytes":<bytes>}}`. Editing the
+  config file only shapes future missions, not one already running. Checked
+  at milestone boundaries (`crates/engine/src/disk_footprint.rs`); falling
+  below the floor blocks the milestone with `BlockCause::Disk`.
 
 ## Findings and dispositions
 

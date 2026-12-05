@@ -63,6 +63,9 @@ pub struct BlockedCauses {
     pub validation: u64,
     pub authentication: u64,
     pub operator: u64,
+    /// Free disk space on the mission worktree's volume fell below the
+    /// operator's disk floor.
+    pub disk: u64,
     /// Anything else (unknown typed causes or unclassified legacy reasons).
     pub other: u64,
 }
@@ -83,6 +86,7 @@ fn classify_block(reason: &str, context: Option<&BlockContext>) -> &'static str 
             BlockCause::Validation => "validation",
             BlockCause::Authentication => "authentication",
             BlockCause::Operator => "operator",
+            BlockCause::Disk => "disk",
             BlockCause::Unknown => "other",
         };
     }
@@ -143,6 +147,7 @@ fn fold_mission(health: &mut ContractHealth, events: &[Event]) {
                 "validation" => health.blocked.validation += 1,
                 "authentication" => health.blocked.authentication += 1,
                 "operator" => health.blocked.operator += 1,
+                "disk" => health.blocked.disk += 1,
                 _ => health.blocked.other += 1,
             },
             _ => {}
@@ -218,6 +223,7 @@ mod tests {
             (BlockCause::ValidatorTamper, "validator-tamper"),
             (BlockCause::ReviewerIndependence, "reviewer-independence"),
             (BlockCause::WorkspaceCheck, "workspace-check"),
+            (BlockCause::Disk, "disk"),
             (BlockCause::Unknown, "other"),
         ] {
             let context = BlockContext::engine(cause);
@@ -242,6 +248,24 @@ mod tests {
         };
         fold_mission(&mut health, &[event]);
         assert_eq!(health.blocked.validator_tamper, 1);
+        assert_eq!(health.blocked.other, 0);
+    }
+
+    #[test]
+    fn disk_footprint_contract_health_counts_disk_blocks() {
+        let mut health = ContractHealth::default();
+        let event = Event {
+            seq: 1,
+            ts: chrono::Utc::now(),
+            mission_id: "m-disk".into(),
+            kind: EventKind::MilestoneBlocked {
+                milestone_id: "ms-1".into(),
+                reason: "free disk space fell below the operator floor".into(),
+                block_context: Some(BlockContext::engine(BlockCause::Disk)),
+            },
+        };
+        fold_mission(&mut health, &[event]);
+        assert_eq!(health.blocked.disk, 1);
         assert_eq!(health.blocked.other, 0);
     }
 

@@ -5,6 +5,16 @@ Notable user-visible changes are documented here. This project follows
 
 ## Unreleased
 
+- Added: the engine now records the integration worktree's disk size and
+  the free space on its volume at milestone boundaries, and blocks the
+  milestone with a disk cause naming the size and path when free space
+  falls below `diskFloorBytes` (default 5 GiB; `0` disables the check).
+- Added: `kranz abandon` and `kranz clean` now report the size of any
+  ignored files (build output, a local `.env`, etc.) left in a kept
+  mission worktree, and accept `--remove-ignored` to delete that
+  ignored-only content and report the discarded size. Without the flag,
+  nothing uncommitted is ever removed; a worktree with modified or
+  untracked files is always kept regardless of the flag.
 - Security: `kranz serve --token`/`--read-token` and `kranz release --token`
   no longer accept a value on the command line (any local process can read
   argv); use `--token-file`/`--read-token-file` or `$KRANZ_TOKEN`/

@@ -185,6 +185,10 @@ fn block_category(context: Option<BlockContext>) -> Category {
             cause: BlockCause::Authentication,
         }) => Category::EnvironmentPrerequisite,
         Some(BlockContext {
+            owner: BlockOwner::Engine,
+            cause: BlockCause::Disk,
+        }) => Category::EnvironmentPrerequisite,
+        Some(BlockContext {
             owner: BlockOwner::Operator,
             cause: BlockCause::Operator,
         }) => Category::HumanPolicyBoundary,
