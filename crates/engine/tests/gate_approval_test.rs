@@ -419,11 +419,16 @@ async fn gate_subprocess_v1_config_cannot_remove_approved_evaluators() {
         .unwrap();
     assert_eq!(result.unwrap(), MissionStatus::Complete);
     assert_eq!(engine.state().config.pack_dir.as_deref(), Some("pack"));
-    assert!(engine
-        .state()
-        .recent_decisions
+    // Read the log, not `recent_decisions`: that window keeps the last ten
+    // decisions, and the per-milestone disk footprint records now fill it.
+    assert!(EventLog::read_events(&engine.paths().events_file())
+        .unwrap()
         .iter()
-        .any(|s| s.contains("not runtime-patchable")));
+        .any(|e| matches!(
+            &e.kind,
+            EventKind::OrchestratorDecision { summary, .. }
+                if summary.contains("not runtime-patchable")
+        )));
     let state = engine.state().clone();
     let paths = engine.paths().clone();
     drop(engine);
