@@ -18,9 +18,9 @@ Seen on 2026-12-05: the container proof `gate_subprocess_v1_config_cannot_remove
 
 The same fold clears `pending_user_messages`. On the main loop the user-message consult runs before both recording points, so a queued operator message is read first. That ordering is the only thing protecting it, and nothing tests it.
 
-## D-X operator decision
+## D-X operator decision (DECIDED 2026-12-05: D-X1)
 
-Where does a footprint record go?
+Where does a footprint record go? The operator chose D-X1: a new additive event kind that the reducer keeps out of `recent_decisions` and that does not clear queued messages. The options are kept for the record.
 
 - D-X1: its own event kind. A new additive event carries the figures. The reducer does not fold it into `recent_decisions` and does not clear queued messages. This is a schema addition, so it goes through a `contractChangeRequest`.
 - D-X2: stay an `orchestrator.decision`, marked. The reducer recognises a footprint record and skips the window and the message clear for it. No new event kind, but the reducer branches on a decision's content.
