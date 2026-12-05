@@ -2,7 +2,7 @@
 title: Inviolable invariants
 owner: agent
 freshness: check-on-touch
-last_verified: 2026-12-04
+last_verified: 2026-12-05
 verified_against:
   - crates/engine/src/command_output.rs
   - crates/engine/src/permissions.rs
@@ -41,6 +41,8 @@ verified_against:
   - crates/engine/src/scrub.rs
   - crates/engine/src/types.rs
 ---
+
+Rechecked 2026-12-05 (UTC) against the mission disk footprint change: `types.rs` gained the operator-only `diskFloorBytes` setting and the `disk` block cause, and `config::load` applies the 5 GiB default. Nothing this note states changed.
 
 Rechecked 2026-12-04 (UTC): the commit landing this note's changes recorded
 at 2026-12-04 UTC (past midnight); nothing further changed.

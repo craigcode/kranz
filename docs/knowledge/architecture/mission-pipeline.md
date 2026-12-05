@@ -2,7 +2,7 @@
 title: Mission pipeline & event-sourced core
 owner: agent
 freshness: check-on-touch
-last_verified: 2026-12-04
+last_verified: 2026-12-05
 verified_against:
   - crates/engine/src/command_output.rs
   - crates/engine/src/contract_timeout.rs
@@ -44,6 +44,8 @@ verified_against:
   - crates/engine/tests/reducer_test.rs
   - docs/design.md
 ---
+
+Rechecked 2026-12-05 (UTC) against the mission disk footprint change: `types.rs` gained the operator-only `diskFloorBytes` setting and the `disk` block cause, and `config::load` applies the 5 GiB default. Nothing this note states changed.
 
 Rechecked 2026-12-04 (UTC): the commit landing this note's changes recorded
 at 2026-12-04 UTC (past midnight); nothing further changed.
