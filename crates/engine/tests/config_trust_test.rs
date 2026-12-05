@@ -49,6 +49,9 @@ fn sensitive_keys_and_children_preserve_project_operator_and_inbox_policies() {
         // Existing exception: project files cannot relax this floor, while
         // either runtime source may tune it. Consolidation must not widen it.
         ("allowBelowDefaultWorkerModel".to_owned(), true, true),
+        // Same exception for the disk-floor safeguard: the project layer
+        // must not relax it, but an operator may tune it at runtime.
+        ("diskFloorBytes".to_owned(), true, true),
     ];
     for key in [
         "workerIsolation",

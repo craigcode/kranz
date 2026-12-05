@@ -15,7 +15,7 @@ The report classifies structured events, never words in an error message.
 
 | Category | Recorded evidence |
 | --- | --- |
-| Environment prerequisite | An engine-owned block with the explicit `authentication` cause. Other setup failures remain unknown unless their producer records a supported structured cause. |
+| Environment prerequisite | An engine-owned block with the explicit `authentication` or `disk` cause. Other setup failures remain unknown unless their producer records a supported structured cause. |
 | Reported defect | A finding from a recorded native validator run; or a failed external judgment evaluation with findings. This records the checker's judgment, not an independently established root cause. |
 | Human/policy boundary | Operator blocks, typed grant/security/independence blocks, the engine's out-of-contract finding, validator tamper events, permission/grant requests and denials, questions, proposed plan revisions, external escalation, or a stage resolution that blocks/requires a human. |
 | Interrupted | An explicit pause or interrupt request. The request alone does not prove that a process was killed or explain why it was interrupted. |

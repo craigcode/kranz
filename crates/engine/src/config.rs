@@ -565,6 +565,12 @@ const CONFIG_TRUST_RULES: &[ConfigTrustRule] = &[
         PatchClass::Never,
         "it sets how long engine-run contract commands may run before they are killed",
     ),
+    ConfigTrustRule::operator_only(
+        "diskFloorBytes",
+        PatchClass::Runtime,
+        "it sets the free-space floor below which the engine blocks a mission; a repository \
+         may not set it, but the operator may change it on a running mission",
+    ),
 ];
 
 fn config_trust_rule(normalized: &str) -> Option<&'static ConfigTrustRule> {
@@ -792,7 +798,12 @@ pub fn load(repo_root: &Path) -> Result<MissionConfig> {
         layers.push((global, Layer::Global));
     }
     layers.push((paths::project_config(repo_root), Layer::Project));
-    let cfg = load_layers_with_roles(&layers)?;
+    let mut cfg = load_layers_with_roles(&layers)?;
+    // The operator's default floor. Applied here, not in
+    // `MissionConfig::default()`, so only a config loaded for a real run
+    // carries it.
+    cfg.disk_floor_bytes
+        .get_or_insert(crate::disk_footprint::DEFAULT_DISK_FLOOR_BYTES);
     validate_claude_binary(&cfg, repo_root)?;
     Ok(cfg)
 }
@@ -3078,6 +3089,35 @@ mod tests {
             msg.contains("contractCommandTimeoutSecs"),
             "the refusal must name the key: {msg}"
         );
+    }
+
+    #[test]
+    fn disk_footprint_floor_key_is_refused_from_the_project_layer() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project.json");
+        std::fs::write(
+            &project,
+            serde_json::json!({ "diskFloorBytes": 1024 }).to_string(),
+        )
+        .unwrap();
+        let err = load_layers_with_roles(&[(project, Layer::Project)])
+            .expect_err("diskFloorBytes must be refused from the project layer");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("diskFloorBytes"),
+            "the refusal must name the key: {msg}"
+        );
+    }
+
+    #[test]
+    fn disk_footprint_floor_key_is_runtime_patchable_by_the_operator() {
+        let merged = apply_validated_patch_from(
+            &MissionConfig::default(),
+            &serde_json::json!({ "diskFloorBytes": 0 }),
+            PatchSource::Inbox,
+        )
+        .expect("diskFloorBytes must be runtime-patchable from the control inbox");
+        assert_eq!(merged.disk_floor_bytes, Some(0));
     }
 
     #[test]

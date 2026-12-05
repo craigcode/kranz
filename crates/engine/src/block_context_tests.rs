@@ -86,6 +86,14 @@ fn typed_block_context_unblock_metrics_ignore_text_and_only_fallback_for_old_log
 }
 
 #[test]
+fn disk_footprint_block_cause_disk_round_trips_as_disk() {
+    let value = serde_json::json!({"owner": "engine", "cause": "disk"});
+    let context: BlockContext = serde_json::from_value(value.clone()).unwrap();
+    assert_eq!(context, BlockContext::engine(BlockCause::Disk));
+    assert_eq!(serde_json::to_value(context).unwrap(), value);
+}
+
+#[test]
 fn typed_block_context_wire_is_additive_but_explicit_null_is_not_legacy() {
     for kind in ["milestone.blocked", "milestone.unblocked"] {
         let old = event(kind, "original reason", None);

@@ -2346,7 +2346,8 @@ fn parses_abandon() {
         cli.command,
         Command::Abandon {
             id: None,
-            reason: None
+            reason: None,
+            remove_ignored: false
         }
     ));
 
@@ -2354,9 +2355,14 @@ fn parses_abandon() {
     let cli =
         Cli::try_parse_from(["kranz", "abandon", "m-42", "--reason", "cut from scope"]).unwrap();
     match cli.command {
-        Command::Abandon { id, reason } => {
+        Command::Abandon {
+            id,
+            reason,
+            remove_ignored,
+        } => {
             assert_eq!(id.as_deref(), Some("m-42"));
             assert_eq!(reason.as_deref(), Some("cut from scope"));
+            assert!(!remove_ignored);
         }
         other => panic!("expected Abandon, got {other:?}"),
     }
@@ -2374,7 +2380,8 @@ fn parses_clean() {
         cli.command,
         Command::Clean {
             yes: false,
-            all: false
+            all: false,
+            remove_ignored: false
         }
     ));
 
@@ -2383,7 +2390,8 @@ fn parses_clean() {
         cli.command,
         Command::Clean {
             yes: true,
-            all: true
+            all: true,
+            remove_ignored: false
         }
     ));
 
@@ -2392,7 +2400,8 @@ fn parses_clean() {
         cli.command,
         Command::Clean {
             yes: true,
-            all: false
+            all: false,
+            remove_ignored: false
         }
     ));
 }
@@ -2583,7 +2592,7 @@ fn remove_missions_deletes_selected_and_keeps_index_and_others() {
     fs::write(missions_dir.join("index.md"), "# Kranz missions\n").unwrap();
 
     let entries = commands::select_cleanable(repo, false);
-    let removed = commands::remove_missions(repo, &entries, false);
+    let removed = commands::remove_missions(repo, &entries, false, false);
     assert_eq!(
         removed,
         vec!["m-failed".to_string()],
@@ -2684,7 +2693,7 @@ fn remove_missions_removes_clean_worktrees_and_keeps_dirty_ones() {
     fs::write(dirty_feature.join("uncommitted.txt"), "only copy\n").unwrap();
 
     let entries = commands::select_cleanable(repo, false);
-    let removed = commands::remove_missions(repo, &entries, false);
+    let removed = commands::remove_missions(repo, &entries, false, false);
     assert_eq!(removed, vec!["m-failed".to_string()]);
 
     assert!(
@@ -2704,6 +2713,182 @@ fn remove_missions_removes_clean_worktrees_and_keeps_dirty_ones() {
         branches.contains("kranz/mission-m-failed"),
         "no branch is deleted: {branches}"
     );
+}
+
+/// Shared setup for the `disk_footprint_abandon_*` tests: a real repo with a
+/// non-terminal mission and an integration worktree whose only uncommitted
+/// content is `N` bytes of ignored build output. Returns the repo tempdir
+/// (kept alive), the mission id, the worktree path, and `N`.
+fn disk_footprint_abandon_fixture() -> (tempfile::TempDir, String, PathBuf, u64) {
+    kranz_engine::test_dirs::remove_git_config_at_exit();
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = fs::canonicalize(tmp.path()).unwrap();
+    let repo_path = repo.as_path();
+    if !git(repo_path, &["init", "-b", "main"]).status.success() {
+        assert!(git(repo_path, &["init"]).status.success());
+    }
+    assert!(git(repo_path, &["config", "user.name", "kranz-test"])
+        .status
+        .success());
+    assert!(
+        git(repo_path, &["config", "user.email", "test@kranz.local"])
+            .status
+            .success()
+    );
+    fs::write(repo_path.join("README.md"), "seed\n").unwrap();
+    fs::write(repo_path.join(".gitignore"), ".kranz/\n").unwrap();
+    assert!(git(repo_path, &["add", "-A"]).status.success());
+    assert!(git(repo_path, &["commit", "-m", "seed"]).status.success());
+
+    let mission_id = "m-ignored".to_string();
+    write_events(repo_path, &mission_id, vec![created_kind("g", &mission_id)]);
+
+    let integration = kranz_engine::orchestrator::mission_worktree_path(repo_path, &mission_id);
+    fs::create_dir_all(integration.parent().unwrap()).unwrap();
+    let added = git(
+        repo_path,
+        &[
+            "-c",
+            "core.autocrlf=false",
+            "worktree",
+            "add",
+            "-b",
+            &format!("kranz/mission-{mission_id}"),
+            integration.to_str().unwrap(),
+            "HEAD",
+        ],
+    );
+    assert!(
+        added.status.success(),
+        "{}",
+        String::from_utf8_lossy(&added.stderr)
+    );
+
+    fs::write(integration.join(".gitignore"), "build-output/\n").unwrap();
+    assert!(git(&integration, &["add", ".gitignore"]).status.success());
+    assert!(git(&integration, &["commit", "-m", "ignore build output"])
+        .status
+        .success());
+
+    let build_output = integration.join("build-output");
+    fs::create_dir_all(&build_output).unwrap();
+    let n: u64 = 4096;
+    fs::write(build_output.join("artifact.bin"), vec![0u8; n as usize]).unwrap();
+
+    (tmp, mission_id, integration, n)
+}
+
+#[test]
+fn disk_footprint_abandon_prints_ignored_size_and_keeps_the_worktree() {
+    let (_tmp, mission_id, integration, n) = disk_footprint_abandon_fixture();
+    let repo_root = fs::canonicalize(_tmp.path()).unwrap();
+
+    let child_tmp = tempfile::tempdir().expect("create child tempdir");
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_kranz"))
+        .args([
+            "--repo",
+            repo_root.to_str().unwrap(),
+            "abandon",
+            &mission_id,
+        ])
+        .env("TMPDIR", child_tmp.path())
+        .env("TEMP", child_tmp.path())
+        .env("TMP", child_tmp.path())
+        .output()
+        .expect("spawn kranz abandon");
+    assert!(
+        output.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let kept_dir = integration.is_dir();
+    let kept_file = integration
+        .join("build-output")
+        .join("artifact.bin")
+        .is_file();
+    // The kept worktree lives in the system temp directory, outside the
+    // fixture's TempDir, so the test removes it before any assertion can
+    // panic past this point.
+    let _ = fs::remove_dir_all(&integration);
+    assert!(
+        // By directory name: git prints `C:/...` on Windows, which matches
+        // neither the native nor the canonical spelling of the path.
+        stderr.contains(integration.file_name().unwrap().to_str().unwrap()),
+        "stderr should name the kept worktree path: {stderr}"
+    );
+    assert!(
+        stderr.contains(&format!("({n} bytes)")),
+        "stderr should report the exact ignored byte count: {stderr}"
+    );
+    assert!(kept_dir, "worktree directory is kept");
+    assert!(kept_file, "ignored file is kept without --remove-ignored");
+}
+
+#[test]
+fn disk_footprint_abandon_remove_ignored_removes_build_output() {
+    let (_tmp, mission_id, integration, n) = disk_footprint_abandon_fixture();
+    let repo_root = fs::canonicalize(_tmp.path()).unwrap();
+
+    let child_tmp = tempfile::tempdir().expect("create child tempdir");
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_kranz"))
+        .args([
+            "--repo",
+            repo_root.to_str().unwrap(),
+            "abandon",
+            &mission_id,
+            "--remove-ignored",
+        ])
+        .env("TMPDIR", child_tmp.path())
+        .env("TEMP", child_tmp.path())
+        .env("TMP", child_tmp.path())
+        .output()
+        .expect("spawn kranz abandon --remove-ignored");
+    assert!(
+        output.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("discarded"),
+        "stdout should report the discarded size: {stdout}"
+    );
+    assert!(
+        stdout.contains(&format!("({n} bytes)")),
+        "stdout should report the exact discarded byte count: {stdout}"
+    );
+    assert!(
+        !integration.exists(),
+        "--remove-ignored removes an ignored-only worktree"
+    );
+}
+
+#[test]
+fn disk_footprint_clean_and_abandon_parse_remove_ignored() {
+    let cli = Cli::try_parse_from(["kranz", "abandon", "m-1"]).unwrap();
+    match cli.command {
+        Command::Abandon { remove_ignored, .. } => assert!(!remove_ignored),
+        other => panic!("expected Abandon, got {other:?}"),
+    }
+    let cli = Cli::try_parse_from(["kranz", "abandon", "m-1", "--remove-ignored"]).unwrap();
+    match cli.command {
+        Command::Abandon { remove_ignored, .. } => assert!(remove_ignored),
+        other => panic!("expected Abandon, got {other:?}"),
+    }
+
+    let cli = Cli::try_parse_from(["kranz", "clean"]).unwrap();
+    match cli.command {
+        Command::Clean { remove_ignored, .. } => assert!(!remove_ignored),
+        other => panic!("expected Clean, got {other:?}"),
+    }
+    let cli = Cli::try_parse_from(["kranz", "clean", "--remove-ignored"]).unwrap();
+    match cli.command {
+        Command::Clean { remove_ignored, .. } => assert!(remove_ignored),
+        other => panic!("expected Clean, got {other:?}"),
+    }
 }
 
 #[test]
@@ -2732,7 +2917,7 @@ fn clean_prunes_missions_index() {
     .unwrap();
 
     let entries = commands::select_cleanable(repo, false);
-    let removed = commands::remove_missions(repo, &entries, false);
+    let removed = commands::remove_missions(repo, &entries, false, false);
     assert_eq!(removed, vec!["m-failed".to_string()]);
 
     let index = fs::read_to_string(missions_dir.join("index.md")).unwrap();
@@ -2976,7 +3161,7 @@ Add rate limiting.
         // The child leaves its empty git config in its temp directory; give
         // it one this test removes.
         let child_tmp = tempfile::tempdir().expect("create child tempdir");
-        let output = Command::new(env!("CARGO_BIN_EXE_kranz"))
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_kranz"))
             .args(["--repo", root.to_str().unwrap(), "abandon", &mission_id])
             .env("TMPDIR", child_tmp.path())
             .env("TEMP", child_tmp.path())

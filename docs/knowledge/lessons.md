@@ -2,7 +2,7 @@
 title: Lessons — curated index
 owner: mixed
 freshness: check-on-touch
-last_verified: 2026-12-04
+last_verified: 2026-12-05
 verified_against:
   - .kranz/lessons/index.md
   - crates/engine/src/lessons.rs
@@ -10,6 +10,8 @@ verified_against:
   - AGENTS.md
   - docs/knowledge/decisions/inviolable-invariants.md
 ---
+
+Rechecked 2026-12-05 (UTC): `inviolable-invariants.md` gained only a dated recheck line for the disk floor change. No lesson entry changed.
 
 Rechecked 2026-12-04 (UTC) against `AGENTS.md`'s rule 5 change (the
 anti-vacuity recipe became a visible form) and the inviolable-invariants

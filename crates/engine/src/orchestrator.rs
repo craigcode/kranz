@@ -48,12 +48,16 @@ use crate::contract_sweep;
 use crate::control;
 use crate::cost;
 use crate::digest;
+use crate::disk_footprint::{self, FloorCheck, TreeSize};
+use crate::disk_preflight;
 use crate::error::{EngineError, Result};
 use crate::event_log::{EventLog, LockForce};
 use crate::events::{Event, EventKind};
 use crate::findings::{synthesize_fix_specs, FindingsConversion, FixFeatureSpec};
 use crate::gate_results;
-use crate::git_ops::{with_kranz_trailers, CommitInfo, GitRepo, KranzCommitMetadata};
+use crate::git_ops::{
+    with_kranz_trailers, CommitInfo, GitRepo, IgnoredPolicy, KranzCommitMetadata, WorktreeRemoval,
+};
 use crate::judgement::{lesson_provenance_clean, JudgementOutcome};
 use crate::knowledge::{self, KnowledgeQuery};
 use crate::mission_catalog::{is_terminal_status, mark_mission_index_report};
@@ -923,6 +927,45 @@ impl MissionEngine {
     /// ticket.
     pub fn record_decision(&mut self, summary: &str, detail: Option<String>) -> Result<()> {
         self.emit_decision(summary, detail)
+    }
+
+    /// Measure the integration worktree at a milestone boundary (`"start"`
+    /// or `"validation"`), record it as an `orchestrator.decision`, and
+    /// return the measured size plus whether free space on the worktree's
+    /// volume has fallen below the operator floor. Called once at milestone
+    /// start and once at the top of the validation round — never per
+    /// feature or per command, so the time-bounded walk never sits on the
+    /// hot path.
+    fn record_disk_footprint(
+        &mut self,
+        milestone_id: &str,
+        boundary: &str,
+    ) -> Result<(disk_footprint::TreeSize, FloorCheck)> {
+        let path = self.active_repo().root().to_path_buf();
+        let size = disk_footprint::measure_tree(&path, disk_footprint::MILESTONE_WALK_LIMITS);
+        let free = disk_preflight::available_bytes(&path);
+        let floor = disk_footprint::effective_floor(self.state.config.disk_floor_bytes);
+        let path_display = path.display();
+        let summary = disk_footprint::footprint_summary(
+            milestone_id,
+            boundary,
+            &path_display.to_string(),
+            size,
+            free,
+            floor,
+        );
+        let detail = serde_json::json!({
+            "boundary": boundary,
+            "milestoneId": milestone_id,
+            "worktreePath": path_display.to_string(),
+            "worktreeBytes": size.bytes,
+            "worktreeComplete": size.complete,
+            "freeBytes": free,
+            "floorBytes": floor,
+        })
+        .to_string();
+        self.emit_decision(&summary, Some(detail))?;
+        Ok((size, disk_footprint::check_floor(free, floor)))
     }
 
     /// Choose the backend for a role and return a config clone whose role
@@ -3205,9 +3248,31 @@ impl MissionEngine {
                 let start_sha = self.active_repo().head_sha()?;
                 let milestone_id = self.state.mission.milestones[mi].id.clone();
                 self.emit(EventKind::MilestoneStarted {
-                    milestone_id,
+                    milestone_id: milestone_id.clone(),
                     start_sha,
                 })?;
+                let (size, floor_check) = self.record_disk_footprint(&milestone_id, "start")?;
+                if let FloorCheck::Below {
+                    free_bytes,
+                    floor_bytes,
+                } = floor_check
+                {
+                    let path = self.active_repo().root().display().to_string();
+                    let reason = disk_footprint::floor_block_reason(
+                        &milestone_id,
+                        "start",
+                        &path,
+                        size,
+                        free_bytes,
+                        floor_bytes,
+                    );
+                    self.emit(EventKind::MilestoneBlocked {
+                        block_context: Some(BlockContext::engine(BlockCause::Disk)),
+                        milestone_id,
+                        reason,
+                    })?;
+                    continue;
+                }
             }
 
             // Parallel-within-milestone (roadmap M3), STRICTLY gated: only when
@@ -6266,6 +6331,28 @@ impl MissionEngine {
         self.emit(EventKind::MilestoneValidating {
             milestone_id: milestone_id.clone(),
         })?;
+        let (size, floor_check) = self.record_disk_footprint(&milestone_id, "validation")?;
+        if let FloorCheck::Below {
+            free_bytes,
+            floor_bytes,
+        } = floor_check
+        {
+            let path = self.active_repo().root().display().to_string();
+            let reason = disk_footprint::floor_block_reason(
+                &milestone_id,
+                "validation",
+                &path,
+                size,
+                free_bytes,
+                floor_bytes,
+            );
+            self.emit(EventKind::MilestoneBlocked {
+                block_context: Some(BlockContext::engine(BlockCause::Disk)),
+                milestone_id,
+                reason,
+            })?;
+            return Ok(());
+        }
         if let Some(policy) = self.state.mission.reviewer_independence {
             if (policy.scrutiny && self.state.config.skip_scrutiny)
                 || (policy.functional && self.state.config.skip_functional)
@@ -8848,13 +8935,20 @@ fn repo_worktree_namespace(repo_root: &std::path::Path) -> String {
         .collect()
 }
 
-/// What [`remove_clean_mission_worktrees`] did.
+/// What [`remove_clean_mission_worktrees`] / [`remove_mission_worktrees`] did.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct MissionWorktreeCleanup {
     /// Worktree directories that were removed.
     pub removed: Vec<PathBuf>,
     /// Worktree directories left in place, each with the reason.
     pub kept: Vec<(PathBuf, String)>,
+    /// Kept worktrees that hold ignored files, with their measured size.
+    /// A subset of `kept`: every path here also appears there.
+    pub kept_ignored: Vec<(PathBuf, TreeSize)>,
+    /// Worktrees removed under [`IgnoredPolicy::Remove`] whose only
+    /// uncommitted content was ignored files, with the size discarded with
+    /// them. A subset of `removed`: every path here also appears there.
+    pub removed_ignored: Vec<(PathBuf, TreeSize)>,
     /// Set when no worktree was looked at, with the reason. `removed` and
     /// `kept` are then empty, and the mission may still have worktrees.
     pub not_attempted: Option<String>,
@@ -8895,6 +8989,19 @@ pub struct MissionWorktreeCleanup {
 pub fn remove_clean_mission_worktrees(
     repo_root: &std::path::Path,
     mission_id: &str,
+) -> MissionWorktreeCleanup {
+    remove_mission_worktrees(repo_root, mission_id, IgnoredPolicy::Keep)
+}
+
+/// [`remove_clean_mission_worktrees`] generalized with an [`IgnoredPolicy`].
+/// Under [`IgnoredPolicy::Remove`] a worktree whose only uncommitted
+/// content is ignored files is removed instead of kept; everything else —
+/// which worktrees are even considered, how a modified or untracked file
+/// keeps one, that no branch is ever deleted — is unchanged.
+pub fn remove_mission_worktrees(
+    repo_root: &std::path::Path,
+    mission_id: &str,
+    policy: IgnoredPolicy,
 ) -> MissionWorktreeCleanup {
     let mut cleanup = MissionWorktreeCleanup::default();
     let Ok(repo) = GitRepo::open(repo_root) else {
@@ -8945,9 +9052,19 @@ pub fn remove_clean_mission_worktrees(
             // provably ours, so not ours to remove or to report.
             continue;
         }
-        match repo.remove_worktree_if_clean(&path) {
-            Ok(None) => cleanup.removed.push(path),
-            Ok(Some(reason)) => cleanup.kept.push((path, reason)),
+        match repo.remove_worktree_with_policy(&path, policy) {
+            Ok(WorktreeRemoval::Removed { discarded_ignored }) => {
+                if let Some(size) = discarded_ignored {
+                    cleanup.removed_ignored.push((path.clone(), size));
+                }
+                cleanup.removed.push(path);
+            }
+            Ok(WorktreeRemoval::Kept { reason, ignored }) => {
+                if let Some(size) = ignored {
+                    cleanup.kept_ignored.push((path.clone(), size));
+                }
+                cleanup.kept.push((path, reason));
+            }
             Err(error) => cleanup.kept.push((path, error.to_string())),
         }
     }
@@ -10853,7 +10970,10 @@ pub(crate) mod tests {
             return;
         };
 
-        let mut cfg = MissionConfig::default();
+        let mut cfg = MissionConfig {
+            disk_floor_bytes: Some(0),
+            ..MissionConfig::default()
+        };
         cfg.validator_scrutiny.backend = Some("codex".to_string());
         cfg.skip_functional = true;
         cfg.validator_allow_uncontained_degrade = true;
@@ -10922,7 +11042,10 @@ pub(crate) mod tests {
             return;
         };
 
-        let mut cfg = MissionConfig::default();
+        let mut cfg = MissionConfig {
+            disk_floor_bytes: Some(0),
+            ..MissionConfig::default()
+        };
         cfg.validator_scrutiny.backend = Some("droid".to_string());
         cfg.skip_functional = true;
         cfg.validator_allow_uncontained_degrade = true;
@@ -11558,6 +11681,7 @@ pub(crate) mod tests {
             skip_functional: true,
             worker_isolation: WorkerIsolation::Checkout,
             validator_allow_uncontained_degrade: true,
+            disk_floor_bytes: Some(0),
             ..MissionConfig::default()
         };
         let mut engine = MissionEngine::create(backend, &root, "goal", cfg).unwrap();
@@ -11599,6 +11723,81 @@ pub(crate) mod tests {
         );
     }
 
+    /// The validation-boundary floor check (orchestrator.rs:6332-6356) is a
+    /// distinct code path from the milestone-start one: a floor that is
+    /// clear at start but raised before validation — exactly what the
+    /// runtime-patchable `diskFloorBytes` control-inbox command allows an
+    /// operator to do mid-milestone — must still block, and must do so
+    /// before any validator worker is spawned.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn disk_floor_breached_only_at_validation_blocks_the_milestone() {
+        let Some((_dir, root)) = lessons_test_repo() else {
+            return;
+        };
+        let mock = Arc::new(crate::backend_mock::MockBackend::with_scripts(vec![]));
+        let backend: Arc<dyn AgentBackend> = mock;
+        let cfg = MissionConfig {
+            skip_functional: true,
+            worker_isolation: WorkerIsolation::Checkout,
+            disk_floor_bytes: Some(0),
+            ..MissionConfig::default()
+        };
+        let mut engine = MissionEngine::create(backend, &root, "goal", cfg).unwrap();
+        engine.state.mission.milestones.push(Milestone {
+            id: "ms-1".to_string(),
+            title: "m".to_string(),
+            features: vec![],
+            status: MilestoneStatus::Active,
+            fix_cycles: 0,
+            start_sha: Some(engine.repo.head_sha().unwrap()),
+            validator_guidance: None,
+        });
+
+        // Floor was clear at milestone start; simulate the operator raising
+        // it mid-milestone (same effect as an applied `ConfigChanged` patch)
+        // so only the validation-boundary check trips.
+        engine.state.config.disk_floor_bytes = Some(u64::MAX);
+
+        engine.validation_round(0).await.unwrap();
+
+        assert_eq!(
+            engine.state.mission.milestones[0].status,
+            MilestoneStatus::Blocked
+        );
+
+        let events = EventLog::read_events(&engine.paths.events_file()).expect("read events");
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(&e.kind, EventKind::WorkerSpawned { .. })),
+            "no validator must be spawned once validation blocks on disk: {:?}",
+            events.iter().map(|e| &e.kind).collect::<Vec<_>>()
+        );
+
+        let blocked = events
+            .iter()
+            .find_map(|e| match &e.kind {
+                EventKind::MilestoneBlocked {
+                    milestone_id,
+                    reason,
+                    block_context,
+                } if milestone_id == "ms-1" => Some((reason.clone(), *block_context)),
+                _ => None,
+            })
+            .expect("milestone.blocked for ms-1");
+        assert_eq!(
+            blocked.1,
+            Some(BlockContext::engine(BlockCause::Disk)),
+            "block context must be the engine disk cause"
+        );
+        assert!(
+            blocked.0.contains("ms-1 validation"),
+            "reason must name the validation boundary: {}",
+            blocked.0
+        );
+    }
+
     // ---------------------------------------------------------------------------
     // validator immutability: snapshot isolation + tripwire
     // (ticket validator-immutability-proof and its snapshot follow-up)
@@ -11620,6 +11819,7 @@ pub(crate) mod tests {
             skip_functional: true,
             worker_isolation: WorkerIsolation::Checkout,
             validator_allow_uncontained_degrade: true,
+            disk_floor_bytes: Some(0),
             ..MissionConfig::default()
         };
         let mut engine = MissionEngine::create(backend, root, "goal", cfg).unwrap();
@@ -11654,6 +11854,7 @@ pub(crate) mod tests {
             skip_scrutiny: true,
             worker_isolation: WorkerIsolation::Checkout,
             validator_allow_uncontained_degrade: true,
+            disk_floor_bytes: Some(0),
             ..MissionConfig::default()
         };
         let mut engine = MissionEngine::create(backend, &root, "goal", cfg).unwrap();
@@ -12364,6 +12565,7 @@ pub(crate) mod tests {
             skip_functional: true,
             max_fix_cycles_per_milestone: 2,
             validator_allow_uncontained_degrade: true,
+            disk_floor_bytes: Some(0),
             ..MissionConfig::default()
         };
         cfg.worker.backend = Some("local".to_string());
@@ -12471,6 +12673,7 @@ pub(crate) mod tests {
             skip_functional: true,
             max_fix_cycles_per_milestone: 2,
             validator_allow_uncontained_degrade: true,
+            disk_floor_bytes: Some(0),
             ..MissionConfig::default()
         };
         cfg.worker.backend = Some("local".to_string());
@@ -12683,6 +12886,7 @@ pub(crate) mod tests {
         let mut cfg = MissionConfig {
             skip_scrutiny: true,
             worker_isolation: WorkerIsolation::Checkout,
+            disk_floor_bytes: Some(0),
             ..MissionConfig::default()
         };
         cfg.validator_functional.backend = Some("local".to_string());
@@ -13217,6 +13421,7 @@ pub(crate) mod tests {
             skip_functional: true,
             validator_allow_uncontained_degrade: true,
             worker_isolation: WorkerIsolation::Checkout,
+            disk_floor_bytes: Some(0),
             ..MissionConfig::default()
         };
         let mut engine = MissionEngine::create(mock.clone(), &root, "goal", cfg).unwrap();
@@ -13363,6 +13568,7 @@ pub(crate) mod tests {
             skip_functional: true,
             max_fix_cycles_per_milestone: 2,
             validator_allow_uncontained_degrade: true,
+            disk_floor_bytes: Some(0),
             ..MissionConfig::default()
         };
         cfg.worker.backend = Some("local".to_string());
@@ -14849,7 +15055,10 @@ pub(crate) mod tests {
 
     #[cfg(unix)]
     fn codex_scrutiny_cfg() -> MissionConfig {
-        let mut cfg = MissionConfig::default();
+        let mut cfg = MissionConfig {
+            disk_floor_bytes: Some(0),
+            ..MissionConfig::default()
+        };
         cfg.validator_scrutiny.backend = Some("codex".to_string());
         cfg.skip_functional = true;
         // The codex backend cannot apply the resolved sandbox profile, so
@@ -15302,7 +15511,10 @@ pub(crate) mod tests {
 
     #[cfg(unix)]
     fn droid_scrutiny_cfg() -> MissionConfig {
-        let mut cfg = MissionConfig::default();
+        let mut cfg = MissionConfig {
+            disk_floor_bytes: Some(0),
+            ..MissionConfig::default()
+        };
         cfg.validator_scrutiny.backend = Some("droid".to_string());
         cfg.skip_functional = true;
         // The droid backend cannot apply the resolved sandbox profile, so
@@ -15769,7 +15981,10 @@ pub(crate) mod tests {
 
     #[cfg(unix)]
     fn kimi_scrutiny_cfg() -> MissionConfig {
-        let mut cfg = MissionConfig::default();
+        let mut cfg = MissionConfig {
+            disk_floor_bytes: Some(0),
+            ..MissionConfig::default()
+        };
         cfg.validator_scrutiny.backend = Some("kimi".to_string());
         cfg.skip_functional = true;
         // The kimi backend cannot apply the resolved sandbox profile, so
@@ -17773,6 +17988,7 @@ pub(crate) mod tests {
             skip_scrutiny: true,
             worker_isolation: WorkerIsolation::Checkout,
             validator_allow_uncontained_degrade: true,
+            disk_floor_bytes: Some(0),
             ..MissionConfig::default()
         };
         let mut engine = MissionEngine::create(backend, &root, "goal", cfg).unwrap();
