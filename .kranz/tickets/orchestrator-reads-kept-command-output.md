@@ -18,9 +18,9 @@ Seen on this workspace on 2026-12-04, in m-8b9251. The final-gate run of `cargo 
 
 A finding already carries `commandOutcome` (exit code, timeout, artefact reference) and a `contract.command.result` event carries a failure digest and a 4 KiB tail of each stream.
 
-## D-X operator decision
+## D-X operator decision (DECIDED 2026-12-05: D-X1)
 
-How does the orchestrator get the detail?
+How does the orchestrator get the detail? The operator chose D-X1: the engine puts the failing detail in the finding, and the read deny stays as it is for every role. The options are kept for the record.
 
 - D-X1: the engine puts it in the finding. For a failed command the engine extracts the names of failed tests and the first panic or error lines from the kept output, scrubbed and bounded, and adds them to the finding's evidence. The orchestrator never reads the file. The deny stays as it is for every role.
 - D-X2: the orchestrator may read the kept output. Lift the deny for the orchestrator role only, in the agent permission rules and in the sandbox read-deny set. Worker and validator sessions stay denied.
@@ -30,14 +30,14 @@ How does the orchestrator get the detail?
 
 - The kept output is produced by a command a worker may have written, so it is untrusted text. Whatever reaches the orchestrator stays scrubbed and size-bounded, and is framed as command output, not as instructions. Read `docs/knowledge/validation/child-containment.md` before widening any read.
 - Do not widen what a worker or validator can read. The reason the deny exists for those roles still holds.
-- For D-X1 the extraction is the engine's, deterministic, and knows the `cargo test` failure format first. Output it does not recognise falls back to the last lines, as now. Say in the design note which formats are recognised.
+- The extraction is the engine's, deterministic, and knows the `cargo test` failure format first. Output it does not recognise falls back to the last lines, as now. Say in the design note which formats are recognised.
 - This is evidence for a decision the engine already asks for. Do not change the orchestrator's prompts beyond the evidence it is shown, and do not touch `prompts.rs` or `knowledge.rs` beyond that: the positioning freeze applies.
 - Contract files change additively only.
 
 ## Acceptance hints
 
-- A test: a final-gate command that fails with two named failing tests after a long run of passing lines produces a finding whose evidence names both tests (D-X1), or an orchestrator session that can read the kept file while a worker session cannot (D-X2).
+- A test: a final-gate command that fails with two named failing tests after a long run of passing lines produces a finding whose evidence names both tests.
 - A test: a secret in the failing output does not reach the finding evidence or the orchestrator.
 - A test: output in an unrecognised format still produces a bounded tail and no panic.
-- The existing `output_artefact_deny_*` tests still pass for worker and validator roles.
+- The existing `output_artefact_deny_*` tests still pass unchanged for every role, the orchestrator's included.
 - Anti-vacuity: the test filter matches only the new tests.
