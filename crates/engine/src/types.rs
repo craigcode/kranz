@@ -1852,8 +1852,10 @@ pub struct MissionConfig {
     pub contract_command_timeout_secs: Option<u64>,
     /// Free-space floor in bytes below which the engine blocks a mission at
     /// a milestone boundary, measured on the integration worktree's volume.
-    /// Absent means `disk_footprint::DEFAULT_DISK_FLOOR_BYTES` (5 GiB); 0
-    /// disables the check. Operator-only.
+    /// Absent means no floor, as does 0. `config::load` fills in
+    /// `disk_footprint::DEFAULT_DISK_FLOOR_BYTES` (5 GiB) when no layer set
+    /// the key, so an operator's mission gets the default while a config
+    /// built in code does not depend on the host's free space. Operator-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk_floor_bytes: Option<u64>,
 }

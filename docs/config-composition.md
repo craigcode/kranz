@@ -308,9 +308,9 @@ neither can strip a safety floor, so they are not findings:
   source (`crates/engine/src/contract_timeout.rs`). Validation rounds and
   the final gate resolve and enforce the same limit.
 - **`diskFloorBytes`**: the free-space floor, in bytes, on the integration
-  worktree's volume. Absent means
+  worktree's volume. When no config file sets it, `config::load` applies
   `disk_footprint::DEFAULT_DISK_FLOOR_BYTES` (5 GiB); `0` disables the
-  check. Refused from the project layer (a repository could otherwise
+  check. A config built in code without the key has no floor. Refused from the project layer (a repository could otherwise
   switch off its own disk safeguard), but runtime-patchable by an operator
   on a running mission (`PatchClass::Runtime` in
   `crates/engine/src/config.rs`'s `CONFIG_TRUST_RULES`) through

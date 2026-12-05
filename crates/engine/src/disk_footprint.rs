@@ -151,13 +151,15 @@ fn walk_dir(path: &Path, limits: WalkLimits) -> TreeSize {
 }
 
 /// Default operator floor: 5 GiB of free space on the worktree's volume.
+/// `config::load` applies it when no config layer set the key.
 pub const DEFAULT_DISK_FLOOR_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 
-/// The floor that actually applies: the operator's configured value, or the
-/// default when none was configured. `Some(0)` means "disabled" and is
-/// returned as-is.
+/// The floor that actually applies: the configured value, or 0 (disabled)
+/// when none was configured. The default is not applied here, so a config
+/// built in code, as most tests build theirs, never blocks on how full the
+/// host's disk happens to be.
 pub fn effective_floor(configured: Option<u64>) -> u64 {
-    configured.unwrap_or(DEFAULT_DISK_FLOOR_BYTES)
+    configured.unwrap_or(0)
 }
 
 /// The decision a floor check reaches.
@@ -378,7 +380,7 @@ mod tests {
         assert_eq!(check_floor(None, 200), FloorCheck::Clear);
         assert_eq!(check_floor(Some(0), 0), FloorCheck::Clear);
 
-        assert_eq!(effective_floor(None), DEFAULT_DISK_FLOOR_BYTES);
+        assert_eq!(effective_floor(None), 0);
         assert_eq!(effective_floor(Some(123)), 123);
     }
 

@@ -2804,6 +2804,15 @@ fn disk_footprint_abandon_prints_ignored_size_and_keeps_the_worktree() {
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
     let canonical = fs::canonicalize(&integration).unwrap();
+    let kept_dir = integration.is_dir();
+    let kept_file = integration
+        .join("build-output")
+        .join("artifact.bin")
+        .is_file();
+    // The kept worktree lives in the system temp directory, outside the
+    // fixture's TempDir, so the test removes it before any assertion can
+    // panic past this point.
+    let _ = fs::remove_dir_all(&integration);
     assert!(
         stderr.contains(integration.to_str().unwrap())
             || stderr.contains(canonical.to_str().unwrap()),
@@ -2813,14 +2822,8 @@ fn disk_footprint_abandon_prints_ignored_size_and_keeps_the_worktree() {
         stderr.contains(&format!("({n} bytes)")),
         "stderr should report the exact ignored byte count: {stderr}"
     );
-    assert!(integration.is_dir(), "worktree directory is kept");
-    assert!(
-        integration
-            .join("build-output")
-            .join("artifact.bin")
-            .is_file(),
-        "ignored file is kept without --remove-ignored"
-    );
+    assert!(kept_dir, "worktree directory is kept");
+    assert!(kept_file, "ignored file is kept without --remove-ignored");
 }
 
 #[test]

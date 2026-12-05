@@ -2,13 +2,15 @@
 title: The two readiness axes — AMM projection and contract/consent health
 owner: agent
 freshness: check-on-touch
-last_verified: 2026-11-23
+last_verified: 2026-12-05
 verified_against:
   - crates/cli/src/ready.rs
   - crates/cli/src/amm.rs
   - crates/engine/src/contract_health.rs
   - .kranz/tickets/amm-readiness-projection.md
 ---
+
+Rechecked 2026-12-05 (UTC) against `contract_health.rs`: the milestone.blocked cause histogram gained a `disk` bucket for the new disk-floor block. The list in axis 2 below names it; nothing else in this note changed.
 
 Rechecked 2026-11-23 (UTC) against `contract_health.rs`: a lint decision
 whose headline names timed-out command assertion(s) (the configurable

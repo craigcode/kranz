@@ -798,7 +798,12 @@ pub fn load(repo_root: &Path) -> Result<MissionConfig> {
         layers.push((global, Layer::Global));
     }
     layers.push((paths::project_config(repo_root), Layer::Project));
-    let cfg = load_layers_with_roles(&layers)?;
+    let mut cfg = load_layers_with_roles(&layers)?;
+    // The operator's default floor. Applied here, not in
+    // `MissionConfig::default()`, so only a config loaded for a real run
+    // carries it.
+    cfg.disk_floor_bytes
+        .get_or_insert(crate::disk_footprint::DEFAULT_DISK_FLOOR_BYTES);
     validate_claude_binary(&cfg, repo_root)?;
     Ok(cfg)
 }
