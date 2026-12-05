@@ -2840,7 +2840,10 @@ async fn disk_footprint_abandon_keeps_ignored_output_and_reports_its_size() {
     assert_eq!(cleanup.kept.len(), 1, "{cleanup:?}");
     assert_eq!(cleanup.kept_ignored.len(), 1, "{cleanup:?}");
     let (kept_path, size) = &cleanup.kept_ignored[0];
-    assert_eq!(kept_path, &worktree_canon);
+    // The worktree still exists, so resolve the reported path before
+    // comparing: git reports `C:/...` on Windows and canonicalize gives a
+    // verbatim `\\?\` path.
+    assert_eq!(std::fs::canonicalize(kept_path).unwrap(), worktree_canon);
     assert_eq!(size.bytes, N as u64, "{size:?}");
     assert!(size.complete, "{size:?}");
     assert!(worktree.is_dir(), "the worktree directory must survive");
@@ -2878,7 +2881,10 @@ async fn disk_footprint_remove_ignored_policy_removes_an_ignored_only_worktree()
         &branch,
         N,
     );
-    let worktree_canon = std::fs::canonicalize(&worktree).unwrap();
+    // Compared by directory name: the worktree is gone afterwards, so its
+    // path cannot be resolved, and git's `C:/...` form on Windows is not the
+    // verbatim form canonicalize gives.
+    let worktree_name = worktree.file_name().unwrap().to_owned();
 
     let cleanup = kranz_engine::mission_catalog::abandon_mission_with(
         &root,
@@ -2890,10 +2896,15 @@ async fn disk_footprint_remove_ignored_policy_removes_an_ignored_only_worktree()
     .expect("abandon");
 
     assert_eq!(cleanup.kept, Vec::new(), "{cleanup:?}");
-    assert_eq!(cleanup.removed, vec![worktree_canon.clone()], "{cleanup:?}");
+    assert_eq!(cleanup.removed.len(), 1, "{cleanup:?}");
+    assert_eq!(
+        cleanup.removed[0].file_name(),
+        Some(worktree_name.as_os_str()),
+        "{cleanup:?}"
+    );
     assert_eq!(cleanup.removed_ignored.len(), 1, "{cleanup:?}");
     let (removed_path, size) = &cleanup.removed_ignored[0];
-    assert_eq!(removed_path, &worktree_canon);
+    assert_eq!(removed_path.file_name(), Some(worktree_name.as_os_str()));
     assert_eq!(size.bytes, N as u64, "{size:?}");
     assert!(size.complete, "{size:?}");
     assert!(!worktree.exists(), "the worktree directory must be gone");

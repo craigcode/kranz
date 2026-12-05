@@ -2803,7 +2803,6 @@ fn disk_footprint_abandon_prints_ignored_size_and_keeps_the_worktree() {
         String::from_utf8_lossy(&output.stderr)
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
-    let canonical = fs::canonicalize(&integration).unwrap();
     let kept_dir = integration.is_dir();
     let kept_file = integration
         .join("build-output")
@@ -2814,8 +2813,9 @@ fn disk_footprint_abandon_prints_ignored_size_and_keeps_the_worktree() {
     // panic past this point.
     let _ = fs::remove_dir_all(&integration);
     assert!(
-        stderr.contains(integration.to_str().unwrap())
-            || stderr.contains(canonical.to_str().unwrap()),
+        // By directory name: git prints `C:/...` on Windows, which matches
+        // neither the native nor the canonical spelling of the path.
+        stderr.contains(integration.file_name().unwrap().to_str().unwrap()),
         "stderr should name the kept worktree path: {stderr}"
     );
     assert!(
