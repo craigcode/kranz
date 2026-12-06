@@ -1,4 +1,6 @@
 ---
+state: done
+state-note: "Delivered by mission m-33dbc5 in craigcode/kranz#264 on 2026-12-06. A milestone round now blocks for the operator when a due contract command could not start, was rejected by the shell, or fails with the same digest after a fix cycle. Follow-up: contract-assertion-repair."
 title: Block the milestone when a contract command cannot run, not spend fix cycles on it
 priority: 2
 schedule: once
