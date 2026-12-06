@@ -9,8 +9,6 @@
 //! text for the block/decision records. It does no I/O, spawns no
 //! processes, and never touches the orchestrator directly.
 
-#![allow(dead_code)] // wired into the orchestrator by a later feature
-
 use crate::command_result::{CommandStage, ContractCommandResult};
 use crate::events::{Event, EventKind};
 use crate::types::Finding;
@@ -248,6 +246,35 @@ pub(crate) fn harness_fault_block_reason(
     }
     out.push_str(OPERATOR_OPTIONS);
     out
+}
+
+/// Harness-fault judgement for every DUE command result that failed
+/// (`passed == false`) in this round: [`immediate_trigger`] first, then —
+/// only when the result carries a failure digest — [`same_failure_after_fix`]
+/// against `prior_events` (already bounded to the round's start boundary by
+/// the caller). Returns one entry per record that triggered; a record with
+/// no trigger is silently dropped.
+pub(crate) fn harness_fault_entries<'a>(
+    records: &'a [ContractCommandResult],
+    prior_events: &[Event],
+    milestone_id: &str,
+) -> Vec<HarnessFaultEntry<'a>> {
+    records
+        .iter()
+        .filter(|r| !r.passed)
+        .filter_map(|r| {
+            let trigger = immediate_trigger(r).or_else(|| {
+                let digest = r.failure_digest.as_deref()?;
+                same_failure_after_fix(prior_events, milestone_id, &r.assertion_id, digest)
+                    .then_some(HarnessFaultTrigger::SameFailureAfterFix)
+            })?;
+            Some(HarnessFaultEntry {
+                assertion_id: &r.assertion_id,
+                trigger,
+                result: Some(r),
+            })
+        })
+        .collect()
 }
 
 /// Builds the detail text for the orchestrator's decision record: the full
@@ -680,6 +707,82 @@ mod tests {
         let no_result_reason = harness_fault_block_reason("ms-1", &no_result_entries);
         assert!(no_result_reason.contains("no recorded command result"));
         assert!(no_result_reason.contains("orchestrator judged the command author-broken"));
+    }
+
+    // --- harness_fault_entries ---
+
+    #[test]
+    fn harness_fault_entries_includes_immediate_and_same_digest_excludes_ordinary_and_passed() {
+        let mut could_not_start = base_result("a-1");
+        could_not_start.could_not_start = true;
+        could_not_start.start_error = Some("spawn failed".to_string());
+
+        let mut ordinary = base_result("a-2");
+        ordinary.exit_code = Some(1);
+        ordinary.stderr_tail = "assertion failed: expected 2 got 3".to_string();
+
+        let mut passed = base_result("a-3");
+        passed.passed = true;
+        passed.failure_digest = None;
+
+        let mut same_digest = base_result("a-4");
+        same_digest.failure_digest = Some("sha256:same".to_string());
+
+        let prior_result = {
+            let mut r = base_result("a-4");
+            r.failure_digest = Some("sha256:same".to_string());
+            r
+        };
+        let prior_events = vec![
+            event(
+                1,
+                "m",
+                EventKind::ContractCommandResult {
+                    milestone_id: "ms-1".to_string(),
+                    result: prior_result,
+                },
+            ),
+            event(
+                2,
+                "m",
+                EventKind::ValidationFinding {
+                    milestone_id: "ms-1".to_string(),
+                    run_id: "r-1".to_string(),
+                    finding: finding_for("a-4"),
+                },
+            ),
+            event(
+                3,
+                "m",
+                EventKind::FixFeatureCreated {
+                    milestone_id: "ms-1".to_string(),
+                    feature: feature_stub(),
+                },
+            ),
+        ];
+
+        let records = vec![could_not_start, ordinary, passed, same_digest];
+        let entries = harness_fault_entries(&records, &prior_events, "ms-1");
+
+        let ids: Vec<&str> = entries.iter().map(|e| e.assertion_id).collect();
+        assert_eq!(ids, vec!["a-1", "a-4"]);
+        assert_eq!(entries[0].trigger, HarnessFaultTrigger::CouldNotStart);
+        assert_eq!(entries[1].trigger, HarnessFaultTrigger::SameFailureAfterFix);
+    }
+
+    #[test]
+    fn harness_fault_entries_empty_for_all_passing_or_ordinary_failures() {
+        let mut passed = base_result("a-1");
+        passed.passed = true;
+        passed.failure_digest = None;
+
+        let mut ordinary = base_result("a-2");
+        ordinary.exit_code = Some(1);
+        ordinary.stderr_tail = "assertion failed".to_string();
+
+        let records = vec![passed, ordinary];
+        let entries = harness_fault_entries(&records, &[], "ms-1");
+        assert!(entries.is_empty());
     }
 
     #[test]

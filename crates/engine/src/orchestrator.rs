@@ -6425,6 +6425,17 @@ impl MissionEngine {
         // after findings are collected and before they are emitted.
         let mut due_command_outcomes: HashMap<String, CommandOutcome> = HashMap::new();
 
+        // Harness-fault triggers (feature f-1-2): the boundary before this
+        // round's own ContractCommandResult events are emitted, so
+        // `same_failure_after_fix` only ever looks at a PRIOR round's
+        // recorded failure, never this one's.
+        let round_start_seq = self.state.last_seq;
+        // Cloned below, before the due records are consumed emitting this
+        // round's ContractCommandResult events, for the harness-fault check
+        // after findings are collected. Not-due records are excluded: a
+        // not-yet-due assertion must never trigger.
+        let mut due_records: Vec<crate::command_result::ContractCommandResult> = Vec::new();
+
         // Engine-run contract commands (validator repair 3/5): executed once
         // here — bounded, process-tree-killed, scrubbed, in the cleared
         // contract env — and handed to the functional validator as
@@ -6452,8 +6463,9 @@ impl MissionEngine {
             )
             .await;
             let rendered = due_outcome.as_ref().map(|(text, _, _)| text.clone());
-            if let Some((_, _, outcomes)) = &due_outcome {
+            if let Some((_, records, outcomes)) = &due_outcome {
                 due_command_outcomes = outcomes.clone();
+                due_records = records.clone();
             }
             for record in due_outcome
                 .map(|(_, records, _)| records)
@@ -7029,7 +7041,7 @@ impl MissionEngine {
         // finding naming a passing assertion or a different one keeps
         // `command_outcome: None` — `due_command_outcomes` only has entries
         // for assertions that failed.
-        let findings: Vec<(String, Finding)> = due_findings
+        let mut findings: Vec<(String, Finding)> = due_findings
             .into_iter()
             .map(|(run_id, mut finding)| {
                 if let Some(outcome) = due_command_outcomes.get(finding.subject.trim()) {
@@ -7038,6 +7050,21 @@ impl MissionEngine {
                 (run_id, finding)
             })
             .collect();
+
+        // Harness-fault triggers (feature f-1-2): tag every finding whose
+        // trimmed subject names a DUE command assertion with
+        // `class = "command-assertion"` BEFORE the validation.finding events
+        // below are emitted, so the event log and `convert_findings`' escape
+        // hatch both see the class.
+        let command_assertion_ids: std::collections::HashSet<String> = due_contract
+            .iter()
+            .filter(|a| a.check == AssertionCheck::Command)
+            .map(|a| a.id.clone())
+            .collect();
+        crate::contract_command_triggers::tag_command_assertion_findings(
+            &mut findings,
+            &command_assertion_ids,
+        );
 
         for (run_id, finding) in &notdue_findings {
             let due_milestone_id = notdue_due_milestone
@@ -7086,29 +7113,98 @@ impl MissionEngine {
             return Ok(());
         }
 
+        // Harness-fault triggers (feature f-1-2): a failing DUE command
+        // assertion that could not start, was shell-rejected, or fails with
+        // the same failure digest after a fix cycle meant to address it is
+        // not something a worker can fix. Block the whole round for the
+        // operator instead of running the conversion turn — even when the
+        // round also holds product findings, and even if the failure
+        // surfaces under a different finding subject.
+        if due_records.iter().any(|r| !r.passed) {
+            self.log.flush()?;
+            let prior_events: Vec<Event> = EventLog::read_events(self.log.events_path())?
+                .into_iter()
+                .filter(|e| e.seq <= round_start_seq)
+                .collect();
+            let entries = crate::contract_command_triggers::harness_fault_entries(
+                &due_records,
+                &prior_events,
+                &milestone_id,
+            );
+            if !entries.is_empty() {
+                let ids = entries
+                    .iter()
+                    .map(|e| e.assertion_id)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                self.emit_decision(
+                    &format!(
+                        "{} contract command assertion(s) {ids} cannot be fixed by a worker; \
+                         blocking for the operator",
+                        entries.len()
+                    ),
+                    Some(crate::contract_command_triggers::harness_fault_block_detail(
+                        &entries,
+                    )),
+                )?;
+                self.emit(EventKind::MilestoneBlocked {
+                    block_context: Some(BlockContext::engine(BlockCause::ContractBug)),
+                    reason: crate::contract_command_triggers::harness_fault_block_reason(
+                        &milestone_id,
+                        &entries,
+                    ),
+                    milestone_id,
+                })?;
+                return Ok(());
+            }
+        }
+
         // The conversion turn runs even with the fix-cycle cap exhausted:
         // the cap bounds fix ROUNDS, not the orchestrator's right to judge
         // findings — an all-waived answer completes the milestone where the
         // old flow would have blocked on trivia.
         let findings: Vec<Finding> = findings.into_iter().map(|(_, f)| f).collect();
         match box_future(|| self.convert_findings(&milestone_id, &findings)).await? {
-            // validation_round findings never carry class=="command-assertion",
-            // so convert_findings' escape-hatch guard makes this practically
-            // unreachable here; handle it defensively rather than panic.
-            FindingsConversion::Escalate { escalations, .. } => {
+            // Reachable now that due command-assertion findings are tagged
+            // `class = "command-assertion"` above, before the
+            // validation.finding events are emitted: convert_findings'
+            // escape-hatch guard honors commandBroken for them.
+            FindingsConversion::Escalate { escalations, text } => {
+                let entries: Vec<_> = escalations
+                    .iter()
+                    .map(|e| {
+                        let subject = e.subject.trim();
+                        crate::contract_command_triggers::HarnessFaultEntry {
+                            assertion_id: subject,
+                            trigger: crate::contract_command_triggers::HarnessFaultTrigger::OrchestratorJudgement(
+                                e.diagnosis.clone(),
+                            ),
+                            result: due_records.iter().find(|r| r.assertion_id == subject),
+                        }
+                    })
+                    .collect();
                 let subjects = escalations
                     .iter()
                     .map(|e| e.subject.as_str())
                     .collect::<Vec<_>>()
                     .join(", ");
+                self.emit_decision(
+                    &format!(
+                        "orchestrator judged contract command assertion(s) {subjects} \
+                         author-broken; blocking for the operator"
+                    ),
+                    Some(format!(
+                        "{}\n\n{text}",
+                        crate::contract_command_triggers::harness_fault_block_detail(&entries)
+                    )),
+                )?;
                 self.emit(EventKind::MilestoneBlocked {
                     block_context: Some(BlockContext::engine(BlockCause::ContractBug)),
-                    milestone_id,
-                    reason: format!(
-                        "orchestrator marked finding(s) {subjects} as author-broken command \
-                         assertions, but this validation round has none — escalating to \
-                         operator rather than fixing or waiving."
+                    reason: crate::contract_command_triggers::harness_fault_block_reason(
+                        &milestone_id,
+                        &entries,
                     ),
+                    milestone_id,
                 })?;
             }
             FindingsConversion::Waive { waived } => {
