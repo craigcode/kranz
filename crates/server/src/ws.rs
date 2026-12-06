@@ -19,14 +19,13 @@ use axum::extract::{Path as UrlPath, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Extension;
-use kranz_engine::event_log::EventLog;
+use kranz_engine::event_log::{read_events_checked, EventLog};
 use kranz_engine::events::{Event, EventKind};
 use kranz_engine::paths::MissionPaths;
 use kranz_engine::reducer;
 use kranz_engine::types::MissionState;
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -95,11 +94,12 @@ async fn session(
 ) {
     let events_path = paths.events_file();
 
-    // Initial fold. On a corrupt/unreadable log: close cleanly, never panic.
-    let initial_path = events_path.clone();
+    // Initial fold. On a corrupt/unreadable (or rolled-back) log: close
+    // cleanly, never panic.
+    let initial_paths = paths.clone();
     let Ok((events, mut state)) = read_work
         .run(move || {
-            let events = EventLog::read_events(&initial_path)?;
+            let events = read_events_checked(&initial_paths)?;
             let state = reducer::fold(&events)?;
             Ok((events, state))
         })
@@ -156,10 +156,10 @@ async fn session(
                     }
                     // Incremental fold; full re-fold (up to this seq) on error.
                     if reducer::apply(&mut state, event).is_err() {
-                        let refold_path = events_path.clone();
+                        let refold_paths = paths.clone();
                         let seq = event.seq;
                         match read_work.run(move || {
-                            Ok(refold_at(&refold_path, seq)?)
+                            Ok(refold_at(&refold_paths, seq)?)
                         }).await {
                             Ok(rebuilt) => state = rebuilt,
                             Err(_) => {
@@ -208,8 +208,8 @@ fn is_ping(text: &str) -> bool {
 
 /// Rebuild state from the log prefix ending at `seq` (the log is validated
 /// contiguous from 1, so that prefix is `events[..seq]`).
-fn refold_at(events_path: &Path, seq: u64) -> kranz_engine::error::Result<MissionState> {
-    let events = EventLog::read_events(events_path)?;
+fn refold_at(paths: &MissionPaths, seq: u64) -> kranz_engine::error::Result<MissionState> {
+    let events = read_events_checked(paths)?;
     let upto = usize::try_from(seq).unwrap_or(usize::MAX).min(events.len());
     reducer::fold(&events[..upto])
 }

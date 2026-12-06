@@ -11,7 +11,7 @@ use axum::response::IntoResponse;
 use axum::{Extension, Json};
 use kranz_engine::contract_lint::ContractLintReport;
 use kranz_engine::cost;
-use kranz_engine::event_log::EventLog;
+use kranz_engine::event_log::{read_events_checked, EventLog};
 use kranz_engine::events::{Event, EventKind};
 use kranz_engine::merged::merged_bit;
 use kranz_engine::orchestrator::mission_worktree_path;
@@ -237,7 +237,7 @@ pub(crate) async fn mission_state(
             if !events_path.is_file() {
                 return Err(unknown_mission(&id));
             }
-            let events = EventLog::read_events(&events_path)?;
+            let events = read_events_checked(&paths)?;
             Ok(Json(reducer::fold(&events)?))
         })
         .await
@@ -333,7 +333,7 @@ pub(crate) async fn mission_standards(
             if !paths.events_file().is_file() {
                 return Err(unknown_mission(&id));
             }
-            let events = EventLog::read_events(&paths.events_file())?;
+            let events = read_events_checked(&paths)?;
             Ok(Json(fold_standards_view(&id, &events)?))
         })
         .await
@@ -432,7 +432,7 @@ pub(crate) async fn mission_workspace(
         if !paths.events_file().is_file() {
             return Err(unknown_mission(&id));
         }
-        let events = EventLog::read_events(&paths.events_file())?;
+        let events = read_events_checked(&paths)?;
         let state = reducer::fold(&events)?;
         let isolation = state.config.isolation();
         let cwd = match isolation {
@@ -1047,7 +1047,7 @@ pub(crate) async fn post_control(
         ));
     }
     if let ControlCommand::ConfigChange { patch } = &command {
-        let events = EventLog::read_events(&paths.events_file())?;
+        let events = read_events_checked(&paths)?;
         let state = reducer::fold(&events)?;
         config::apply_validated_patch(&state.config, patch)?;
     }
@@ -1310,7 +1310,7 @@ fn unknown_mission(id: &str) -> ApiError {
 }
 
 fn fold_log(paths: &MissionPaths) -> Result<MissionState, String> {
-    let events = EventLog::read_events(&paths.events_file()).map_err(|e| e.to_string())?;
+    let events = read_events_checked(paths).map_err(|e| e.to_string())?;
     reducer::fold(&events).map_err(|e| e.to_string())
 }
 
