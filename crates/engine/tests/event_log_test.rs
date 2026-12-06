@@ -1788,6 +1788,51 @@ fn acquire_refuses_when_the_authority_key_is_unreadable() {
 }
 
 // ---------------------------------------------------------------------------
+// Checked event reader (mission `m-3d0d9a`, feature `f-3-1`): merge/status
+// readers must refuse a rolled-back log, not just the resume path.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn rollback_read_checked_refuses_truncated_log() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = seeded_log(tmp.path());
+    let recorded = kranz_engine::paths::read_high_water(&p.repo_root, MISSION)
+        .expect("a sealed mission records its high-water mark");
+    assert_eq!(recorded, 3);
+
+    let full = std::fs::read_to_string(p.events_file()).unwrap();
+    let first_line = full.lines().next().unwrap();
+    std::fs::write(p.events_file(), format!("{first_line}\n")).unwrap();
+
+    let err = kranz_engine::event_log::read_events_checked(&p).unwrap_err();
+    let message = err.to_string();
+    assert!(matches!(err, EngineError::LogCorruption(_)), "got: {err:?}");
+    assert!(message.contains("high-water mark"), "{message}");
+}
+
+#[test]
+fn rollback_read_checked_accepts_healthy_log() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = seeded_log(tmp.path());
+    let events = kranz_engine::event_log::read_events_checked(&p).unwrap();
+    assert_eq!(events.len(), 3);
+}
+
+#[test]
+fn rollback_read_checked_snapshot_behind_log_is_not_rollback() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = seeded_log(tmp.path());
+    let events = EventLog::read_events(&p.events_file()).unwrap();
+
+    let stale = kranz_engine::reducer::fold(&events[..1]).unwrap();
+    assert_eq!(stale.last_seq, 1);
+    kranz_engine::reducer::write_snapshot(&stale, &p.state_file()).unwrap();
+
+    let read = kranz_engine::event_log::read_events_checked(&p).unwrap();
+    assert_eq!(read.len(), 3);
+}
+
+// ---------------------------------------------------------------------------
 // Lock-generation fencing (mission `m-3d0d9a`, feature `f-2-1`): a lock
 // generation must never repeat across a released-and-recreated lock file, and
 // a holder whose generation has been superseded must fail closed on append

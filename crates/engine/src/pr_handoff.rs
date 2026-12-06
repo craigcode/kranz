@@ -184,9 +184,7 @@ pub fn assess_mission(repo_root: &Path, mission_id: &str) -> Result<PrHandoff> {
     // a derived cache a session with write access to the mission directory
     // could edit, and what it says becomes the PR's branch, base and title
     // (audit M17).
-    let state = crate::reducer::fold(&crate::event_log::EventLog::read_events(
-        &paths.events_file(),
-    )?)?;
+    let state = crate::reducer::fold(&crate::event_log::read_events_checked(&paths)?)?;
     let report = read_mission_doc(&paths.report_file());
     let plan = read_mission_doc(&paths.plan_md_file());
     Ok(assess(
@@ -536,6 +534,50 @@ mod tests {
             None,
             "a symlinked report.md must not be read through"
         );
+    }
+
+    /// `assess_mission` must refuse a log that was rolled back by
+    /// truncation (mission `m-3d0d9a`, feature `f-3-1`) instead of assessing
+    /// a PR handoff off the shortened history.
+    #[test]
+    fn rollback_read_pr_handoff_refuses_truncated_log() {
+        use crate::event_log::{EventLog, LockForce};
+        use crate::paths::MissionPaths;
+        use std::time::Duration;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mission_id = "m-test";
+        let paths = MissionPaths::new(tmp.path(), mission_id);
+        let mut log =
+            EventLog::acquire(&paths, mission_id, Duration::from_secs(3600), LockForce::No)
+                .unwrap();
+        log.append(crate::events::EventKind::MissionCreated {
+            goal: "ship it".to_string(),
+            base_branch: "main".to_string(),
+            mission_branch: "kranz/mission-m-test".to_string(),
+            config: crate::types::MissionConfig::default(),
+        })
+        .unwrap();
+        log.append(crate::events::EventKind::UserMessage {
+            text: "status".to_string(),
+            interrupt: false,
+        })
+        .unwrap();
+        drop(log);
+
+        let recorded = crate::paths::read_high_water(&paths.repo_root, mission_id)
+            .expect("a sealed mission records its high-water mark");
+        assert_eq!(recorded, 2);
+
+        let full = std::fs::read_to_string(paths.events_file()).unwrap();
+        let first_line = full.lines().next().unwrap();
+        std::fs::write(paths.events_file(), format!("{first_line}\n")).unwrap();
+
+        let err = assess_mission(tmp.path(), mission_id)
+            .expect_err("a rolled-back log must not be assessed for PR handoff");
+        let message = err.to_string();
+        assert!(matches!(err, EngineError::LogCorruption(_)), "got: {err:?}");
+        assert!(message.contains("high-water mark"), "{message}");
     }
 
     #[test]

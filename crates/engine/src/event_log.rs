@@ -214,25 +214,42 @@ pub fn seal_events(events: &[Event], key: Option<&[u8]>) -> Result<String> {
 /// A missing or unreadable snapshot is not an error: a mission resumed on a
 /// machine that never wrote one has nothing to compare against.
 pub fn check_no_rollback(paths: &MissionPaths, events: &[Event]) -> Result<()> {
-    // Two witnesses, and the higher one wins. The snapshot lives in the
-    // repository beside the log, so it only catches a crash or a careless
-    // edit; the high-water mark lives outside the repository beside the
-    // authority key, so it also catches a writer who trimmed both.
+    let (witness_seq, witness) = read_witnesses(paths);
+    let log_last_seq = events.last().map(|e| e.seq).unwrap_or(0);
+    rollback_result(paths, log_last_seq, witness_seq, witness, "resume")
+}
+
+/// The two rollback witnesses, and the higher one wins. The snapshot lives
+/// in the repository beside the log, so it only catches a crash or a
+/// careless edit; the high-water mark lives outside the repository beside
+/// the authority key, so it also catches a writer who trimmed both.
+fn read_witnesses(paths: &MissionPaths) -> (u64, &'static str) {
     let snapshot_seq = crate::reducer::read_snapshot(&paths.state_file())
         .map(|snapshot| snapshot.last_seq)
         .unwrap_or(0);
     let mark_seq = crate::paths::read_high_water(&paths.repo_root, &paths.mission_id).unwrap_or(0);
-    let (witness_seq, witness) = if mark_seq >= snapshot_seq {
+    if mark_seq >= snapshot_seq {
         (mark_seq, "the out-of-repo high-water mark")
     } else {
         (snapshot_seq, "the last snapshot")
-    };
-    let log_last_seq = events.last().map(|e| e.seq).unwrap_or(0);
+    }
+}
+
+/// Shared refusal behind [`check_no_rollback`] and [`read_events_checked`],
+/// parameterized only by the verb named in the message so the two callers
+/// keep an identical refusal.
+fn rollback_result(
+    paths: &MissionPaths,
+    log_last_seq: u64,
+    witness_seq: u64,
+    witness: &str,
+    op: &str,
+) -> Result<()> {
     if witness_seq > log_last_seq {
         return Err(EngineError::LogCorruption(format!(
-            "refusing to resume mission '{}': {} ends at seq {log_last_seq} but {witness} \
+            "refusing to {op} mission '{}': {} ends at seq {log_last_seq} but {witness} \
              recorded seq {witness_seq}. The log has lost {} event(s) since it was written; \
-             resuming would overwrite the snapshot with the rolled-back state and erase the \
+             {op}ing would overwrite the snapshot with the rolled-back state and erase the \
              evidence. Restore the log from the mission branch or abandon the mission.",
             paths.mission_id,
             paths.events_file().display(),
@@ -240,6 +257,27 @@ pub fn check_no_rollback(paths: &MissionPaths, events: &[Event]) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+/// Read a mission's event log the way a merge/status reader must: the two
+/// rollback witnesses (the out-of-repo high-water mark and the last
+/// snapshot) are read BEFORE the log itself, then [`EventLog::read_events`]
+/// validates the chain, and finally the same comparison [`check_no_rollback`]
+/// uses on resume is applied.
+///
+/// Ordering matters here in a way it does not for resume: the engine writes
+/// the log first, then the high-water mark, then `state.json`. A reader that
+/// read the log and only then checked the witnesses could observe a witness
+/// that a concurrent live engine had just advanced past a log snapshot taken
+/// a moment earlier, and falsely report a rollback that never happened.
+/// Reading the witnesses first means they can only ever be BEHIND (or equal
+/// to) the log this call goes on to read, never spuriously ahead of it.
+pub fn read_events_checked(paths: &MissionPaths) -> Result<Vec<Event>> {
+    let (witness_seq, witness) = read_witnesses(paths);
+    let events = EventLog::read_events(&paths.events_file())?;
+    let log_last_seq = events.last().map(|e| e.seq).unwrap_or(0);
+    rollback_result(paths, log_last_seq, witness_seq, witness, "read")?;
+    Ok(events)
 }
 
 /// The repository root and mission id a log sits under, recovered from its
