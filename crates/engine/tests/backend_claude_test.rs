@@ -1822,7 +1822,8 @@ fn claude_recorded_fixtures_parse_as_tool_results() {
 /// `docs/scoping/validator-denial-false-positive.md` decision D-X.
 #[test]
 fn tool_result_successful_output_with_hook_and_block_is_not_denied() {
-    let git_diff_snippet = "diff --git a/crates/slack/src/inbound.rs b/crates/slack/src/inbound.rs\n\
+    let git_diff_snippet =
+        "diff --git a/crates/slack/src/inbound.rs b/crates/slack/src/inbound.rs\n\
 index b914bbae..2b79b05f 100644\n\
 --- a/crates/slack/src/inbound.rs\n\
 +++ b/crates/slack/src/inbound.rs\n\
@@ -1918,5 +1919,8 @@ fn tool_result_recorded_refusal_shapes_are_denied() {
             }
         }
     }
-    assert!(checked > 0, "expected at least one ToolResult to be checked");
+    assert!(
+        checked > 0,
+        "expected at least one ToolResult to be checked"
+    );
 }
