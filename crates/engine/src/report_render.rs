@@ -1015,7 +1015,7 @@ fn collect_validation_rounds(events: &[Event]) -> Vec<ValidationRound<'_>> {
                     r.fix_features += 1;
                 }
             }
-            EventKind::OrchestratorDecision { summary, detail }
+            EventKind::OrchestratorDecision { summary, detail, .. }
                 if summary.starts_with("waived") =>
             {
                 if let Some(r) = rounds.iter_mut().rev().find(|r| !r.findings.is_empty()) {

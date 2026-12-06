@@ -2813,7 +2813,7 @@ async fn remote_workspace_teardown_failure_keeps_the_terminal_outcome() {
     let decision = events
         .iter()
         .find_map(|e| match &e.kind {
-            EventKind::OrchestratorDecision { summary, detail }
+            EventKind::OrchestratorDecision { summary, detail, .. }
                 if summary.starts_with("workspace teardown (destroy) failed") =>
             {
                 Some((summary.clone(), detail.clone()))
@@ -5097,6 +5097,7 @@ async fn waive_completes_milestone() {
             EventKind::OrchestratorDecision {
                 summary,
                 detail: Some(detail),
+                ..
             } if summary.starts_with("waived") => Some((summary.clone(), detail.clone())),
             _ => None,
         })
@@ -6988,7 +6989,7 @@ async fn backgrounded_command_stall_is_recorded_and_credited_once() {
     let stall_decisions: Vec<(&str, Option<&str>)> = events
         .iter()
         .filter_map(|e| match &e.kind {
-            EventKind::OrchestratorDecision { summary, detail }
+            EventKind::OrchestratorDecision { summary, detail, .. }
                 if summary.contains("command moved to the background") =>
             {
                 Some((summary.as_str(), detail.as_deref()))
@@ -9549,6 +9550,7 @@ async fn orchestrator_decision_detail_is_scrubbed() {
             EventKind::OrchestratorDecision {
                 summary,
                 detail: Some(detail),
+                ..
             } if summary.starts_with("judgement for") => Some((summary.clone(), detail.clone())),
             _ => None,
         })
@@ -10196,7 +10198,7 @@ async fn approval_lint_surfaces_suspects_in_plan_md_and_decision() {
     drop(engine);
     let events = read_log(&paths);
     let decision = events.iter().find_map(|e| match &e.kind {
-        EventKind::OrchestratorDecision { summary, detail }
+        EventKind::OrchestratorDecision { summary, detail, .. }
             if summary.contains("contract lint") =>
         {
             Some((summary.clone(), detail.clone()))
@@ -10246,7 +10248,7 @@ async fn contract_timeout_approval_names_timed_out_command_in_decision_and_plan_
     drop(engine);
     let events = read_log(&paths);
     let decision = events.iter().find_map(|e| match &e.kind {
-        EventKind::OrchestratorDecision { summary, detail }
+        EventKind::OrchestratorDecision { summary, detail, .. }
             if summary.contains("contract lint") =>
         {
             Some((summary.clone(), detail.clone()))
@@ -10557,7 +10559,7 @@ async fn contract_gate_named_verdicts_reach_plan_md_and_decision() {
     drop(engine);
     let events = read_log(&paths);
     let decision = events.iter().find_map(|e| match &e.kind {
-        EventKind::OrchestratorDecision { summary, detail }
+        EventKind::OrchestratorDecision { summary, detail, .. }
             if summary.contains("contract lint") =>
         {
             Some((summary.clone(), detail.clone()))
@@ -10629,7 +10631,7 @@ async fn contract_gate_final_gate_decision_names_vacuous_green() {
     drop(engine);
     let events = read_log(&paths);
     let decision = events.iter().find_map(|e| match &e.kind {
-        EventKind::OrchestratorDecision { summary, detail }
+        EventKind::OrchestratorDecision { summary, detail, .. }
             if summary.contains("contract gates (final gate)") =>
         {
             Some((summary.clone(), detail.clone()))
@@ -13981,7 +13983,7 @@ fn pack_contract_decisions(events: &[Event]) -> Vec<(String, Option<String>)> {
     events
         .iter()
         .filter_map(|e| match &e.kind {
-            EventKind::OrchestratorDecision { summary, detail } => {
+            EventKind::OrchestratorDecision { summary, detail, .. } => {
                 Some((summary.clone(), detail.clone()))
             }
             _ => None,
@@ -14894,7 +14896,7 @@ fn disk_decisions<'a>(events: &'a [Event], prefix: &str) -> Vec<(&'a str, serde_
     events
         .iter()
         .filter_map(|e| match &e.kind {
-            EventKind::OrchestratorDecision { summary, detail } if summary.starts_with(prefix) => {
+            EventKind::OrchestratorDecision { summary, detail, .. } if summary.starts_with(prefix) => {
                 let detail = detail
                     .as_deref()
                     .unwrap_or_else(|| panic!("disk footprint decision missing detail: {summary}"));

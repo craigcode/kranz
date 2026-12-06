@@ -917,6 +917,26 @@ impl MissionEngine {
         self.emit(EventKind::OrchestratorDecision {
             summary: scrub::scrub_and_truncate(summary, DECISION_SUMMARY_MAX),
             detail: detail.map(|d| scrub::scrub(&d)),
+            consumed_user_messages: Some(0),
+        })?;
+        Ok(())
+    }
+
+    /// Like [`Engine::emit_decision`], but for a decision whose turn actually
+    /// consulted the queued user messages (`consult_user_messages`,
+    /// `handle_blocked`): `seen` is the number of messages the turn's prompt
+    /// contained, captured from the queue *before* the turn ran, so a
+    /// message that arrives mid-turn is not swept up by this fold.
+    pub(crate) fn emit_consult_decision(
+        &mut self,
+        summary: &str,
+        detail: Option<String>,
+        seen: usize,
+    ) -> Result<()> {
+        self.emit(EventKind::OrchestratorDecision {
+            summary: scrub::scrub_and_truncate(summary, DECISION_SUMMARY_MAX),
+            detail: detail.map(|d| scrub::scrub(&d)),
+            consumed_user_messages: Some(seen as u32),
         })?;
         Ok(())
     }
@@ -3370,6 +3390,7 @@ impl MissionEngine {
                         self.emit(EventKind::OrchestratorDecision {
                             summary: format!("revision request ignored: {e}"),
                             detail: None,
+                            consumed_user_messages: Some(0),
                         })?;
                     }
                 }
@@ -3379,6 +3400,7 @@ impl MissionEngine {
                         self.emit(EventKind::OrchestratorDecision {
                             summary: format!("revision {revision} approval ignored: {e}"),
                             detail: None,
+                            consumed_user_messages: Some(0),
                         })?;
                     }
                 }
@@ -3388,6 +3410,7 @@ impl MissionEngine {
                         self.emit(EventKind::OrchestratorDecision {
                             summary: format!("revision {revision} rejection ignored: {e}"),
                             detail: None,
+                            consumed_user_messages: Some(0),
                         })?;
                     }
                 }
@@ -3401,6 +3424,7 @@ impl MissionEngine {
                         self.emit(EventKind::OrchestratorDecision {
                             summary: format!("grant approval for `{command}` ignored: {e}"),
                             detail: None,
+                            consumed_user_messages: Some(0),
                         })?;
                     }
                 }
@@ -3417,6 +3441,7 @@ impl MissionEngine {
                         self.emit(EventKind::OrchestratorDecision {
                             summary: format!("grant denial for `{command}` ignored: {e}"),
                             detail: None,
+                            consumed_user_messages: Some(0),
                         })?;
                     }
                 }
@@ -3450,6 +3475,7 @@ impl MissionEngine {
     /// the pending queue (reducer).
     async fn consult_user_messages(&mut self) -> Result<()> {
         let messages = self.state.pending_user_messages.clone();
+        let seen = messages.len();
         let rendered = messages
             .iter()
             .map(|m| format!("- {m}"))
@@ -3463,7 +3489,7 @@ impl MissionEngine {
             ))
             .await?;
         let summary = first_nonempty_line(&text).to_string();
-        self.emit_decision(&summary, Some(text))?;
+        self.emit_consult_decision(&summary, Some(text), seen)?;
         Ok(())
     }
 
@@ -3479,6 +3505,7 @@ impl MissionEngine {
             return Ok(Some(MissionStatus::Blocked));
         }
         let milestone_id = self.state.mission.milestones[mi].id.clone();
+        let seen = self.state.pending_user_messages.len();
         let messages = self.state.pending_user_messages.join("\n- ");
         let message = format!(
             "Milestone {milestone_id} is BLOCKED. The user sent:\n- {messages}\n\n\
@@ -3515,9 +3542,10 @@ impl MissionEngine {
                 None,
             ),
         };
-        self.emit_decision(
+        self.emit_consult_decision(
             &format!("unblock decision for {milestone_id}: {action}"),
             Some(text.clone()),
+            seen,
         )?;
 
         // A model disposition cannot waive an approval-pinned reviewer.
@@ -8304,6 +8332,7 @@ impl MissionEngine {
                 self.emit(EventKind::OrchestratorDecision {
                     summary: "orchestrator session re-seeded".to_string(),
                     detail: None,
+                    consumed_user_messages: Some(0),
                 })?;
                 return Ok(());
             }
@@ -8313,6 +8342,7 @@ impl MissionEngine {
             self.emit(EventKind::OrchestratorDecision {
                 summary: "orchestrator session re-seeded".to_string(),
                 detail: None,
+                consumed_user_messages: Some(0),
             })?;
         }
         Ok(())
@@ -9710,6 +9740,7 @@ pub(crate) mod tests {
             .emit(EventKind::OrchestratorDecision {
                 summary: "a fold-valid decision".to_string(),
                 detail: None,
+                consumed_user_messages: Some(0),
             })
             .expect("a fold-valid emit must land");
 
@@ -10220,7 +10251,7 @@ pub(crate) mod tests {
         let detail = events
             .iter()
             .find_map(|e| match &e.kind {
-                EventKind::OrchestratorDecision { summary, detail }
+                EventKind::OrchestratorDecision { summary, detail, .. }
                     if summary.contains("standards pack edited") =>
                 {
                     detail.clone()
@@ -16506,7 +16537,7 @@ pub(crate) mod tests {
         let decision = events
             .iter()
             .find_map(|e| match &e.kind {
-                EventKind::OrchestratorDecision { summary, detail }
+                EventKind::OrchestratorDecision { summary, detail, .. }
                     if summary.starts_with("dispatch pool:") =>
                 {
                     Some((summary.clone(), detail.clone().unwrap_or_default()))
@@ -16606,7 +16637,7 @@ pub(crate) mod tests {
         let decision = events
             .iter()
             .find_map(|e| match &e.kind {
-                EventKind::OrchestratorDecision { summary, detail }
+                EventKind::OrchestratorDecision { summary, detail, .. }
                     if summary.starts_with("dispatch pool:") =>
                 {
                     Some(detail.clone().unwrap_or_default())
@@ -16721,7 +16752,7 @@ pub(crate) mod tests {
         let detail = events
             .iter()
             .find_map(|e| match &e.kind {
-                EventKind::OrchestratorDecision { summary, detail }
+                EventKind::OrchestratorDecision { summary, detail, .. }
                     if summary.starts_with("dispatch pool:") =>
                 {
                     detail.clone()
@@ -16980,7 +17011,7 @@ pub(crate) mod tests {
         let detail = events
             .iter()
             .find_map(|e| match &e.kind {
-                EventKind::OrchestratorDecision { summary, detail }
+                EventKind::OrchestratorDecision { summary, detail, .. }
                     if summary.starts_with("dispatch pool:") =>
                 {
                     detail.clone()
@@ -17092,7 +17123,7 @@ pub(crate) mod tests {
         let detail = events
             .iter()
             .find_map(|e| match &e.kind {
-                EventKind::OrchestratorDecision { summary, detail }
+                EventKind::OrchestratorDecision { summary, detail, .. }
                     if summary.starts_with("dispatch pool:") =>
                 {
                     detail.clone()
@@ -17278,7 +17309,7 @@ pub(crate) mod tests {
         let detail = events
             .iter()
             .find_map(|e| match &e.kind {
-                EventKind::OrchestratorDecision { summary, detail }
+                EventKind::OrchestratorDecision { summary, detail, .. }
                     if summary.starts_with("dispatch pool:") =>
                 {
                     detail.clone()

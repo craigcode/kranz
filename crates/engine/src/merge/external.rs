@@ -200,6 +200,7 @@ impl Audit {
             let event = self.emit(EventKind::OrchestratorDecision {
                 summary: format!("external merge check {i}: exit {exit_code:?}"),
                 detail: Some(crate::scrub::scrub_and_truncate(&output, 8192)),
+                consumed_user_messages: Some(0),
             })?;
             let command = format!("cwd={}; {}", gate.cwd, gate.command);
             required.push(RequiredCheck {
@@ -291,6 +292,7 @@ impl Audit {
                 &format!("{report:?}"),
                 8192,
             )),
+            consumed_user_messages: Some(0),
         })?;
         Ok(())
     }

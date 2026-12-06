@@ -788,13 +788,25 @@ pub fn apply(state: &mut MissionState, event: &Event) -> Result<()> {
             state.pending_user_messages.push(text.clone());
         }
 
-        EventKind::OrchestratorDecision { summary, .. } => {
+        EventKind::OrchestratorDecision {
+            summary,
+            consumed_user_messages,
+            ..
+        } => {
             state.recent_decisions.push(summary.clone());
             while state.recent_decisions.len() > MAX_RECENT_DECISIONS {
                 state.recent_decisions.remove(0);
             }
-            // A decision marks the queued user messages as consumed.
-            state.pending_user_messages.clear();
+            // A decision marks the queued user messages its turn actually
+            // saw as consumed. Legacy events (no field) clear the whole
+            // queue, matching the old unconditional behavior.
+            match consumed_user_messages {
+                None => state.pending_user_messages.clear(),
+                Some(n) => {
+                    let n = (*n as usize).min(state.pending_user_messages.len());
+                    state.pending_user_messages.drain(..n);
+                }
+            }
         }
 
         EventKind::SecretRedacted { .. } => {

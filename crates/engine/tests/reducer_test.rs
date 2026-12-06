@@ -1986,6 +1986,7 @@ fn decisions_cap_at_ten_and_clear_pending_messages() {
         EventKind::OrchestratorDecision {
             summary: "d-1".into(),
             detail: Some("why".into()),
+            consumed_user_messages: None,
         },
     );
     assert!(
@@ -2000,6 +2001,7 @@ fn decisions_cap_at_ten_and_clear_pending_messages() {
             EventKind::OrchestratorDecision {
                 summary: format!("d-{i}"),
                 detail: None,
+                consumed_user_messages: None,
             },
         );
     }
@@ -2451,6 +2453,7 @@ fn interpret(actions: &[Action]) -> Vec<Event> {
             Action::Decision(summary) => EventKind::OrchestratorDecision {
                 summary: summary.clone(),
                 detail: None,
+                consumed_user_messages: None,
             },
             Action::ConfigPatch(i) => EventKind::ConfigChanged {
                 patch: patches[*i as usize % patches.len()].clone(),

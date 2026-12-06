@@ -285,6 +285,7 @@ fn report_workspace_section_renders_bootstrap_readiness_outcomes() {
             EventKind::OrchestratorDecision {
                 summary: summary.into(),
                 detail: None,
+                consumed_user_messages: Some(0),
             },
         )
     };

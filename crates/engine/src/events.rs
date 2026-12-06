@@ -979,6 +979,22 @@ pub enum EventKind {
         summary: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         detail: Option<String>,
+        /// How many queued `pending_user_messages` this decision's turn
+        /// actually saw, and therefore how many the fold removes.
+        ///
+        /// - `None` means a legacy event written before this field existed;
+        ///   folding it clears the whole queue, as before.
+        /// - `Some(n)` means the decision's turn saw the first `n` queued
+        ///   messages, and folding removes exactly those.
+        /// - `Some(0)` is an engine-written, record-only decision: the
+        ///   decision's turn (if any) never saw the queue, so folding it
+        ///   leaves every queued message in place.
+        #[serde(
+            rename = "consumedUserMessages",
+            default,
+            skip_serializing_if = "Option::is_none"
+        )]
+        consumed_user_messages: Option<u32>,
     },
 
     #[serde(rename = "secret.redacted")]

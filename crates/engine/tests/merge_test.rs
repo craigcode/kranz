@@ -542,6 +542,7 @@ fn validated_tip_reads_the_latest_well_formed_record() {
         kind: EventKind::OrchestratorDecision {
             summary,
             detail: None,
+            consumed_user_messages: Some(0),
         },
     };
     let a = "a".repeat(40);
