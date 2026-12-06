@@ -5,6 +5,12 @@ Notable user-visible changes are documented here. This project follows
 
 ## Unreleased
 
+- Fixed: the Claude backend's tool-result denial heuristic no longer flags
+  a successful command whose output merely contains words like "hook" and
+  "block" (e.g. a `git diff` of a Slack webhook handler) as a permission
+  denial; a successful result now only counts as denied when its first
+  line is refusal-shaped, so it no longer spuriously parks the milestone
+  for an operator grant.
 - Added: the engine now records the integration worktree's disk size and
   the free space on its volume at milestone boundaries, and blocks the
   milestone with a disk cause naming the size and path when free space

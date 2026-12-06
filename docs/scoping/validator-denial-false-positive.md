@@ -178,6 +178,30 @@ hook/redirection block was found in 29,178 surveyed tool_result blocks.
   This mirrors the already-accepted tradeoff in the existing
   `is_error`-gated clauses.
 
+### Adjustment made during implementation
+
+The `"Commands that change directories and write via output redirection
+require explicit approval ..."` shape (row above, `is_error:true`) does not
+actually contain `"blocked"` or the exact phrase `"requires approval"` — it
+says `"require explicit approval"` — so it matched neither the
+`is_error`-gated `requires approval` clause nor the redirection clause's
+`"output redirection" && "blocked"` substring check, under both the old
+anywhere-in-text rule and the new first-line rule. This was a pre-existing
+false negative, not something introduced by narrowing. The implementing
+feature added a third, `is_error:true`-only match: the fixed-text prefix
+`"commands that change directories and write via output redirection
+require"` (`output_redirection_approval_literal` in `backend_claude.rs`),
+checked anywhere in the lowercased text. This keeps the rule intact for
+every other shape while closing this one miss.
+
+Similarly, the `"Contains simple_expansion"` shape (table row 4,
+`is_error:true`) does not contain the literal phrase `"contains
+expansion"` — the word `simple_` sits in between — so the `is_error &&
+contains("contains expansion")` clause also missed it, both before and
+after narrowing. The clause now checks `"contains"` and `"expansion"` as
+two independent substrings (still `is_error`-gated, so the residual risk is
+the same already-accepted trade-off as the other `is_error`-gated clauses).
+
 ## Other backends
 
 Pending: audited in a later feature.

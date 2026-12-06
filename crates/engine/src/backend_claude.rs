@@ -685,6 +685,101 @@ fn tool_use_summary(tool: &str, input: Option<&Value>) -> String {
 /// substring: a false positive parks an operator-visible, deny-by-default
 /// grant request, while a false negative silently aborts the session with
 /// deniedToolResults=0 — the miss is the expensive one.
+///
+/// The hook clause and the output-redirection clause used to match their
+/// keywords anywhere in the text regardless of `is_error`. A survey of past
+/// mission transcripts (recorded in
+/// `docs/scoping/validator-denial-false-positive.md`, decision D-X) found
+/// every genuine hook/redirection refusal is `is_error:true` with the refusal
+/// as its first line, while mission m-373b57 hit a false positive: a
+/// successful (`is_error:false`) `git diff` whose output happened to contain
+/// `hooks.slack` and `block_actions` was flagged denied, parking the
+/// milestone for an hour-long grant that could never fix anything. So when
+/// `is_error` is `true` these two clauses keep their original anywhere-in-text
+/// match (no observed real denial regresses); when `is_error` is `false` they
+/// only look at the first non-empty line, and the hook clause additionally
+/// requires "blocked"/"denied"/"rejected" to appear as a whole word rather
+/// than a substring (so `block_actions` or `hooks.slack` embedded in command
+/// output never qualifies). One recorded refusal shape — the `cd`-plus-
+/// redirection compound-command approval message — says "require explicit
+/// approval" rather than "blocked" or "requires approval", so it matched
+/// neither existing clause; it is now also recognized via its fixed-text
+/// prefix (`output_redirection_approval_literal`). A second recorded shape,
+/// `"Contains simple_expansion"`, didn't match the exact `"contains
+/// expansion"` phrase either, so that `is_error`-gated clause now checks
+/// `"contains"` and `"expansion"` as two separate substrings instead of one
+/// fixed phrase. Residual risk: an `is_error:false` result whose
+/// first line itself echoes refusal-shaped text (e.g. a file whose first line
+/// literally reads "This command requires approval") still false-positives,
+/// and an `is_error:true` failure for an unrelated reason whose first line
+/// contains "hook" plus a whole-word "blocked" still false-positives — both
+/// narrower than before but not eliminated, mirroring the same trade-off kept
+/// in the other, already `is_error`-gated clauses: a false positive parks a
+/// visible deny-by-default grant, while a false negative silently aborts the
+/// session, and the miss is the more expensive failure.
+fn first_non_empty_line_lower(text: &str) -> String {
+    text.lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("")
+        .to_lowercase()
+}
+
+/// Whether `word` occurs in `text` with non-alphanumeric, non-`_` neighbours
+/// on both sides (or string boundaries) — a substring match that also
+/// requires the match to stand as its own word.
+fn contains_whole_word(text: &str, word: &str) -> bool {
+    let is_boundary = |c: Option<char>| match c {
+        None => true,
+        Some(c) => !c.is_ascii_alphanumeric() && c != '_',
+    };
+    let bytes = text.as_bytes();
+    let wlen = word.len();
+    let mut start = 0;
+    while let Some(pos) = text[start..].find(word) {
+        let idx = start + pos;
+        let before = if idx == 0 {
+            None
+        } else {
+            text[..idx].chars().last()
+        };
+        let after = if idx + wlen >= bytes.len() {
+            None
+        } else {
+            text[idx + wlen..].chars().next()
+        };
+        if is_boundary(before) && is_boundary(after) {
+            return true;
+        }
+        start = idx + wlen.max(1);
+    }
+    false
+}
+
+fn hook_block_on_first_line(text: &str) -> bool {
+    let line = first_non_empty_line_lower(text);
+    line.contains("hook")
+        && (contains_whole_word(&line, "blocked")
+            || contains_whole_word(&line, "denied")
+            || contains_whole_word(&line, "rejected"))
+}
+
+fn output_redirection_block_on_first_line(text: &str) -> bool {
+    let line = first_non_empty_line_lower(text);
+    line.contains("output redirection") && line.contains("blocked")
+}
+
+/// The fixed-text refusal observed in `docs/scoping/validator-denial-false-positive.md`
+/// (decision D-X): a `cd`-plus-redirection compound command requires approval,
+/// but the message says "require explicit approval" rather than "blocked" or
+/// "requires approval", so neither of those substring checks catches it.
+const OUTPUT_REDIRECTION_APPROVAL_PREFIX: &str =
+    "commands that change directories and write via output redirection require";
+
+fn output_redirection_approval_literal(lower: &str) -> bool {
+    lower.contains(OUTPUT_REDIRECTION_APPROVAL_PREFIX)
+}
+
 fn parse_user(value: Value) -> Vec<AgentEvent> {
     let blocks = value
         .pointer("/message/content")
@@ -703,13 +798,22 @@ fn parse_user(value: Value) -> Vec<AgentEvent> {
             .unwrap_or(false);
         let lower = text.to_lowercase();
         let denied = (is_error && lower.contains("permission"))
-            || (lower.contains("hook")
-                && (lower.contains("block")
-                    || lower.contains("denied")
-                    || lower.contains("reject")))
+            || (if is_error {
+                lower.contains("hook")
+                    && (lower.contains("block")
+                        || lower.contains("denied")
+                        || lower.contains("reject"))
+            } else {
+                hook_block_on_first_line(&text)
+            })
             || (is_error && lower.contains("requires approval"))
-            || (is_error && lower.contains("contains expansion"))
-            || (lower.contains("output redirection") && lower.contains("blocked"));
+            || (is_error && lower.contains("contains") && lower.contains("expansion"))
+            || (if is_error {
+                (lower.contains("output redirection") && lower.contains("blocked"))
+                    || output_redirection_approval_literal(&lower)
+            } else {
+                output_redirection_block_on_first_line(&text)
+            });
         events.push(AgentEvent::ToolResult {
             tool: None,
             denied,
