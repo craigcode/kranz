@@ -2,7 +2,7 @@
 title: Mission gates and deterministic safety nets
 owner: agent
 freshness: check-on-touch
-last_verified: 2026-12-04
+last_verified: 2026-12-06
 verified_against:
   - crates/engine/src/command_output.rs
   - crates/engine/src/permissions.rs
@@ -68,7 +68,18 @@ verified_against:
   - docs/tickets.md
   - crates/engine/src/git_ops.rs
   - crates/engine/src/command_result.rs
+  - crates/engine/src/contract_command_triggers.rs
+  - crates/engine/src/findings.rs
+  - crates/engine/src/reducer.rs
 ---
+
+Rechecked 2026-12-06 (UTC): the "Harness-fault blocks in milestone rounds"
+section was checked against `contract_command_triggers.rs` (new, for
+`tag_command_assertion_findings`, `immediate_trigger`,
+`same_failure_after_fix` and `harness_fault_block_reason`), against the
+milestone validation round in `orchestrator.rs`, against the `commandBroken`
+route in `findings.rs`, and against `ensure_contract_extends` in
+`reducer.rs`; the section's claims still match the code.
 
 Rechecked 2026-12-04 (UTC): the commit landing this note's changes recorded
 at 2026-12-04 UTC (past midnight), after the previous recheck below was
