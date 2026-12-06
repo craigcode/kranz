@@ -690,6 +690,54 @@ failing-command evidence attached, spending no fix cycle. The guard in
 `class == "command-assertion"`; a mislabelled non-command finding falls
 through to the normal fix/waive handling.
 
+## Harness-fault blocks in milestone rounds
+
+The third route above is not final-gate-only: a milestone validation round
+tags every finding whose trimmed subject names a DUE command assertion with
+`class = "command-assertion"` before emitting its `validation.finding`
+events
+([`tag_command_assertion_findings`](../../../crates/engine/src/contract_command_triggers.rs)
+called from the milestone round in
+[orchestrator.rs](../../../crates/engine/src/orchestrator.rs)). This happens
+before `convert_findings` runs, so its `commandBroken` escalation — see
+above — is honored in milestone rounds exactly as it is at the final gate,
+and still only for findings whose class is `command-assertion`.
+
+Two further triggers are deterministic and read from the round's recorded
+`contract.command.result` events, never from validator prose
+([`immediate_trigger`, `same_failure_after_fix`](../../../crates/engine/src/contract_command_triggers.rs)):
+
+- the command could not start, or the shell rejected it before the program
+  ran (a `sh`/`bash`/`dash` syntax error at exit code 2, or a `cmd.exe`
+  `was unexpected at this time.` parse error). Command-not-found (exit 127
+  or 9009) is deliberately excluded: the missing program may be the
+  mission's own unbuilt deliverable, which a worker can still fix;
+- the same assertion fails with an equal `failure_digest` as the previous
+  round on this milestone, after a fix feature was created from a finding
+  naming that assertion — i.e. a fix cycle meant to address the failure ran
+  and it came back unchanged.
+
+When either trigger fires on a DUE, failing command assertion, the
+milestone round blocks the whole round with `BlockCause::ContractBug`
+before any conversion turn runs: no fix feature is created and no fix cycle
+is spent, even if the round also holds ordinary product findings. The
+`MilestoneBlocked` reason
+([`harness_fault_block_reason`](../../../crates/engine/src/contract_command_triggers.rs))
+names every triggering assertion, its trigger, its exit code or start
+error, and an output tail, and states the operator's options: correct the
+contract, or abandon.
+
+Product findings and fix-cycle accounting are unchanged by any of this: a
+finding about product behaviour still becomes a fix feature exactly as
+before, and the fix-cycle cap still bounds fix rounds the same way.
+
+Correcting the contract has a real limitation today: `ensure_contract_extends`
+in [reducer.rs](../../../crates/engine/src/reducer.rs) refuses any
+`plan.revised` that changes an approved assertion's `command`, so an
+operator who wants to fix the assertion itself must abandon and re-plan
+with a corrected contract rather than revise in place. See the
+`contract-assertion-repair` ticket for the follow-up this implies.
+
 ## Milestone-scoped assertions
 
 A contract `command` or `pty_script` assertion may carry `milestone`, naming
