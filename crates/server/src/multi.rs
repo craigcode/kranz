@@ -3,7 +3,7 @@
 
 use crate::MissionHost;
 use anyhow::{anyhow, Context, Result};
-use kranz_engine::event_log::EventLog;
+use kranz_engine::event_log::read_events_checked;
 use kranz_engine::git_ops::GitRepo;
 use kranz_engine::merged::merged_bit;
 use kranz_engine::paths::MissionPaths;
@@ -218,7 +218,7 @@ fn repo_activity(repo_root: &Path) -> RepoActivity {
             continue;
         }
         let paths = MissionPaths::new(repo_root, &id);
-        let state = EventLog::read_events(&paths.events_file())
+        let state = read_events_checked(&paths)
             .ok()
             .and_then(|events| reducer::fold(&events).ok());
         let Some(state) = state else {
@@ -632,6 +632,7 @@ fn fallback_repo_id(root: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kranz_engine::event_log::EventLog;
 
     fn init_git(root: &Path) {
         std::fs::create_dir_all(root).unwrap();

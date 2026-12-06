@@ -38,7 +38,7 @@ use kranz_engine::cost::{self, CostEstimate};
 use kranz_engine::deps;
 use kranz_engine::draft::{drive_draft, DraftOutcome};
 use kranz_engine::error::EngineError;
-use kranz_engine::event_log::{EventLog, LockForce};
+use kranz_engine::event_log::{read_events_checked, EventLog, LockForce};
 use kranz_engine::git_ops::GitRepo;
 use kranz_engine::git_ops::KranzCommitMetadata;
 use kranz_engine::merge::{
@@ -953,7 +953,7 @@ impl MissionHost {
                     other => other.into(),
                 }
             })?;
-        let events = EventLog::read_events(&paths.events_file())?;
+        let events = read_events_checked(&paths)?;
         let state = kranz_engine::reducer::fold(&events).map_err(ApiError::from)?;
         if state.mission.status != MissionStatus::Complete {
             return Err(ApiError::conflict(format!(

@@ -1,0 +1,3 @@
+Before approving a mission whose contract runs workspace-wide cargo gates (`cargo clippy --workspace`, `cargo test --workspace`), make sure…
+
+Before approving a mission whose contract runs workspace-wide cargo gates (`cargo clippy --workspace`, `cargo test --workspace`), make sure the worktree volume has roughly 45 GiB free. This mission's worktree grew to about 41 GiB of build artifacts during the feature runs. That left 4.4 GiB free, below the 5 GiB disk floor, and blocked the final milestone's validation until the operator freed space.

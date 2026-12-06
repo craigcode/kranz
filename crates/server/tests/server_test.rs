@@ -331,6 +331,36 @@ fn mark_mission_complete(paths: &MissionPaths, id: &str) {
     log.append(EventKind::MissionCompleted {}).unwrap();
 }
 
+/// Roll a log back by truncating `events.jsonl` to its first `keep_lines`
+/// lines, after the high-water mark and any snapshot were already recorded
+/// for the full log (via `EventLog::acquire`/`append`). The chain stays
+/// internally valid — only the out-of-repo high-water mark now exceeds it.
+fn truncate_log(paths: &MissionPaths, keep_lines: usize) {
+    let events_path = paths.events_file();
+    let content = std::fs::read_to_string(&events_path).unwrap();
+    let truncated: String = content
+        .lines()
+        .take(keep_lines)
+        .map(|line| format!("{line}\n"))
+        .collect();
+    std::fs::write(&events_path, truncated).unwrap();
+}
+
+/// Break the hash chain in place: flip a character in the first line's `h`
+/// field so it no longer matches the hash the writer actually sealed.
+fn tamper_hash_chain(paths: &MissionPaths) {
+    let events_path = paths.events_file();
+    let content = std::fs::read_to_string(&events_path).unwrap();
+    let mut lines: Vec<String> = content.lines().map(str::to_owned).collect();
+    let mut value: Value = serde_json::from_str(&lines[0]).unwrap();
+    let h = value["h"].as_str().unwrap().to_owned();
+    let flipped = if h.starts_with('0') { '1' } else { '0' };
+    value["h"] = Value::String(format!("{flipped}{}", &h[1..]));
+    lines[0] = serde_json::to_string(&value).unwrap();
+    let rewritten: String = lines.into_iter().map(|line| format!("{line}\n")).collect();
+    std::fs::write(&events_path, rewritten).unwrap();
+}
+
 fn fixture() -> (tempfile::TempDir, PathBuf, MissionPaths, axum::Router) {
     let tmp = tempfile::tempdir().unwrap();
     let repo_root = tmp.path().to_path_buf();
@@ -404,6 +434,31 @@ async fn missions_list_folds_and_tolerates_corrupt_logs() {
     assert!(bad["error"].is_string());
 }
 
+/// The mission list must treat a log rolled back below its high-water mark
+/// exactly as it treats a log whose hash chain fails to verify: both are
+/// `"failed"` rows with an error message, never served as current state.
+#[tokio::test]
+async fn rollback_read_missions_list_treats_truncated_log_as_corrupt() {
+    let (_tmp, repo_root, paths, app) = fixture();
+    truncate_log(&paths, 3);
+
+    let chain_broken_id = "m-chain-broken";
+    let chain_paths = seed_approved_mission(&repo_root, chain_broken_id);
+    tamper_hash_chain(&chain_paths);
+
+    let (status, body) = get_json(&app, "/api/missions").await;
+    assert_eq!(status, StatusCode::OK);
+    let rows = body.as_array().unwrap();
+
+    let rolled_back = rows.iter().find(|r| r["id"] == MISSION_ID).unwrap();
+    let chain_broken = rows.iter().find(|r| r["id"] == chain_broken_id).unwrap();
+
+    assert_eq!(rolled_back["status"], "failed", "{rolled_back}");
+    assert_eq!(chain_broken["status"], "failed", "{chain_broken}");
+    assert!(rolled_back["error"].is_string(), "{rolled_back}");
+    assert!(chain_broken["error"].is_string(), "{chain_broken}");
+}
+
 #[tokio::test]
 async fn missions_forged_orphan_renders_placeholder() {
     let (_tmp, repo_root, _paths, app) = fixture();
@@ -463,6 +518,20 @@ async fn state_is_folded_from_the_log() {
     assert_eq!(body["totals"]["cacheRead"], 0);
     assert_eq!(body["runs"]["run-1"]["costUsd"], 0.5);
     assert_eq!(body["runs"]["run-1"]["result"], "pass");
+}
+
+/// A log truncated below the recorded high-water mark reports a rollback
+/// witness, not stale-but-plausible state — `GET .../state` must refuse it.
+#[tokio::test]
+async fn rollback_read_state_route_refuses_truncated_log() {
+    let (_tmp, _repo_root, paths, app) = fixture();
+    truncate_log(&paths, 3);
+
+    let (status, body) = get_json(&app, &format!("/api/missions/{MISSION_ID}/state")).await;
+    assert!(
+        !status.is_success(),
+        "expected non-2xx, got {status}: {body}"
+    );
 }
 
 #[tokio::test]
@@ -2596,6 +2665,52 @@ async fn merge_route_refuses_a_mission_branch_that_moved_after_validation() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["merged"], true, "{body}");
     assert!(!repo_root.join("smuggled.txt").exists());
+}
+
+/// A completed mission whose log was rolled back below its high-water mark
+/// must be refused at merge time, exactly as any other log corruption is —
+/// never folded and merged as if the truncated tail were current state.
+#[tokio::test]
+async fn rollback_read_merge_route_refuses_truncated_log() {
+    if !setup() {
+        return;
+    }
+    let (_dir, repo_root, base_sha) = init_repo();
+    let paths = seed_diffable_mission(&repo_root, "m-rollback", &base_sha, true);
+    mark_mission_complete(&paths, "m-rollback");
+    // One more event past completion, recorded in the high-water mark, so
+    // the truncated log below still folds to a *complete* mission — the
+    // only observable difference from a legitimate complete mission is the
+    // high-water mark the truncation leaves behind.
+    {
+        let mut log =
+            EventLog::acquire(&paths, "m-rollback", Duration::ZERO, LockForce::No).unwrap();
+        log.append(EventKind::OrchestratorDecision {
+            summary: "post-completion note".into(),
+            detail: None,
+        })
+        .unwrap();
+    }
+    truncate_log(&paths, 3);
+    let app = merge_app(&repo_root, |_cmd, _cwd| (true, String::new()));
+
+    let (status, body) = post_json(
+        &app,
+        "/api/missions/m-rollback/merge",
+        Some(MERGE_TOKEN),
+        json!({}),
+    )
+    .await;
+
+    assert!(
+        !status.is_success(),
+        "expected non-2xx, got {status}: {body}"
+    );
+    assert_eq!(
+        raw_git(&repo_root, &["rev-parse", "main"]).trim(),
+        base_sha,
+        "base branch must not advance"
+    );
 }
 
 /// 2026-11-10 audit H3 residual: the gate suite and the secret allowlist are

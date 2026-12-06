@@ -51,6 +51,22 @@ pub const KRANZ_GITIGNORE_RULES: &[&str] = &[
     "serve.grant.key",
 ];
 
+/// Name of the shared high-water-mark directory under `seals/<fp>/`.
+pub const HWM_DIR: &str = "hwm";
+/// Name of the shared control-mark directory under `seals/<fp>/`.
+pub const CTL_DIR: &str = "ctl";
+/// Name of the shared lock-generation directory under `seals/<fp>/`,
+/// reserved for a lock-generation counter a later feature adds beside the
+/// other marks.
+pub const LOCKGEN_DIR: &str = "lockgen";
+
+/// Every subdirectory name under `seals/<fp>/` that is shared across all
+/// missions. A mission id equal (ASCII case-insensitively, trailing dots
+/// trimmed) to one of these would alias that shared directory, so
+/// `MissionPaths::is_safe_id` refuses them. Any new subdirectory added under
+/// `seals/<fp>/` MUST be added to this list.
+pub const SEAL_RESERVED_NAMES: &[&str] = &[HWM_DIR, CTL_DIR, LOCKGEN_DIR];
+
 #[derive(Debug, Clone)]
 pub struct MissionPaths {
     pub repo_root: PathBuf,
@@ -68,12 +84,23 @@ impl MissionPaths {
     /// Mission ids that come from untrusted user input are joined into
     /// filesystem paths. Reject separators, `..`, and drive designators before
     /// constructing paths from those ids.
+    ///
+    /// Also reject ids that would collide with the shared mark directories
+    /// under `seals/<fp>/` (see [`SEAL_RESERVED_NAMES`]): a mission id of
+    /// `hwm` would make its own seal-floor FILE (`seals/<fp>/hwm`) the same
+    /// path as every mission's high-water-mark DIRECTORY. The comparison is
+    /// ASCII case-insensitive with trailing dots trimmed, since Windows
+    /// strips trailing dots from path components and macOS/Windows
+    /// filesystems are case-insensitive by default.
     pub fn is_safe_id(id: &str) -> bool {
         !id.is_empty()
             && !id.starts_with('.')
             && !id.contains(['/', '\\', ':'])
             && !id.contains("..")
             && !id.chars().any(|c| c.is_control() || c.is_whitespace())
+            && !SEAL_RESERVED_NAMES
+                .iter()
+                .any(|reserved| id.trim_end_matches('.').eq_ignore_ascii_case(reserved))
     }
 
     pub fn kranz_dir(&self) -> PathBuf {
@@ -403,31 +430,36 @@ pub(crate) fn open_real_subdir(
     open_child_dir_nofollow(dir, name, full_path, create)
 }
 
-/// Locate the LAST `.kranz` component whose suffix has a recognized runtime
-/// layout. Using the last matching component matters when a perfectly valid
-/// repository itself lives below an unrelated ancestor named `.kranz`.
+/// Locate the FIRST (outermost) `.kranz` component whose suffix has a
+/// recognized runtime layout. The outermost match is never less strict than
+/// an inner one: everything below the chosen `.kranz`, including any nested
+/// `.kranz` that appears further down the path (for instance behind a
+/// symlinked mission component), is opened no-follow by the caller, so
+/// anchoring on the outer component keeps the entire subtree inside the
+/// no-follow discipline. Anchoring on an inner `.kranz` instead would let a
+/// planted symlink between the outer and inner `.kranz` sit in the
+/// "trusted" ambient-authority prefix and be followed. An ancestor `.kranz`
+/// whose next components do not themselves match a known layout (e.g. a
+/// `.kranz` used to namespace unrelated repos) is skipped, so a repository
+/// nested below it still resolves at its own `.kranz`.
 fn mission_layout_anchor(components: &[std::path::Component<'_>]) -> Option<usize> {
-    components
-        .iter()
-        .enumerate()
-        .rev()
-        .find_map(|(idx, component)| {
-            if !matches!(component, std::path::Component::Normal(os) if *os == ".kranz") {
-                return None;
-            }
-            let after = &components[idx + 1..];
-            match after.first() {
-                Some(std::path::Component::Normal(os)) if *os == "missions" => {
-                    if let Some(std::path::Component::Normal(id)) = after.get(1) {
-                        MissionPaths::is_safe_id(&id.to_string_lossy()).then_some(idx)
-                    } else {
-                        None
-                    }
+    components.iter().enumerate().find_map(|(idx, component)| {
+        if !matches!(component, std::path::Component::Normal(os) if *os == ".kranz") {
+            return None;
+        }
+        let after = &components[idx + 1..];
+        match after.first() {
+            Some(std::path::Component::Normal(os)) if *os == "missions" => {
+                if let Some(std::path::Component::Normal(id)) = after.get(1) {
+                    MissionPaths::is_safe_id(&id.to_string_lossy()).then_some(idx)
+                } else {
+                    None
                 }
-                Some(std::path::Component::Normal(os)) if *os == "tickets" => Some(idx),
-                _ => None,
             }
-        })
+            Some(std::path::Component::Normal(os)) if *os == "tickets" => Some(idx),
+            _ => None,
+        }
+    })
 }
 
 /// Pin the parent of `path` and return its leaf name. Mission-layout paths
@@ -741,7 +773,7 @@ pub fn high_water_path(repo_root: &Path, mission_id: &str) -> Option<PathBuf> {
     // `foo.hwm`'s floor (follow-up review F-5).
     seal_floor_path(repo_root, mission_id).map(|p| {
         let dir = p.parent().map(Path::to_path_buf).unwrap_or_default();
-        dir.join("hwm").join(mission_id)
+        dir.join(HWM_DIR).join(mission_id)
     })
 }
 
@@ -758,27 +790,97 @@ pub fn high_water_path(repo_root: &Path, mission_id: &str) -> Option<PathBuf> {
 pub fn control_mark_path(repo_root: &Path, mission_id: &str) -> Option<PathBuf> {
     seal_floor_path(repo_root, mission_id).map(|p| {
         let dir = p.parent().map(Path::to_path_buf).unwrap_or_default();
-        dir.join("ctl").join(mission_id)
+        dir.join(CTL_DIR).join(mission_id)
     })
 }
 
-/// The recorded control mark, `None` when none was ever recorded.
-pub fn read_control_mark(repo_root: &Path, mission_id: &str) -> Option<String> {
-    let path = control_mark_path(repo_root, mission_id)?;
-    let text = std::fs::read_to_string(&path).ok()?;
-    let name = text.trim();
-    (!name.is_empty()).then(|| name.to_string())
+/// How far behind the highest acknowledged control name a late-landing file
+/// may still land and drain, rather than being quarantined as a replay.
+///
+/// Two processes can mint names out of order (a backwards wall-clock step,
+/// or two concurrent `enqueue` calls where the lower name's file lands
+/// after the higher name's file was already acknowledged). Both names
+/// legitimately belong to commands that were never applied, so a name
+/// merely being below the mark cannot by itself mean "replay" — only a name
+/// that is EITHER already in the acknowledged set, OR old enough that no
+/// legitimate straggler could still be in flight, is a replay.
+pub const CONTROL_REPLAY_WINDOW: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// Parse a control file name's leading zero-padded-nanosecond prefix (see
+/// `control::TIMESTAMP_WIDTH`), `None` if the name is not shaped that way.
+pub(crate) fn control_name_timestamp_nanos(name: &str) -> Option<u64> {
+    let prefix = name.split('-').next()?;
+    if prefix.len() != 20 || !prefix.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    prefix.parse().ok()
 }
 
-/// Record `name` as the last acknowledged control file. Never lowers.
+/// The recorded control mark: the highest acknowledged control file name,
+/// `None` when none was ever recorded. The mark file is additive (see
+/// [`record_control_mark`]) but this always returns only the first,
+/// highest-sorting line.
+pub fn read_control_mark(repo_root: &Path, mission_id: &str) -> Option<String> {
+    read_acknowledged_control_names(repo_root, mission_id)
+        .into_iter()
+        .next()
+}
+
+/// Every control file name acknowledged within [`CONTROL_REPLAY_WINDOW`] of
+/// the highest acknowledged name, highest first. Empty when none was ever
+/// recorded.
+pub fn read_acknowledged_control_names(repo_root: &Path, mission_id: &str) -> Vec<String> {
+    let Some(path) = control_mark_path(repo_root, mission_id) else {
+        return Vec::new();
+    };
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Record `name` as acknowledged. The mark file grows ADDITIVELY: line 1
+/// stays the highest acknowledged name ever seen (so [`read_control_mark`]
+/// never lowers), and every other line is an acknowledged name whose
+/// timestamp is within [`CONTROL_REPLAY_WINDOW`] of the highest — older
+/// names are pruned since a name that far back is unambiguously a replay by
+/// age alone (`control::is_replayed`).
+///
+/// Only the lock-holding engine ever acknowledges a control file, so this
+/// read-modify-write is single-writer and needs no extra locking of its own.
 pub fn record_control_mark(repo_root: &Path, mission_id: &str, name: &str) -> Result<()> {
     let Some(path) = control_mark_path(repo_root, mission_id) else {
         return Ok(());
     };
-    if read_control_mark(repo_root, mission_id).is_some_and(|current| current.as_str() >= name) {
-        return Ok(());
+    let mut names = read_acknowledged_control_names(repo_root, mission_id);
+    if !names.iter().any(|n| n == name) {
+        names.push(name.to_string());
     }
-    write_mark(&path, name)
+    let highest = names
+        .iter()
+        .max()
+        .cloned()
+        .unwrap_or_else(|| name.to_string());
+    let highest_ts = control_name_timestamp_nanos(&highest);
+    let window_nanos = CONTROL_REPLAY_WINDOW.as_nanos() as u64;
+    names.retain(|n| {
+        if n == &highest {
+            return true;
+        }
+        match (control_name_timestamp_nanos(n), highest_ts) {
+            (Some(ts), Some(h)) => h.saturating_sub(ts) <= window_nanos,
+            _ => false,
+        }
+    });
+    names.sort();
+    names.retain(|n| n != &highest);
+    let mut ordered = vec![highest];
+    ordered.extend(names);
+    write_mark(&path, &ordered.join("\n"))
 }
 
 /// The recorded high-water mark, `None` when none was ever recorded.
@@ -799,6 +901,40 @@ pub fn record_high_water(repo_root: &Path, mission_id: &str, seq: u64) -> Result
         return Ok(());
     }
     write_mark(&path, &seq.to_string())
+}
+
+/// Where a mission's LOCK-GENERATION counter lives, recorded beside the
+/// high-water mark and control mark, outside the repository.
+///
+/// `events.jsonl.lock` restarts its own generation count at 0 every time the
+/// file is recreated, so an old holder whose fence check only compares
+/// against that file can be fooled once the file is deleted and recreated.
+/// This counter survives across lock files and only ever increases, so a
+/// freshly recreated lock file can be given a generation higher than any
+/// generation that ever existed before it.
+pub fn lock_generation_path(repo_root: &Path, mission_id: &str) -> Option<PathBuf> {
+    seal_floor_path(repo_root, mission_id).map(|p| {
+        let dir = p.parent().map(Path::to_path_buf).unwrap_or_default();
+        dir.join(LOCKGEN_DIR).join(mission_id)
+    })
+}
+
+/// The recorded lock generation, `None` when none was ever recorded.
+pub fn read_lock_generation(repo_root: &Path, mission_id: &str) -> Option<u64> {
+    let path = lock_generation_path(repo_root, mission_id)?;
+    std::fs::read_to_string(&path).ok()?.trim().parse().ok()
+}
+
+/// Record `generation` as the highest lock generation ever issued. Never
+/// lowers an existing mark.
+pub fn record_lock_generation(repo_root: &Path, mission_id: &str, generation: u64) -> Result<()> {
+    let Some(path) = lock_generation_path(repo_root, mission_id) else {
+        return Ok(());
+    };
+    if read_lock_generation(repo_root, mission_id).is_some_and(|current| current >= generation) {
+        return Ok(());
+    }
+    write_mark(&path, &generation.to_string())
 }
 
 /// Write a small witness file under the seals tree: parent dirs `0700`,
@@ -1148,6 +1284,75 @@ mod tests {
         }
     }
 
+    #[test]
+    fn reserved_mission_id_is_refused_by_is_safe_id() {
+        let repo = tempfile::TempDir::new().unwrap();
+        let repo = repo.path();
+        for base in SEAL_RESERVED_NAMES {
+            for id in [
+                base.to_uppercase(),
+                {
+                    let mut chars = base.chars();
+                    let first = chars.next().unwrap().to_uppercase().to_string();
+                    format!("{first}{}", chars.as_str())
+                },
+                format!("{base}."),
+                format!("{}..", base.to_uppercase()),
+            ] {
+                assert!(!MissionPaths::is_safe_id(&id), "{id:?} should be unsafe");
+                assert!(
+                    seal_floor_path(repo, &id).is_none(),
+                    "seal_floor_path({id:?}) should be None"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn reserved_mission_id_lookalikes_stay_safe() {
+        for id in ["hwm1", "m-hwm", "ctl-2", "lockgen.x", "m-abc123"] {
+            assert!(MissionPaths::is_safe_id(id), "{id:?} should be safe");
+        }
+    }
+
+    #[test]
+    fn reserved_mission_id_cannot_alias_a_mark_dir() {
+        // No HOME/KRANZ_HOME means no seal paths to check.
+        if crate::paths::global_kranz_dir().is_none() {
+            return;
+        }
+        let repo = tempfile::TempDir::new().unwrap();
+        let repo = repo.path();
+        for id in [
+            "m-abc123",
+            "m-2026-07-08",
+            "m_ticket.linked",
+            "hwm1",
+            "ctl-2",
+        ] {
+            let floor = seal_floor_path(repo, id).expect("safe id should resolve");
+            let floor_name = floor.file_name().unwrap().to_string_lossy().to_lowercase();
+            assert!(
+                !SEAL_RESERVED_NAMES
+                    .iter()
+                    .any(|reserved| floor_name == *reserved),
+                "seal_floor_path({id:?}) file name {floor_name:?} aliases a reserved name"
+            );
+
+            let hwm = high_water_path(repo, id).expect("safe id should resolve");
+            assert_eq!(
+                hwm.parent().unwrap().file_name().unwrap().to_str().unwrap(),
+                HWM_DIR
+            );
+
+            let ctl = control_mark_path(repo, id).expect("safe id should resolve");
+            assert_eq!(
+                ctl.parent().unwrap().file_name().unwrap().to_str().unwrap(),
+                CTL_DIR
+            );
+        }
+    }
+
     // Symlink-creating tests are unix-only, exactly like the lessons guard's
     // tests (`std::os::unix::fs::symlink`); Windows needs privileges to
     // create symlinks, so CI coverage there comes from the no-symlink cases.
@@ -1269,6 +1474,106 @@ mod tests {
         assert!(err.to_string().contains("refusing"), "{err}");
         assert!(ensure_absent_or_regular_file(&target).is_ok());
         assert!(ensure_absent_or_regular_file(&tmp.path().join("missing.jsonl")).is_ok());
+    }
+
+    // -- mission layout anchor (outermost `.kranz` wins) --------------------
+
+    #[cfg(unix)]
+    #[test]
+    fn layout_anchor_read_refuses_symlink_above_nested_kranz() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(tmp.path().join(".kranz").join("missions").join("m-1")).unwrap();
+        let elsewhere_tickets = tmp.path().join("elsewhere").join(".kranz").join("tickets");
+        std::fs::create_dir_all(&elsewhere_tickets).unwrap();
+        std::fs::write(elsewhere_tickets.join("x"), b"secret").unwrap();
+        symlink(
+            tmp.path().join("elsewhere"),
+            tmp.path()
+                .join(".kranz")
+                .join("missions")
+                .join("m-1")
+                .join("link"),
+        )
+        .unwrap();
+        let victim = tmp
+            .path()
+            .join(".kranz")
+            .join("missions")
+            .join("m-1")
+            .join("link")
+            .join(".kranz")
+            .join("tickets")
+            .join("x");
+        let err = open_read_nofollow(&victim).unwrap_err();
+        assert!(err.to_string().contains("refusing"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn layout_anchor_parent_refuses_symlink_above_nested_kranz() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(tmp.path().join(".kranz").join("missions").join("m-1")).unwrap();
+        let elsewhere_tickets = tmp.path().join("elsewhere").join(".kranz").join("tickets");
+        std::fs::create_dir_all(&elsewhere_tickets).unwrap();
+        std::fs::write(elsewhere_tickets.join("x"), b"secret").unwrap();
+        symlink(
+            tmp.path().join("elsewhere"),
+            tmp.path()
+                .join(".kranz")
+                .join("missions")
+                .join("m-1")
+                .join("link"),
+        )
+        .unwrap();
+        let victim = tmp
+            .path()
+            .join(".kranz")
+            .join("missions")
+            .join("m-1")
+            .join("link")
+            .join(".kranz")
+            .join("tickets")
+            .join("x");
+        assert!(open_parent_nofollow(&victim).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn layout_anchor_still_skips_unrelated_kranz_ancestor() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = tmp.path().join(".kranz").join("repos").join("r");
+        let m1 = repo.join(".kranz").join("missions").join("m-1");
+        std::fs::create_dir_all(&m1).unwrap();
+        std::fs::write(m1.join("f.txt"), b"hello").unwrap();
+        let mut file = open_read_nofollow(&m1.join("f.txt")).unwrap();
+        let mut contents = String::new();
+        std::io::Read::read_to_string(&mut file, &mut contents).unwrap();
+        assert_eq!(contents, "hello");
+
+        let m2 = repo.join(".kranz").join("missions").join("m-2");
+        std::fs::create_dir_all(&m2).unwrap();
+        let elsewhere = tmp.path().join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::remove_dir(&m2).unwrap();
+        symlink(&elsewhere, &m2).unwrap();
+        let err = open_read_nofollow(&m2.join("f.txt")).unwrap_err();
+        assert!(err.to_string().contains("refusing"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn layout_anchor_single_kranz_path_reads_normally() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mission = tmp.path().join(".kranz").join("missions").join("m-1");
+        std::fs::create_dir_all(&mission).unwrap();
+        std::fs::write(mission.join("events.jsonl"), b"event-data").unwrap();
+        let mut file = open_read_nofollow(&mission.join("events.jsonl")).unwrap();
+        let mut contents = String::new();
+        std::io::Read::read_to_string(&mut file, &mut contents).unwrap();
+        assert_eq!(contents, "event-data");
     }
 
     // -- authority key (audit 2026-09-01 C1 / H6) --------------------------

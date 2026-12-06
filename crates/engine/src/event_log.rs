@@ -214,32 +214,85 @@ pub fn seal_events(events: &[Event], key: Option<&[u8]>) -> Result<String> {
 /// A missing or unreadable snapshot is not an error: a mission resumed on a
 /// machine that never wrote one has nothing to compare against.
 pub fn check_no_rollback(paths: &MissionPaths, events: &[Event]) -> Result<()> {
-    // Two witnesses, and the higher one wins. The snapshot lives in the
-    // repository beside the log, so it only catches a crash or a careless
-    // edit; the high-water mark lives outside the repository beside the
-    // authority key, so it also catches a writer who trimmed both.
+    let (witness_seq, witness) = read_witnesses(paths);
+    let log_last_seq = events.last().map(|e| e.seq).unwrap_or(0);
+    rollback_result(
+        paths,
+        log_last_seq,
+        witness_seq,
+        witness,
+        "resume",
+        "resuming would overwrite the snapshot with the rolled-back state and erase the evidence.",
+    )
+}
+
+/// The two rollback witnesses, and the higher one wins. The snapshot lives
+/// in the repository beside the log, so it only catches a crash or a
+/// careless edit; the high-water mark lives outside the repository beside
+/// the authority key, so it also catches a writer who trimmed both.
+fn read_witnesses(paths: &MissionPaths) -> (u64, &'static str) {
     let snapshot_seq = crate::reducer::read_snapshot(&paths.state_file())
         .map(|snapshot| snapshot.last_seq)
         .unwrap_or(0);
     let mark_seq = crate::paths::read_high_water(&paths.repo_root, &paths.mission_id).unwrap_or(0);
-    let (witness_seq, witness) = if mark_seq >= snapshot_seq {
+    if mark_seq >= snapshot_seq {
         (mark_seq, "the out-of-repo high-water mark")
     } else {
         (snapshot_seq, "the last snapshot")
-    };
-    let log_last_seq = events.last().map(|e| e.seq).unwrap_or(0);
+    }
+}
+
+/// Shared refusal behind [`check_no_rollback`] and [`read_events_checked`].
+/// `verb` names the operation being refused (`refusing to {verb} mission`)
+/// and `consequence` states what that operation would have done, since a
+/// resume and a plain read have different fates for the stale snapshot.
+fn rollback_result(
+    paths: &MissionPaths,
+    log_last_seq: u64,
+    witness_seq: u64,
+    witness: &str,
+    verb: &str,
+    consequence: &str,
+) -> Result<()> {
     if witness_seq > log_last_seq {
         return Err(EngineError::LogCorruption(format!(
-            "refusing to resume mission '{}': {} ends at seq {log_last_seq} but {witness} \
+            "refusing to {verb} mission '{}': {} ends at seq {log_last_seq} but {witness} \
              recorded seq {witness_seq}. The log has lost {} event(s) since it was written; \
-             resuming would overwrite the snapshot with the rolled-back state and erase the \
-             evidence. Restore the log from the mission branch or abandon the mission.",
+             {consequence} Restore the log from the mission branch or abandon the mission.",
             paths.mission_id,
             paths.events_file().display(),
             witness_seq - log_last_seq
         )));
     }
     Ok(())
+}
+
+/// Read a mission's event log the way a merge/status reader must: the two
+/// rollback witnesses (the out-of-repo high-water mark and the last
+/// snapshot) are read BEFORE the log itself, then [`EventLog::read_events`]
+/// validates the chain, and finally the same comparison [`check_no_rollback`]
+/// uses on resume is applied.
+///
+/// Ordering matters here in a way it does not for resume: the engine writes
+/// the log first, then the high-water mark, then `state.json`. A reader that
+/// read the log and only then checked the witnesses could observe a witness
+/// that a concurrent live engine had just advanced past a log snapshot taken
+/// a moment earlier, and falsely report a rollback that never happened.
+/// Reading the witnesses first means they can only ever be BEHIND (or equal
+/// to) the log this call goes on to read, never spuriously ahead of it.
+pub fn read_events_checked(paths: &MissionPaths) -> Result<Vec<Event>> {
+    let (witness_seq, witness) = read_witnesses(paths);
+    let events = EventLog::read_events(&paths.events_file())?;
+    let log_last_seq = events.last().map(|e| e.seq).unwrap_or(0);
+    rollback_result(
+        paths,
+        log_last_seq,
+        witness_seq,
+        witness,
+        "read",
+        "serving it would report the rolled-back state as current.",
+    )?;
+    Ok(events)
 }
 
 /// The repository root and mission id a log sits under, recovered from its
@@ -331,6 +384,9 @@ pub struct EventLog {
     /// Generation written into the lock file at acquire. Re-checked on every
     /// append so a stolen-from process fails closed instead of dual-writing.
     lock_generation: u64,
+    /// Whether acquiring this log took over a lock file some other holder
+    /// left behind, rather than creating one fresh.
+    replaced_existing: bool,
     /// Identity token written into the lock file at acquire (when the
     /// platform can produce one). Drop deletes the lock file only when the
     /// on-disk generation (and token, when present) still match — so a
@@ -485,7 +541,12 @@ impl EventLog {
     /// something those processes could be using should not. (A lock that
     /// its holder released at the very moment of the takeover also counts.)
     pub fn replaced_an_existing_lock(&self) -> bool {
-        self.lock_generation > 0
+        self.replaced_existing
+    }
+
+    /// Generation recorded into the lock file at acquire.
+    pub fn lock_generation(&self) -> u64 {
+        self.lock_generation
     }
 
     /// Acquire the single-writer lock for a mission and open its event log.
@@ -529,13 +590,13 @@ impl EventLog {
         ensure_absent_or_regular_at(&mission_dir, "events.jsonl", &paths.events_file())?;
 
         let lock_path = paths.lock_file();
-        let (mut lock_file, lock_generation) =
+        let (mut lock_file, file_prev_gen, replaced_existing) =
             match open_create_new_at(&mission_dir, "events.jsonl.lock") {
-                Ok(f) => (f, 0u64),
+                Ok(f) => (f, 0u64, false),
                 Err(e) if e.kind() == ErrorKind::AlreadyExists => {
                     let (f, prev_gen) =
                         steal_lock(&mission_dir, "events.jsonl.lock", &lock_path, force)?;
-                    (f, prev_gen.saturating_add(1))
+                    (f, prev_gen, true)
                 }
                 Err(e) => return Err(e.into()),
             };
@@ -543,6 +604,34 @@ impl EventLog {
         // From here on we hold the lock; release it if the rest of the
         // acquisition fails so a failed open doesn't strand the mission.
         let mut open = || -> Result<EventLog> {
+            // The lock file's own generation line restarts at 0 every time
+            // the file is recreated, so a deleted-and-recreated lock can
+            // look current to a holder whose fence only reads that file (see
+            // module docs). A counter persisted beside the high-water mark,
+            // outside the repo, survives across lock files and never lowers,
+            // so it is what actually guarantees generations never repeat.
+            let lock_generation =
+                match crate::paths::lock_generation_path(&paths.repo_root, mission_id) {
+                    Some(_) => {
+                        let persisted =
+                            crate::paths::read_lock_generation(&paths.repo_root, mission_id)
+                                .unwrap_or(0);
+                        std::cmp::max(persisted, file_prev_gen).saturating_add(1)
+                    }
+                    None => {
+                        // No global kranz dir resolves, so the counter cannot
+                        // persist across lock-file recreations; anchor on
+                        // current time instead so a restart-at-0 still lands
+                        // ahead of every generation this process has ever seen.
+                        let now_nanos = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_nanos() as u64)
+                            .unwrap_or(0);
+                        std::cmp::max(file_prev_gen.saturating_add(1), now_nanos)
+                    }
+                };
+            crate::paths::record_lock_generation(&paths.repo_root, mission_id, lock_generation)?;
+
             // Line 1: pid. Line 2: acquire time (diagnostics only — reuse
             // detection is the token's job). Line 3: our own identity token,
             // where this platform can produce one; a probe that finds it
@@ -656,6 +745,7 @@ impl EventLog {
                 events_path,
                 lock_path: lock_path.clone(),
                 lock_generation,
+                replaced_existing,
                 lock_token: process_identity_token(std::process::id() as i32),
                 mission_dir: mission_dir.try_clone()?,
                 file,
@@ -730,12 +820,13 @@ impl EventLog {
     pub fn append_redacting(&mut self, kind: EventKind) -> Result<(Event, Vec<SecretFinding>)> {
         // Fail closed if another process stole the lock out from under us —
         // otherwise two engines dual-write one log (seq gaps / corruption).
-        let current_gen = read_lock_info_at(&self.mission_dir, "events.jsonl.lock")
-            .generation
-            .unwrap_or(0);
-        if current_gen != self.lock_generation {
+        // Fail closed on a MISSING lock file too, not just a mismatched one:
+        // a missing file reads as generation `None` here, which must never
+        // equal `Some(self.lock_generation)` even when that generation is 0.
+        let current_gen = read_lock_info_at(&self.mission_dir, "events.jsonl.lock").generation;
+        if current_gen != Some(self.lock_generation) {
             return Err(EngineError::LockHeld(format!(
-                "event log lock for '{}' was stolen (generation {} → {}); refusing append",
+                "event log lock for '{}' was stolen (generation {} → {:?}); refusing append",
                 self.mission_id, self.lock_generation, current_gen
             )));
         }
@@ -1170,7 +1261,7 @@ impl Drop for EventLog {
         // fail closed on its next append (MutationLock in queue.rs uses the
         // same still-ours check).
         let info = read_lock_info_at(&self.mission_dir, "events.jsonl.lock");
-        let generation_matches = info.generation.unwrap_or(0) == self.lock_generation;
+        let generation_matches = info.generation == Some(self.lock_generation);
         let token_matches = match (&self.lock_token, &info.token) {
             (Some(ours), Some(theirs)) => ours == theirs,
             // Platforms/legacy files without a token: generation alone is

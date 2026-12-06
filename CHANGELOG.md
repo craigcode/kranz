@@ -5,6 +5,46 @@ Notable user-visible changes are documented here. This project follows
 
 ## Unreleased
 
+- Fixed: `kranz status`, `permission list`, and the other CLI read commands
+  now load a mission's event log through `read_events_checked` instead of
+  the plain fold, so a log truncated at a line boundary is refused with a
+  high-water-mark error instead of being reported as current state.
+- Fixed: merge and status reads of a mission's event log now check for a
+  rolled-back log the same way resume does, instead of validating only the
+  chain/MAC/seal floor; a log truncated at a line boundary stays internally
+  valid but is now refused when it falls behind the out-of-repo high-water
+  mark or the last snapshot, including in the PR-handoff assessment, which
+  previously could assess a rolled-back mission as if it were current.
+- Fixed: `merge_mission_with_external_evidence` and `Audit::open`'s
+  no-external-gates path now read the mission log with `read_events_checked`
+  instead of plain `read_events`, so a log truncated below its high-water
+  mark is refused before any merge decision even when no external gates are
+  registered; previously the early `Ok(None)` return in `Audit::open` skipped
+  the rollback check entirely in that common case, and a rolled-back mission
+  merged as if it were current.
+- Fixed: a signed control command whose file name sorted below another
+  command's name that was acknowledged first (e.g. two processes enqueuing
+  concurrently, or a backwards wall-clock step) is now drained instead of
+  quarantined as a replay; the control mark now additionally tracks every
+  name acknowledged within a 10-minute window, not just the single highest
+  name, so a legitimate late-landing file is no longer indistinguishable
+  from a captured one re-dropped after acknowledgement.
+- Fixed: the mission event-log lock's steal generation is now anchored on a
+  persisted, monotonically-increasing counter instead of the lock file's own
+  line, which restarted at 0 every time the file was deleted and recreated;
+  a released or replaced lock holder's next append now fails closed instead
+  of risking a dual write once that counter would otherwise have looked
+  current again.
+- Fixed: mission ids `hwm`, `ctl`, and `lockgen` (any ASCII case, with or
+  without trailing dots) are now refused as invalid, since they would alias
+  the shared seal mark directories under `seals/<fp>/`; a mission previously
+  named one of these had its seal floor silently ignored, grandfathering
+  every log line as unsealed.
+- Fixed: mission-layout path resolution now anchors on the outermost
+  `.kranz` ancestor instead of the innermost one, so a symlink planted
+  inside a mission directory that itself contains a nested `.kranz` path
+  can no longer sit in the trusted ambient-authority prefix and be
+  followed; it is refused like any other no-follow violation.
 - Fixed: the Claude backend's tool-result denial heuristic no longer flags
   a successful command whose output merely contains words like "hook" and
   "block" (e.g. a `git diff` of a Slack webhook handler) as a permission
