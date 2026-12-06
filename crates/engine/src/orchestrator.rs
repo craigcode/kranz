@@ -10251,11 +10251,9 @@ pub(crate) mod tests {
         let detail = events
             .iter()
             .find_map(|e| match &e.kind {
-                EventKind::OrchestratorDecision { summary, detail, .. }
-                    if summary.contains("standards pack edited") =>
-                {
-                    detail.clone()
-                }
+                EventKind::OrchestratorDecision {
+                    summary, detail, ..
+                } if summary.contains("standards pack edited") => detail.clone(),
                 _ => None,
             })
             .expect("the decision carries detail");
@@ -14516,6 +14514,73 @@ pub(crate) mod tests {
         );
     }
 
+    /// Regression for ticket `f-1-2`: an engine-written decision
+    /// (`emit_decision`, record-only — never ran an orchestrator turn over
+    /// the queue) must not consume `pending_user_messages`; only a consult
+    /// turn that actually saw the queued message may clear it, and its
+    /// `orchestrator.decision` event must record how many it saw.
+    #[tokio::test]
+    async fn user_message_consumption_consult_turn_clears_after_engine_decision() {
+        let mock = Arc::new(crate::backend_mock::MockBackend::with_scripts(vec![
+            lesson_orch_script("proceeding as requested"),
+        ]));
+        let Some((_dir, mut engine)) = question_events_engine_with(mock.clone()) else {
+            return;
+        };
+
+        engine
+            .emit(EventKind::UserMessage {
+                text: "please hurry".to_string(),
+                interrupt: false,
+            })
+            .unwrap();
+        assert_eq!(engine.state.pending_user_messages.len(), 1);
+
+        // An engine-written, record-only decision never consulted the
+        // queue, so it must leave the queued message in place.
+        engine
+            .emit_decision("an engine-written decision", None)
+            .unwrap();
+        assert_eq!(
+            engine.state.pending_user_messages,
+            vec!["please hurry"],
+            "a record-only decision must not consume a queue it never saw"
+        );
+
+        // The consult path DOES see the queue, and its decision drains it.
+        engine.consult_user_messages().await.unwrap();
+        let injected = mock.injected_messages();
+        assert!(
+            injected
+                .iter()
+                .flatten()
+                .any(|m| m.contains("please hurry")),
+            "the consult delivered the queued message to the orchestrator: {injected:?}"
+        );
+        assert!(
+            engine.state.pending_user_messages.is_empty(),
+            "the consult's decision drains the queue it actually saw"
+        );
+
+        let events = EventLog::read_events(&engine.paths.events_file()).expect("read events");
+        let consumed = events
+            .iter()
+            .rev()
+            .find_map(|e| match &e.kind {
+                EventKind::OrchestratorDecision {
+                    consumed_user_messages,
+                    ..
+                } => Some(*consumed_user_messages),
+                _ => None,
+            })
+            .flatten();
+        assert_eq!(
+            consumed,
+            Some(1),
+            "the consult's decision event must carry consumedUserMessages = 1"
+        );
+    }
+
     /// The answer cross-checks (engine-side, mirroring the grant echo
     /// discipline): unknown id, empty answer, out-of-range option, and
     /// option text that doesn't match the parked question are all refused
@@ -16537,9 +16602,9 @@ pub(crate) mod tests {
         let decision = events
             .iter()
             .find_map(|e| match &e.kind {
-                EventKind::OrchestratorDecision { summary, detail, .. }
-                    if summary.starts_with("dispatch pool:") =>
-                {
+                EventKind::OrchestratorDecision {
+                    summary, detail, ..
+                } if summary.starts_with("dispatch pool:") => {
                     Some((summary.clone(), detail.clone().unwrap_or_default()))
                 }
                 _ => None,
@@ -16637,9 +16702,9 @@ pub(crate) mod tests {
         let decision = events
             .iter()
             .find_map(|e| match &e.kind {
-                EventKind::OrchestratorDecision { summary, detail, .. }
-                    if summary.starts_with("dispatch pool:") =>
-                {
+                EventKind::OrchestratorDecision {
+                    summary, detail, ..
+                } if summary.starts_with("dispatch pool:") => {
                     Some(detail.clone().unwrap_or_default())
                 }
                 _ => None,
@@ -16752,11 +16817,9 @@ pub(crate) mod tests {
         let detail = events
             .iter()
             .find_map(|e| match &e.kind {
-                EventKind::OrchestratorDecision { summary, detail, .. }
-                    if summary.starts_with("dispatch pool:") =>
-                {
-                    detail.clone()
-                }
+                EventKind::OrchestratorDecision {
+                    summary, detail, ..
+                } if summary.starts_with("dispatch pool:") => detail.clone(),
                 _ => None,
             })
             .expect("dispatch decision recorded");
@@ -17011,11 +17074,9 @@ pub(crate) mod tests {
         let detail = events
             .iter()
             .find_map(|e| match &e.kind {
-                EventKind::OrchestratorDecision { summary, detail, .. }
-                    if summary.starts_with("dispatch pool:") =>
-                {
-                    detail.clone()
-                }
+                EventKind::OrchestratorDecision {
+                    summary, detail, ..
+                } if summary.starts_with("dispatch pool:") => detail.clone(),
                 _ => None,
             })
             .expect("dispatch decision recorded");
@@ -17123,11 +17184,9 @@ pub(crate) mod tests {
         let detail = events
             .iter()
             .find_map(|e| match &e.kind {
-                EventKind::OrchestratorDecision { summary, detail, .. }
-                    if summary.starts_with("dispatch pool:") =>
-                {
-                    detail.clone()
-                }
+                EventKind::OrchestratorDecision {
+                    summary, detail, ..
+                } if summary.starts_with("dispatch pool:") => detail.clone(),
                 _ => None,
             })
             .expect("dispatch decision recorded");
@@ -17309,11 +17368,9 @@ pub(crate) mod tests {
         let detail = events
             .iter()
             .find_map(|e| match &e.kind {
-                EventKind::OrchestratorDecision { summary, detail, .. }
-                    if summary.starts_with("dispatch pool:") =>
-                {
-                    detail.clone()
-                }
+                EventKind::OrchestratorDecision {
+                    summary, detail, ..
+                } if summary.starts_with("dispatch pool:") => detail.clone(),
                 _ => None,
             })
             .expect("dispatch decision recorded");
