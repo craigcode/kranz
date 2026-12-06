@@ -33,7 +33,7 @@ impl Audit {
                 "merge requires invoking operator authority",
             ));
         }
-        let events = EventLog::read_events(&paths.events_file())?;
+        let events = crate::event_log::read_events_checked(paths)?;
         let state = crate::reducer::fold(&events)?;
         let authority = Authority::from_events(repo, &state, &events)?;
         if authority.registrations.is_empty() {
@@ -45,8 +45,7 @@ impl Audit {
             std::time::Duration::ZERO,
             LockForce::No,
         )?;
-        let events = EventLog::read_events(&paths.events_file())?;
-        crate::event_log::check_no_rollback(paths, &events)?;
+        let events = crate::event_log::read_events_checked(paths)?;
         let state = crate::reducer::fold(&events)?;
         let authority = Authority::from_events(repo, &state, &events)?;
         if state.mission.status != MissionStatus::Complete {
