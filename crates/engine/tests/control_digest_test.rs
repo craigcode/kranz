@@ -621,7 +621,7 @@ fn digest_events() -> Vec<Event> {
             EventKind::OrchestratorDecision {
                 summary: "started milestone one; alpha implemented".to_string(),
                 detail: None,
-                consumed_user_messages: Some(0),
+                consumed_user_messages: Some(1),
             },
         ),
         ev(

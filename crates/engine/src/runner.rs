@@ -1648,9 +1648,16 @@ async fn build_worker_spec(
     // ⇒ None ⇒ the prompt and its recorded hash are byte-identical. Read at
     // the mission's pinned base so a mission-branch edit to a tracked pack
     // cannot reshape the prompt guiding this worker.
-    let repo = crate::git_ops::GitRepo::open(repo_root)?;
-    let pack = crate::pack::load_for_config_at_ref(cfg, &repo, repo_root, base_sha)
-        .map_err(EngineError::Config)?;
+    // The repository is opened only when a pack is configured: a run with
+    // no packDir needs no git lookup and must not fail outside a checkout.
+    let pack = match cfg.pack_dir {
+        None => None,
+        Some(_) => {
+            let repo = crate::git_ops::GitRepo::open(repo_root)?;
+            crate::pack::load_for_config_at_ref(cfg, &repo, repo_root, base_sha)
+                .map_err(EngineError::Config)?
+        }
+    };
     let mut extended_prompt_hash = None;
     if let Some(pack) = &pack {
         let section = pack.prompt_section(role);
@@ -2027,9 +2034,16 @@ pub async fn run_validator_in(
     // fails closed and no packDir leaves prompt and hash byte-identical.
     // Read at the mission's pinned base so a mission-branch edit to a
     // tracked pack cannot reshape the prompt guiding this validator.
-    let repo = crate::git_ops::GitRepo::open(&paths.repo_root)?;
-    let pack = crate::pack::load_for_config_at_ref(cfg, &repo, &paths.repo_root, base_sha)
-        .map_err(EngineError::Config)?;
+    // As on the worker path, the repository is opened only when a pack is
+    // configured.
+    let pack = match cfg.pack_dir {
+        None => None,
+        Some(_) => {
+            let repo = crate::git_ops::GitRepo::open(&paths.repo_root)?;
+            crate::pack::load_for_config_at_ref(cfg, &repo, &paths.repo_root, base_sha)
+                .map_err(EngineError::Config)?
+        }
+    };
     let mut extended_prompt_hash = None;
     if let Some(pack) = &pack {
         let section = pack.prompt_section(kind);

@@ -31,7 +31,7 @@ Evidence behind the approved plan (roadmap M1 / repo-knowledge-store slice 1). C
 - plan_json() prefers plan.json on disk over the sealed log and feeds the re-seed and report.md; gates already use the log-folded plan. — `crates/engine/src/orchestrator.rs:8576-8614; callers at 7811, 8276, 8301; PlanApproved carries the full plan at events.rs:105-111`
 - Standards rules and external evaluators are already pinned at base_sha; pack prompts and advisory pack gates for packs without standards are still read live from paths.repo_root. — `pack.rs:387 load_for_config called at orchestrator.rs:3009, runner.rs:1649, runner.rs:2024, finalization.rs:515; pinned path in pack/resolution.rs approval_pin and gate_evaluation/authority.rs:41`
 - Default isolation is Worktree, where paths.repo_root is the operator's primary checkout. In Checkout mode it is the mission branch, so a worker can edit the validator prompts that judge it. — `types.rs:1557-1561 WorkerIsolation default; orchestrator.rs:776-781 active_root`
-- About 29 GiB is free on the worktree volume, below the roughly 45 GiB lesson m-3d0d9a asks for before workspace-wide cargo test or clippy runs. — `df -h /Users/craigmartin/Data/kranz → 29Gi available`
+- About 29 GiB is free on the worktree volume, below the roughly 45 GiB lesson m-3d0d9a asks for before workspace-wide cargo test or clippy runs. — `df -h /work/kranz → 29Gi available`
 
 ## Ambiguities & stale docs
 
