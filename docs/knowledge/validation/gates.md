@@ -75,7 +75,7 @@ verified_against:
   - docs/pack-contract.md
 ---
 
-Rechecked 2026-12-06 (UTC) against the four trust-source changes: the empty-deliverable gate in `finalization.rs` now also fails a mission whose net diff `base_sha..HEAD`, excluding mission-record paths, is empty even though non-meta commits exist; a tracked repo-relative `packDir` is now read at the pinned `base_sha` via `pack::load_for_config_at_ref` for run start, worker/validator prompts and the final gate's pack gates, with absolute and untracked packs still loading from disk. See `docs/pack-contract.md` and `docs/notes/empty-deliverable-safety-net.md`. No gate order or verdict rule changed beyond what is described here.
+Rechecked 2026-12-06 (UTC) against the four trust-source changes: the empty-deliverable gate in `finalization.rs` now also fails a mission whose net diff `base_sha..HEAD`, excluding mission-record paths, is empty even though non-meta commits exist; a tracked repo-relative `packDir` is now read at the pinned `base_sha` via `pack::load_for_config_at_ref` for run start, worker/validator prompts and the final gate's pack gates, with absolute and untracked packs still loading from disk; and engine-written `orchestrator.decision` events no longer clear queued operator messages — only the consult and blocked-milestone turns consume what their prompt showed. See `docs/pack-contract.md` and `docs/notes/empty-deliverable-safety-net.md`. No gate order or verdict rule changed beyond what is described here.
 
 Rechecked 2026-12-06 (UTC): the "Harness-fault blocks in milestone rounds"
 section was checked against `contract_command_triggers.rs` (new, for

@@ -42,9 +42,11 @@ verified_against:
   - crates/engine/src/types.rs
   - crates/engine/src/contract_sweep.rs
   - crates/engine/src/pack.rs
+  - crates/engine/src/reducer.rs
+  - crates/engine/src/events.rs
 ---
 
-Rechecked 2026-12-06 (UTC) against the four trust-source changes: `final_gate` now also fails a mission whose net diff `base_sha..HEAD`, excluding mission-record paths (`contract_sweep::is_mission_record_path`), is empty even though non-meta commits exist (a commit plus its revert, or an `--allow-empty` commit); the orchestrator re-seed and the mission report now take the approved plan from the latest `plan.approved`/`plan.revised` event in the sealed log rather than `plan.json` on disk; and a tracked repo-relative `packDir` is now read at the pinned `base_sha` (via `pack::load_for_config_at_ref`) for run start, worker/validator prompts and the final gate's pack gates, while absolute and untracked packs still load from disk. `docs/knowledge/validation/gates.md`, `docs/pack-contract.md` and `docs/notes/empty-deliverable-safety-net.md` describe these. No invariant changed; the empty-deliverable gate and the event-log invariants are tightened, not relaxed.
+Rechecked 2026-12-06 (UTC) against the four trust-source changes: `final_gate` now also fails a mission whose net diff `base_sha..HEAD`, excluding mission-record paths (`contract_sweep::is_mission_record_path`), is empty even though non-meta commits exist (a commit plus its revert, or an `--allow-empty` commit); the orchestrator re-seed and the mission report now take the approved plan from the latest `plan.approved`/`plan.revised` event in the sealed log rather than `plan.json` on disk; an `orchestrator.decision` now clears queued operator messages only per its optional `consumedUserMessages` field, so engine-written decisions leave the queue alone and only the consult and blocked-milestone turns consume what their prompt showed; and a tracked repo-relative `packDir` is now read at the pinned `base_sha` (via `pack::load_for_config_at_ref`) for run start, worker/validator prompts and the final gate's pack gates, while absolute and untracked packs still load from disk. `docs/knowledge/validation/gates.md`, `docs/pack-contract.md` and `docs/notes/empty-deliverable-safety-net.md` describe these. No invariant changed; the empty-deliverable gate and the event-log invariants are tightened, not relaxed.
 
 Rechecked 2026-12-06 (UTC) against the milestone-round harness-fault rule: `orchestrator.rs` now blocks a validation round when a due contract command could not start, was rejected by the shell, or fails with the same digest after a fix cycle, and `findings.rs` documents that `command-assertion` findings also come from milestone rounds. `validation/gates.md` describes the rule. Nothing this note states changed.
 
@@ -282,6 +284,19 @@ bypass, not only an audit gap. The orchestrator re-seed and the mission
 report likewise take the approved plan from the latest `plan.approved`/
 `plan.revised` event in this sealed log, not from `plan.json` on disk; a
 differing on-disk file is reported as a decision and ignored.
+
+Queued operator messages (`user.message`, plus answers recorded by
+`question.answered`) wait in `pending_user_messages` until an
+`orchestrator.decision` folds them. That fold removes queued messages only
+per the decision's optional `consumedUserMessages` field: an engine-written
+decision carries `Some(0)` and leaves the queue untouched, and only the
+consult turn (`consult_user_messages`) and the blocked-milestone turn
+(`handle_blocked`) consume exactly the messages their prompt showed — a
+message that arrives mid-turn survives it. A legacy event written before
+the field existed has `None`, and folding it still clears the whole queue,
+so old logs replay exactly as before.
+([reducer.rs](../../../crates/engine/src/reducer.rs),
+[events.rs](../../../crates/engine/src/events.rs))
 
 ## The consent substrate is authenticated, and its key lives outside the repo
 
