@@ -3,11 +3,18 @@
 //! Mirrors the fixture style of `git_ops_test.rs`: throwaway temp repos with
 //! git's global/system config masked, skipping cleanly when git is missing.
 
+use kranz_engine::event_log::{EventLog, LockForce};
+use kranz_engine::events::EventKind;
 use kranz_engine::git_ops::{GitRepo, KranzCommitMetadata};
-use kranz_engine::merge::{merge_mission, merge_mission_with_standards_evidence, MergeReport};
+use kranz_engine::live_permission::Actor;
+use kranz_engine::merge::{
+    merge_mission, merge_mission_with_external_evidence, merge_mission_with_standards_evidence,
+    MergeReport,
+};
 use kranz_engine::merge_gate::MERGE_GATES_PATH;
+use kranz_engine::paths::MissionPaths;
 use kranz_engine::scrub;
-use kranz_engine::types::TokenUsage;
+use kranz_engine::types::{MissionConfig, TokenUsage};
 use std::io::Write as _;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -1682,4 +1689,114 @@ fn flight_rules_enforcement_merge_detects_checker_command_drift() {
         other => panic!("expected checker binding drift, got {other:?}"),
     }
     assert_eq!(repo.head_sha().unwrap(), moved_base);
+}
+
+// ---------------------------------------------------------------------------
+// Rollback read on the merge path (mission `m-3d0d9a`, feature `f-3-2`): a
+// mission with no external gates registered used to be read with plain
+// `EventLog::read_events` both in `merge_mission_with_external_evidence` and
+// in `Audit::open`'s early-return path, so a log cut back below its
+// high-water mark merged anyway. Both reads must now use
+// `read_events_checked` and refuse before any merge decision.
+// ---------------------------------------------------------------------------
+
+const ROLLBACK_MISSION: &str = "m-rollback";
+
+/// Writes a minimal real mission log through `EventLog::acquire`/`append` (so
+/// the high-water mark is recorded) with no gate registrations, leaving
+/// `authority.registrations` empty and `Audit::open` on the un-gated path.
+fn seed_rollback_mission_log(dir: &TempDir) -> MissionPaths {
+    let paths = MissionPaths::new(dir.path(), ROLLBACK_MISSION);
+    let mut log =
+        EventLog::acquire(&paths, ROLLBACK_MISSION, std::time::Duration::ZERO, LockForce::No)
+            .unwrap();
+    log.append(EventKind::MissionCreated {
+        goal: "rollback read test".to_string(),
+        base_branch: "main".to_string(),
+        mission_branch: "kranz/mission-x".to_string(),
+        config: MissionConfig::default(),
+    })
+    .unwrap();
+    for text in ["step-two", "step-three"] {
+        log.append(EventKind::UserMessage {
+            text: text.to_string(),
+            interrupt: false,
+        })
+        .unwrap();
+    }
+    drop(log);
+    paths
+}
+
+/// Truncates the mission's `events.jsonl` to its first line, leaving a
+/// well-formed, self-consistent log that nonetheless sits below the
+/// out-of-repo high-water mark recorded by the earlier appends.
+fn truncate_mission_log_to_first_line(paths: &MissionPaths) {
+    let full = std::fs::read_to_string(paths.events_file()).unwrap();
+    let first_line = full.lines().next().unwrap();
+    std::fs::write(paths.events_file(), format!("{first_line}\n")).unwrap();
+}
+
+#[test]
+fn rollback_read_merge_refuses_truncated_log() {
+    if !setup() {
+        return;
+    }
+    let (dir, repo, seed) = seeded_repo();
+    seed_mission_branch(&dir, &repo, &seed, "src/lib.rs", "fn a() {}\n");
+    let paths = seed_rollback_mission_log(&dir);
+    truncate_mission_log_to_first_line(&paths);
+
+    let base_before = repo.head_sha().unwrap();
+    let error = merge_mission_with_external_evidence(
+        &repo,
+        "main",
+        &seed,
+        "kranz/mission-x",
+        None,
+        None,
+        &Default::default(),
+        passing_executor,
+        &paths,
+        Actor::LocalMutationCapability,
+        None,
+    )
+    .unwrap_err();
+    let message = error.to_string();
+    assert!(message.contains("refusing"), "{message}");
+    assert!(message.contains("high-water mark"), "{message}");
+    assert_eq!(
+        repo.head_sha().unwrap(),
+        base_before,
+        "base branch must be unchanged by a refused merge"
+    );
+}
+
+#[test]
+fn rollback_read_merge_healthy_log_still_merges() {
+    if !setup() {
+        return;
+    }
+    let (dir, repo, seed) = seeded_repo();
+    seed_mission_branch(&dir, &repo, &seed, "src/lib.rs", "fn a() {}\n");
+    let paths = seed_rollback_mission_log(&dir);
+
+    let report = merge_mission_with_external_evidence(
+        &repo,
+        "main",
+        &seed,
+        "kranz/mission-x",
+        None,
+        None,
+        &Default::default(),
+        passing_executor,
+        &paths,
+        Actor::LocalMutationCapability,
+        None,
+    )
+    .unwrap();
+    match report {
+        MergeReport::Merged { .. } => {}
+        other => panic!("expected Merged, got {other:?}"),
+    }
 }
