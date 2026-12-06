@@ -416,26 +416,23 @@ pub(crate) fn open_real_subdir(
 /// `.kranz` used to namespace unrelated repos) is skipped, so a repository
 /// nested below it still resolves at its own `.kranz`.
 fn mission_layout_anchor(components: &[std::path::Component<'_>]) -> Option<usize> {
-    components
-        .iter()
-        .enumerate()
-        .find_map(|(idx, component)| {
-            if !matches!(component, std::path::Component::Normal(os) if *os == ".kranz") {
-                return None;
-            }
-            let after = &components[idx + 1..];
-            match after.first() {
-                Some(std::path::Component::Normal(os)) if *os == "missions" => {
-                    if let Some(std::path::Component::Normal(id)) = after.get(1) {
-                        MissionPaths::is_safe_id(&id.to_string_lossy()).then_some(idx)
-                    } else {
-                        None
-                    }
+    components.iter().enumerate().find_map(|(idx, component)| {
+        if !matches!(component, std::path::Component::Normal(os) if *os == ".kranz") {
+            return None;
+        }
+        let after = &components[idx + 1..];
+        match after.first() {
+            Some(std::path::Component::Normal(os)) if *os == "missions" => {
+                if let Some(std::path::Component::Normal(id)) = after.get(1) {
+                    MissionPaths::is_safe_id(&id.to_string_lossy()).then_some(idx)
+                } else {
+                    None
                 }
-                Some(std::path::Component::Normal(os)) if *os == "tickets" => Some(idx),
-                _ => None,
             }
-        })
+            Some(std::path::Component::Normal(os)) if *os == "tickets" => Some(idx),
+            _ => None,
+        }
+    })
 }
 
 /// Pin the parent of `path` and return its leaf name. Mission-layout paths
