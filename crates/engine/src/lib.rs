@@ -34,6 +34,7 @@ pub mod command_result;
 pub mod comparison_metrics;
 pub mod config;
 pub mod container_egress;
+pub(crate) mod contract_command_triggers;
 pub mod contract_controls;
 pub mod contract_gates;
 pub mod contract_health;

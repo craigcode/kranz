@@ -4,7 +4,9 @@
 //! (validator report, engine sweep, final gate) to the orchestrator: convert
 //! it to a fix feature, waive it with a one-line justification, or — for
 //! `command-assertion` findings only — escalate it to the operator as an
-//! author-broken assertion. The fix-cycle cap
+//! author-broken assertion. `command-assertion` findings come from both the
+//! final gate and milestone validation rounds, tagged by the engine before
+//! the findings are emitted. The fix-cycle cap
 //! ([`MissionEngine::fix_cycle_exhausted`]) and its local-tier escalation
 //! valve ([`MissionEngine::escalate_or_block`]) bound how many fix rounds a
 //! milestone gets before it blocks.
@@ -44,6 +46,9 @@ pub(crate) struct WaivedFinding {
 /// assertion's own command is wrong) — escalated to the operator instead of
 /// spent as a fix cycle. Only honored for `class == "command-assertion"`
 /// findings; see [`MissionEngine::convert_findings`]'s escape-hatch guard.
+/// `command-assertion` findings come from both the final gate and milestone
+/// validation rounds — the engine tags due command-assertion subjects with
+/// this class in both places before the findings are emitted.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct CommandBrokenFinding {

@@ -1,0 +1,197 @@
+{
+  "goal": "When a contract command assertion fails in a milestone validation round for a reason no worker can fix (it could not start, the shell rejected it, or it fails with the same failure digest after a fix cycle meant to address it), the milestone blocks for the operator with the evidence attached and no fix feature is created; the orchestrator's commandBroken judgement also works in milestone rounds for command assertions only; product findings still become fix features.",
+  "validationContract": [
+    {
+      "id": "a1",
+      "statement": "The pure harness-fault trigger logic passes its unit tests: could-not-start and shell-syntax rejections (sh and cmd forms) are triggers, while ordinary non-zero exits, command-not-found 127/9009 and timeouts are not; same-digest-after-fix is detected only when a prior round for the same milestone and assertion recorded an equal digest, a finding naming that assertion and a later fixfeature.created; the class-tagging helper tags only findings whose trimmed subject is a command assertion id and never overwrites a non-empty class; the block reason names each assertion, its exit code or could-not-start marker, an output tail, and the operator's options.",
+      "check": "command",
+      "command": "out=$(cargo test -p kranz-engine --lib contract_command_triggers:: 2>&1); s=$?; printf '%s\\n' \"$out\" | tail -n 60; [ $s -eq 0 ] && printf '%s\\n' \"$out\" | grep -qE 'test result: ok\\. ([6-9]|[1-9][0-9]+) passed'",
+      "milestone": "Deterministic harness-fault triggers block milestone rounds with evidence",
+      "timeoutSecs": 1800
+    },
+    {
+      "id": "a2",
+      "statement": "A mission whose command assertion cannot start, and a mission whose command assertion the shell rejects with a syntax error, each end with the milestone blocked (contract-bug cause) in the first validation round, the block reason naming the assertion and carrying its evidence, zero fixfeature.created events, and fix_cycles 0.",
+      "check": "command",
+      "command": "out=$(cargo test -p kranz-engine --test mission_test harness_fault_trigger1_ 2>&1); s=$?; printf '%s\\n' \"$out\" | tail -n 60; [ $s -eq 0 ] && printf '%s\\n' \"$out\" | grep -qE 'test result: ok\\. ([2-9]|[1-9][0-9]+) passed'",
+      "milestone": "Deterministic harness-fault triggers block milestone rounds with evidence",
+      "timeoutSecs": 1800
+    },
+    {
+      "id": "a3",
+      "statement": "A mission whose command assertion fails with an ordinary exit, gets exactly one fix cycle, and then fails again with an equal failure digest ends blocked after that one cycle (fix_cycles 1 with a cap of 3), with exactly one cycle of fix features created and the block reason naming the assertion.",
+      "check": "command",
+      "command": "out=$(cargo test -p kranz-engine --test mission_test harness_fault_trigger2_ 2>&1); s=$?; printf '%s\\n' \"$out\" | tail -n 60; [ $s -eq 0 ] && printf '%s\\n' \"$out\" | grep -qE 'test result: ok\\. [1-9][0-9]* passed'",
+      "milestone": "Deterministic harness-fault triggers block milestone rounds with evidence",
+      "timeoutSecs": 1800
+    },
+    {
+      "id": "a4",
+      "statement": "In a milestone round whose command assertions all pass, an ordinary product finding still becomes a fix feature and the mission completes after the fix; the milestone never blocks.",
+      "check": "command",
+      "command": "out=$(cargo test -p kranz-engine --test mission_test harness_fault_product_ 2>&1); s=$?; printf '%s\\n' \"$out\" | tail -n 60; [ $s -eq 0 ] && printf '%s\\n' \"$out\" | grep -qE 'test result: ok\\. [1-9][0-9]* passed'",
+      "milestone": "Judgement and product-finding routes proven end to end and documented",
+      "timeoutSecs": 1800
+    },
+    {
+      "id": "a5",
+      "statement": "In a milestone round, the orchestrator's commandBroken answer escalates a failing command assertion to the operator (milestone blocked, contract-bug cause, assertion named, zero fix features), and the same answer naming a product finding is refused and routed to a fix feature.",
+      "check": "command",
+      "command": "out=$(cargo test -p kranz-engine --test mission_test harness_fault_judgement_ 2>&1); s=$?; printf '%s\\n' \"$out\" | tail -n 60; [ $s -eq 0 ] && printf '%s\\n' \"$out\" | grep -qE 'test result: ok\\. ([2-9]|[1-9][0-9]+) passed'",
+      "milestone": "Judgement and product-finding routes proven end to end and documented",
+      "timeoutSecs": 1800
+    },
+    {
+      "id": "a6",
+      "statement": "The pre-existing commandBroken behaviour still holds: the final-gate escalation blocks without a fix cycle, and a non-command finding marked commandBroken is refused and becomes a fix feature.",
+      "check": "command",
+      "command": "out=$(cargo test -p kranz-engine --test mission_test command_broken 2>&1); s=$?; printf '%s\\n' \"$out\" | tail -n 60; [ $s -eq 0 ] && printf '%s\\n' \"$out\" | grep -qE 'test result: ok\\. ([2-9]|[1-9][0-9]+) passed'",
+      "timeoutSecs": 1800
+    },
+    {
+      "id": "a7",
+      "statement": "The findings-conversion unit tests still pass (partial waivers, partial fix features, full waivers, fix-id cycles).",
+      "check": "command",
+      "command": "out=$(cargo test -p kranz-engine --lib findings:: 2>&1); s=$?; printf '%s\\n' \"$out\" | tail -n 40; [ $s -eq 0 ] && printf '%s\\n' \"$out\" | grep -qE 'test result: ok\\. [1-9][0-9]* passed'",
+      "timeoutSecs": 1800
+    },
+    {
+      "id": "a8",
+      "statement": "The whole engine mission test suite passes, so fix-cycle accounting, caps, tier escalation and final-gate flows for product findings are unchanged.",
+      "check": "command",
+      "command": "cargo test -p kranz-engine --test mission_test",
+      "timeoutSecs": 3600
+    },
+    {
+      "id": "a9",
+      "statement": "The engine crate is clippy-clean with warnings denied, across all targets.",
+      "check": "command",
+      "command": "cargo clippy -p kranz-engine --all-targets -- -D warnings",
+      "timeoutSecs": 2400
+    },
+    {
+      "id": "a10",
+      "statement": "The workspace is rustfmt-clean.",
+      "check": "command",
+      "command": "cargo fmt --all -- --check",
+      "timeoutSecs": 600
+    },
+    {
+      "id": "a11",
+      "statement": "The change adds no worker capability and no prompt routing: the conversion-turn prompt text in findings.rs is unchanged, and permissions.rs and runner.rs are untouched.",
+      "check": "command",
+      "command": "! git diff $KRANZ_BASE_SHA -- crates/engine/src/findings.rs | grep -E '^[-+][^-+].*(For each finding decide|ONLY for a finding|commandBroken escalates the finding)' && git diff --quiet $KRANZ_BASE_SHA -- crates/engine/src/permissions.rs crates/engine/src/runner.rs",
+      "timeoutSecs": 120
+    },
+    {
+      "id": "a12",
+      "statement": "A harness-fault milestone block gives an operator enough to act without reading the event log: for every assertion it names the assertion id, the trigger (could not start / shell rejected / same failure after a fix / orchestrator judgement), the exit code or start error, a bounded output tail, and it states the options truthfully. Those options are to correct the contract (and that `kranz revise` cannot yet change an approved assertion's command, so this means re-planning with a corrected contract) or to abandon. It also states that no fix feature was created.",
+      "check": "agent-judgement",
+      "milestone": "Deterministic harness-fault triggers block milestone rounds with evidence"
+    },
+    {
+      "id": "a13",
+      "statement": "docs/knowledge/validation/gates.md accurately describes the milestone-round harness-fault rule: both deterministic triggers grounded in contract.command.result, the command-assertion class tagging that admits commandBroken in milestone rounds, mixed rounds blocking whole, the evidence in the block, and the revision limitation; a follow-up ticket for contract assertion repair exists.",
+      "check": "agent-judgement",
+      "milestone": "Judgement and product-finding routes proven end to end and documented"
+    }
+  ],
+  "milestones": [
+    {
+      "title": "Deterministic harness-fault triggers block milestone rounds with evidence",
+      "features": [
+        {
+          "title": "Pure harness-fault trigger module",
+          "spec": "Context: kranz is a Rust workspace; the engine crate is crates/engine (package kranz-engine). Every engine-run contract command in a milestone validation round emits an audit event `EventKind::ContractCommandResult { milestone_id, result }` (crates/engine/src/events.rs ~line 520) where `result: crate::command_result::ContractCommandResult` (crates/engine/src/command_result.rs) carries assertion_id, stage (CommandStage::Validation for milestone rounds), passed, exit_code, signal, timed_out, could_not_start, start_error, stdout_tail, stderr_tail (already scrubbed and bounded to 4096 bytes), and failure_digest (`Some(\"sha256:...\")` on failure, None on pass). Findings are `crate::types::Finding` (subject, severity, evidence, suggested_fix, class: String, rule, command_outcome). Events are `crate::events::Event { seq, ts, mission_id, kind }`; finding events are `EventKind::ValidationFinding { milestone_id, run_id, finding }`, fix features `EventKind::FixFeatureCreated { milestone_id, feature }`.\n\nTask: create a NEW module crates/engine/src/contract_command_triggers.rs (register it with `pub(crate) mod contract_command_triggers;` in crates/engine/src/lib.rs, next to `command_result`). It is pure: it does no I/O, spawns no processes, and does not touch the orchestrator. Provide:\n1. `pub(crate) enum HarnessFaultTrigger { CouldNotStart, ShellRejected, SameFailureAfterFix, OrchestratorJudgement(String /* diagnosis */) }` with a short human label method (e.g. \"could not start\", \"shell rejected the command before the program ran\", \"same failure digest after a fix cycle meant to address it\", \"orchestrator judged the command author-broken: <diagnosis>\").\n2. `pub(crate) fn shell_rejected(result: &ContractCommandResult) -> bool`. True only for shell PARSE errors, never for command-not-found. sh form: exit_code == Some(2) and stderr_tail has a line produced by the shell itself reporting a syntax error. Shell lines start with an optional path then sh/bash/dash (optional .exe) and a colon, e.g. dash `sh: 1: Syntax error: Unterminated quoted string`, bash-as-sh `sh: -c: line 0: unexpected EOF while looking for matching `\"'` / `sh: -c: line 1: syntax error: unexpected end of file`, `sh: line 1: syntax error near unexpected token `)'`. cmd form: stderr_tail or stdout_tail contains a line ending in `was unexpected at this time.`. Must be FALSE for: exit 127 `sh: 1: foo: not found`, exit 9009 `'foo' is not recognized as an internal or external command`, exit 2 from a program (e.g. `ls: cannot access 'x': No such file or directory`, `sh: 1: cd: can't cd to x`), and any 'syntax error' text that does not sit on a shell-prefixed line (e.g. a failing test printing `error: syntax error in fixture`). Use the existing `regex` crate (already a dependency, see command_result.rs) with a OnceLock-cached Regex.\n3. `pub(crate) fn immediate_trigger(result: &ContractCommandResult) -> Option<HarnessFaultTrigger>`. If result.passed, None. Otherwise could_not_start gives CouldNotStart, shell_rejected gives ShellRejected, and anything else (including timed_out) gives None.\n4. `pub(crate) fn same_failure_after_fix(prior_events: &[Event], milestone_id: &str, assertion_id: &str, current_digest: &str) -> bool`. prior_events are all events recorded BEFORE the current round's contract.command.result events. Find the LAST ContractCommandResult event in prior_events with this milestone_id, result.assertion_id == assertion_id and stage == CommandStage::Validation. Return true only if (a) that result is failing with failure_digest == Some(current_digest), (b) some ValidationFinding event for the same milestone_id appears after it whose finding.subject.trim() == assertion_id, and (c) some FixFeatureCreated event for the same milestone_id appears after that finding. Otherwise false. A previous round that was waived, never got fix features, or had a different digest returns false.\n5. `pub(crate) fn tag_command_assertion_findings(findings: &mut [(String, Finding)], command_assertion_ids: &std::collections::HashSet<String>)`. For each finding whose subject.trim() is in the set AND whose class is empty, set class = \"command-assertion\". Never overwrite a non-empty class (e.g. \"out-of-contract-write\").\n6. `pub(crate) struct HarnessFaultEntry<'a> { pub assertion_id: &'a str, pub trigger: HarnessFaultTrigger, pub result: Option<&'a ContractCommandResult> }`, `pub(crate) fn harness_fault_block_reason(milestone_id: &str, entries: &[HarnessFaultEntry]) -> String` and `pub(crate) fn harness_fault_block_detail(entries: &[HarnessFaultEntry]) -> String`. The reason goes into milestone.blocked. It must contain the milestone id. It must contain, for every entry: the assertion id; the trigger label; `exit code N` or `signal N` or `could not start: <start_error>` or `timed out`; and an output tail (stderr_tail if non-empty, else stdout_tail, else start_error), cut to its LAST 800 bytes on a UTF-8 char boundary. It must contain the literal word `evidence`. It must say that no fix feature was created. It must close with operator options worded truthfully, e.g.: `Operator options: correct the contract (an approved assertion's command cannot be changed by \\`kranz revise\\` today, so this means abandoning and re-planning with a corrected contract), or abandon the mission with \\`kranz abandon\\`.` The detail goes into the orchestrator.decision detail and carries the full stdout_tail/stderr_tail/start_error and failure_digest per entry. A None result (judgement on an assertion with no recorded result) renders `no recorded command result`.\n\nTests: put them in `#[cfg(test)] mod tests` inside the new module, so they all match the filter `contract_command_triggers::`. Write at least 8 tests covering every bullet above, including each negative case listed in item 2, both sh dialect forms, the cmd form, a passing result, the char-boundary tail cut with multibyte text, and the three false cases of item 4.\n\nVerification commands in priority order. Run only these filtered commands, never `cargo test --workspace`: (1) `cargo test -p kranz-engine --lib contract_command_triggers::` (2) `cargo clippy -p kranz-engine --all-targets -- -D warnings` (3) `cargo fmt --all`. Commit as soon as (1) passes, then fix clippy/fmt in a follow-up commit. Do not edit orchestrator.rs, findings.rs, runner.rs or permissions.rs in this feature.",
+          "validationCriteria": [
+            "shell_rejected is true for dash and bash-as-sh syntax-error stderr with exit 2 and for cmd 'was unexpected at this time.', and false for exit 127 not found, exit 9009 not recognized, program exit 2 output, and unprefixed 'syntax error' text",
+            "immediate_trigger returns CouldNotStart for could_not_start results, ShellRejected for shell rejections, None for passed, timed-out and ordinary failures",
+            "same_failure_after_fix is true only with a prior equal-digest validation result for the same milestone and assertion, followed by a finding naming the assertion, followed by fixfeature.created for that milestone; false for different digest, no finding, no fix feature, or another milestone",
+            "tag_command_assertion_findings tags only empty-class findings whose trimmed subject is a command assertion id",
+            "harness_fault_block_reason names every assertion id, its trigger, exit code or could-not-start marker, an output tail cut to at most 800 bytes on a char boundary, the word evidence, that no fix feature was created, and the operator options (re-plan with corrected contract because kranz revise cannot change an approved assertion's command, or kranz abandon)",
+            "cargo test -p kranz-engine --lib contract_command_triggers:: reports at least 8 passing tests"
+          ]
+        },
+        {
+          "title": "Wire harness-fault triggers into the milestone validation round",
+          "spec": "Context: crates/engine/src/orchestrator.rs, `MissionEngine` milestone validation round. Around line 6421-6470 the round runs due contract commands via `Self::run_contract_commands_for_validation(...)`, which returns `Option<(rendered, records: Vec<ContractCommandResult>, outcomes)>`, and emits one `EventKind::ContractCommandResult { milestone_id, result }` per record (the loop `for record in due_outcome.map(|(_, records, _)| records)...`). Around lines 7016-7113 findings are split into due and not-due, `command_outcome` is attached (`due_command_outcomes`), `validation.finding` events are emitted, and then `convert_findings` (crates/engine/src/findings.rs) runs. Its `FindingsConversion::Escalate` arm (~line 7098) currently says it is unreachable, because milestone findings have `class == \"\"` and the guard in convert_findings only honours commandBroken for `class == \"command-assertion\"`. The final gate's Escalate handling, for comparison, is in crates/engine/src/orchestrator/finalization.rs ~line 956. A previous feature added the pure module `crate::contract_command_triggers` with: `HarnessFaultTrigger`, `immediate_trigger(&ContractCommandResult)`, `same_failure_after_fix(prior_events, milestone_id, assertion_id, digest)`, `tag_command_assertion_findings(&mut [(String, Finding)], &HashSet<String>)`, `HarnessFaultEntry { assertion_id, trigger, result: Option<&ContractCommandResult> }`, `harness_fault_block_reason(milestone_id, entries)` and `harness_fault_block_detail(entries)`. Read that module first and use it. Do NOT re-implement its logic. The event log can be read with `EventLog::read_events(self.log.events_path())` (see orchestrator.rs ~line 6655).\n\nTask, all in the milestone validation round only. Do not touch final-gate code:\n1. Before emitting the round's ContractCommandResult events, capture the prior-round boundary as `let round_start_seq = self.state.last_seq;`. Keep a clone of the due records (`Vec<ContractCommandResult>`) for use after findings are collected. Leave not-due records out: not-yet-due assertions must never trigger.\n2. Build the set of DUE assertion ids with check == command (`crate::types::Assertion`, field check; see due_contract). Call `tag_command_assertion_findings` on the due findings vector BEFORE the validation.finding events are emitted, so the events carry the class.\n3. After the validation.finding events are emitted and only when findings is non-empty (keep the empty-findings completion path unchanged), compute triggers over the cloned due records where passed == false. Use immediate_trigger first. Otherwise, if failure_digest is Some(d), read the events, keep those with seq <= round_start_seq, and call same_failure_after_fix(prior, milestone_id, assertion_id, d). If ANY record triggers: emit `self.emit_decision(\"<n> contract command assertion(s) <ids> cannot be fixed by a worker; blocking for the operator\", Some(harness_fault_block_detail(&entries)))`, then emit `EventKind::MilestoneBlocked { block_context: Some(BlockContext::engine(BlockCause::ContractBug)), milestone_id, reason: harness_fault_block_reason(&milestone_id, &entries) }` and return Ok(()). Skip the convert_findings turn, emit no fixfeature.created, and leave fix_cycles alone. This applies even if the validator filed the failure under a different subject, and even if the round also holds product findings: a triggered round blocks whole.\n4. Rewrite the `FindingsConversion::Escalate { escalations, text }` arm of the milestone round, which is now reachable for tagged command-assertion findings. Build entries with trigger OrchestratorJudgement(diagnosis) and result = the cloned due record whose assertion_id equals the escalated subject (trimmed). Emit an orchestrator.decision (summary naming the subjects, detail = harness_fault_block_detail + \"\\n\\n\" + text). Then emit MilestoneBlocked with BlockCause::ContractBug and reason = harness_fault_block_reason. Replace the stale 'practically unreachable' comment with an accurate one.\n5. Update the stale doc comments only, NOT the prompt string: findings.rs module docs and the `CommandBrokenFinding` doc should say command-assertion findings now come from both the final gate and milestone rounds (tagged by the engine). Do NOT modify the conversion-turn prompt text inside `convert_findings` (the format! string beginning 'Validation of milestone'). Do NOT modify runner.rs or permissions.rs. This is a gate-outcome rule only.\n6. Fix-cycle accounting, the fix-cycle cap path, tier escalation, waive path and product-finding fix path must behave exactly as before when no trigger fires.\n\nTests: the end-to-end mission tests are a separate later feature. Here, add focused unit coverage if you extract any helper (e.g. a pure `fn harness_fault_entries(records, prior_events, milestone_id) -> Vec<HarnessFaultEntry>` placed in contract_command_triggers.rs, with tests named under `contract_command_triggers::`). Then make sure the existing suites still pass.\n\nVerification commands in priority order. Run only filtered engine tests, never `cargo test --workspace`: (1) `cargo test -p kranz-engine --lib contract_command_triggers::` (2) `cargo test -p kranz-engine --lib findings::` (3) `cargo test -p kranz-engine --test mission_test command_broken` (4) `cargo test -p kranz-engine --test mission_test validation_round` (5) `cargo clippy -p kranz-engine --all-targets -- -D warnings` (6) `cargo fmt --all`. Commit as soon as (1)-(3) pass.",
+          "validationCriteria": [
+            "milestone-round findings whose trimmed subject is a due command assertion id carry class command-assertion in their validation.finding events; other findings keep their class",
+            "a round with a failing due command result that is could-not-start, shell-rejected, or same-digest-after-fix blocks the milestone with BlockCause::ContractBug and the harness_fault_block_reason text, without a convert_findings turn and without fixfeature.created",
+            "a triggered round with additional product findings still blocks whole with zero fix features",
+            "the milestone-round Escalate arm blocks with BlockCause::ContractBug and an evidence-bearing reason naming the escalated assertion",
+            "the convert_findings prompt string, runner.rs and permissions.rs are unchanged",
+            "existing tests filtered by findings::, command_broken and validation_round still pass"
+          ]
+        },
+        {
+          "title": "End-to-end mission tests for the deterministic triggers",
+          "spec": "Context: crates/engine/tests/mission_test.rs holds the engine's end-to-end mission tests, built on a MockBackend with scripted replies. Study the existing helpers and tests before writing: `setup()`, `init_repo()`, `assertion(id, statement, Option<command>)`, `simple_plan(n, contract)`, `make_engine`, `test_cfg()`, `orch_script(vec![...])`, `worker_pass()`, `validator_with(json!([...]))`, `dirty_tree_commit_as_is()`, `judgement(\"complete\", \"\")`, `no_lesson()`, `read_log`, `event_types`, and in particular `command_broken_assertion_escalates_to_operator` (~line 5531) and `noncommand_finding_marked_command_broken_does_not_escalate` (~line 5607). Contract commands only run in milestone rounds when the functional validator runs, so set `skip_functional: false` in MissionConfig. The engine now does the following in milestone validation rounds (crates/engine/src/orchestrator.rs, module crates/engine/src/contract_command_triggers.rs). When a round has findings and a failing due command assertion either could not start (e.g. check=command with no command text, recorded via `command_result::missing_command`), was rejected by the shell with a syntax error (e.g. command `echo \"unterminated`, where sh exits 2 with a syntax error), or fails with the same failure_digest as the previous round after fix features were created from a finding naming it, the milestone blocks with `BlockContext::engine(BlockCause::ContractBug)`. It does so without a findings-conversion turn and without fixfeature.created. The block reason names the assertion, carries an output tail and the word 'evidence', and says no fix feature was created.\n\nTask: add top-level `#[tokio::test(flavor = \"multi_thread\")]` tests to mission_test.rs, with these EXACT names (contract commands filter on these prefixes):\n1. `harness_fault_trigger1_cannot_start_blocks_milestone_without_fix_features`: contract assertion a-1 with check=command and NO command, if approve_plan accepts it. If approval refuses an assertion with no command, use a command path that genuinely cannot start and explain in a comment. The validator returns a finding with subject \"a-1\". Assert: status Blocked; a milestone.blocked event with block cause ContractBug whose reason contains \"a-1\" and \"evidence\"; no fixfeature.created event; milestones[0].fix_cycles == 0; no orchestrator conversion reply was needed (script only what the run consumes, so the mock does not desync).\n2. `harness_fault_trigger1_shell_rejected_blocks_milestone_without_fix_features`: command `echo \"unterminated` (portable: dash and bash-as-sh both exit 2 with a syntax error). Same assertions as test 1, plus the reason contains \"exit code 2\".\n3. `harness_fault_trigger2_same_digest_after_fix_blocks_after_one_cycle`: MissionConfig max_fix_cycles_per_milestone = 3. Use a command assertion that fails identically every time with an ordinary error, e.g. `ls kranz-no-such-file`. Round 1: the validator finds subject \"a-1\" and the orchestrator conversion reply is a fixFeatures answer with one fix feature; the fix worker passes. Round 2: the same command fails with the same digest and the validator again reports a-1. Assert: status Blocked with ContractBug cause, reason names a-1; exactly one cycle of fixfeature.created events (all ids start with `<ms>-fix-1-`); fix_cycles == 1 (well below the cap of 3); no second conversion turn; the two round-level contract.command.result events for a-1 have equal failure_digest.\nScript the mock carefully: count the orchestrator turns each path consumes and mirror the ordering of existing validation-round fix tests (e.g. search for `validation_round_creates_fix_feature_then_completes`).\n\nVerification commands in priority order. Run only filtered tests, never `cargo test --workspace`: (1) `cargo test -p kranz-engine --test mission_test harness_fault_trigger` (2) `cargo test -p kranz-engine --test mission_test command_broken` (3) `cargo clippy -p kranz-engine --all-targets -- -D warnings` (4) `cargo fmt --all`. Commit as soon as (1) passes. Change only mission_test.rs, unless a test exposes a real engine bug. In that case fix it minimally in orchestrator.rs or contract_command_triggers.rs and say so in the report.",
+          "validationCriteria": [
+            "harness_fault_trigger1_cannot_start_blocks_milestone_without_fix_features passes: Blocked, ContractBug, reason names a-1 and contains evidence, zero fixfeature.created, fix_cycles 0",
+            "harness_fault_trigger1_shell_rejected_blocks_milestone_without_fix_features passes with the reason containing exit code 2",
+            "harness_fault_trigger2_same_digest_after_fix_blocks_after_one_cycle passes: blocked after exactly one fix cycle with cap 3, equal digests across the two rounds, reason names a-1"
+          ]
+        }
+      ]
+    },
+    {
+      "title": "Judgement and product-finding routes proven end to end and documented",
+      "features": [
+        {
+          "title": "End-to-end tests for commandBroken in milestone rounds and product findings",
+          "spec": "Context: crates/engine/tests/mission_test.rs holds the engine's end-to-end mission tests, built on a MockBackend with scripted replies. Study `command_broken_assertion_escalates_to_operator` (~line 5531), `noncommand_finding_marked_command_broken_does_not_escalate` (~line 5607), `validation_round_creates_fix_feature_then_completes`, and the helpers they use (setup, init_repo, assertion, simple_plan, make_engine, test_cfg, orch_script, worker_pass, validator_with, dirty_tree_commit_as_is, judgement, no_lesson, command_broken_reply, read_log, event_types). Behaviour under test (crates/engine/src/orchestrator.rs milestone validation round; crates/engine/src/contract_command_triggers.rs): milestone-round findings whose trimmed subject is a due command assertion id are tagged class \"command-assertion\", so the orchestrator's `commandBroken` answer in the findings-conversion turn now escalates them in milestone rounds (milestone blocked with BlockCause::ContractBug, reason naming the assertion with exit code, output tail and the word 'evidence', zero fix features). commandBroken naming a finding that is not a command assertion is ignored and routed to a fix feature. Product findings are unchanged: they become fix features. Contract commands run only when the functional validator runs (`skip_functional: false`).\n\nTask: add top-level `#[tokio::test(flavor = \"multi_thread\")]` tests with these EXACT names:\n1. `harness_fault_judgement_command_broken_escalates_in_milestone_round`: command assertion a-1 `ls kranz-no-such-file` fails on its first round, an ordinary failure that does not trigger deterministically. The validator reports subject \"a-1\" and the conversion reply is `command_broken_reply(\"a-1\", \"...\")`. Assert: Blocked; milestone.blocked with ContractBug cause, reason contains \"a-1\" and \"evidence\"; no fixfeature.created; fix_cycles 0; the validation.finding event for a-1 has class \"command-assertion\".\n2. `harness_fault_judgement_command_broken_refused_for_product_finding`: the contract has one PASSING command assertion (`true`). The validator reports a product finding with subject \"part 1 works\" and the conversion reply marks it commandBroken. Assert: no milestone.blocked; a fixfeature.created exists; fix_cycles 1; the mission completes after the fix worker and a clean revalidation; the product finding's class is empty.\n3. `harness_fault_product_finding_beside_passing_command_creates_fix_feature`: one passing command assertion (`true`). The validator reports a product finding and the conversion reply is a normal fixFeatures answer. Assert: fixfeature.created emitted, fix_cycles 1, mission Complete, no milestone.blocked.\nCount orchestrator and validator turns carefully so the mock scripts do not desync.\n\nVerification commands in priority order. Run only filtered tests, never `cargo test --workspace`: (1) `cargo test -p kranz-engine --test mission_test harness_fault_` (2) `cargo test -p kranz-engine --test mission_test command_broken` (3) `cargo clippy -p kranz-engine --all-targets -- -D warnings` (4) `cargo fmt --all`. Commit as soon as (1) passes. Change only mission_test.rs, unless a test exposes a real engine bug. In that case fix it minimally and report it.",
+          "validationCriteria": [
+            "harness_fault_judgement_command_broken_escalates_in_milestone_round passes: Blocked, ContractBug, reason names a-1 with evidence, zero fix features, finding class command-assertion",
+            "harness_fault_judgement_command_broken_refused_for_product_finding passes: no block, one fix cycle, mission completes",
+            "harness_fault_product_finding_beside_passing_command_creates_fix_feature passes: fix feature created and mission completes",
+            "all tests matching harness_fault_ and command_broken pass together"
+          ]
+        },
+        {
+          "title": "Document the milestone-round harness-fault rule and file the contract-repair follow-up",
+          "spec": "Context: the engine now blocks milestone validation rounds on harness faults. Implementation: crates/engine/src/contract_command_triggers.rs and the milestone validation round in crates/engine/src/orchestrator.rs. Read both before writing.\n\nThe rules:\n- (1) Milestone-round findings whose trimmed subject is a due command assertion id are tagged class `command-assertion`, so the existing `commandBroken` escalation in `convert_findings` (crates/engine/src/findings.rs) now applies in milestone rounds too, and still only to command assertions.\n- (2) Two deterministic triggers are read from the round's recorded `contract.command.result` events, not from validator prose:\n  - (a) the command could not start, or the shell rejected it with a parse error (sh syntax error at exit 2, or cmd `was unexpected at this time.`); command-not-found 127/9009 is deliberately NOT a trigger, because the missing program may be the mission's own unbuilt deliverable;\n  - (b) the assertion fails with the same failure_digest as the previous round on that milestone after fix features were created from a finding naming it.\n- (3) When a trigger fires and the round has findings, the milestone blocks with cause contract-bug before any conversion turn, creates no fix feature and spends no fix cycle. The block names each assertion, trigger, exit code or start error and output tail. A triggered round blocks whole even with product findings.\n- (4) Product findings and fix-cycle accounting are unchanged.\n- (5) The operator's options are to correct the contract or abandon. `plan.revised` cannot change an approved assertion's command (`ensure_contract_extends` in crates/engine/src/reducer.rs), so correcting the contract currently means re-planning.\n\nTask:\n- (A) Update docs/knowledge/validation/gates.md. In the paragraph around line 683 that describes the commandBroken third route as final-gate-only, add a concise subsection (e.g. `## Harness-fault blocks in milestone rounds`) describing rules 1-5, with links to the source files in the existing relative-link style. Match the surrounding prose style: plain declarative sentences, no marketing.\n- (B) Create .kranz/tickets/contract-assertion-repair.md. Use the same front-matter shape as other tickets in .kranz/tickets/ (look at harness-fault-findings-block-milestone.md: title, priority, schedule, blocked-by optional). Its goal: let an operator correct the command of an assertion that a milestone blocked as a contract bug, through an audited revision instead of abandoning. Its context: `ensure_contract_extends` refuses any change to an approved assertion; the harness-fault block currently tells operators to re-plan. Add Scoping answers stating that the frozen-contract invariant must stay operator-only and audited. Do not create a .status file.\n- Do not edit any Rust source.\n\nVerification: (1) `cargo fmt --all -- --check` (2) `git diff --stat` to confirm that only the two files changed. Commit when done.",
+          "validationCriteria": [
+            "gates.md describes command-assertion tagging of milestone findings, both deterministic triggers grounded in contract.command.result (with command-not-found excluded and why), whole-round blocking, the evidence in the block, unchanged product-finding accounting, and the revision limitation",
+            "the description matches the implemented behaviour in contract_command_triggers.rs and orchestrator.rs",
+            "a ticket .kranz/tickets/contract-assertion-repair.md exists with front matter matching existing tickets and describes the follow-up",
+            "no Rust source file changes in this feature"
+          ]
+        }
+      ]
+    }
+  ],
+  "consideredAlternatives": {
+    "chosen": "Extend the one existing escalation. The engine tags milestone-round command-assertion findings so the existing commandBroken guard admits them, and it adds two deterministic, engine-side triggers read from the recorded contract.command.result events that block before the conversion turn, with one shared evidence-bearing block message. Pure trigger logic sits in its own testable module, and the wiring and end-to-end tests are separate features so mock-scripted mission tests do not crowd out the implementation.",
+    "rejected": [
+      {
+        "approach": "Leave the decision to the orchestrator: only tag the class and let commandBroken judgement handle every harness fault.",
+        "tradeOff": "The 2026-11-15 run shows the orchestrator already said 'harness fault' and the engine still made 17 fix features. The ticket requires decisions grounded in the recorded result, not model prose."
+      },
+      {
+        "approach": "A new harness-fault finding class with its own BlockCause and conversion route.",
+        "tradeOff": "The scoping answers forbid a second mechanism. It would duplicate the commandBroken path, and the outcome and escalation metrics that already count contract-bug blocks."
+      },
+      {
+        "approach": "Also widen plan revision so the operator can replace a blocked assertion's command in this mission.",
+        "tradeOff": "It loosens the frozen-contract invariant in reducer.rs and roughly doubles the scope. It is filed as a follow-up ticket instead."
+      }
+    ]
+  },
+  "commandGrants": [
+    "cargo test -p kranz-engine --lib",
+    "cargo test -p kranz-engine --test mission_test",
+    "git diff $KRANZ_BASE_SHA -- crates/engine/src/findings.rs",
+    "git diff $KRANZ_BASE_SHA -- crates/engine/src/orchestrator.rs"
+  ],
+  "touchSet": [
+    "crates/engine/src/contract_command_triggers.rs",
+    "crates/engine/src/lib.rs",
+    "crates/engine/src/orchestrator.rs",
+    "crates/engine/src/findings.rs",
+    "crates/engine/src/command_result.rs",
+    "crates/engine/tests/mission_test.rs",
+    "docs/knowledge/validation/gates.md",
+    ".kranz/tickets/contract-assertion-repair.md"
+  ]
+}

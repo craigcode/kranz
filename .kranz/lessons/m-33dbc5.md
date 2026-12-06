@@ -1,0 +1,3 @@
+When a feature edits a note under `docs/knowledge/`, have its spec update the note's front matter in the same commit. Add every newly cited…
+
+When a feature edits a note under `docs/knowledge/`, have its spec update the note's front matter in the same commit. Add every newly cited source file to `verified_against`, set `last_verified` to the UTC date from `date -u +%F`, and add a matching `Rechecked <date> (UTC)` paragraph. Milestone validators enforce this convention. Leaving it out of the spec cost this mission a full fix cycle and a second validation round.
