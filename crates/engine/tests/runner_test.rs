@@ -706,6 +706,139 @@ async fn denied_commands_captured_from_codex_command_execution() {
     );
 }
 
+/// Runner-level proof for the m-373b57 incident: a successful `git diff`
+/// whose output contains "hooks.slack" and "block_actions" (recorded in
+/// `m-373b57-git-diff-tool-result.jsonl`) must not surface as a denied
+/// command once it flows through the real `parse_stream_line` and the
+/// runner's correlation — not just at the classifier level (see
+/// `tool_result_m373b57_recorded_git_diff_is_not_denied` in
+/// `backend_claude_test.rs`). The control run swaps in a recorded refusal
+/// shape (`claude_refusal_shapes.jsonl`) for the same tool_use_id and proves
+/// the command IS captured as denied, so a passing primary case isn't
+/// hiding a broken harness.
+#[tokio::test]
+async fn m373b57_recorded_git_diff_records_no_denied_command() {
+    let fixture_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join("m-373b57-git-diff-tool-result.jsonl");
+    let fixture = std::fs::read_to_string(&fixture_path).expect("read m-373b57 fixture");
+    let lines: Vec<&str> = fixture.lines().filter(|l| !l.trim().is_empty()).collect();
+    assert_eq!(lines.len(), 2, "m-373b57 fixture must have exactly 2 lines");
+    let tool_use_line = lines[0];
+    let tool_result_line = lines[1];
+
+    let parsed_use = parse_stream_line(tool_use_line);
+    assert!(matches!(
+        &parsed_use[0],
+        AgentEvent::ToolUse { tool, summary, .. }
+            if tool == "Bash" && summary.starts_with("git diff")
+    ));
+    let parsed_result = parse_stream_line(tool_result_line);
+    assert!(matches!(
+        &parsed_result[0],
+        AgentEvent::ToolResult { denied: false, .. }
+    ));
+
+    // Primary case: the recorded git diff tool_use + successful tool_result.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let p = paths(dir.path());
+        let mut log = seeded_log(&p);
+
+        let mut events = vec![mock_init("s-m373b57")];
+        events.extend(parsed_use.clone());
+        events.extend(parsed_result);
+        events.push(mock_result_text("done"));
+        let script = MockScript {
+            events,
+            ..Default::default()
+        };
+        let backend = MockBackend::with_scripts(vec![script]);
+        let spec = session_spec(PromptMode::SingleShot("show the diff".to_string()));
+        let outcome = run_session(
+            &backend,
+            spec,
+            &mut log,
+            &p,
+            worker_meta("run-m373b57"),
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            outcome.denied_count, 0,
+            "a successful git diff must not be counted as denied"
+        );
+        assert!(
+            outcome.denied_commands.is_empty(),
+            "no denied command should be recorded for the m-373b57 git diff: {:?}",
+            outcome.denied_commands
+        );
+        assert_eq!(
+            outcome.stopping_denied_command, None,
+            "no stopping denied command for the m-373b57 git diff"
+        );
+    }
+
+    // Control: same tool_use, but the tool_result is a recorded refusal shape
+    // (a permission/approval denial) for the same tool_use_id — this MUST be
+    // captured as a denied command, proving the harness actually detects
+    // denials rather than always reporting none.
+    {
+        let refusal_line = json!({
+            "type": "user",
+            "message": { "role": "user", "content": [
+                { "type": "tool_result", "tool_use_id": "toolu_01V8R9v2T2wxaPdxZ8GBHNhX",
+                  "content": "This command requires approval",
+                  "is_error": true }
+            ] }
+        })
+        .to_string();
+        let parsed_refusal = parse_stream_line(&refusal_line);
+        assert!(matches!(
+            &parsed_refusal[0],
+            AgentEvent::ToolResult { denied: true, .. }
+        ));
+
+        let dir = tempfile::tempdir().unwrap();
+        let p = paths(dir.path());
+        let mut log = seeded_log(&p);
+
+        let mut events = vec![mock_init("s-m373b57-control")];
+        events.extend(parsed_use);
+        events.extend(parsed_refusal);
+        events.push(mock_result_text("stopped: needs approval"));
+        let script = MockScript {
+            events,
+            ..Default::default()
+        };
+        let backend = MockBackend::with_scripts(vec![script]);
+        let spec = session_spec(PromptMode::SingleShot("show the diff".to_string()));
+        let outcome = run_session(
+            &backend,
+            spec,
+            &mut log,
+            &p,
+            worker_meta("run-m373b57-control"),
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(outcome.denied_count, 1);
+        assert!(
+            outcome
+                .denied_commands
+                .iter()
+                .any(|c| c.starts_with("git diff")),
+            "the control refusal must record the git diff command as denied: {:?}",
+            outcome.denied_commands
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Session-end denial (D-A): did the LAST denial stop the session, or did
 // the session carry on (and end for an unrelated reason)?

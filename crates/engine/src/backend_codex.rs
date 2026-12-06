@@ -1025,6 +1025,58 @@ mod tests {
         }
     }
 
+    /// `f-2-1` audit: codex's `denied` already derives solely from
+    /// `exit_code`/`status` ([`parse_codex_value`] above), never from
+    /// `aggregated_output` text, so a successful command whose output
+    /// happens to contain refusal-sounding words must not be denied, while
+    /// the genuine structural refusal shape still is.
+    #[test]
+    fn codex_successful_output_with_refusal_words_is_not_denied() {
+        let completed = json!({
+            "type": "item.completed",
+            "item": {
+                "type": "command_execution",
+                "command": "cat notes.txt",
+                "aggregated_output": "this hook will block a permission denied \
+                    rejected request: output redirection is blocked here",
+                "exit_code": 0,
+                "status": "completed"
+            }
+        });
+        let events = parse_codex_value(completed, DEFAULT_CODEX_MODEL);
+        match &events[0] {
+            AgentEvent::ToolResult { denied, .. } => {
+                assert!(
+                    !denied,
+                    "a successful command must not be denied just because its \
+                     output contains refusal-sounding words"
+                )
+            }
+            other => panic!("expected ToolResult, got {other:?}"),
+        }
+
+        let refused = json!({
+            "type": "item.completed",
+            "item": {
+                "type": "command_execution",
+                "command": "rm -rf /",
+                "aggregated_output": "",
+                "exit_code": null,
+                "status": "failed"
+            }
+        });
+        let events = parse_codex_value(refused, DEFAULT_CODEX_MODEL);
+        match &events[0] {
+            AgentEvent::ToolResult { denied, .. } => {
+                assert!(
+                    *denied,
+                    "the genuine structural refusal shape must still be denied"
+                )
+            }
+            other => panic!("expected ToolResult, got {other:?}"),
+        }
+    }
+
     #[test]
     fn backend_codex_stream_parser_stitches_terminal_text() {
         let mut parser = CodexStreamParser::new();

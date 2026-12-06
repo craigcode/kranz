@@ -1758,3 +1758,204 @@ fn build_args_pins_setting_sources_to_the_operator_for_every_session() {
         );
     }
 }
+
+/// Fixtures recorded from real mission transcripts
+/// (`docs/scoping/validator-denial-false-positive.md`): the m-373b57
+/// successful `git diff` tool result that the current anywhere-in-text
+/// heuristic mis-flagged as denied, and a set of genuine refusal shapes.
+/// Both fixture files must still parse into `ToolResult` events regardless
+/// of how the classifier changes.
+#[test]
+fn claude_recorded_fixtures_parse_as_tool_results() {
+    let m_373b57_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join("m-373b57-git-diff-tool-result.jsonl");
+    let content = std::fs::read_to_string(&m_373b57_path).expect("read m-373b57 fixture");
+    let lines: Vec<&str> = content.lines().filter(|l| !l.trim().is_empty()).collect();
+    let user_line = lines
+        .iter()
+        .find(|l| l.contains("\"type\":\"user\""))
+        .expect("m-373b57 fixture must contain a type:user line");
+    let events = parse_stream_line(user_line);
+    let tool_results: Vec<_> = events
+        .iter()
+        .filter(|e| matches!(e, AgentEvent::ToolResult { .. }))
+        .collect();
+    assert_eq!(
+        tool_results.len(),
+        1,
+        "the m-373b57 git diff tool_result line must yield exactly one ToolResult: {events:?}"
+    );
+
+    let shapes_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join("claude_refusal_shapes.jsonl");
+    let shapes_content =
+        std::fs::read_to_string(&shapes_path).expect("read refusal shapes fixture");
+    let mut shape_lines = 0;
+    for line in shapes_content.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        shape_lines += 1;
+        let events = parse_stream_line(line);
+        let tool_results = events
+            .iter()
+            .filter(|e| matches!(e, AgentEvent::ToolResult { .. }))
+            .count();
+        assert!(
+            tool_results >= 1,
+            "every recorded refusal-shape line must yield at least one ToolResult: {events:?}"
+        );
+    }
+    assert!(
+        (1..=12).contains(&shape_lines),
+        "expected 1-12 refusal-shape lines, got {shape_lines}"
+    );
+}
+
+/// Successful (`is_error:false`) command output that merely contains the
+/// words "hook" and "block" must not be flagged as a denial — only a
+/// refusal-shaped first line counts. See
+/// `docs/scoping/validator-denial-false-positive.md` decision D-X.
+#[test]
+fn tool_result_successful_output_with_hook_and_block_is_not_denied() {
+    let git_diff_snippet =
+        "diff --git a/crates/slack/src/inbound.rs b/crates/slack/src/inbound.rs\n\
+index b914bbae..2b79b05f 100644\n\
+--- a/crates/slack/src/inbound.rs\n\
++++ b/crates/slack/src/inbound.rs\n\
+@@ -304,10 +304,14 @@ pub enum Action {\n\
+         user_id: Option<String>,\n\
+         response_url: Some(\"https://hooks.slack/g\"),\n\
+     },\n\
+-    /// Approve a parked capability grant from a button.\n\
++    /// Deny a parked capability grant from a button (block the milestone).\n";
+    let single_line = "src/webhooks/block_actions.rs";
+    let git_log_listing = "a1b2c3d fix: webhook retries\ne4f5a6b feat: block kit cards";
+    let grep_hit_with_refusal_later = "src/webhooks/handler.rs:42: fn handle_block_action()\noperation blocked by PreToolUse hook";
+
+    for text in [
+        git_diff_snippet,
+        single_line,
+        git_log_listing,
+        grep_hit_with_refusal_later,
+    ] {
+        let events = parse_stream_line(&tool_result_line(text, false));
+        let AgentEvent::ToolResult { denied, .. } = &events[0] else {
+            panic!("expected ToolResult for {text:?}");
+        };
+        assert!(
+            !denied,
+            "successful output containing hook/block words must not be a denial: {text:?}"
+        );
+    }
+}
+
+/// The recorded m-373b57 incident fixture: a successful `git diff` whose
+/// text contains "hook" (from `hooks.slack`) and "block" (from
+/// `block_actions`) must not be flagged as denied under the narrowed rule.
+#[test]
+fn tool_result_m373b57_recorded_git_diff_is_not_denied() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join("m-373b57-git-diff-tool-result.jsonl");
+    let content = std::fs::read_to_string(&path).expect("read m-373b57 fixture");
+    let lines: Vec<&str> = content.lines().filter(|l| !l.trim().is_empty()).collect();
+    let user_line = lines
+        .get(1)
+        .expect("m-373b57 fixture must have at least two lines");
+    assert!(user_line.contains("\"type\":\"user\""));
+
+    let lower = user_line.to_lowercase();
+    assert!(lower.contains("hook"), "fixture must contain 'hook'");
+    assert!(lower.contains("block"), "fixture must contain 'block'");
+
+    let events = parse_stream_line(user_line);
+    let tool_results: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            AgentEvent::ToolResult { denied, .. } => Some(*denied),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        tool_results.len(),
+        1,
+        "expected exactly one ToolResult from the m-373b57 line: {events:?}"
+    );
+    assert!(
+        !tool_results[0],
+        "the m-373b57 recorded git diff must not be flagged as denied"
+    );
+}
+
+/// Every recorded real refusal shape (`claude_refusal_shapes.jsonl`) must
+/// still be classified as a denial under the narrowed rule.
+#[test]
+fn tool_result_recorded_refusal_shapes_are_denied() {
+    let shapes_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join("claude_refusal_shapes.jsonl");
+    let content = std::fs::read_to_string(&shapes_path).expect("read refusal shapes fixture");
+
+    let mut checked = 0;
+    for line in content.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let events = parse_stream_line(line);
+        for event in &events {
+            if let AgentEvent::ToolResult { denied, .. } = event {
+                checked += 1;
+                assert!(
+                    denied,
+                    "recorded refusal shape must be classified as denied: {line}"
+                );
+            }
+        }
+    }
+    assert!(
+        checked > 0,
+        "expected at least one ToolResult to be checked"
+    );
+}
+
+/// `hook` embedded inside another word on the first line (`webhooks`,
+/// `githooks`) must not qualify as the whole-word hook mention the
+/// `is_error:false` clause requires, even when that same first line also
+/// carries a genuine whole-word refusal verb.
+#[test]
+fn tool_result_hook_inside_another_word_on_first_line_is_not_denied() {
+    for text in [
+        "webhooks: delivery blocked by upstream rate limit",
+        "src/githooks/pre-commit.sh: rejected 2 files",
+    ] {
+        let events = parse_stream_line(&tool_result_line(text, false));
+        let AgentEvent::ToolResult { denied, .. } = &events[0] else {
+            panic!("expected ToolResult for {text:?}");
+        };
+        assert!(
+            !denied,
+            "'hook' embedded in another word must not count as a whole-word hook mention: {text:?}"
+        );
+    }
+
+    for text in [
+        "operation blocked by PreToolUse hook",
+        "PreToolUse:Bash hook error: kranz hook gate (out-of-contract-write) blocked Bash",
+    ] {
+        let events = parse_stream_line(&tool_result_line(text, false));
+        let AgentEvent::ToolResult { denied, .. } = &events[0] else {
+            panic!("expected ToolResult for {text:?}");
+        };
+        assert!(
+            denied,
+            "whole-word 'hook' plus a whole-word refusal verb on the first line must still be denied: {text:?}"
+        );
+    }
+}
