@@ -675,48 +675,7 @@ fn tool_use_summary(tool: &str, input: Option<&Value>) -> String {
     }
 }
 
-/// `type: "user"` lines carry tool results echoed back to the model. Each
-/// `tool_result` block becomes a `ToolResult`; the `denied` heuristic flags
-/// permission-rule and hook blocks (§4.7 guardrail surfacing) plus the
-/// structured refusal shapes observed in the m-9e4ef3/m-3cda6a blocks that
-/// carry neither word — "requires approval", "Contains expansion", and
-/// "output redirection … blocked". Those are matched only when they carry
-/// denial context (is_error, or a block/deny/reject phrase), not by bare
-/// substring: a false positive parks an operator-visible, deny-by-default
-/// grant request, while a false negative silently aborts the session with
-/// deniedToolResults=0 — the miss is the expensive one.
-///
-/// The hook clause and the output-redirection clause used to match their
-/// keywords anywhere in the text regardless of `is_error`. A survey of past
-/// mission transcripts (recorded in
-/// `docs/scoping/validator-denial-false-positive.md`, decision D-X) found
-/// every genuine hook/redirection refusal is `is_error:true` with the refusal
-/// as its first line, while mission m-373b57 hit a false positive: a
-/// successful (`is_error:false`) `git diff` whose output happened to contain
-/// `hooks.slack` and `block_actions` was flagged denied, parking the
-/// milestone for an hour-long grant that could never fix anything. So when
-/// `is_error` is `true` these two clauses keep their original anywhere-in-text
-/// match (no observed real denial regresses); when `is_error` is `false` they
-/// only look at the first non-empty line, and the hook clause additionally
-/// requires "blocked"/"denied"/"rejected" to appear as a whole word rather
-/// than a substring (so `block_actions` or `hooks.slack` embedded in command
-/// output never qualifies). One recorded refusal shape — the `cd`-plus-
-/// redirection compound-command approval message — says "require explicit
-/// approval" rather than "blocked" or "requires approval", so it matched
-/// neither existing clause; it is now also recognized via its fixed-text
-/// prefix (`output_redirection_approval_literal`). A second recorded shape,
-/// `"Contains simple_expansion"`, didn't match the exact `"contains
-/// expansion"` phrase either, so that `is_error`-gated clause now checks
-/// `"contains"` and `"expansion"` as two separate substrings instead of one
-/// fixed phrase. Residual risk: an `is_error:false` result whose
-/// first line itself echoes refusal-shaped text (e.g. a file whose first line
-/// literally reads "This command requires approval") still false-positives,
-/// and an `is_error:true` failure for an unrelated reason whose first line
-/// contains "hook" plus a whole-word "blocked" still false-positives — both
-/// narrower than before but not eliminated, mirroring the same trade-off kept
-/// in the other, already `is_error`-gated clauses: a false positive parks a
-/// visible deny-by-default grant, while a false negative silently aborts the
-/// session, and the miss is the more expensive failure.
+/// Lowercases the first non-empty, trimmed line of `text`; `""` if there is none.
 fn first_non_empty_line_lower(text: &str) -> String {
     text.lines()
         .map(str::trim)
@@ -756,6 +715,8 @@ fn contains_whole_word(text: &str, word: &str) -> bool {
     false
 }
 
+/// Whether the first non-empty line mentions "hook" plus a whole-word
+/// "blocked"/"denied"/"rejected" — the `is_error:false` hook-denial shape.
 fn hook_block_on_first_line(text: &str) -> bool {
     let line = first_non_empty_line_lower(text);
     line.contains("hook")
@@ -764,6 +725,8 @@ fn hook_block_on_first_line(text: &str) -> bool {
             || contains_whole_word(&line, "rejected"))
 }
 
+/// Whether the first non-empty line mentions "output redirection" and "blocked" —
+/// the `is_error:false` output-redirection-denial shape.
 fn output_redirection_block_on_first_line(text: &str) -> bool {
     let line = first_non_empty_line_lower(text);
     line.contains("output redirection") && line.contains("blocked")
@@ -776,10 +739,54 @@ fn output_redirection_block_on_first_line(text: &str) -> bool {
 const OUTPUT_REDIRECTION_APPROVAL_PREFIX: &str =
     "commands that change directories and write via output redirection require";
 
+/// Whether `lower` carries the fixed `cd`-plus-redirection approval-request prefix.
 fn output_redirection_approval_literal(lower: &str) -> bool {
     lower.contains(OUTPUT_REDIRECTION_APPROVAL_PREFIX)
 }
 
+/// `type: "user"` lines carry tool results echoed back to the model. Each
+/// `tool_result` block becomes a `ToolResult`; the `denied` heuristic flags
+/// permission-rule and hook blocks (§4.7 guardrail surfacing) plus the
+/// structured refusal shapes observed in the m-9e4ef3/m-3cda6a blocks that
+/// carry neither word — "requires approval", "Contains expansion", and
+/// "output redirection … blocked". Those are matched only when they carry
+/// denial context (is_error, or a block/deny/reject phrase), not by bare
+/// substring: a false positive parks an operator-visible, deny-by-default
+/// grant request, while a false negative silently aborts the session with
+/// deniedToolResults=0 — the miss is the expensive one.
+///
+/// The hook clause and the output-redirection clause used to match their
+/// keywords anywhere in the text regardless of `is_error`. A survey of past
+/// mission transcripts (recorded in
+/// `docs/scoping/validator-denial-false-positive.md`, decision D-X) found
+/// every genuine hook/redirection refusal is `is_error:true` with the refusal
+/// as its first line, while mission m-373b57 hit a false positive: a
+/// successful (`is_error:false`) `git diff` whose output happened to contain
+/// `hooks.slack` and `block_actions` was flagged denied, parking the
+/// milestone for an hour-long grant that could never fix anything. So when
+/// `is_error` is `true` these two clauses keep their original anywhere-in-text
+/// match (no observed real denial regresses); when `is_error` is `false` they
+/// only look at the first non-empty line, and the hook clause additionally
+/// requires "blocked"/"denied"/"rejected" to appear as a whole word rather
+/// than a substring (so `block_actions` or `hooks.slack` embedded in command
+/// output never qualifies). One recorded refusal shape — the `cd`-plus-
+/// redirection compound-command approval message — says "require explicit
+/// approval" rather than "blocked" or "requires approval", so it matched
+/// neither existing clause; it is now also recognized via its fixed-text
+/// prefix (`output_redirection_approval_literal`). A second recorded shape,
+/// `"Contains simple_expansion"`, didn't match the exact `"contains
+/// expansion"` phrase either, so it is now recognized by a separate
+/// `is_error`-gated clause (`"contains simple_expansion"`) alongside the
+/// original, unchanged `"contains expansion"` clause. Residual risk: an
+/// `is_error:false` result whose first line itself echoes refusal-shaped text
+/// (e.g. a file whose first line literally reads "This command requires
+/// approval") still false-positives, and an `is_error:true` failure for an
+/// unrelated reason whose output anywhere contains "hook" and
+/// "block"/"denied"/"reject" still false-positives — both narrower than
+/// before but not eliminated, mirroring the same trade-off kept in the other,
+/// already `is_error`-gated clauses: a false positive parks a visible
+/// deny-by-default grant, while a false negative silently aborts the
+/// session, and the miss is the more expensive failure.
 fn parse_user(value: Value) -> Vec<AgentEvent> {
     let blocks = value
         .pointer("/message/content")
@@ -807,10 +814,11 @@ fn parse_user(value: Value) -> Vec<AgentEvent> {
                 hook_block_on_first_line(&text)
             })
             || (is_error && lower.contains("requires approval"))
-            || (is_error && lower.contains("contains") && lower.contains("expansion"))
+            || (is_error && lower.contains("contains expansion"))
+            || (is_error && lower.contains("contains simple_expansion"))
+            || (is_error && output_redirection_approval_literal(&lower))
             || (if is_error {
-                (lower.contains("output redirection") && lower.contains("blocked"))
-                    || output_redirection_approval_literal(&lower)
+                lower.contains("output redirection") && lower.contains("blocked")
             } else {
                 output_redirection_block_on_first_line(&text)
             });

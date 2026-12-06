@@ -146,15 +146,11 @@ The next feature implementing this will:
     `block_actions` or a domain like `hooks.slack` embedded in output
     text never qualifies — "block" must be its own word);
   - the output-redirection clause keeps requiring `"output redirection"`
-    plus `"blocked"` on that first line, plus recognizes the fixed
-    prefixes observed above (`"Output redirection to '...' was
-    blocked. For security, Claude Code may only write to files in the
-    allowed working directories for this session: "` and the whole-text
-    literal `"Commands that change directories and write via output
-    redirection require explicit approval to ensure paths are evaluated
-    correctly."`) as an alternative match when `is_error` is `false` is
-    not needed in practice (every real occurrence was `is_error:true`),
-    but the first-line restriction is still the rule applied uniformly.
+    plus `"blocked"` on that first line. The fixed-prefix literal
+    (`"commands that change directories and write via output redirection
+    require"`) is matched separately and only when `is_error` is `true`,
+    since every real occurrence of that shape observed was `is_error:true`;
+    it is not part of the `is_error:false` first-line check.
 
 **Can a real hook block be told apart from command output by structure
 alone?** Yes, with high confidence from the evidence above: every genuine
@@ -171,12 +167,11 @@ hook/redirection block was found in 29,178 surveyed tool_result blocks.
   would still false-positive under the first-line rule. This is narrower
   than today's anywhere-in-text match but not eliminated.
 - An actually-erroring command (`is_error:true` for an unrelated reason,
-  e.g. a nonzero exit from a lint failure) whose output's first line
-  happens to contain "hook" and a whole-word "blocked" would still
-  false-positive, since the `is_error:true` path is intentionally left at
-  the current anywhere-in-text match (no genuine denial should regress).
-  This mirrors the already-accepted tradeoff in the existing
-  `is_error`-gated clauses.
+  e.g. a nonzero exit from a lint failure) whose output anywhere contains
+  "hook" and "block"/"denied"/"reject" would still false-positive, since
+  the `is_error:true` path is intentionally left at the current
+  anywhere-in-text match (no genuine denial should regress). This mirrors
+  the already-accepted tradeoff in the existing `is_error`-gated clauses.
 
 ### Adjustment made during implementation
 
@@ -198,9 +193,13 @@ Similarly, the `"Contains simple_expansion"` shape (table row 4,
 `is_error:true`) does not contain the literal phrase `"contains
 expansion"` — the word `simple_` sits in between — so the `is_error &&
 contains("contains expansion")` clause also missed it, both before and
-after narrowing. The clause now checks `"contains"` and `"expansion"` as
-two independent substrings (still `is_error`-gated, so the residual risk is
-the same already-accepted trade-off as the other `is_error`-gated clauses).
+after narrowing. Rather than widen that clause (which would also match an
+unrelated failure mentioning "contains" and "expansion" separately), the
+original `"contains expansion"` clause is left byte-for-byte unchanged and a
+separate, equally `is_error`-gated clause `is_error &&
+contains("contains simple_expansion")` was added alongside it. The residual
+risk is the same already-accepted trade-off as the other `is_error`-gated
+clauses.
 
 ## Other backends
 
