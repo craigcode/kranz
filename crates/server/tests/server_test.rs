@@ -528,7 +528,10 @@ async fn rollback_read_state_route_refuses_truncated_log() {
     truncate_log(&paths, 3);
 
     let (status, body) = get_json(&app, &format!("/api/missions/{MISSION_ID}/state")).await;
-    assert!(!status.is_success(), "expected non-2xx, got {status}: {body}");
+    assert!(
+        !status.is_success(),
+        "expected non-2xx, got {status}: {body}"
+    );
 }
 
 #[tokio::test]
@@ -2699,7 +2702,10 @@ async fn rollback_read_merge_route_refuses_truncated_log() {
     )
     .await;
 
-    assert!(!status.is_success(), "expected non-2xx, got {status}: {body}");
+    assert!(
+        !status.is_success(),
+        "expected non-2xx, got {status}: {body}"
+    );
     assert_eq!(
         raw_git(&repo_root, &["rev-parse", "main"]).trim(),
         base_sha,

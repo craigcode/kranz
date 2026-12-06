@@ -5,6 +5,12 @@ Notable user-visible changes are documented here. This project follows
 
 ## Unreleased
 
+- Fixed: merge and status reads of a mission's event log now check for a
+  rolled-back log the same way resume does, instead of validating only the
+  chain/MAC/seal floor; a log truncated at a line boundary stays internally
+  valid but is now refused when it falls behind the out-of-repo high-water
+  mark or the last snapshot, including in the PR-handoff assessment, which
+  previously could assess a rolled-back mission as if it were current.
 - Fixed: `merge_mission_with_external_evidence` and `Audit::open`'s
   no-external-gates path now read the mission log with `read_events_checked`
   instead of plain `read_events`, so a log truncated below its high-water
@@ -12,12 +18,6 @@ Notable user-visible changes are documented here. This project follows
   registered; previously the early `Ok(None)` return in `Audit::open` skipped
   the rollback check entirely in that common case, and a rolled-back mission
   merged as if it were current.
-- Fixed: merge and status reads of a mission's event log now check for a
-  rolled-back log the same way resume does, instead of validating only the
-  chain/MAC/seal floor; a log truncated at a line boundary stays internally
-  valid but is now refused when it falls behind the out-of-repo high-water
-  mark or the last snapshot, including in the PR-handoff assessment, which
-  previously could assess a rolled-back mission as if it were current.
 - Fixed: a signed control command whose file name sorted below another
   command's name that was acknowledged first (e.g. two processes enqueuing
   concurrently, or a backwards wall-clock step) is now drained instead of
