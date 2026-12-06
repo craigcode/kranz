@@ -419,7 +419,7 @@ where
     let mut audit = external::Audit::open(repo, paths, actor)?;
     let events_file = paths.events_file();
     let validated = if events_file.exists() {
-        validated_tip(&crate::event_log::EventLog::read_events(&events_file)?)
+        validated_tip(&crate::event_log::read_events_checked(paths)?)
     } else {
         None
     };

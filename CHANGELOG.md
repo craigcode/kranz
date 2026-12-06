@@ -5,6 +5,13 @@ Notable user-visible changes are documented here. This project follows
 
 ## Unreleased
 
+- Fixed: `merge_mission_with_external_evidence` and `Audit::open`'s
+  no-external-gates path now read the mission log with `read_events_checked`
+  instead of plain `read_events`, so a log truncated below its high-water
+  mark is refused before any merge decision even when no external gates are
+  registered; previously the early `Ok(None)` return in `Audit::open` skipped
+  the rollback check entirely in that common case, and a rolled-back mission
+  merged as if it were current.
 - Fixed: merge and status reads of a mission's event log now check for a
   rolled-back log the same way resume does, instead of validating only the
   chain/MAC/seal floor; a log truncated at a line boundary stays internally
