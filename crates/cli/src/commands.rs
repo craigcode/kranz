@@ -945,7 +945,8 @@ pub fn augment_limit_hint(e: anyhow::Error) -> anyhow::Error {
 fn require_mission(repo: &Path, mission_id: &str) -> Result<MissionPaths> {
     if !MissionPaths::is_safe_id(mission_id) {
         bail!(
-            "invalid mission id '{mission_id}': ids cannot contain path separators, '..', or drive designators"
+            "invalid mission id '{mission_id}': ids cannot contain path separators, '..', drive designators, or a reserved name ({})",
+            kranz_engine::paths::SEAL_RESERVED_NAMES.join(", ")
         );
     }
     let paths = MissionPaths::new(repo, mission_id);

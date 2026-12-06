@@ -942,6 +942,36 @@ fn export_traces_rejects_mission_ids_outside_the_repo_namespace() {
 }
 
 #[test]
+fn reserved_mission_id_is_refused_by_the_cli() {
+    let repo = tempfile::tempdir().unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_kranz"))
+        .args([
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--mission",
+            "hwm",
+            "status",
+        ])
+        .output()
+        .expect("spawn kranz status");
+    assert!(
+        !output.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        combined.contains("invalid mission id"),
+        "got: {combined}"
+    );
+}
+
+#[test]
 fn export_traces_all_aggregates_and_skips_unreadable_missions() {
     let tmp = tempfile::tempdir().unwrap();
     let repo = tmp.path();

@@ -51,6 +51,22 @@ pub const KRANZ_GITIGNORE_RULES: &[&str] = &[
     "serve.grant.key",
 ];
 
+/// Name of the shared high-water-mark directory under `seals/<fp>/`.
+pub const HWM_DIR: &str = "hwm";
+/// Name of the shared control-mark directory under `seals/<fp>/`.
+pub const CTL_DIR: &str = "ctl";
+/// Name of the shared lock-generation directory under `seals/<fp>/`,
+/// reserved for a lock-generation counter a later feature adds beside the
+/// other marks.
+pub const LOCKGEN_DIR: &str = "lockgen";
+
+/// Every subdirectory name under `seals/<fp>/` that is shared across all
+/// missions. A mission id equal (ASCII case-insensitively, trailing dots
+/// trimmed) to one of these would alias that shared directory, so
+/// `MissionPaths::is_safe_id` refuses them. Any new subdirectory added under
+/// `seals/<fp>/` MUST be added to this list.
+pub const SEAL_RESERVED_NAMES: &[&str] = &[HWM_DIR, CTL_DIR, LOCKGEN_DIR];
+
 #[derive(Debug, Clone)]
 pub struct MissionPaths {
     pub repo_root: PathBuf,
@@ -68,12 +84,23 @@ impl MissionPaths {
     /// Mission ids that come from untrusted user input are joined into
     /// filesystem paths. Reject separators, `..`, and drive designators before
     /// constructing paths from those ids.
+    ///
+    /// Also reject ids that would collide with the shared mark directories
+    /// under `seals/<fp>/` (see [`SEAL_RESERVED_NAMES`]): a mission id of
+    /// `hwm` would make its own seal-floor FILE (`seals/<fp>/hwm`) the same
+    /// path as every mission's high-water-mark DIRECTORY. The comparison is
+    /// ASCII case-insensitive with trailing dots trimmed, since Windows
+    /// strips trailing dots from path components and macOS/Windows
+    /// filesystems are case-insensitive by default.
     pub fn is_safe_id(id: &str) -> bool {
         !id.is_empty()
             && !id.starts_with('.')
             && !id.contains(['/', '\\', ':'])
             && !id.contains("..")
             && !id.chars().any(|c| c.is_control() || c.is_whitespace())
+            && !SEAL_RESERVED_NAMES
+                .iter()
+                .any(|reserved| id.trim_end_matches('.').eq_ignore_ascii_case(reserved))
     }
 
     pub fn kranz_dir(&self) -> PathBuf {
@@ -746,7 +773,7 @@ pub fn high_water_path(repo_root: &Path, mission_id: &str) -> Option<PathBuf> {
     // `foo.hwm`'s floor (follow-up review F-5).
     seal_floor_path(repo_root, mission_id).map(|p| {
         let dir = p.parent().map(Path::to_path_buf).unwrap_or_default();
-        dir.join("hwm").join(mission_id)
+        dir.join(HWM_DIR).join(mission_id)
     })
 }
 
@@ -763,7 +790,7 @@ pub fn high_water_path(repo_root: &Path, mission_id: &str) -> Option<PathBuf> {
 pub fn control_mark_path(repo_root: &Path, mission_id: &str) -> Option<PathBuf> {
     seal_floor_path(repo_root, mission_id).map(|p| {
         let dir = p.parent().map(Path::to_path_buf).unwrap_or_default();
-        dir.join("ctl").join(mission_id)
+        dir.join(CTL_DIR).join(mission_id)
     })
 }
 
@@ -1150,6 +1177,80 @@ mod tests {
         }
         for id in ["m-abc123", "m-2026-07-08", "m_ticket.linked"] {
             assert!(MissionPaths::is_safe_id(id), "{id:?} should be safe");
+        }
+    }
+
+    /// `seal_floor_path`/`high_water_path`/`control_mark_path` resolve
+    /// through `global_kranz_dir()`'s process-wide `OnceLock`, so every test
+    /// in this module that calls them is pinned to one `KRANZ_HOME`, set
+    /// once here before any test races it from another thread.
+    fn reserved_mission_id_test_repo() -> (tempfile::TempDir, std::path::PathBuf) {
+        static KRANZ_HOME: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+        KRANZ_HOME.get_or_init(|| {
+            let dir = tempfile::TempDir::new().unwrap();
+            std::env::set_var("KRANZ_HOME", dir.path());
+            assert_eq!(global_kranz_dir(), Some(dir.path().to_path_buf()));
+            dir
+        });
+        let repo = tempfile::TempDir::new().unwrap();
+        let repo_path = repo.path().to_path_buf();
+        (repo, repo_path)
+    }
+
+    #[test]
+    fn reserved_mission_id_is_refused_by_is_safe_id() {
+        let (_repo_guard, repo) = reserved_mission_id_test_repo();
+        for base in SEAL_RESERVED_NAMES {
+            for id in [
+                base.to_uppercase(),
+                {
+                    let mut chars = base.chars();
+                    let first = chars.next().unwrap().to_uppercase().to_string();
+                    format!("{first}{}", chars.as_str())
+                },
+                format!("{base}."),
+                format!("{}..", base.to_uppercase()),
+            ] {
+                assert!(!MissionPaths::is_safe_id(&id), "{id:?} should be unsafe");
+                assert!(
+                    seal_floor_path(&repo, &id).is_none(),
+                    "seal_floor_path({id:?}) should be None"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn reserved_mission_id_lookalikes_stay_safe() {
+        for id in ["hwm1", "m-hwm", "ctl-2", "lockgen.x", "m-abc123"] {
+            assert!(MissionPaths::is_safe_id(id), "{id:?} should be safe");
+        }
+    }
+
+    #[test]
+    fn reserved_mission_id_cannot_alias_a_mark_dir() {
+        let (_repo_guard, repo) = reserved_mission_id_test_repo();
+        for id in ["m-abc123", "m-2026-07-08", "m_ticket.linked", "hwm1", "ctl-2"] {
+            let floor = seal_floor_path(&repo, id).expect("safe id should resolve");
+            let floor_name = floor.file_name().unwrap().to_string_lossy().to_lowercase();
+            assert!(
+                !SEAL_RESERVED_NAMES
+                    .iter()
+                    .any(|reserved| floor_name == *reserved),
+                "seal_floor_path({id:?}) file name {floor_name:?} aliases a reserved name"
+            );
+
+            let hwm = high_water_path(&repo, id).expect("safe id should resolve");
+            assert_eq!(
+                hwm.parent().unwrap().file_name().unwrap().to_str().unwrap(),
+                HWM_DIR
+            );
+
+            let ctl = control_mark_path(&repo, id).expect("safe id should resolve");
+            assert_eq!(
+                ctl.parent().unwrap().file_name().unwrap().to_str().unwrap(),
+                CTL_DIR
+            );
         }
     }
 
