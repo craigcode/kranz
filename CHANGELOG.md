@@ -5,6 +5,11 @@ Notable user-visible changes are documented here. This project follows
 
 ## Unreleased
 
+- Fixed: mission ids `hwm`, `ctl`, and `lockgen` (any ASCII case, with or
+  without trailing dots) are now refused as invalid, since they would alias
+  the shared seal mark directories under `seals/<fp>/`; a mission previously
+  named one of these had its seal floor silently ignored, grandfathering
+  every log line as unsealed.
 - Fixed: mission-layout path resolution now anchors on the outermost
   `.kranz` ancestor instead of the innermost one, so a symlink planted
   inside a mission directory that itself contains a nested `.kranz` path

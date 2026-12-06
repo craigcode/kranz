@@ -965,10 +965,7 @@ fn reserved_mission_id_is_refused_by_the_cli() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    assert!(
-        combined.contains("invalid mission id"),
-        "got: {combined}"
-    );
+    assert!(combined.contains("invalid mission id"), "got: {combined}");
 }
 
 #[test]

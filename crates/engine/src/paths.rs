@@ -1230,7 +1230,13 @@ mod tests {
     #[test]
     fn reserved_mission_id_cannot_alias_a_mark_dir() {
         let (_repo_guard, repo) = reserved_mission_id_test_repo();
-        for id in ["m-abc123", "m-2026-07-08", "m_ticket.linked", "hwm1", "ctl-2"] {
+        for id in [
+            "m-abc123",
+            "m-2026-07-08",
+            "m_ticket.linked",
+            "hwm1",
+            "ctl-2",
+        ] {
             let floor = seal_floor_path(&repo, id).expect("safe id should resolve");
             let floor_name = floor.file_name().unwrap().to_string_lossy().to_lowercase();
             assert!(
