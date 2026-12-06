@@ -14314,6 +14314,139 @@ async fn pack_at_base_mission_branch_edit_ignored_by_gates_and_prompts() {
     );
 }
 
+/// Pinned-base pack loading, scrutiny-validator surface (ticket pack-at-base,
+/// feature ms-2-fix-1-2): a TRACKED repo-relative pack edited and committed on
+/// the mission branch AFTER approval must not reshape the SCRUTINY
+/// VALIDATOR's prompt, nor the run-start pack-contract decision — both must
+/// read the pack at the mission's pinned base (`base_sha`), never the mutable
+/// branch tip. This is the validator/run-start half of the pinned-base
+/// surface the sibling test above only checks for the worker prompt and the
+/// final-gate verdict; it must fail without `load_for_config_at_ref` wired
+/// into `run_validator_in` (runner.rs) and the run-start registration
+/// (orchestrator.rs).
+#[tokio::test(flavor = "multi_thread")]
+async fn pack_at_base_validator_prompt_and_run_start_decision_use_base_sha() {
+    if !setup() {
+        return;
+    }
+    let (_dir, root) = init_repo();
+    let pack_dir = root.join("kpack");
+    std::fs::create_dir_all(pack_dir.join("prompts")).unwrap();
+    std::fs::write(
+        pack_dir.join("pack.toml"),
+        "[pack]\nname = \"zz-base-pack\"\nschema = 3\n\n\
+         [[gate]]\nname = \"base-gate\"\ncommand = \"true\"\n\n\
+         [[prompt]]\nname = \"zz-base-prompt\"\nrole = \"worker\"\ntextFile = \"prompts/worker.md\"\n\n\
+         [[prompt]]\nname = \"zz-base-validator-prompt\"\nrole = \"validator-scrutiny\"\n\
+         text = \"BASE VALIDATOR MARKER: synthetic guidance from the pinned base.\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        pack_dir.join("prompts/worker.md"),
+        "BASE PACK MARKER: synthetic guidance from the pinned base.\n",
+    )
+    .unwrap();
+    raw_git(&root, &["add", "-A"]);
+    raw_git(&root, &["commit", "-m", "add kpack"]);
+
+    let contract = vec![assertion("a-1", "the build succeeds", None)];
+    let backend = Arc::new(MockBackend::with_scripts(vec![
+        worker_pass(),
+        orch_script(vec![
+            dirty_tree_commit_as_is(),
+            judgement("complete", ""),
+            verdicts_pass(&["a-1"]),
+            no_lesson(),
+        ]),
+        validator_with(json!([])),
+    ]));
+    let cfg = MissionConfig {
+        pack_dir: Some("kpack".to_string()),
+        skip_scrutiny: false,
+        ..test_cfg()
+    };
+    let mut engine = make_engine(&backend, &root, cfg);
+    engine.approve_plan(simple_plan(1, contract)).unwrap();
+
+    // Checkout mode: approval already checked the primary out onto the
+    // mission branch. Rewrite the pack there and commit — the 'pack edited
+    // on the mission branch' case the pinned base must ignore.
+    std::fs::write(
+        pack_dir.join("pack.toml"),
+        "[pack]\nname = \"zz-base-pack\"\nschema = 3\n\n\
+         [[gate]]\nname = \"edited-gate\"\ncommand = \"true\"\n\n\
+         [[prompt]]\nname = \"zz-base-prompt\"\nrole = \"worker\"\ntextFile = \"prompts/worker.md\"\n\n\
+         [[prompt]]\nname = \"zz-base-validator-prompt\"\nrole = \"validator-scrutiny\"\n\
+         text = \"EDITED VALIDATOR MARKER: this must never reach a prompt or a decision.\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        pack_dir.join("prompts/worker.md"),
+        "EDITED PACK MARKER: this must never reach a gate or a prompt.\n",
+    )
+    .unwrap();
+    raw_git(&root, &["add", "-A"]);
+    raw_git(&root, &["commit", "-m", "edit kpack on mission branch"]);
+
+    let status = timeout(TEST_TIMEOUT, engine.run())
+        .await
+        .expect("run must not hang")
+        .unwrap();
+    assert_eq!(status, MissionStatus::Complete);
+    let paths = engine.paths().clone();
+    drop(engine);
+
+    let events = read_log(&paths);
+
+    // The scrutiny validator's rendered prompt carries the pinned-base
+    // validator-prompt marker, never the mission-branch-edited one. Only the
+    // scrutiny validator ran (skip_functional stays true from test_cfg()),
+    // so its SingleShot task is the sole "Validate milestone" session.
+    let specs = backend.started_specs();
+    let validator_specs: Vec<_> = specs
+        .iter()
+        .filter(|s| {
+            matches!(&s.prompt, PromptMode::SingleShot(task) if task.contains("Validate milestone"))
+        })
+        .collect();
+    assert_eq!(
+        validator_specs.len(),
+        1,
+        "exactly one (scrutiny) validator session"
+    );
+    let validator_prompt = validator_specs[0]
+        .append_system_prompt
+        .clone()
+        .expect("the scrutiny validator session carries an append_system_prompt");
+    assert!(
+        validator_prompt.contains("BASE VALIDATOR MARKER"),
+        "the scrutiny validator prompt must carry the pinned-base pack prompt: {validator_prompt}"
+    );
+    assert!(
+        !validator_prompt.contains("EDITED VALIDATOR MARKER"),
+        "a mission-branch pack edit must never reach the scrutiny validator prompt: {validator_prompt}"
+    );
+
+    // The run-start pack-contract registration decision names the
+    // pinned-base gate, never the mission-branch-edited one.
+    let decisions = pack_contract_decisions(&events);
+    let (_, detail) = decisions
+        .iter()
+        .find(|(summary, _)| {
+            summary.starts_with("pack contract: pack `zz-base-pack` (schema 3) registered:")
+        })
+        .expect("run-start pack-contract decision missing");
+    let detail = detail.as_deref().expect("pack-contract decision detail");
+    assert!(
+        detail.contains("base-gate"),
+        "the run-start decision must name the pinned-base gate: {detail}"
+    );
+    assert!(
+        !detail.contains("edited-gate"),
+        "the run-start decision must never name a mission-branch-edited gate: {detail}"
+    );
+}
+
 /// A failing pack gate is advisory, exactly like the engine floor gates:
 /// its verdict is named and recorded, and the mission still completes.
 /// (Also exercises repo-relative packDir resolution.)
