@@ -1,4 +1,6 @@
 ---
+state: done
+state-note: "Delivered by mission m-8b9251 in craigcode/kranz#261 on 2026-12-05. The mission blocked at its final gate and was abandoned; the gate was closed by hand outside the mission (default floor moved to config::load, four test fixes). Follow-ups: footprint-records-outside-decision-window, orchestrator-reads-kept-command-output."
 title: Record and bound how much disk a mission's build output takes while it runs
 priority: 2
 schedule: once
