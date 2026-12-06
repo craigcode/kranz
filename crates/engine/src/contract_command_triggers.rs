@@ -326,11 +326,11 @@ mod tests {
             "sh: -c: line 1: syntax error: unexpected end of file".to_string();
         assert!(shell_rejected(&bash_syntax));
 
-        let mut bash_near_token = base_result("a-1");
-        bash_near_token.exit_code = Some(2);
-        bash_near_token.stderr_tail =
+        let mut bash_near_unexpected = base_result("a-1");
+        bash_near_unexpected.exit_code = Some(2);
+        bash_near_unexpected.stderr_tail =
             "sh: line 1: syntax error near unexpected token `)'".to_string();
-        assert!(shell_rejected(&bash_near_token));
+        assert!(shell_rejected(&bash_near_unexpected));
     }
 
     #[test]
