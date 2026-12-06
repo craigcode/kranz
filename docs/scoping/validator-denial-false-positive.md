@@ -38,7 +38,7 @@ anything, and that grant request timed out after an hour.
 ## Observed refusal shapes
 
 Surveyed every `.jsonl` run transcript under
-`/Users/craigmartin/Data/kranz/.kranz/missions/*/runs/` (1081 files, 29,178
+`/work/kranz/.kranz/missions/*/runs/` (1081 files, 29,178
 `tool_result` blocks) for `type:"user"` tool_result blocks whose text
 contains any of: `hook`, `pretooluse`, `blocked by`, `output redirection`,
 `permission`, `requires approval`, `contains expansion`, `was blocked`,

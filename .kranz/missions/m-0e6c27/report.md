@@ -23,7 +23,7 @@ Branch `kranz/mission-m-0e6c27` (from `main`). Plan of record: [plan.md](plan.md
 
 ## Workspace
 - **Isolation:** `worktree`
-- **Worker/validator cwd:** `/var/folders/09/j5btthkd6_qb3trdtjs4wwd80000gn/T/kranz-wt-8fc3563e44c243a57868260c-m-0e6c27-_integration`
+- **Worker/validator cwd:** `/tmp/kranz-wt-8fc3563e44c243a57868260c-m-0e6c27-_integration`
 - **Sandbox:** worker `off`; scrutiny `off`; functional `off`
 - **Provider:** local-worktree (source isolation) · template: worktree · no workspace contract
 - **Workspace contract:** no workspace contract (source isolation only)
