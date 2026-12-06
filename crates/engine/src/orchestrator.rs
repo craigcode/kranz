@@ -3031,9 +3031,16 @@ impl MissionEngine {
         // behavior at the surfaces that consume it (the final gate, the
         // role-prompt builders). No packDir ⇒ None ⇒ byte-identical run.
         // The summary stays short (decision summaries are length-capped);
-        // the full registration list rides in the detail.
-        if let Some(pack) = crate::pack::load_for_config(&self.state.config, &self.paths.repo_root)
-            .map_err(EngineError::Config)?
+        // the full registration list rides in the detail. Read at the
+        // mission's pinned base (`base_sha`) so a mission-branch edit to a
+        // tracked pack cannot reshape what run start registers.
+        if let Some(pack) = crate::pack::load_for_config_at_ref(
+            &self.state.config,
+            &self.repo,
+            &self.paths.repo_root,
+            self.state.mission.base_sha.as_deref(),
+        )
+        .map_err(EngineError::Config)?
         {
             self.emit_decision(
                 &format!(

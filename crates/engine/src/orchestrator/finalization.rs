@@ -542,8 +542,16 @@ impl MissionEngine {
         let (pack_name, pinned_gate_decls) = if let Some(pin) = standards_pin.as_ref() {
             (Some(pin.pack_name.clone()), pin.gates.clone())
         } else {
-            let pack = match crate::pack::load_for_config(&self.state.config, &self.paths.repo_root)
-                .map_err(EngineError::Config)
+            // No standards pin: fall back to the pack's own gate decls, read
+            // at the mission's pinned base so a mission-branch edit to a
+            // tracked pack cannot reshape what the final gate judges.
+            let pack = match crate::pack::load_for_config_at_ref(
+                &self.state.config,
+                &self.repo,
+                &self.paths.repo_root,
+                self.state.mission.base_sha.as_deref(),
+            )
+            .map_err(EngineError::Config)
             {
                 Ok(pack) => pack,
                 Err(error) => {

@@ -14221,6 +14221,99 @@ async fn pack_contract_gate_runs_and_prompt_reaches_worker() {
     );
 }
 
+/// Pinned-base pack loading (ticket pack-at-base, feature f-2-2): a TRACKED
+/// repo-relative pack edited and committed on the mission branch AFTER
+/// approval must not reshape the worker prompt or the final gate — both
+/// read the pack as committed at the mission's pinned base (`base_sha`),
+/// never the mutable branch tip. This test must fail without
+/// `load_for_config_at_ref` wired into run start, the worker/validator
+/// prompt builders, and the final gate's no-standards-pin fallback.
+#[tokio::test(flavor = "multi_thread")]
+async fn pack_at_base_mission_branch_edit_ignored_by_gates_and_prompts() {
+    if !setup() {
+        return;
+    }
+    let (_dir, root) = init_repo();
+    let pack_dir = root.join("kpack");
+    std::fs::create_dir_all(pack_dir.join("prompts")).unwrap();
+    std::fs::write(
+        pack_dir.join("pack.toml"),
+        "[pack]\nname = \"zz-base-pack\"\nschema = 3\n\n\
+         [[gate]]\nname = \"base-gate\"\ncommand = \"true\"\n\n\
+         [[prompt]]\nname = \"zz-base-prompt\"\nrole = \"worker\"\ntextFile = \"prompts/worker.md\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        pack_dir.join("prompts/worker.md"),
+        "BASE PACK MARKER: synthetic guidance from the pinned base.\n",
+    )
+    .unwrap();
+    raw_git(&root, &["add", "-A"]);
+    raw_git(&root, &["commit", "-m", "add kpack"]);
+
+    let backend = Arc::new(MockBackend::with_scripts(pack_contract_scripts()));
+    let cfg = MissionConfig {
+        pack_dir: Some("kpack".to_string()),
+        ..test_cfg()
+    };
+    let mut engine = make_engine(&backend, &root, cfg);
+    engine.approve_plan(simple_plan(1, vec![])).unwrap();
+
+    // Checkout mode: approval already checked the primary out onto the
+    // mission branch. Rewrite the pack there and commit — the 'pack edited
+    // on the mission branch' case the pinned base must ignore.
+    std::fs::write(
+        pack_dir.join("pack.toml"),
+        "[pack]\nname = \"zz-base-pack\"\nschema = 3\n\n\
+         [[gate]]\nname = \"edited-gate\"\ncommand = \"true\"\n\n\
+         [[prompt]]\nname = \"zz-base-prompt\"\nrole = \"worker\"\ntextFile = \"prompts/worker.md\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        pack_dir.join("prompts/worker.md"),
+        "EDITED PACK MARKER: this must never reach a gate or a prompt.\n",
+    )
+    .unwrap();
+    raw_git(&root, &["add", "-A"]);
+    raw_git(&root, &["commit", "-m", "edit kpack on mission branch"]);
+
+    let status = timeout(TEST_TIMEOUT, engine.run())
+        .await
+        .expect("run must not hang")
+        .unwrap();
+    assert_eq!(status, MissionStatus::Complete);
+    let paths = engine.paths().clone();
+    drop(engine);
+
+    let events = read_log(&paths);
+
+    let worker_prompt = worker_system_prompt(&backend);
+    assert!(
+        worker_prompt.contains("BASE PACK MARKER"),
+        "the worker prompt must carry the pinned-base pack prompt: {worker_prompt}"
+    );
+    assert!(
+        !worker_prompt.contains("EDITED PACK MARKER"),
+        "a mission-branch pack edit must never reach the worker prompt: {worker_prompt}"
+    );
+
+    let gate_names: Vec<&str> = events
+        .iter()
+        .filter_map(|e| match &e.kind {
+            EventKind::GateResult { gate, .. } => Some(gate.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        gate_names.contains(&"base-gate"),
+        "the pinned-base gate must run: {gate_names:?}"
+    );
+    assert!(
+        !gate_names.contains(&"edited-gate"),
+        "a mission-branch pack edit must never reshape the final gate: {gate_names:?}"
+    );
+}
+
 /// A failing pack gate is advisory, exactly like the engine floor gates:
 /// its verdict is named and recorded, and the mission still completes.
 /// (Also exercises repo-relative packDir resolution.)
