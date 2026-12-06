@@ -5864,6 +5864,134 @@ async fn harness_fault_trigger1_shell_rejected_blocks_milestone_without_fix_feat
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn harness_fault_trigger1_mixed_round_with_product_finding_blocks_whole() {
+    if !setup() {
+        return;
+    }
+    let (_dir, root) = init_repo();
+
+    // Same commandless assertion as the cannot-start test: the engine
+    // detects missing_command → could_not_start before any conversion turn.
+    let contract = vec![Assertion {
+        id: "a-1".to_string(),
+        statement: "the build succeeds".to_string(),
+        check: AssertionCheck::Command,
+        command: None,
+        milestone: None,
+        negative_control: None,
+        timeout_secs: None,
+        pty_script: None,
+    }];
+
+    // Two findings in one round: the harness-fault command finding, plus a
+    // distinct product (non-command) finding. The harness-fault trigger
+    // short-circuits before `convert_findings`, so BOTH must be dropped from
+    // becoming fix features, even though the product finding alone would
+    // ordinarily route through the normal fix path.
+    let findings = json!([
+        {
+            "subject": "a-1",
+            "severity": "major",
+            "evidence": "could not run the assertion command",
+            "suggestedFix": ""
+        },
+        {
+            "subject": "part 1 renders the summary",
+            "severity": "major",
+            "evidence": "the summary panel is missing the totals row",
+            "suggestedFix": ""
+        }
+    ]);
+
+    // As in the cannot-start test, the round blocks before the conversion
+    // turn is ever reached, so the orchestrator script needs only the
+    // per-feature commit/judgement turns.
+    let backend = Arc::new(MockBackend::with_scripts(vec![
+        worker_pass(),
+        orch_script(vec![dirty_tree_commit_as_is(), judgement("complete", "")]),
+        validator_with(findings),
+    ]));
+
+    let cfg = MissionConfig {
+        skip_functional: false,
+        ..test_cfg()
+    };
+    let mut engine = make_engine(&backend, &root, cfg);
+    engine.approve_plan(simple_plan(1, contract)).unwrap();
+
+    let status = timeout(TEST_TIMEOUT, engine.run())
+        .await
+        .expect("run must not hang")
+        .unwrap();
+    assert_eq!(status, MissionStatus::Blocked);
+    assert_eq!(
+        engine.state().mission.milestones[0].fix_cycles,
+        0,
+        "a harness fault must not spend a fix cycle"
+    );
+
+    let paths = engine.paths().clone();
+    drop(engine);
+    let events = read_log(&paths);
+    let types = event_types(&events);
+    assert!(
+        !types.contains(&"fixfeature.created"),
+        "a harness fault must not synthesize a fix feature, even with a product finding present: {types:?}"
+    );
+
+    let blocked = events
+        .iter()
+        .find_map(|e| match &e.kind {
+            EventKind::MilestoneBlocked {
+                reason,
+                block_context,
+                ..
+            } => Some((reason.clone(), *block_context)),
+            _ => None,
+        })
+        .expect("milestone.blocked event present");
+    assert_eq!(
+        blocked.1,
+        Some(BlockContext::engine(BlockCause::ContractBug)),
+        "block context must be the engine ContractBug cause"
+    );
+    assert!(
+        blocked.0.contains("a-1"),
+        "blocked reason names the assertion id: {}",
+        blocked.0
+    );
+    assert!(
+        blocked.0.to_lowercase().contains("evidence"),
+        "blocked reason mentions evidence: {}",
+        blocked.0
+    );
+
+    let recorded_findings: Vec<&Finding> = events
+        .iter()
+        .filter_map(|e| match &e.kind {
+            EventKind::ValidationFinding { finding, .. } => Some(finding),
+            _ => None,
+        })
+        .collect();
+    let command_finding = recorded_findings
+        .iter()
+        .find(|f| f.subject == "a-1")
+        .expect("a-1 finding recorded as a validation.finding event");
+    assert_eq!(
+        command_finding.class, "command-assertion",
+        "the command assertion finding must be tagged command-assertion"
+    );
+    let product_finding = recorded_findings
+        .iter()
+        .find(|f| f.subject == "part 1 renders the summary")
+        .expect("product finding recorded as a validation.finding event");
+    assert_eq!(
+        product_finding.class, "",
+        "the product finding must keep an empty class"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn harness_fault_trigger2_same_digest_after_fix_blocks_after_one_cycle() {
     if !setup() {
         return;
