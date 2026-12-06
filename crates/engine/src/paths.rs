@@ -833,6 +833,40 @@ pub fn record_high_water(repo_root: &Path, mission_id: &str, seq: u64) -> Result
     write_mark(&path, &seq.to_string())
 }
 
+/// Where a mission's LOCK-GENERATION counter lives, recorded beside the
+/// high-water mark and control mark, outside the repository.
+///
+/// `events.jsonl.lock` restarts its own generation count at 0 every time the
+/// file is recreated, so an old holder whose fence check only compares
+/// against that file can be fooled once the file is deleted and recreated.
+/// This counter survives across lock files and only ever increases, so a
+/// freshly recreated lock file can be given a generation higher than any
+/// generation that ever existed before it.
+pub fn lock_generation_path(repo_root: &Path, mission_id: &str) -> Option<PathBuf> {
+    seal_floor_path(repo_root, mission_id).map(|p| {
+        let dir = p.parent().map(Path::to_path_buf).unwrap_or_default();
+        dir.join(LOCKGEN_DIR).join(mission_id)
+    })
+}
+
+/// The recorded lock generation, `None` when none was ever recorded.
+pub fn read_lock_generation(repo_root: &Path, mission_id: &str) -> Option<u64> {
+    let path = lock_generation_path(repo_root, mission_id)?;
+    std::fs::read_to_string(&path).ok()?.trim().parse().ok()
+}
+
+/// Record `generation` as the highest lock generation ever issued. Never
+/// lowers an existing mark.
+pub fn record_lock_generation(repo_root: &Path, mission_id: &str, generation: u64) -> Result<()> {
+    let Some(path) = lock_generation_path(repo_root, mission_id) else {
+        return Ok(());
+    };
+    if read_lock_generation(repo_root, mission_id).is_some_and(|current| current >= generation) {
+        return Ok(());
+    }
+    write_mark(&path, &generation.to_string())
+}
+
 /// Write a small witness file under the seals tree: parent dirs `0700`,
 /// file `0600`, tmp file plus rename so a crash leaves the previous value.
 fn write_mark(path: &Path, value: &str) -> Result<()> {

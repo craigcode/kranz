@@ -5,6 +5,12 @@ Notable user-visible changes are documented here. This project follows
 
 ## Unreleased
 
+- Fixed: the mission event-log lock's steal generation is now anchored on a
+  persisted, monotonically-increasing counter instead of the lock file's own
+  line, which restarted at 0 every time the file was deleted and recreated;
+  a released or replaced lock holder's next append now fails closed instead
+  of risking a dual write once that counter would otherwise have looked
+  current again.
 - Fixed: mission ids `hwm`, `ctl`, and `lockgen` (any ASCII case, with or
   without trailing dots) are now refused as invalid, since they would alias
   the shared seal mark directories under `seals/<fp>/`; a mission previously

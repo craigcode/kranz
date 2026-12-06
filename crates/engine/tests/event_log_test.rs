@@ -1786,3 +1786,116 @@ fn acquire_refuses_when_the_authority_key_is_unreadable() {
     let message = err.to_string();
     assert!(message.contains("authority key"), "{message}");
 }
+
+// ---------------------------------------------------------------------------
+// Lock-generation fencing (mission `m-3d0d9a`, feature `f-2-1`): a lock
+// generation must never repeat across a released-and-recreated lock file, and
+// a holder whose generation has been superseded must fail closed on append
+// even once the lock file that superseded it is itself gone.
+// ---------------------------------------------------------------------------
+
+/// Acquire/drop three times in a row, then steal once. Every observed
+/// generation must be strictly greater than every earlier one — in
+/// particular the lock file restarting its own on-disk generation at 0 on
+/// every fresh create must never fool the fence.
+#[test]
+fn lock_generation_never_repeats_across_release_and_reacquire() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = paths(dir.path());
+
+    let mut generations = Vec::new();
+    for _ in 0..3 {
+        let log = EventLog::acquire(&p, MISSION, NEVER, LockForce::No).unwrap();
+        generations.push(log.lock_generation());
+        drop(log);
+    }
+    let first = EventLog::acquire(&p, MISSION, NEVER, LockForce::No).unwrap();
+    let stealer = EventLog::acquire(&p, MISSION, NEVER, LockForce::EvenIfLive).unwrap();
+    generations.push(stealer.lock_generation());
+    drop(first);
+    drop(stealer);
+
+    for i in 1..generations.len() {
+        assert!(
+            generations[i] > generations[..i].iter().copied().max().unwrap(),
+            "generation {} at index {i} did not exceed every earlier generation {:?}",
+            generations[i],
+            generations
+        );
+    }
+}
+
+/// A acquires; B steals with `EvenIfLive`; B is dropped. A's lock file is
+/// gone again at that point, so a fence that only reads the file (and treats
+/// a missing file as generation 0) would let A's own generation-0 append
+/// through. C then acquires fresh: A must still be refused, and C must
+/// succeed.
+#[test]
+fn lock_generation_released_holder_append_fails_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = paths(dir.path());
+
+    let mut a = EventLog::acquire(&p, MISSION, NEVER, LockForce::No).unwrap();
+    let b = EventLog::acquire(&p, MISSION, NEVER, LockForce::EvenIfLive).unwrap();
+    drop(b);
+
+    a.append(lifecycle("a after steal and release"))
+        .expect_err("A's append must fail closed once its lock was stolen");
+
+    let mut c = EventLog::acquire(&p, MISSION, NEVER, LockForce::EvenIfLive).unwrap();
+
+    a.append(lifecycle("a after fresh reacquire"))
+        .expect_err("A's append must still fail closed after a fresh third acquire");
+    c.append(lifecycle("c holds the current lock")).unwrap();
+}
+
+/// A fresh acquire after a clean release never reports a takeover; a steal
+/// always does, regardless of how high the persisted generation counter has
+/// climbed.
+#[test]
+fn lock_generation_replaced_flag_tracks_takeover_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = paths(dir.path());
+
+    let first = EventLog::acquire(&p, MISSION, NEVER, LockForce::No).unwrap();
+    assert!(!first.replaced_an_existing_lock());
+    drop(first);
+
+    let fresh = EventLog::acquire(&p, MISSION, NEVER, LockForce::No).unwrap();
+    assert!(!fresh.replaced_an_existing_lock());
+
+    let stealer = EventLog::acquire(&p, MISSION, NEVER, LockForce::EvenIfLive).unwrap();
+    assert!(stealer.replaced_an_existing_lock());
+}
+
+/// The persisted lock-generation counter lives under
+/// `seals/<fp>/lockgen/<mission>`, beside the high-water mark and the seal
+/// floor, and it never lowers even if a later acquire's on-disk steal
+/// generation comes back smaller than what's already persisted.
+#[test]
+fn lock_generation_persisted_under_seals_lockgen_and_never_lowers() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = paths(dir.path());
+
+    let log = EventLog::acquire(&p, MISSION, NEVER, LockForce::No).unwrap();
+    let observed = log.lock_generation();
+    drop(log);
+
+    let path = kranz_engine::paths::lock_generation_path(&p.repo_root, MISSION)
+        .expect("lock_generation_path should resolve under a HOME/KRANZ_HOME test sandbox");
+    assert!(
+        path.ends_with(format!("lockgen/{MISSION}")),
+        "unexpected lock generation path: {}",
+        path.display()
+    );
+    let persisted = kranz_engine::paths::read_lock_generation(&p.repo_root, MISSION)
+        .expect("generation should have been persisted");
+    assert_eq!(persisted, observed);
+
+    // Never lowers: recording something smaller than what's there is a no-op.
+    kranz_engine::paths::record_lock_generation(&p.repo_root, MISSION, 1).unwrap();
+    assert_eq!(
+        kranz_engine::paths::read_lock_generation(&p.repo_root, MISSION),
+        Some(persisted)
+    );
+}
