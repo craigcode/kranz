@@ -1707,9 +1707,13 @@ const ROLLBACK_MISSION: &str = "m-rollback";
 /// `authority.registrations` empty and `Audit::open` on the un-gated path.
 fn seed_rollback_mission_log(dir: &TempDir) -> MissionPaths {
     let paths = MissionPaths::new(dir.path(), ROLLBACK_MISSION);
-    let mut log =
-        EventLog::acquire(&paths, ROLLBACK_MISSION, std::time::Duration::ZERO, LockForce::No)
-            .unwrap();
+    let mut log = EventLog::acquire(
+        &paths,
+        ROLLBACK_MISSION,
+        std::time::Duration::ZERO,
+        LockForce::No,
+    )
+    .unwrap();
     log.append(EventKind::MissionCreated {
         goal: "rollback read test".to_string(),
         base_branch: "main".to_string(),
