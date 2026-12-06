@@ -1,4 +1,6 @@
 ---
+state: done
+state-note: "Delivered by mission m-3d0d9a in craigcode/kranz#267 on 2026-12-06. The mission blocked once on the disk floor and finished after the worktree build output was removed. One commit on top fixed a broken doc link and rechecked a knowledge note. Follow-ups: disk-floor-block-resumes-when-space-returns, mission-build-output-bound."
 title: Close remaining event-log and control-inbox integrity gaps
 priority: 3
 schedule: once
