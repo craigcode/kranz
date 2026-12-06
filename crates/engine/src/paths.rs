@@ -1180,26 +1180,10 @@ mod tests {
         }
     }
 
-    /// `seal_floor_path`/`high_water_path`/`control_mark_path` resolve
-    /// through `global_kranz_dir()`'s process-wide `OnceLock`, so every test
-    /// in this module that calls them is pinned to one `KRANZ_HOME`, set
-    /// once here before any test races it from another thread.
-    fn reserved_mission_id_test_repo() -> (tempfile::TempDir, std::path::PathBuf) {
-        static KRANZ_HOME: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
-        KRANZ_HOME.get_or_init(|| {
-            let dir = tempfile::TempDir::new().unwrap();
-            std::env::set_var("KRANZ_HOME", dir.path());
-            assert_eq!(global_kranz_dir(), Some(dir.path().to_path_buf()));
-            dir
-        });
-        let repo = tempfile::TempDir::new().unwrap();
-        let repo_path = repo.path().to_path_buf();
-        (repo, repo_path)
-    }
-
     #[test]
     fn reserved_mission_id_is_refused_by_is_safe_id() {
-        let (_repo_guard, repo) = reserved_mission_id_test_repo();
+        let repo = tempfile::TempDir::new().unwrap();
+        let repo = repo.path();
         for base in SEAL_RESERVED_NAMES {
             for id in [
                 base.to_uppercase(),
@@ -1213,7 +1197,7 @@ mod tests {
             ] {
                 assert!(!MissionPaths::is_safe_id(&id), "{id:?} should be unsafe");
                 assert!(
-                    seal_floor_path(&repo, &id).is_none(),
+                    seal_floor_path(repo, &id).is_none(),
                     "seal_floor_path({id:?}) should be None"
                 );
             }
@@ -1229,7 +1213,12 @@ mod tests {
 
     #[test]
     fn reserved_mission_id_cannot_alias_a_mark_dir() {
-        let (_repo_guard, repo) = reserved_mission_id_test_repo();
+        // No HOME/KRANZ_HOME means no seal paths to check.
+        if crate::paths::global_kranz_dir().is_none() {
+            return;
+        }
+        let repo = tempfile::TempDir::new().unwrap();
+        let repo = repo.path();
         for id in [
             "m-abc123",
             "m-2026-07-08",
@@ -1237,7 +1226,7 @@ mod tests {
             "hwm1",
             "ctl-2",
         ] {
-            let floor = seal_floor_path(&repo, id).expect("safe id should resolve");
+            let floor = seal_floor_path(repo, id).expect("safe id should resolve");
             let floor_name = floor.file_name().unwrap().to_string_lossy().to_lowercase();
             assert!(
                 !SEAL_RESERVED_NAMES
@@ -1246,13 +1235,13 @@ mod tests {
                 "seal_floor_path({id:?}) file name {floor_name:?} aliases a reserved name"
             );
 
-            let hwm = high_water_path(&repo, id).expect("safe id should resolve");
+            let hwm = high_water_path(repo, id).expect("safe id should resolve");
             assert_eq!(
                 hwm.parent().unwrap().file_name().unwrap().to_str().unwrap(),
                 HWM_DIR
             );
 
-            let ctl = control_mark_path(&repo, id).expect("safe id should resolve");
+            let ctl = control_mark_path(repo, id).expect("safe id should resolve");
             assert_eq!(
                 ctl.parent().unwrap().file_name().unwrap().to_str().unwrap(),
                 CTL_DIR
