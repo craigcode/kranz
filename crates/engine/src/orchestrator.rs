@@ -7143,9 +7143,7 @@ impl MissionEngine {
                          blocking for the operator",
                         entries.len()
                     ),
-                    Some(crate::contract_command_triggers::harness_fault_block_detail(
-                        &entries,
-                    )),
+                    Some(crate::contract_command_triggers::harness_fault_block_detail(&entries)),
                 )?;
                 self.emit(EventKind::MilestoneBlocked {
                     block_context: Some(BlockContext::engine(BlockCause::ContractBug)),
