@@ -212,4 +212,69 @@ clauses.
 
 ## Other backends
 
-Pending: audited in a later feature.
+`f-2-1` audit of every non-Claude construction of `AgentEvent::ToolResult`
+(`grep -rn 'ToolResult {' crates/engine/src`, enumerated against
+`ls crates/engine/src/backend_*.rs` and `crates/engine/src/acp_worker/`).
+None of them had the m-373b57 bug pattern (a substring match over
+successful-command output text): each either derives `denied` from a
+structured protocol signal, or never sets `denied` from text at all.
+
+- **codex** (`crates/engine/src/backend_codex.rs:422`) —
+  `let denied = exit_code_is_null && status == "failed";` — derives solely
+  from the `item.completed` event's structured `exit_code`/`status`
+  fields; `aggregated_output` text is never inspected. Not a substring
+  match. Test added: `codex_successful_output_with_refusal_words_is_not_denied`
+  (`backend_codex.rs`) — feeds a successful command (`exit_code: 0`,
+  `status: "completed"`) whose `aggregated_output` contains `hook`,
+  `block`, `permission denied`, `rejected`, and `output redirection is
+  blocked` and asserts `!denied`, with a sibling assertion that the
+  genuine structural refusal shape (`exit_code: null`, `status: "failed"`,
+  from the pre-existing `command_execution_denied_derives_from_structured_
+  fields_not_output_text` test) is still `denied`. Not fixed — no bug was
+  found; the test passed against the current code unchanged (characterization
+  only, no product change).
+
+- **cursor** (`crates/engine/src/backend_cursor.rs:1115`) — `denied: false`
+  — hardcoded unconditionally for every `tool_call/completed` result
+  (`parse_tool_result`); the doc comment at `backend_cursor.rs:1073-1079`
+  records this as deliberate: cursor's wire carries no in-band permission-
+  denial frame, so kranz's no-push invariant for cursor is enforced
+  externally (read-only turn modes, scoped credentials) rather than
+  guessed from text. Not a substring match — the field is never derived
+  from output text at all, and there is no genuine-refusal shape that
+  this backend ever marks `denied` (so no `<backend>_successful_output_
+  with_refusal_words_is_not_denied` test applies: there is nothing for the
+  "is still denied" sibling assertion to exercise). The pre-existing test
+  `tool_result_failure_is_a_normal_failure_not_a_denial`
+  (`backend_cursor.rs:2313`) already proves a failure whose `stderr` is the
+  literal text `"denied by policy"` still yields `denied: false`. Not
+  fixed — no text-driven denial classifier exists to fix.
+
+- **acp** (`crates/engine/src/backend_acp.rs:1502-1508`,
+  `UpdateKind::ToolCallUpdate` for `status` `"completed"`/`"failed"`) —
+  `denied: false` — hardcoded unconditionally, documented at
+  `backend_acp.rs:1494-1499` as mirroring `backend_codex`: a `failed`
+  status is a normal failure, never a denial; "denials are synthesized at
+  the permission seam" instead. That seam
+  (`handle_permission_request`/`answer_permission`/`answer_terminal` in
+  `backend_acp.rs:1528-1690` and `backend_acp/terminals.rs:677-702`) never
+  constructs an `AgentEvent::ToolResult`: it decides via the structured
+  `decide_permission` policy call and emits `AgentEvent::PermissionRequested`
+  or a JSON-RPC `receipt: json!({"denied": ...})` response to the peer, not
+  a text-text match over any tool output. Not a substring match, and (like
+  cursor) there is no text-driven path from output content to `denied` for
+  this backend at all, so the characterization test does not apply here
+  either. Not fixed — no text-driven denial classifier exists to fix.
+
+- **droid** (`crates/engine/src/backend_droid.rs`) and **kimi**
+  (`crates/engine/src/backend_kimi.rs`) — no denial classification at all:
+  neither module constructs `AgentEvent::ToolResult` anywhere (confirmed by
+  `grep -n 'ToolResult\|denied'` returning no matches in either file); both
+  modules' doc comments note tool-call/tool-result wire shapes are
+  unobserved for these backends. Nothing to test or fix.
+
+- **backend_local.rs**, **backend_probe.rs**, **backend_readiness.rs**,
+  **backend_mock.rs** — none construct a text-derived `AgentEvent::ToolResult`
+  denial classifier. `backend_mock.rs` only exposes `mock_denied`/the
+  success helper for other tests to call explicitly with a hardcoded
+  `denied` value; it classifies nothing from text. Nothing to test or fix.
