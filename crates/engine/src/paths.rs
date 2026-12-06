@@ -403,14 +403,22 @@ pub(crate) fn open_real_subdir(
     open_child_dir_nofollow(dir, name, full_path, create)
 }
 
-/// Locate the LAST `.kranz` component whose suffix has a recognized runtime
-/// layout. Using the last matching component matters when a perfectly valid
-/// repository itself lives below an unrelated ancestor named `.kranz`.
+/// Locate the FIRST (outermost) `.kranz` component whose suffix has a
+/// recognized runtime layout. The outermost match is never less strict than
+/// an inner one: everything below the chosen `.kranz`, including any nested
+/// `.kranz` that appears further down the path (for instance behind a
+/// symlinked mission component), is opened no-follow by the caller, so
+/// anchoring on the outer component keeps the entire subtree inside the
+/// no-follow discipline. Anchoring on an inner `.kranz` instead would let a
+/// planted symlink between the outer and inner `.kranz` sit in the
+/// "trusted" ambient-authority prefix and be followed. An ancestor `.kranz`
+/// whose next components do not themselves match a known layout (e.g. a
+/// `.kranz` used to namespace unrelated repos) is skipped, so a repository
+/// nested below it still resolves at its own `.kranz`.
 fn mission_layout_anchor(components: &[std::path::Component<'_>]) -> Option<usize> {
     components
         .iter()
         .enumerate()
-        .rev()
         .find_map(|(idx, component)| {
             if !matches!(component, std::path::Component::Normal(os) if *os == ".kranz") {
                 return None;
@@ -1269,6 +1277,106 @@ mod tests {
         assert!(err.to_string().contains("refusing"), "{err}");
         assert!(ensure_absent_or_regular_file(&target).is_ok());
         assert!(ensure_absent_or_regular_file(&tmp.path().join("missing.jsonl")).is_ok());
+    }
+
+    // -- mission layout anchor (outermost `.kranz` wins) --------------------
+
+    #[cfg(unix)]
+    #[test]
+    fn layout_anchor_read_refuses_symlink_above_nested_kranz() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(tmp.path().join(".kranz").join("missions").join("m-1")).unwrap();
+        let elsewhere_tickets = tmp.path().join("elsewhere").join(".kranz").join("tickets");
+        std::fs::create_dir_all(&elsewhere_tickets).unwrap();
+        std::fs::write(elsewhere_tickets.join("x"), b"secret").unwrap();
+        symlink(
+            tmp.path().join("elsewhere"),
+            tmp.path()
+                .join(".kranz")
+                .join("missions")
+                .join("m-1")
+                .join("link"),
+        )
+        .unwrap();
+        let victim = tmp
+            .path()
+            .join(".kranz")
+            .join("missions")
+            .join("m-1")
+            .join("link")
+            .join(".kranz")
+            .join("tickets")
+            .join("x");
+        let err = open_read_nofollow(&victim).unwrap_err();
+        assert!(err.to_string().contains("refusing"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn layout_anchor_parent_refuses_symlink_above_nested_kranz() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(tmp.path().join(".kranz").join("missions").join("m-1")).unwrap();
+        let elsewhere_tickets = tmp.path().join("elsewhere").join(".kranz").join("tickets");
+        std::fs::create_dir_all(&elsewhere_tickets).unwrap();
+        std::fs::write(elsewhere_tickets.join("x"), b"secret").unwrap();
+        symlink(
+            tmp.path().join("elsewhere"),
+            tmp.path()
+                .join(".kranz")
+                .join("missions")
+                .join("m-1")
+                .join("link"),
+        )
+        .unwrap();
+        let victim = tmp
+            .path()
+            .join(".kranz")
+            .join("missions")
+            .join("m-1")
+            .join("link")
+            .join(".kranz")
+            .join("tickets")
+            .join("x");
+        assert!(open_parent_nofollow(&victim).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn layout_anchor_still_skips_unrelated_kranz_ancestor() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = tmp.path().join(".kranz").join("repos").join("r");
+        let m1 = repo.join(".kranz").join("missions").join("m-1");
+        std::fs::create_dir_all(&m1).unwrap();
+        std::fs::write(m1.join("f.txt"), b"hello").unwrap();
+        let mut file = open_read_nofollow(&m1.join("f.txt")).unwrap();
+        let mut contents = String::new();
+        std::io::Read::read_to_string(&mut file, &mut contents).unwrap();
+        assert_eq!(contents, "hello");
+
+        let m2 = repo.join(".kranz").join("missions").join("m-2");
+        std::fs::create_dir_all(&m2).unwrap();
+        let elsewhere = tmp.path().join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::remove_dir(&m2).unwrap();
+        symlink(&elsewhere, &m2).unwrap();
+        let err = open_read_nofollow(&m2.join("f.txt")).unwrap_err();
+        assert!(err.to_string().contains("refusing"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn layout_anchor_single_kranz_path_reads_normally() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mission = tmp.path().join(".kranz").join("missions").join("m-1");
+        std::fs::create_dir_all(&mission).unwrap();
+        std::fs::write(mission.join("events.jsonl"), b"event-data").unwrap();
+        let mut file = open_read_nofollow(&mission.join("events.jsonl")).unwrap();
+        let mut contents = String::new();
+        std::io::Read::read_to_string(&mut file, &mut contents).unwrap();
+        assert_eq!(contents, "event-data");
     }
 
     // -- authority key (audit 2026-09-01 C1 / H6) --------------------------

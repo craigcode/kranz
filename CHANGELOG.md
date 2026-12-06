@@ -5,6 +5,11 @@ Notable user-visible changes are documented here. This project follows
 
 ## Unreleased
 
+- Fixed: mission-layout path resolution now anchors on the outermost
+  `.kranz` ancestor instead of the innermost one, so a symlink planted
+  inside a mission directory that itself contains a nested `.kranz` path
+  can no longer sit in the trusted ambient-authority prefix and be
+  followed; it is refused like any other no-follow violation.
 - Fixed: the Claude backend's tool-result denial heuristic no longer flags
   a successful command whose output merely contains words like "hook" and
   "block" (e.g. a `git diff` of a Slack webhook handler) as a permission
