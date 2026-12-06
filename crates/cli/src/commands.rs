@@ -960,10 +960,11 @@ fn require_mission(repo: &Path, mission_id: &str) -> Result<MissionPaths> {
 }
 
 /// Read + fold a mission's event log (no lock — read-only observers are
-/// always allowed, §4.3).
+/// always allowed, §4.3). Uses the checked reader so a log rolled back by
+/// truncation is refused rather than reported as current state.
 pub fn load_state(repo: &Path, mission_id: &str) -> Result<MissionState> {
     let paths = require_mission(repo, mission_id)?;
-    let events = EventLog::read_events(&paths.events_file())
+    let events = kranz_engine::event_log::read_events_checked(&paths)
         .with_context(|| format!("reading the event log of mission '{mission_id}'"))?;
     let state = reducer::fold(&events)
         .with_context(|| format!("folding the event log of mission '{mission_id}'"))?;

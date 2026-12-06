@@ -5,6 +5,10 @@ Notable user-visible changes are documented here. This project follows
 
 ## Unreleased
 
+- Fixed: `kranz status`, `permission list`, and the other CLI read commands
+  now load a mission's event log through `read_events_checked` instead of
+  the plain fold, so a log truncated at a line boundary is refused with a
+  high-water-mark error instead of being reported as current state.
 - Fixed: merge and status reads of a mission's event log now check for a
   rolled-back log the same way resume does, instead of validating only the
   chain/MAC/seal floor; a log truncated at a line boundary stays internally

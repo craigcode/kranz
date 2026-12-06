@@ -3211,6 +3211,57 @@ Add rate limiting.
 }
 
 // ---------------------------------------------------------------------------
+// `kranz status` / `commands::load_state` refuse a rolled-back log
+// ---------------------------------------------------------------------------
+
+/// Build a real, sealed log (high-water mark + state.json snapshot included)
+/// for `mission_id` under `repo`, via the same `acquire`/`append` path the
+/// engine uses, so the rollback witnesses `read_events_checked` reads are
+/// present.
+fn sealed_mission_log(repo: &Path, mission_id: &str) {
+    let paths = kranz_engine::paths::MissionPaths::new(repo, mission_id);
+    let mut log = kranz_engine::event_log::EventLog::acquire(
+        &paths,
+        mission_id,
+        Duration::ZERO,
+        kranz_engine::event_log::LockForce::No,
+    )
+    .unwrap();
+    log.append(created_kind("ship it", mission_id)).unwrap();
+    log.append(EventKind::MissionPaused {}).unwrap();
+}
+
+#[test]
+fn rollback_read_cli_status_refuses_truncated_log() {
+    let repo = tempfile::tempdir().unwrap();
+    let mission_id = "m-rollback";
+    sealed_mission_log(repo.path(), mission_id);
+
+    let paths = kranz_engine::paths::MissionPaths::new(repo.path(), mission_id);
+    let events_path = paths.events_file();
+    let contents = fs::read_to_string(&events_path).unwrap();
+    let first_line = contents.lines().next().unwrap();
+    fs::write(&events_path, format!("{first_line}\n")).unwrap();
+
+    let err = commands::load_state(repo.path(), mission_id).unwrap_err();
+    let text = format!("{err:#}");
+    assert!(
+        text.contains("high-water mark"),
+        "expected a high-water-mark refusal, got: {text}"
+    );
+}
+
+#[test]
+fn rollback_read_cli_status_accepts_healthy_log() {
+    let repo = tempfile::tempdir().unwrap();
+    let mission_id = "m-healthy";
+    sealed_mission_log(repo.path(), mission_id);
+
+    let state = commands::load_state(repo.path(), mission_id).unwrap();
+    assert_eq!(state.mission.goal, "ship it");
+}
+
+// ---------------------------------------------------------------------------
 // `kranz lessons list`
 // ---------------------------------------------------------------------------
 
