@@ -31,6 +31,7 @@ pub mod backend_readiness;
 pub mod command_exec;
 pub mod command_output;
 pub mod command_result;
+pub(crate) mod contract_command_triggers;
 pub mod comparison_metrics;
 pub mod config;
 pub mod container_egress;
