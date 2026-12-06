@@ -476,18 +476,21 @@ pub fn load_for_config_at_ref(
     } else {
         format!("{prefix}/{PACK_MANIFEST}")
     };
-    let tracked = repo.is_tracked(&manifest_rel).map_err(|e| {
-        format!("cannot check whether {manifest_rel} is tracked at `{base_ref}`: {e}")
-    })?;
-    if !tracked {
-        // An operator-owned pack with no provable base history: unchanged
-        // disk-load behavior.
-        return load_for_config(cfg, repo_root);
-    }
-
     let oid = repo
         .rev_parse(base_ref)
         .map_err(|e| format!("cannot resolve ref `{base_ref}`: {e}"))?;
+    let tracked_at_base = repo
+        .show_file(&oid, &manifest_rel)
+        .map_err(|e| {
+            format!("cannot check whether {manifest_rel} is tracked at `{base_ref}`: {e}")
+        })?
+        .is_some();
+    if !tracked_at_base {
+        // No provable base history for this pack (an operator-owned pack,
+        // or one added only after base_ref): unchanged disk-load behavior.
+        return load_for_config(cfg, repo_root);
+    }
+
     let entries = repo
         .ls_tree_recursive(&oid, &prefix)
         .map_err(|e| format!("cannot list packDir `{configured}` at `{base_ref}`: {e}"))?;
@@ -1801,6 +1804,87 @@ kind = "local-dir"
         let err = load_for_config_at_ref(&cfg, &repo, &root, Some("HEAD"))
             .expect_err("a tracked symlink must be refused");
         assert!(err.contains("symlink"), "{err}");
+    }
+
+    /// A pack committed at the captured base sha, then untracked from the
+    /// index on a later commit (`git rm --cached`), still reads from the
+    /// base sha — trackedness must be judged at `base_ref`, not against the
+    /// current index. Fails against a loader that calls `repo.is_tracked`
+    /// (current-index trackedness), since the mission branch's `rm --cached`
+    /// plus an on-disk edit would otherwise leak the edited copy through the
+    /// untracked-pack fallback.
+    #[test]
+    fn pack_at_base_untracked_in_index_still_reads_base() {
+        let manifest = "[pack]\nname = \"x\"\nschema = 3\n\n[[prompt]]\nname = \"p\"\nrole = \"worker\"\ntextFile = \"prompts/w.md\"\n";
+        let (_tmp, root, repo) = pack_git_repo_with_files(&[
+            ("my-pack/pack.toml", manifest),
+            ("my-pack/prompts/w.md", "BASE PROMPT"),
+        ]);
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&root)
+                .output()
+                .expect("spawn git");
+            assert!(out.status.success(), "git {args:?} failed: {out:?}");
+        };
+        let base_sha = {
+            let out = std::process::Command::new("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(&root)
+                .output()
+                .expect("spawn git");
+            assert!(out.status.success());
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+        git(&["rm", "-r", "--cached", "-q", "my-pack"]);
+        git(&["commit", "-qm", "untrack"]);
+        std::fs::write(root.join("my-pack/prompts/w.md"), "EDITED PROMPT").unwrap();
+
+        let cfg = pack_cfg("my-pack");
+        let pack = load_for_config_at_ref(&cfg, &repo, &root, Some(&base_sha))
+            .expect("load")
+            .expect("a pack");
+        assert_eq!(pack.prompts[0].text, "BASE PROMPT");
+    }
+
+    /// A packDir that does not exist yet at an earlier base sha (added only
+    /// on a later commit) falls back to the disk load rather than
+    /// hard-erroring on a materialization with no `pack.toml`.
+    #[test]
+    fn pack_at_base_absent_at_base_falls_back_to_disk() {
+        let (_tmp, root, repo) = pack_git_repo_with_files(&[("README.md", "hello")]);
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&root)
+                .output()
+                .expect("spawn git");
+            assert!(out.status.success(), "git {args:?} failed: {out:?}");
+        };
+        let early_sha = {
+            let out = std::process::Command::new("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(&root)
+                .output()
+                .expect("spawn git");
+            assert!(out.status.success());
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+        std::fs::create_dir_all(root.join("my-pack")).unwrap();
+        std::fs::write(
+            root.join("my-pack/pack.toml"),
+            "[pack]\nname = \"later\"\nschema = 3\n",
+        )
+        .unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "add pack"]);
+
+        let cfg = pack_cfg("my-pack");
+        let pack = load_for_config_at_ref(&cfg, &repo, &root, Some(&early_sha))
+            .expect("load")
+            .expect("a pack");
+        assert_eq!(pack.name, "later");
     }
 
     /// `base_ref == None` behaves exactly like [`load_for_config`]: the
