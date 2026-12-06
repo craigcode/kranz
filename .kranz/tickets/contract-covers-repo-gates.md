@@ -21,7 +21,9 @@ Seen on this workspace on 2026-12-03, in two missions in a row. Each ended COMPL
 
 The approval-time contract lint already runs named gates over the contract (`vacuous-filter`, `wrong-polarity`, `host-shell-syntax`, `passes-on-base`, `env-sensitive`, `swallowed-output`) and records a `gate.result` for each.
 
-## D-X operator decision
+## D-X operator decision (DECIDED 2026-12-06: D-X1)
+
+The operator chose D-X1: advisory. A new named contract gate records which configured gates are missing and shows them at approval, and the operator can approve anyway. The options are kept for the record.
 
 What happens when a plan's contract does not cover a configured standard gate?
 
