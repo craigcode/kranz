@@ -13054,6 +13054,114 @@ async fn spoofed_meta_subject_commit_counts_as_deliverable() {
     );
 }
 
+/// Feature f-1-1: the net-diff check closes the revert-pair hole in the
+/// f-2-2 safety net. A real commit followed by its own revert leaves 2
+/// non-meta commits (passing the commit-count check) but a net diff of
+/// zero once mission records are excluded — the mission must still fail.
+#[tokio::test(flavor = "multi_thread")]
+async fn net_empty_deliverable_revert_pair_fails() {
+    if !setup() {
+        return;
+    }
+    let (_dir, root) = init_repo();
+
+    let backend = Arc::new(MockBackend::with_scripts(vec![
+        worker_pass_no_write(),
+        orch_script(vec![judgement("complete", "")]),
+    ]));
+
+    let mut engine = make_engine(&backend, &root, test_cfg());
+    engine.approve_plan(simple_plan(1, vec![])).unwrap();
+
+    std::fs::write(root.join("src_extra.txt"), "extra\n").unwrap();
+    raw_git(&root, &["add", "src_extra.txt"]);
+    raw_git(&root, &["commit", "-m", "feat: add extra"]);
+    raw_git(&root, &["revert", "--no-edit", "HEAD"]);
+
+    let status = timeout(TEST_TIMEOUT, engine.run())
+        .await
+        .expect("run must not hang")
+        .unwrap();
+    assert_eq!(status, MissionStatus::Failed);
+
+    let paths = engine.paths().clone();
+    drop(engine);
+
+    let events = read_log(&paths);
+    let types = event_types(&events);
+    assert!(
+        types.contains(&"mission.failed"),
+        "expected mission.failed: {types:?}"
+    );
+    assert!(
+        !types.contains(&"mission.completed"),
+        "a revert pair must never complete: {types:?}"
+    );
+    let reason = events
+        .iter()
+        .find_map(|e| match &e.kind {
+            EventKind::MissionFailed { reason } => Some(reason.clone()),
+            _ => None,
+        })
+        .expect("mission.failed event carries a reason");
+    assert!(
+        reason.contains("net deliverable diff"),
+        "reason must name the net-diff check: {reason}"
+    );
+}
+
+/// Feature f-1-1: an `--allow-empty` commit with an ordinary (non-meta)
+/// subject counts as a non-meta commit but changes no paths at all, so the
+/// net diff is empty — the mission must fail, not complete.
+#[tokio::test(flavor = "multi_thread")]
+async fn net_empty_deliverable_allow_empty_commit_fails() {
+    if !setup() {
+        return;
+    }
+    let (_dir, root) = init_repo();
+
+    let backend = Arc::new(MockBackend::with_scripts(vec![
+        worker_pass_no_write(),
+        orch_script(vec![judgement("complete", "")]),
+    ]));
+
+    let mut engine = make_engine(&backend, &root, test_cfg());
+    engine.approve_plan(simple_plan(1, vec![])).unwrap();
+
+    raw_git(&root, &["commit", "--allow-empty", "-m", "feat: nothing"]);
+
+    let status = timeout(TEST_TIMEOUT, engine.run())
+        .await
+        .expect("run must not hang")
+        .unwrap();
+    assert_eq!(status, MissionStatus::Failed);
+
+    let paths = engine.paths().clone();
+    drop(engine);
+
+    let events = read_log(&paths);
+    let types = event_types(&events);
+    assert!(
+        types.contains(&"mission.failed"),
+        "expected mission.failed: {types:?}"
+    );
+    assert!(
+        !types.contains(&"mission.completed"),
+        "an allow-empty commit must never complete: {types:?}"
+    );
+    let reason = events
+        .iter()
+        .find_map(|e| match &e.kind {
+            EventKind::MissionFailed { reason } => Some(reason.clone()),
+            _ => None,
+        })
+        .expect("mission.failed event carries a reason");
+    assert!(
+        reason.contains("net deliverable diff"),
+        "reason must name the net-diff check: {reason}"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // 13. Checkpoint secret-scan refusals (§4.4 dirty-tree turn meets the scan)
 // ---------------------------------------------------------------------------
