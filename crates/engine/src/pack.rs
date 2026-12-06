@@ -491,32 +491,48 @@ pub fn load_for_config_at_ref(
         return load_for_config(cfg, repo_root);
     }
 
+    let ls_tree_pathspec = if prefix.is_empty() {
+        "."
+    } else {
+        prefix.as_str()
+    };
     let entries = repo
-        .ls_tree_recursive(&oid, &prefix)
+        .ls_tree_recursive(&oid, ls_tree_pathspec)
         .map_err(|e| format!("cannot list packDir `{configured}` at `{base_ref}`: {e}"))?;
 
     let tmp = tempfile::tempdir()
         .map_err(|e| format!("cannot create a temp dir to materialize the base pack: {e}"))?;
     for entry in &entries {
         let display = format!("{base_ref}:{}", entry.path);
-        let Some(rel) = entry.path.strip_prefix(&format!("{prefix}/")) else {
-            return Err(format!(
-                "git ls-tree reported {display} outside packDir `{configured}`"
-            ));
+        let rel = if prefix.is_empty() {
+            // The whole repo is the materialized tree here, not just the
+            // pack — a tracked symlink/gitlink anywhere else in the repo is
+            // not a pack-authoring concern, so skip rather than refuse it.
+            if entry.mode == "120000" || entry.kind != "blob" {
+                continue;
+            }
+            entry.path.as_str()
+        } else {
+            let Some(rel) = entry.path.strip_prefix(&format!("{prefix}/")) else {
+                return Err(format!(
+                    "git ls-tree reported {display} outside packDir `{configured}`"
+                ));
+            };
+            if entry.mode == "120000" {
+                return Err(format!(
+                    "{display} is a tracked symlink — a pack loads no-follow at its pinned base \
+                     so a mission branch cannot redirect pack bytes outside the pinned tree (D-A/D-J)"
+                ));
+            }
+            if entry.kind != "blob" {
+                return Err(format!(
+                    "{display} is a {} (mode {}) — a pack at its pinned base accepts regular \
+                     files only",
+                    entry.kind, entry.mode
+                ));
+            }
+            rel
         };
-        if entry.mode == "120000" {
-            return Err(format!(
-                "{display} is a tracked symlink — a pack loads no-follow at its pinned base \
-                 so a mission branch cannot redirect pack bytes outside the pinned tree (D-A/D-J)"
-            ));
-        }
-        if entry.kind != "blob" {
-            return Err(format!(
-                "{display} is a {} (mode {}) — a pack at its pinned base accepts regular \
-                 files only",
-                entry.kind, entry.mode
-            ));
-        }
         let bytes = repo
             .show_file(&oid, &entry.path)
             .map_err(|e| format!("{display} cannot be read: {e}"))?
@@ -1804,6 +1820,79 @@ kind = "local-dir"
         let err = load_for_config_at_ref(&cfg, &repo, &root, Some("HEAD"))
             .expect_err("a tracked symlink must be refused");
         assert!(err.contains("symlink"), "{err}");
+    }
+
+    /// packDir "." (a tracked pack at the repo root) must load from base_ref
+    /// exactly as a subdirectory pack does. Fails before the fix: an empty
+    /// `prefix` turned into an empty `git ls-tree` pathspec, which git
+    /// refuses.
+    #[test]
+    fn pack_at_base_repo_root_pack_dir_dot() {
+        let manifest = "[pack]\nname = \"x\"\nschema = 3\n\n[[prompt]]\nname = \"p\"\nrole = \"worker\"\ntextFile = \"prompts/w.md\"\n";
+        let (_tmp, root, repo) = pack_git_repo_with_files(&[
+            ("pack.toml", manifest),
+            ("prompts/w.md", "BASE PROMPT"),
+            ("src/lib.txt", "unrelated"),
+        ]);
+        std::fs::write(root.join("prompts/w.md"), "EDITED PROMPT").unwrap();
+
+        let cfg = pack_cfg(".");
+        let pack = load_for_config_at_ref(&cfg, &repo, &root, Some("HEAD"))
+            .expect("load")
+            .expect("a pack");
+        assert_eq!(pack.prompts[0].text, "BASE PROMPT");
+    }
+
+    /// packDir "./" normalizes the same as "." and must behave identically.
+    #[test]
+    fn pack_at_base_repo_root_pack_dir_dot_slash() {
+        let manifest = "[pack]\nname = \"x\"\nschema = 3\n\n[[prompt]]\nname = \"p\"\nrole = \"worker\"\ntextFile = \"prompts/w.md\"\n";
+        let (_tmp, root, repo) = pack_git_repo_with_files(&[
+            ("pack.toml", manifest),
+            ("prompts/w.md", "BASE PROMPT"),
+            ("src/lib.txt", "unrelated"),
+        ]);
+        std::fs::write(root.join("prompts/w.md"), "EDITED PROMPT").unwrap();
+
+        let cfg = pack_cfg("./");
+        let pack = load_for_config_at_ref(&cfg, &repo, &root, Some("HEAD"))
+            .expect("load")
+            .expect("a pack");
+        assert_eq!(pack.prompts[0].text, "BASE PROMPT");
+    }
+
+    /// A repo-root pack load must not be derailed by a tracked symlink
+    /// elsewhere in the repo (the materialized tree for packDir "." is the
+    /// whole repo, not just the files the pack references) — such entries
+    /// are skipped, not refused.
+    #[cfg(unix)]
+    #[test]
+    fn pack_at_base_repo_root_ignores_unrelated_tracked_symlink() {
+        use std::os::unix::fs::symlink;
+        let manifest = "[pack]\nname = \"x\"\nschema = 3\n\n[[prompt]]\nname = \"p\"\nrole = \"worker\"\ntextFile = \"prompts/w.md\"\n";
+        let (_tmp, root, repo) = pack_git_repo_with_files(&[
+            ("pack.toml", manifest),
+            ("prompts/w.md", "BASE PROMPT"),
+            ("src/lib.txt", "unrelated"),
+        ]);
+        let link = root.join("link");
+        symlink("src/lib.txt", &link).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&root)
+                .output()
+                .expect("spawn git");
+            assert!(out.status.success(), "git {args:?} failed: {out:?}");
+        };
+        git(&["add", "."]);
+        git(&["commit", "-qm", "add unrelated symlink"]);
+
+        let cfg = pack_cfg(".");
+        let pack = load_for_config_at_ref(&cfg, &repo, &root, Some("HEAD"))
+            .expect("load")
+            .expect("a pack");
+        assert_eq!(pack.prompts[0].text, "BASE PROMPT");
     }
 
     /// A pack committed at the captured base sha, then untracked from the
