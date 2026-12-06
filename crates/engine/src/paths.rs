@@ -848,7 +848,7 @@ pub fn read_acknowledged_control_names(repo_root: &Path, mission_id: &str) -> Ve
 /// never lowers), and every other line is an acknowledged name whose
 /// timestamp is within [`CONTROL_REPLAY_WINDOW`] of the highest — older
 /// names are pruned since a name that far back is unambiguously a replay by
-/// age alone ([`control::is_replayed`]).
+/// age alone (`control::is_replayed`).
 ///
 /// Only the lock-holding engine ever acknowledges a control file, so this
 /// read-modify-write is single-writer and needs no extra locking of its own.
