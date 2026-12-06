@@ -1757,6 +1757,7 @@ fn truncation_is_refused_even_when_the_snapshot_is_gone() {
         message.contains("seq 1") && message.contains("seq 3"),
         "{message}"
     );
+    assert!(message.contains("resuming would overwrite"), "{message}");
 }
 
 /// The mark never moves backwards, so a stale writer cannot lower it.
@@ -1808,6 +1809,8 @@ fn rollback_read_checked_refuses_truncated_log() {
     let message = err.to_string();
     assert!(matches!(err, EngineError::LogCorruption(_)), "got: {err:?}");
     assert!(message.contains("high-water mark"), "{message}");
+    assert!(message.contains("refusing to read"), "{message}");
+    assert!(!message.contains("would overwrite"), "{message}");
 }
 
 #[test]

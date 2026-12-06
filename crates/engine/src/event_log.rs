@@ -216,7 +216,14 @@ pub fn seal_events(events: &[Event], key: Option<&[u8]>) -> Result<String> {
 pub fn check_no_rollback(paths: &MissionPaths, events: &[Event]) -> Result<()> {
     let (witness_seq, witness) = read_witnesses(paths);
     let log_last_seq = events.last().map(|e| e.seq).unwrap_or(0);
-    rollback_result(paths, log_last_seq, witness_seq, witness, "resume")
+    rollback_result(
+        paths,
+        log_last_seq,
+        witness_seq,
+        witness,
+        "resume",
+        "resuming would overwrite the snapshot with the rolled-back state and erase the evidence.",
+    )
 }
 
 /// The two rollback witnesses, and the higher one wins. The snapshot lives
@@ -235,22 +242,23 @@ fn read_witnesses(paths: &MissionPaths) -> (u64, &'static str) {
     }
 }
 
-/// Shared refusal behind [`check_no_rollback`] and [`read_events_checked`],
-/// parameterized only by the verb named in the message so the two callers
-/// keep an identical refusal.
+/// Shared refusal behind [`check_no_rollback`] and [`read_events_checked`].
+/// `verb` names the operation being refused (`refusing to {verb} mission`)
+/// and `consequence` states what that operation would have done, since a
+/// resume and a plain read have different fates for the stale snapshot.
 fn rollback_result(
     paths: &MissionPaths,
     log_last_seq: u64,
     witness_seq: u64,
     witness: &str,
-    op: &str,
+    verb: &str,
+    consequence: &str,
 ) -> Result<()> {
     if witness_seq > log_last_seq {
         return Err(EngineError::LogCorruption(format!(
-            "refusing to {op} mission '{}': {} ends at seq {log_last_seq} but {witness} \
+            "refusing to {verb} mission '{}': {} ends at seq {log_last_seq} but {witness} \
              recorded seq {witness_seq}. The log has lost {} event(s) since it was written; \
-             {op}ing would overwrite the snapshot with the rolled-back state and erase the \
-             evidence. Restore the log from the mission branch or abandon the mission.",
+             {consequence} Restore the log from the mission branch or abandon the mission.",
             paths.mission_id,
             paths.events_file().display(),
             witness_seq - log_last_seq
@@ -276,7 +284,14 @@ pub fn read_events_checked(paths: &MissionPaths) -> Result<Vec<Event>> {
     let (witness_seq, witness) = read_witnesses(paths);
     let events = EventLog::read_events(&paths.events_file())?;
     let log_last_seq = events.last().map(|e| e.seq).unwrap_or(0);
-    rollback_result(paths, log_last_seq, witness_seq, witness, "read")?;
+    rollback_result(
+        paths,
+        log_last_seq,
+        witness_seq,
+        witness,
+        "read",
+        "serving it would report the rolled-back state as current.",
+    )?;
     Ok(events)
 }
 
