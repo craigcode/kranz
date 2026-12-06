@@ -1,4 +1,6 @@
 ---
+state: done
+state-note: "Delivered by mission m-0e6c27 in craigcode/kranz#265 on 2026-12-06. A non-error Claude tool result is a denial only when its first line is refusal-shaped. Residual risk and the audit of the other backends are in docs/scoping/validator-denial-false-positive.md."
 title: Stop command output being read as a permission denial
 priority: 2
 schedule: once
