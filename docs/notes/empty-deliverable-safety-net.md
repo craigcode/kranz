@@ -70,6 +70,17 @@ before any assertion is evaluated (`orchestrator.rs:2975-2994`), and fails the
 mission on `non_meta_commit_count == 0` regardless of what the contract
 concludes. A green contract can no longer override an empty deliverable.
 
+The safety net was later tightened (feature f-1-1,
+`crates/engine/src/orchestrator/finalization.rs`): a nonzero commit count is
+not itself proof of a real deliverable — a commit immediately followed by its
+revert, or an `--allow-empty` commit carrying an ordinary subject, both pass
+the commit-count check while changing nothing. A second, equally
+contract-independent check now diffs the two trees directly
+(`active_repo().changed_paths(&base, "HEAD")`), excludes mission-record paths
+(`contract_sweep::is_mission_record_path`), and fails the mission the same
+way — `MissionStatus::Failed` before any contract assertion — if what remains
+is empty.
+
 ## 3. Open question: did the gate run against a stale/uncommitted worktree?
 
 Traced `active_root()` / `active_repo()` and how `run()` wires up the

@@ -11,6 +11,8 @@ verified_against:
   - docs/knowledge/decisions/inviolable-invariants.md
 ---
 
+Rechecked 2026-12-06 (UTC) against the four trust-source changes: `inviolable-invariants.md` gained a dated recheck line describing the net-diff delivery check, the pinned-base pack load, and the sealed-log plan source. No lesson entry here changed.
+
 Rechecked 2026-12-06 (UTC): `.kranz/lessons/index.md` gained the m-33dbc5 entry, and `inviolable-invariants.md` gained only a dated recheck line. No curated entry here changed.
 
 Rechecked 2026-12-05 (UTC): `inviolable-invariants.md` gained only a dated recheck line for the disk floor change. No lesson entry changed.

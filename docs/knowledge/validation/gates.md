@@ -71,7 +71,11 @@ verified_against:
   - crates/engine/src/contract_command_triggers.rs
   - crates/engine/src/findings.rs
   - crates/engine/src/reducer.rs
+  - crates/engine/src/pack.rs
+  - docs/pack-contract.md
 ---
+
+Rechecked 2026-12-06 (UTC) against the four trust-source changes: the empty-deliverable gate in `finalization.rs` now also fails a mission whose net diff `base_sha..HEAD`, excluding mission-record paths, is empty even though non-meta commits exist; a tracked repo-relative `packDir` is now read at the pinned `base_sha` via `pack::load_for_config_at_ref` for run start, worker/validator prompts and the final gate's pack gates, with absolute and untracked packs still loading from disk. See `docs/pack-contract.md` and `docs/notes/empty-deliverable-safety-net.md`. No gate order or verdict rule changed beyond what is described here.
 
 Rechecked 2026-12-06 (UTC): the "Harness-fault blocks in milestone rounds"
 section was checked against `contract_command_triggers.rs` (new, for
@@ -240,7 +244,13 @@ Existing stage consumption remains authoritative. See [review packets](../../rev
 
 The schema-5 evaluator runner is shared by explicit library calls and mission stages.
 `load_for_config` admits tracked external evaluators on supported contained hosts; legacy
-command gates and standards remain unchanged. `rust-linux-external-evaluator`
+command gates and standards remain unchanged. A tracked repo-relative `packDir`
+is read via `pack::load_for_config_at_ref` at the mission's pinned `base_sha`
+for run start, worker/validator prompt registration and the final gate's own
+pack gates (feature f-2-1), so a mission-branch edit to the pack cannot
+reshape what guides or judges that same mission; absolute and untracked
+`packDir`s still load from disk, unaffected by any git history. See
+[pack-contract.md](../../pack-contract.md). `rust-linux-external-evaluator`
 runs `gate_subprocess_v1` with the Docker opt-in and a pinned synthetic Python
 image. Missing Docker/image support fails that job; ordinary workspace tests
 print `SKIP-EXTERNAL-EVALUATOR` when the explicit opt-in is absent. These tests
@@ -644,9 +654,14 @@ an engine subject and permitted mission-artifact paths. A worker cannot hide
 source changes merely by using a `[kranz]` subject (see
 [contract_sweep.rs](../../../crates/engine/src/contract_sweep.rs)). If **zero**
 non-meta feature commits landed, it emits `MissionFailed` ("Refusing to
-COMPLETE on an empty deliverable diff") and returns `Failed`. This runs FIRST,
-before any contract assertion — a green contract can never override an empty
-deliverable ([AGENTS.md](../../../AGENTS.md) rule 8).
+COMPLETE on an empty deliverable diff") and returns `Failed`. If non-meta
+commits exist but cancel out — a commit immediately reverted, or an
+`--allow-empty` commit with an ordinary subject — a second check (feature
+f-1-1) diffs the two trees directly via `changed_paths(base, "HEAD")`,
+excludes mission-record paths with the same `is_mission_record_path`, and
+fails the mission the same way if what remains is also empty. Both checks run
+FIRST, before any contract assertion — a green contract can never override an
+empty deliverable ([AGENTS.md](../../../AGENTS.md) rule 8).
 
 ## Final-gate judgement (diff against the pinned base)
 

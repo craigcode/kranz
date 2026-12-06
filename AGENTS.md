@@ -80,8 +80,11 @@ kranz work                      # drain the queue (run missions)
    See docs/knowledge/decisions/inviolable-invariants.md.
 7. **Worktree isolation:** the primary checkout stays byte-untouched across a
    mission. See docs/knowledge/decisions/inviolable-invariants.md.
-8. **A mission must deliver:** a zero-commit diff against `base_sha` FAILS;
-   never defeat that gate. See docs/knowledge/decisions/inviolable-invariants.md.
+8. **A mission must deliver:** a zero-commit diff against `base_sha` FAILS, and
+   so does a non-zero commit count whose net diff against `base_sha`, once
+   mission-record files are excluded, is empty (a commit plus its revert, or
+   an `--allow-empty` commit) — never defeat either check.
+   See docs/knowledge/decisions/inviolable-invariants.md.
 9. **Match the surrounding code** — comment density, naming, idiom. New
    abstractions earn their keep only on the third use.
 10. **Children are hostile by default (2026-07-28 hardening):** every

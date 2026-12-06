@@ -43,7 +43,11 @@ verified_against:
   - crates/engine/src/paths.rs
   - crates/engine/tests/reducer_test.rs
   - docs/design.md
+  - crates/engine/src/orchestrator/finalization.rs
+  - crates/engine/src/contract_sweep.rs
 ---
+
+Rechecked 2026-12-06 (UTC) against the empty-deliverable tightening (feature f-1-1): `final_gate` now also fails a mission whose net diff `base_sha..HEAD`, excluding mission-record paths (`contract_sweep::is_mission_record_path`), is empty even though non-meta commits exist — a commit plus its revert, or an `--allow-empty` commit. See `validation/gates.md` and `decisions/inviolable-invariants.md`. Nothing else this note states changed.
 
 Rechecked 2026-12-06 (UTC) against the milestone-round harness-fault rule: `orchestrator.rs` now blocks a validation round when a due contract command could not start, was rejected by the shell, or fails with the same digest after a fix cycle, and `findings.rs` documents that `command-assertion` findings also come from milestone rounds. `validation/gates.md` describes the rule. Nothing this note states changed.
 
@@ -386,7 +390,10 @@ milestone that must satisfy it; a round still runs an assertion not yet due
 by that round, but records its result and any citing finding record-only
 (`validation.assertion.notdue` / `validation.finding.notdue`) instead of
 letting it block — see [milestone-scoped assertions](../validation/gates.md#milestone-scoped-assertions).
-`final_gate` fails an empty deliverable outright, runs `check:"command"`
+`final_gate` fails an empty deliverable outright — zero non-meta commits in
+`base_sha..HEAD`, or non-meta commits whose net diff against `base_sha` is
+empty once mission-record paths are excluded (a commit plus its revert, or an
+`--allow-empty` commit) — runs `check:"command"`
 assertions itself and sends `agent-judgement` assertions to the orchestrator
 against the `base_sha..HEAD` diff. Roles: `Orchestrator`, `Worker`,
 `ValidatorScrutiny`, `ValidatorFunctional`.

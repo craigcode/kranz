@@ -246,6 +246,17 @@ unaffected.
 - **No pack configured ⇒ byte-identical behavior**: every surface checks
   `packDir` first and takes exactly the pre-pack code path when it is
   absent (regression-tested).
+- **Read at the pinned base, not the mutable worktree** (feature f-2-1,
+  `pack::load_for_config_at_ref`): run start, the worker/validator prompt
+  builders, and the final gate's pack gates all load a TRACKED
+  repo-relative `packDir` from the git blobs at the mission's pinned
+  `base_sha` — `pack.toml`, every gate, every prompt `textFile`, and the
+  standards corpus. A mission-branch edit to the pack (committed or still
+  dirty on disk) cannot reshape the gates or prompts judging or guiding
+  that same mission. An absolute `packDir`, or a repo-relative `packDir`
+  that is UNTRACKED at `base_sha` (an operator-owned pack with no provable
+  base history), both still load straight from disk, unaffected by any git
+  history.
 
 ## Flight Rules resolution and approval pinning (KRZ-342)
 

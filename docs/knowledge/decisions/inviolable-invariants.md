@@ -40,7 +40,11 @@ verified_against:
   - crates/cli/src/exec.rs
   - crates/engine/src/scrub.rs
   - crates/engine/src/types.rs
+  - crates/engine/src/contract_sweep.rs
+  - crates/engine/src/pack.rs
 ---
+
+Rechecked 2026-12-06 (UTC) against the four trust-source changes: `final_gate` now also fails a mission whose net diff `base_sha..HEAD`, excluding mission-record paths (`contract_sweep::is_mission_record_path`), is empty even though non-meta commits exist (a commit plus its revert, or an `--allow-empty` commit); the orchestrator re-seed and the mission report now take the approved plan from the latest `plan.approved`/`plan.revised` event in the sealed log rather than `plan.json` on disk; and a tracked repo-relative `packDir` is now read at the pinned `base_sha` (via `pack::load_for_config_at_ref`) for run start, worker/validator prompts and the final gate's pack gates, while absolute and untracked packs still load from disk. `docs/knowledge/validation/gates.md`, `docs/pack-contract.md` and `docs/notes/empty-deliverable-safety-net.md` describe these. No invariant changed; the empty-deliverable gate and the event-log invariants are tightened, not relaxed.
 
 Rechecked 2026-12-06 (UTC) against the milestone-round harness-fault rule: `orchestrator.rs` now blocks a validation round when a due contract command could not start, was rejected by the shell, or fails with the same digest after a fix cycle, and `findings.rs` documents that `command-assertion` findings also come from milestone rounds. `validation/gates.md` describes the rule. Nothing this note states changed.
 
@@ -274,7 +278,10 @@ Unsealed lines are refused at or above the mission's out-of-repo seal floor,
 integrity may never be dropped mid-log, and `resume` refuses a log that ends
 below the recorded high-water mark. WHY: three gate decisions read the log back
 mid-run, so a forged append or a rollback by truncation is a live consent
-bypass, not only an audit gap.
+bypass, not only an audit gap. The orchestrator re-seed and the mission
+report likewise take the approved plan from the latest `plan.approved`/
+`plan.revised` event in this sealed log, not from `plan.json` on disk; a
+differing on-disk file is reported as a decision and ignored.
 
 ## The consent substrate is authenticated, and its key lives outside the repo
 
@@ -330,11 +337,16 @@ opt-in at a handful of sites; the sites that forgot were the hole (the
 ## A mission must deliver (empty-deliverable gate)
 
 Before any contract assertion, `final_gate`
-([finalization.rs](../../../crates/engine/src/orchestrator/finalization.rs)) counts non-meta
-commits in `base_sha..HEAD`; if that count is 0 the mission terminates
-`Failed` with an explicit reason. A green contract can never override this — it
-runs first. WHY: a run that produced nothing must fail honestly, never COMPLETE
-on an empty diff (AGENTS.md rule 8). Do not defeat this gate.
+([finalization.rs](../../../crates/engine/src/orchestrator/finalization.rs)) runs two checks,
+in order: it counts non-meta commits in `base_sha..HEAD`, failing the mission
+if that count is 0, then (if commits exist) diffs the two trees directly and
+fails the mission if that net diff, once mission-record paths
+(`contract_sweep::is_mission_record_path`) are excluded, is also empty — a
+commit immediately reverted, or an `--allow-empty` commit, both land a
+non-meta commit while changing nothing. Either check terminates the mission
+`Failed` with an explicit reason, and a green contract can never override
+them — both run first. WHY: a run that produced nothing must fail honestly,
+never COMPLETE on an empty diff (AGENTS.md rule 8). Do not defeat this gate.
 
 ## Worktree isolation: the primary checkout stays byte-untouched
 
