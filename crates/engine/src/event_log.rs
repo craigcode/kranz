@@ -557,28 +557,26 @@ impl EventLog {
             // module docs). A counter persisted beside the high-water mark,
             // outside the repo, survives across lock files and never lowers,
             // so it is what actually guarantees generations never repeat.
-            let lock_generation = match crate::paths::lock_generation_path(
-                &paths.repo_root,
-                mission_id,
-            ) {
-                Some(_) => {
-                    let persisted =
-                        crate::paths::read_lock_generation(&paths.repo_root, mission_id)
+            let lock_generation =
+                match crate::paths::lock_generation_path(&paths.repo_root, mission_id) {
+                    Some(_) => {
+                        let persisted =
+                            crate::paths::read_lock_generation(&paths.repo_root, mission_id)
+                                .unwrap_or(0);
+                        std::cmp::max(persisted, file_prev_gen).saturating_add(1)
+                    }
+                    None => {
+                        // No global kranz dir resolves, so the counter cannot
+                        // persist across lock-file recreations; anchor on
+                        // current time instead so a restart-at-0 still lands
+                        // ahead of every generation this process has ever seen.
+                        let now_nanos = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_nanos() as u64)
                             .unwrap_or(0);
-                    std::cmp::max(persisted, file_prev_gen).saturating_add(1)
-                }
-                None => {
-                    // No global kranz dir resolves, so the counter cannot
-                    // persist across lock-file recreations; anchor on
-                    // current time instead so a restart-at-0 still lands
-                    // ahead of every generation this process has ever seen.
-                    let now_nanos = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_nanos() as u64)
-                        .unwrap_or(0);
-                    std::cmp::max(file_prev_gen.saturating_add(1), now_nanos)
-                }
-            };
+                        std::cmp::max(file_prev_gen.saturating_add(1), now_nanos)
+                    }
+                };
             crate::paths::record_lock_generation(&paths.repo_root, mission_id, lock_generation)?;
 
             // Line 1: pid. Line 2: acquire time (diagnostics only — reuse
