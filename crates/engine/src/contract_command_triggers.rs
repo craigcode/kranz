@@ -9,6 +9,8 @@
 //! text for the block/decision records. It does no I/O, spawns no
 //! processes, and never touches the orchestrator directly.
 
+#![allow(dead_code)] // wired into the orchestrator by a later feature
+
 use crate::command_result::{CommandStage, ContractCommandResult};
 use crate::events::{Event, EventKind};
 use crate::types::Finding;
@@ -225,7 +227,10 @@ const OPERATOR_OPTIONS: &str = "Operator options: correct the contract (an appro
 /// entry's assertion id, trigger, outcome marker, and an 800-byte (char
 /// boundary) output tail; states that no fix feature was created; and
 /// closes with truthful operator options.
-pub(crate) fn harness_fault_block_reason(milestone_id: &str, entries: &[HarnessFaultEntry]) -> String {
+pub(crate) fn harness_fault_block_reason(
+    milestone_id: &str,
+    entries: &[HarnessFaultEntry],
+) -> String {
     let mut out = format!(
         "Milestone {milestone_id} is blocked: {} contract command assertion(s) failed for reasons no worker can fix (evidence below). No fix feature was created.\n",
         entries.len()
@@ -317,13 +322,13 @@ mod tests {
 
         let mut bash_syntax = base_result("a-1");
         bash_syntax.exit_code = Some(2);
-        bash_syntax.stderr_tail = "sh: -c: line 1: syntax error: unexpected end of file".to_string();
+        bash_syntax.stderr_tail =
+            "sh: -c: line 1: syntax error: unexpected end of file".to_string();
         assert!(shell_rejected(&bash_syntax));
 
         let mut bash_token = base_result("a-1");
         bash_token.exit_code = Some(2);
-        bash_token.stderr_tail =
-            "sh: line 1: syntax error near unexpected token `)'".to_string();
+        bash_token.stderr_tail = "sh: line 1: syntax error near unexpected token `)'".to_string();
         assert!(shell_rejected(&bash_token));
     }
 
@@ -353,8 +358,7 @@ mod tests {
     fn shell_rejected_false_for_program_exit_2_and_unprefixed_syntax_error() {
         let mut program_exit2 = base_result("a-1");
         program_exit2.exit_code = Some(2);
-        program_exit2.stderr_tail =
-            "ls: cannot access 'x': No such file or directory".to_string();
+        program_exit2.stderr_tail = "ls: cannot access 'x': No such file or directory".to_string();
         assert!(!shell_rejected(&program_exit2));
 
         let mut cd_exit2 = base_result("a-1");
@@ -471,7 +475,12 @@ mod tests {
                 },
             ),
         ];
-        assert!(same_failure_after_fix(&events, "ms-1", "a-1", "sha256:same"));
+        assert!(same_failure_after_fix(
+            &events,
+            "ms-1",
+            "a-1",
+            "sha256:same"
+        ));
     }
 
     #[test]
