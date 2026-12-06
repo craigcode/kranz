@@ -413,6 +413,10 @@ pub struct MissionEngine {
     /// `None` outside `run()` (unit tests calling `validation_round`
     /// directly skip the reset).
     pub(crate) workspace_provider: Option<Arc<dyn crate::workspace_provider::WorkspaceProvider>>,
+    /// Set once [`Self::plan_json`] has reported a tampered/stale on-disk
+    /// `plan.json` via `emit_decision`, so a mismatch found on a later call
+    /// (same engine instance) is not reported again.
+    plan_json_divergence_reported: bool,
     /// Test seam: forces the shell [`Self::validation_contract_shell`]
     /// reports, so approval's `host-shell-syntax` gate can be judged against
     /// `cmd` on a Unix test host. Compiled only into test builds; there is no
@@ -592,6 +596,7 @@ impl MissionEngine {
             grant_request_cap: GRANT_REQUEST_CAP,
             workspace_handle: None,
             workspace_provider: None,
+            plan_json_divergence_reported: false,
             #[cfg(test)]
             contract_shell_override: None,
         };
@@ -737,6 +742,7 @@ impl MissionEngine {
             grant_request_cap: GRANT_REQUEST_CAP,
             workspace_handle: None,
             workspace_provider: None,
+            plan_json_divergence_reported: false,
             #[cfg(test)]
             contract_shell_override: None,
         };
@@ -8301,7 +8307,10 @@ impl MissionEngine {
             self.append_planning_context(&mut seed)?;
             (seed, None)
         } else {
-            (digest::render_reseed(&self.state, &self.plan_json()?), None)
+            {
+                let plan_json = self.plan_json()?;
+                (digest::render_reseed(&self.state, &plan_json), None)
+            }
         };
         let reseeded = resume.is_none() && !planning;
 
@@ -8326,7 +8335,10 @@ impl MissionEngine {
                     self.append_planning_context(&mut seed)?;
                     seed
                 } else {
-                    digest::render_reseed(&self.state, &self.plan_json()?)
+                    {
+                        let plan_json = self.plan_json()?;
+                        digest::render_reseed(&self.state, &plan_json)
+                    }
                 };
                 box_future(|| self.start_orchestrator(seed, None)).await?;
                 self.emit(EventKind::OrchestratorDecision {
@@ -8603,14 +8615,29 @@ impl MissionEngine {
         Ok(())
     }
 
-    /// The approved plan JSON: `plan.json` from disk, else re-serialized from
-    /// state (the log always has plan.approved when milestones exist).
-    fn plan_json(&self) -> Result<String> {
-        match std::fs::read_to_string(self.paths.plan_file()) {
-            Ok(text) => Ok(text),
-            Err(_) => {
+    /// The approved plan JSON: the latest `plan.approved`/`plan.revised`
+    /// plan in the sealed event log, else (only when the log holds neither,
+    /// e.g. legacy missions) re-serialized from state.
+    ///
+    /// `plan.json` on disk (worker tree, and worktree-mode's integration
+    /// tree if different) is read ONLY to compare: a tampered or stale copy
+    /// never reaches the orchestrator or the report, but its divergence is
+    /// reported once per engine instance via `emit_decision` so a human
+    /// notices the mismatch.
+    fn plan_json(&mut self) -> Result<String> {
+        self.log.flush()?;
+        let events = EventLog::read_events(&self.paths.events_file())?;
+        let log_plan = events.iter().rev().find_map(|event| match &event.kind {
+            EventKind::PlanApproved { plan, .. } | EventKind::PlanRevised { plan, .. } => {
+                Some(plan.clone())
+            }
+            _ => None,
+        });
+        let log_plan = match log_plan {
+            Some(plan) => plan,
+            None => {
                 let mission = &self.state.mission;
-                let plan = Plan {
+                Plan {
                     goal: mission.goal.clone(),
                     validation_contract: mission.validation_contract.clone(),
                     milestones: mission
@@ -8637,10 +8664,51 @@ impl MissionEngine {
                     // the approved consent artifact.
                     standards_manifest: mission.standards_manifest.clone().map(Box::new),
                     reviewer_independence: mission.reviewer_independence,
-                };
-                Ok(serde_json::to_string_pretty(&plan)?)
+                }
+            }
+        };
+        let log_text = serde_json::to_string_pretty(&log_plan)?;
+        self.check_plan_json_divergence(&log_plan, &log_text)?;
+        Ok(log_text)
+    }
+
+    /// Compare on-disk `plan.json` (worker tree, and the active/worktree
+    /// tree if different) against the sealed log's plan; report a mismatch
+    /// at most once per engine instance (`plan_json_divergence_reported`).
+    /// A missing file is not a mismatch.
+    fn check_plan_json_divergence(&mut self, log_plan: &Plan, log_text: &str) -> Result<()> {
+        if self.plan_json_divergence_reported {
+            return Ok(());
+        }
+        let log_value = serde_json::to_value(log_plan)?;
+        let mut paths = vec![self.paths.plan_file()];
+        let active = self.active_paths().plan_file();
+        if !paths.contains(&active) {
+            paths.push(active);
+        }
+        for path in paths {
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let diverges = match serde_json::from_str::<serde_json::Value>(&text) {
+                Ok(disk_value) => disk_value != log_value,
+                Err(_) => true,
+            };
+            if diverges {
+                let disk_hash = crate::standards_waiver::sha256_hex(text.as_bytes());
+                let log_hash = crate::standards_waiver::sha256_hex(log_text.as_bytes());
+                self.emit_decision(
+                    "plan.json differs from the approved plan in the sealed event log — ignored",
+                    Some(format!(
+                        "path={}; sha256(disk)={disk_hash}; sha256(log)={log_hash}",
+                        path.display()
+                    )),
+                )?;
+                self.plan_json_divergence_reported = true;
+                return Ok(());
             }
         }
+        Ok(())
     }
 }
 

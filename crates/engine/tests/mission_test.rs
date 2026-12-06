@@ -9857,6 +9857,155 @@ async fn force_reseed_reseeds_with_digest_and_plan() {
 }
 
 // ---------------------------------------------------------------------------
+// 7a. Sealed plan source: the approved plan comes from the event log, not
+// mutable plan.json (f-1-3)
+// ---------------------------------------------------------------------------
+
+/// Drive one mission through planning + approval + a forced re-seed, writing
+/// `plan.json` on disk as `disk_plan_json` right before the re-seed. Returns
+/// the re-seed's streaming seed text and the events logged afterward.
+async fn run_sealed_plan_reseed_scenario(disk_plan_json: Option<&str>) -> (String, Vec<Event>) {
+    assert!(setup());
+    let (_dir, root) = init_repo();
+
+    let plan_json = json!({
+        "goal": GOAL,
+        "validationContract": [],
+        "milestones": [{
+            "title": "M1",
+            "features": [
+                { "title": "feature 1", "spec": "build part 1", "validationCriteria": ["part 1 works"] }
+            ]
+        }]
+    })
+    .to_string();
+
+    let backend = Arc::new(MockBackend::with_scripts(vec![
+        orch_script(vec![
+            "Understood. One feature under one milestone; no open questions.".to_string(),
+            plan_json,
+        ]),
+        worker_pass(),
+        orch_script(vec![
+            dirty_tree_commit_as_is(),
+            judgement("complete", ""),
+            no_lesson(),
+        ]),
+    ]));
+
+    let mut engine = make_engine(&backend, &root, test_cfg());
+
+    let reply = timeout(
+        TEST_TIMEOUT,
+        engine.planning_turn("plan one feature please"),
+    )
+    .await
+    .expect("planning turn must not hang")
+    .unwrap();
+    assert!(reply.contains("no open questions"));
+    let plan = match timeout(TEST_TIMEOUT, engine.request_plan())
+        .await
+        .expect("request_plan must not hang")
+        .unwrap()
+    {
+        PlanRequest::Ready(plan) => plan,
+        PlanRequest::NotReady(text) => panic!("scripted plan JSON must parse, got: {text}"),
+        PlanRequest::WrongPlan { reason } => {
+            panic!("scripted plan JSON must parse, got a wrong-plan escalation: {reason}")
+        }
+    };
+    engine.approve_plan(plan).unwrap();
+
+    if let Some(tampered) = disk_plan_json {
+        std::fs::write(engine.paths().plan_file(), tampered).unwrap();
+    }
+
+    engine.force_reseed();
+
+    let status = timeout(TEST_TIMEOUT, engine.run())
+        .await
+        .expect("run must not hang")
+        .unwrap();
+    assert_eq!(status, MissionStatus::Complete);
+
+    let specs = backend.started_specs();
+    let streaming: Vec<_> = specs
+        .iter()
+        .filter(|s| matches!(s.prompt, PromptMode::Streaming(_)))
+        .collect();
+    assert_eq!(streaming.len(), 2, "exactly two orchestrator sessions");
+    let seed = match &streaming[1].prompt {
+        PromptMode::Streaming(seed) => seed.clone(),
+        other => panic!("orchestrator must be streaming, got {other:?}"),
+    };
+
+    let paths = engine.paths().clone();
+    drop(engine);
+    let events = read_log(&paths);
+    (seed, events)
+}
+
+/// A tampered `plan.json` on disk must never reach the orchestrator's
+/// re-seed: the approved goal (from the sealed event log) appears in the
+/// seed, the tampered goal does not, and the divergence is reported as an
+/// `orchestrator.decision`.
+#[tokio::test(flavor = "multi_thread")]
+async fn sealed_plan_reseed_ignores_tampered_plan_json() {
+    if !setup() {
+        return;
+    }
+    let tampered = json!({
+        "goal": "TAMPERED GOAL",
+        "validationContract": [],
+        "milestones": [{
+            "title": "M1",
+            "features": [
+                { "title": "feature 1", "spec": "build part 1", "validationCriteria": ["part 1 works"] }
+            ]
+        }]
+    })
+    .to_string();
+
+    let (seed, events) = run_sealed_plan_reseed_scenario(Some(&tampered)).await;
+
+    assert!(
+        seed.contains(GOAL),
+        "approved goal must be in the seed: {seed}"
+    );
+    assert!(
+        !seed.contains("TAMPERED GOAL"),
+        "tampered goal must never reach the seed: {seed}"
+    );
+    assert!(
+        events.iter().any(|e| matches!(
+            &e.kind,
+            EventKind::OrchestratorDecision { summary, .. }
+                if summary.contains("plan.json differs")
+        )),
+        "a plan.json divergence must be reported as a decision"
+    );
+}
+
+/// An untouched `plan.json` (matching the sealed log) produces no divergence
+/// decision.
+#[tokio::test(flavor = "multi_thread")]
+async fn sealed_plan_matching_plan_json_reports_nothing() {
+    if !setup() {
+        return;
+    }
+    let (_seed, events) = run_sealed_plan_reseed_scenario(None).await;
+
+    assert!(
+        !events.iter().any(|e| matches!(
+            &e.kind,
+            EventKind::OrchestratorDecision { summary, .. }
+                if summary.contains("plan.json differs")
+        )),
+        "an untampered plan.json must not be reported as diverging"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // 7b. Planning conversation: plan-not-ready prose and seed-reply capture
 // ---------------------------------------------------------------------------
 
