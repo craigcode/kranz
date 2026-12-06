@@ -23,7 +23,9 @@ Seen on this workspace. Mission m-e031f3 blocked on 2026-11-28 with a secret-sca
 
 The committed features on the mission branch were not affected. Only uncommitted work is at risk.
 
-## D-X operator decision
+## D-X operator decision (DECIDED 2026-12-06: D-X1)
+
+The operator chose D-X1: a kept worktree is moved out of the temp directory to a durable location when the mission stops, and the new path is recorded. The options are kept for the record.
 
 Where does a stopped mission's uncommitted work live so that it survives a restart?
 
