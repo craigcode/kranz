@@ -410,23 +410,149 @@ pub fn load_for_config(cfg: &MissionConfig, repo_root: &Path) -> Result<Option<P
             dir.display()
         ));
     };
-    if !pack.evaluators.is_empty() {
-        if standards::trust_for_dir(repo_root, &dir) != standards::StandardsTrust::RepoTracked
-            || raw.is_absolute()
-        {
-            return Err("external evaluators require a tracked repo-relative pack".into());
-        }
-        if !cfg!(any(target_os = "macos", target_os = "linux")) {
-            return Err("external mission evaluators require a supported contained host".into());
-        }
-        if pack.evaluators.iter().any(|e| {
-            e.stages
-                .contains(&crate::gate_evaluation::protocol::Stage::CommandPermission)
-        }) {
-            return Err("external command-permission evaluators are not connected; use the live permission consent path".into());
-        }
-    }
+    check_evaluator_requirements(
+        &pack,
+        standards::trust_for_dir(repo_root, &dir),
+        raw.is_absolute(),
+    )?;
     Ok(Some(pack))
+}
+
+/// The post-load evaluator gate [`load_for_config`] and
+/// [`load_for_config_at_ref`] both apply: a schema-5 pack declaring external
+/// evaluators needs a tracked repo-relative source (provable base history),
+/// a supported contained host, and no connected command-permission stage.
+fn check_evaluator_requirements(
+    pack: &Pack,
+    trust: standards::StandardsTrust,
+    is_absolute: bool,
+) -> Result<(), String> {
+    if pack.evaluators.is_empty() {
+        return Ok(());
+    }
+    if trust != standards::StandardsTrust::RepoTracked || is_absolute {
+        return Err("external evaluators require a tracked repo-relative pack".into());
+    }
+    if !cfg!(any(target_os = "macos", target_os = "linux")) {
+        return Err("external mission evaluators require a supported contained host".into());
+    }
+    if pack.evaluators.iter().any(|e| {
+        e.stages
+            .contains(&crate::gate_evaluation::protocol::Stage::CommandPermission)
+    }) {
+        return Err("external command-permission evaluators are not connected; use the live permission consent path".into());
+    }
+    Ok(())
+}
+
+/// [`load_for_config`], but a repo-relative `packDir` that is TRACKED at
+/// `base_ref` loads from the pinned base's git objects rather than the
+/// mutable working tree (D-A): `pack.toml`, every gate, every prompt
+/// `textFile`, and the standards corpus come from blobs at `base_ref`, so a
+/// mission-branch edit to the pack cannot reshape the gates/prompts judging
+/// or guiding that same mission. An absolute `packDir`, `base_ref == None`,
+/// or an UNTRACKED repo-relative `packDir` (an operator-owned pack with no
+/// base history to pin) all fall back to [`load_for_config`] unchanged.
+pub fn load_for_config_at_ref(
+    cfg: &MissionConfig,
+    repo: &crate::git_ops::GitRepo,
+    repo_root: &Path,
+    base_ref: Option<&str>,
+) -> Result<Option<Pack>, String> {
+    let Some(configured) = cfg.pack_dir.as_deref() else {
+        return Ok(None);
+    };
+    let raw = Path::new(configured);
+    let Some(base_ref) = base_ref else {
+        return load_for_config(cfg, repo_root);
+    };
+    if raw.is_absolute() {
+        return load_for_config(cfg, repo_root);
+    }
+    validate_pack_relative_path(configured, "mission config", "packDir")?;
+    let prefix = normalize_pack_rel(configured);
+    let manifest_rel = if prefix.is_empty() {
+        PACK_MANIFEST.to_string()
+    } else {
+        format!("{prefix}/{PACK_MANIFEST}")
+    };
+    let tracked = repo.is_tracked(&manifest_rel).map_err(|e| {
+        format!("cannot check whether {manifest_rel} is tracked at `{base_ref}`: {e}")
+    })?;
+    if !tracked {
+        // An operator-owned pack with no provable base history: unchanged
+        // disk-load behavior.
+        return load_for_config(cfg, repo_root);
+    }
+
+    let oid = repo
+        .rev_parse(base_ref)
+        .map_err(|e| format!("cannot resolve ref `{base_ref}`: {e}"))?;
+    let entries = repo
+        .ls_tree_recursive(&oid, &prefix)
+        .map_err(|e| format!("cannot list packDir `{configured}` at `{base_ref}`: {e}"))?;
+
+    let tmp = tempfile::tempdir()
+        .map_err(|e| format!("cannot create a temp dir to materialize the base pack: {e}"))?;
+    for entry in &entries {
+        let display = format!("{base_ref}:{}", entry.path);
+        let Some(rel) = entry.path.strip_prefix(&format!("{prefix}/")) else {
+            return Err(format!(
+                "git ls-tree reported {display} outside packDir `{configured}`"
+            ));
+        };
+        if entry.mode == "120000" {
+            return Err(format!(
+                "{display} is a tracked symlink — a pack loads no-follow at its pinned base \
+                 so a mission branch cannot redirect pack bytes outside the pinned tree (D-A/D-J)"
+            ));
+        }
+        if entry.kind != "blob" {
+            return Err(format!(
+                "{display} is a {} (mode {}) — a pack at its pinned base accepts regular \
+                 files only",
+                entry.kind, entry.mode
+            ));
+        }
+        let bytes = repo
+            .show_file(&oid, &entry.path)
+            .map_err(|e| format!("{display} cannot be read: {e}"))?
+            .ok_or_else(|| format!("{display} vanished between listing and read"))?;
+        let out_path = tmp.path().join(rel);
+        if let Some(parent) = out_path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("cannot materialize {display}: {e}"))?;
+        }
+        std::fs::write(&out_path, bytes)
+            .map_err(|e| format!("cannot materialize {display}: {e}"))?;
+    }
+
+    let Some(mut pack) = Pack::load_with_trust(tmp.path(), standards::StandardsTrust::RepoTracked)?
+    else {
+        return Err(format!(
+            "packDir `{configured}` is tracked at `{base_ref}` but materialized to no \
+             {PACK_MANIFEST} — it is not a pack"
+        ));
+    };
+    // The temp dir is dropped at the end of this call; nothing a caller
+    // keeps (gate cwd, script resolution) may still point at it.
+    pack.dir = repo_root.join(raw);
+    check_evaluator_requirements(&pack, standards::StandardsTrust::RepoTracked, false)?;
+    Ok(Some(pack))
+}
+
+/// A pack-relative configured path, normalized to a slash-joined string of
+/// its `Normal` components (`.` components drop out) — the shape git's
+/// pathspecs and `is_tracked`/`ls_tree_recursive` need.
+fn normalize_pack_rel(raw: &str) -> String {
+    Path::new(raw)
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => s.to_str(),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 /// The multi-line lint report: what the pack registered, with the posture
@@ -1524,5 +1650,207 @@ kind = "local-dir"
             pack.prompts[0].source,
             PromptSource::File("prompts/scrutiny.md".to_string())
         );
+    }
+
+    // ---- load_for_config_at_ref: the pinned-base pack loader -------------
+
+    /// A temp git repo holding the given files committed at HEAD; returns
+    /// the TempDir, the repo root, and the opened GitRepo.
+    fn pack_git_repo_with_files(
+        files: &[(&str, &str)],
+    ) -> (tempfile::TempDir, PathBuf, crate::git_ops::GitRepo) {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&root)
+                .output()
+                .expect("spawn git");
+            assert!(out.status.success(), "git {args:?} failed: {out:?}");
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "t@t"]);
+        git(&["config", "user.name", "t"]);
+        for (rel, body) in files {
+            let path = root.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+        }
+        git(&["add", "."]);
+        git(&["commit", "-qm", "pack"]);
+        let repo = crate::git_ops::GitRepo::open(&root).expect("git repo");
+        (tmp, root, repo)
+    }
+
+    fn pack_cfg(pack_dir: &str) -> MissionConfig {
+        MissionConfig {
+            pack_dir: Some(pack_dir.to_string()),
+            ..MissionConfig::default()
+        }
+    }
+
+    /// An uncommitted edit to a tracked pack prompt `textFile` is invisible
+    /// to the loader at the base sha — the base read comes from the
+    /// committed blob, never the dirty worktree. Fails if the function
+    /// simply delegates to [`load_for_config`], which would read the dirty
+    /// disk text.
+    #[test]
+    fn pack_at_base_ignores_working_tree_prompt_edit() {
+        let manifest = "[pack]\nname = \"x\"\nschema = 3\n\n[[prompt]]\nname = \"p\"\nrole = \"worker\"\ntextFile = \"prompts/w.md\"\n";
+        let (_tmp, root, repo) = pack_git_repo_with_files(&[
+            ("my-pack/pack.toml", manifest),
+            ("my-pack/prompts/w.md", "BASE PROMPT"),
+        ]);
+        // Dirty the worktree WITHOUT committing.
+        std::fs::write(root.join("my-pack/prompts/w.md"), "EDITED PROMPT").unwrap();
+
+        let cfg = pack_cfg("my-pack");
+        let pack = load_for_config_at_ref(&cfg, &repo, &root, Some("HEAD"))
+            .expect("load")
+            .expect("a pack");
+        assert_eq!(pack.prompts[0].text, "BASE PROMPT");
+    }
+
+    /// An uncommitted `pack.toml` gate rename/edit is invisible to the
+    /// loader at the base sha — the gate name and command come from the
+    /// committed manifest. Fails if the function simply delegates to
+    /// [`load_for_config`].
+    #[test]
+    fn pack_at_base_ignores_working_tree_gate_edit() {
+        let base_manifest = "[pack]\nname = \"x\"\nschema = 3\n\n[[gate]]\nname = \"base-gate\"\ncommand = \"echo base\"\n";
+        let (_tmp, root, repo) = pack_git_repo_with_files(&[("my-pack/pack.toml", base_manifest)]);
+        // Rename the gate and change its command on disk, WITHOUT committing.
+        let edited_manifest = "[pack]\nname = \"x\"\nschema = 3\n\n[[gate]]\nname = \"edited-gate\"\ncommand = \"echo edited\"\n";
+        std::fs::write(root.join("my-pack/pack.toml"), edited_manifest).unwrap();
+
+        let cfg = pack_cfg("my-pack");
+        let pack = load_for_config_at_ref(&cfg, &repo, &root, Some("HEAD"))
+            .expect("load")
+            .expect("a pack");
+        assert_eq!(pack.gates.len(), 1);
+        assert_eq!(pack.gates[0].name, "base-gate");
+        assert_eq!(pack.gates[0].command, "echo base");
+    }
+
+    /// An absolute `packDir` keeps reading the disk — git-ref pinning only
+    /// applies to repo-relative configuration.
+    #[test]
+    fn pack_at_base_absolute_pack_reads_disk() {
+        let (_tmp, root, repo) = pack_git_repo_with_files(&[("placeholder.txt", "x")]);
+        let (_pack_tmp, pack_dir) = pack_dir_with("[pack]\nname = \"abs\"\nschema = 3\n", &[]);
+
+        let cfg = MissionConfig {
+            pack_dir: Some(pack_dir.to_string_lossy().into_owned()),
+            ..MissionConfig::default()
+        };
+        let pack = load_for_config_at_ref(&cfg, &repo, &root, Some("HEAD"))
+            .expect("load")
+            .expect("a pack");
+        assert_eq!(pack.name, "abs");
+    }
+
+    /// An untracked repo-relative pack (operator-owned, no base history)
+    /// falls back to the disk load unchanged.
+    #[test]
+    fn pack_at_base_untracked_pack_reads_disk() {
+        let (_tmp, root, repo) = pack_git_repo_with_files(&[("placeholder.txt", "x")]);
+        // Created AFTER the commit — untracked at HEAD.
+        let pack_dir = root.join("untracked-pack");
+        std::fs::create_dir_all(&pack_dir).unwrap();
+        std::fs::write(
+            pack_dir.join(PACK_MANIFEST),
+            "[pack]\nname = \"untracked\"\nschema = 3\n",
+        )
+        .unwrap();
+
+        let cfg = pack_cfg("untracked-pack");
+        let pack = load_for_config_at_ref(&cfg, &repo, &root, Some("HEAD"))
+            .expect("load")
+            .expect("a pack");
+        assert_eq!(pack.name, "untracked");
+    }
+
+    /// A tracked symlink inside the pack is refused, never followed —
+    /// the same no-follow posture [`standards::load_at_ref`] applies to
+    /// tracked blobs (D-J).
+    #[cfg(unix)]
+    #[test]
+    fn pack_at_base_refuses_tracked_symlink() {
+        use std::os::unix::fs::symlink;
+        let manifest = "[pack]\nname = \"x\"\nschema = 3\n\n[[prompt]]\nname = \"p\"\nrole = \"worker\"\ntextFile = \"prompts/w.md\"\n";
+        let (_tmp, root, repo) = pack_git_repo_with_files(&[
+            ("my-pack/pack.toml", manifest),
+            ("my-pack/prompts/placeholder.md", "keep the repo non-empty"),
+        ]);
+        let link = root.join("my-pack/prompts/w.md");
+        symlink("placeholder.md", &link).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&root)
+                .output()
+                .expect("spawn git");
+            assert!(out.status.success(), "git {args:?} failed: {out:?}");
+        };
+        git(&["add", "."]);
+        git(&["commit", "-qm", "add symlink"]);
+
+        let cfg = pack_cfg("my-pack");
+        let err = load_for_config_at_ref(&cfg, &repo, &root, Some("HEAD"))
+            .expect_err("a tracked symlink must be refused");
+        assert!(err.contains("symlink"), "{err}");
+    }
+
+    /// `base_ref == None` behaves exactly like [`load_for_config`]: the
+    /// disk-load path, unaffected by any git history.
+    #[test]
+    fn pack_at_base_no_ref_reads_disk() {
+        let (_tmp, root, repo) = pack_git_repo_with_files(&[(
+            "my-pack/pack.toml",
+            "[pack]\nname = \"x\"\nschema = 3\n",
+        )]);
+        std::fs::write(
+            root.join("my-pack/pack.toml"),
+            "[pack]\nname = \"edited-on-disk\"\nschema = 3\n",
+        )
+        .unwrap();
+
+        let cfg = pack_cfg("my-pack");
+        let pack = load_for_config_at_ref(&cfg, &repo, &root, None)
+            .expect("load")
+            .expect("a pack");
+        assert_eq!(pack.name, "edited-on-disk");
+    }
+
+    /// No `packDir` configured yields `Ok(None)`, exactly like
+    /// [`load_for_config`].
+    #[test]
+    fn pack_at_base_no_pack_dir_is_none() {
+        let (_tmp, root, repo) = pack_git_repo_with_files(&[("placeholder.txt", "x")]);
+        let cfg = MissionConfig::default();
+        assert_eq!(
+            load_for_config_at_ref(&cfg, &repo, &root, Some("HEAD")).unwrap(),
+            None
+        );
+    }
+
+    /// The loaded `Pack`'s `dir` points at the real on-disk pack location,
+    /// not the temp dir the base bytes were materialized into — a gate cwd
+    /// or script resolution reading `pack.dir` after the call must not see
+    /// a path that no longer exists.
+    #[test]
+    fn pack_at_base_pack_dir_points_at_repo_root_not_temp_dir() {
+        let (_tmp, root, repo) = pack_git_repo_with_files(&[(
+            "my-pack/pack.toml",
+            "[pack]\nname = \"x\"\nschema = 3\n",
+        )]);
+
+        let cfg = pack_cfg("my-pack");
+        let pack = load_for_config_at_ref(&cfg, &repo, &root, Some("HEAD"))
+            .expect("load")
+            .expect("a pack");
+        assert_eq!(pack.dir, root.join("my-pack"));
     }
 }
