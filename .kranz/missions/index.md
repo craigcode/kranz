@@ -75,4 +75,4 @@ Approved plans, newest last.
 - 2026-12-04 · [m-8b9251](m-8b9251/plan.md) — Make a mission's build output visible and bounded: record the integration worktree's size and the free space on its volu… [truncated]
 - 2026-12-06 · [m-33dbc5](m-33dbc5/plan.md) — When a contract command assertion fails in a milestone validation round for a reason no worker can fix (it could not sta… [truncated] · [report](m-33dbc5/report.md)
 - 2026-12-06 · [m-0e6c27](m-0e6c27/plan.md) — Make the Claude backend's tool-result denial signal depend on the result being a refusal (structure: is_error, a refusal… [truncated] · [report](m-0e6c27/report.md)
-- 2026-12-06 · [m-3d0d9a](m-3d0d9a/plan.md) — Confirm and fix five integrity defects in kranz-engine: mission layout resolution anchoring on the wrong `.kranz`, missi… [truncated]
+- 2026-12-06 · [m-3d0d9a](m-3d0d9a/plan.md) — Confirm and fix five integrity defects in kranz-engine: mission layout resolution anchoring on the wrong `.kranz`, missi… [truncated] · [report](m-3d0d9a/report.md)
