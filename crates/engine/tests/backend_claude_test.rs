@@ -1758,3 +1758,60 @@ fn build_args_pins_setting_sources_to_the_operator_for_every_session() {
         );
     }
 }
+
+/// Fixtures recorded from real mission transcripts
+/// (`docs/scoping/validator-denial-false-positive.md`): the m-373b57
+/// successful `git diff` tool result that the current anywhere-in-text
+/// heuristic mis-flagged as denied, and a set of genuine refusal shapes.
+/// Both fixture files must still parse into `ToolResult` events regardless
+/// of how the classifier changes.
+#[test]
+fn claude_recorded_fixtures_parse_as_tool_results() {
+    let m_373b57_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join("m-373b57-git-diff-tool-result.jsonl");
+    let content = std::fs::read_to_string(&m_373b57_path).expect("read m-373b57 fixture");
+    let lines: Vec<&str> = content.lines().filter(|l| !l.trim().is_empty()).collect();
+    let user_line = lines
+        .iter()
+        .find(|l| l.contains("\"type\":\"user\""))
+        .expect("m-373b57 fixture must contain a type:user line");
+    let events = parse_stream_line(user_line);
+    let tool_results: Vec<_> = events
+        .iter()
+        .filter(|e| matches!(e, AgentEvent::ToolResult { .. }))
+        .collect();
+    assert_eq!(
+        tool_results.len(),
+        1,
+        "the m-373b57 git diff tool_result line must yield exactly one ToolResult: {events:?}"
+    );
+
+    let shapes_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join("claude_refusal_shapes.jsonl");
+    let shapes_content =
+        std::fs::read_to_string(&shapes_path).expect("read refusal shapes fixture");
+    let mut shape_lines = 0;
+    for line in shapes_content.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        shape_lines += 1;
+        let events = parse_stream_line(line);
+        let tool_results = events
+            .iter()
+            .filter(|e| matches!(e, AgentEvent::ToolResult { .. }))
+            .count();
+        assert!(
+            tool_results >= 1,
+            "every recorded refusal-shape line must yield at least one ToolResult: {events:?}"
+        );
+    }
+    assert!(
+        (1..=12).contains(&shape_lines),
+        "expected 1-12 refusal-shape lines, got {shape_lines}"
+    );
+}
