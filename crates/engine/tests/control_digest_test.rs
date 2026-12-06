@@ -202,6 +202,116 @@ fn corrupt_file_is_quarantined_and_never_blocks_the_queue() {
 }
 
 // ---------------------------------------------------------------------------
+// late-landing control commands (out-of-order enqueue/acknowledge)
+// ---------------------------------------------------------------------------
+
+/// A and B are enqueued in order (A's name < B's name). A's file is then
+/// pulled out of the inbox — simulating it not having landed on disk yet,
+/// e.g. a slow writer on another process — while B drains and is
+/// acknowledged first. When A's file finally lands, it must still drain and
+/// acknowledge: both commands applied exactly once, no `.bad` quarantine.
+#[test]
+fn concurrent_control_commands_out_of_order_landing_applies_both_once() {
+    let (_dir, paths) = temp_paths();
+    let side = tempfile::tempdir().unwrap();
+
+    let path_a = control::enqueue(&paths, &ControlCommand::Pause).unwrap();
+    std::thread::sleep(Duration::from_millis(3));
+    control::enqueue(&paths, &ControlCommand::Resume).unwrap();
+
+    let name_a = path_a.file_name().unwrap().to_owned();
+    let side_a = side.path().join(&name_a);
+    std::fs::rename(&path_a, &side_a).unwrap();
+
+    let drained = control::drain(&paths).unwrap();
+    assert_eq!(drained.len(), 1, "only B is in the inbox: {drained:?}");
+    assert!(matches!(drained[0].1, ControlCommand::Resume));
+    control::acknowledge(&paths, &drained[0].0).unwrap();
+
+    std::fs::rename(&side_a, &path_a).unwrap();
+    let drained = control::drain(&paths).unwrap();
+    assert_eq!(
+        drained.len(),
+        1,
+        "A must still drain once it lands late: {drained:?}"
+    );
+    assert!(matches!(drained[0].1, ControlCommand::Pause));
+    control::acknowledge(&paths, &drained[0].0).unwrap();
+
+    assert!(
+        control::drain(&paths).unwrap().is_empty(),
+        "both commands applied, nothing left to drain"
+    );
+    assert!(
+        control_entries(&paths).iter().all(|n| !n.ends_with(".bad")),
+        "no quarantine: {:?}",
+        control_entries(&paths)
+    );
+}
+
+/// Two threads each enqueue 20 distinct commands concurrently while the main
+/// thread repeatedly drains and acknowledges whatever has landed so far.
+/// After everything settles, every one of the 40 commands must have been
+/// applied exactly once, and nothing quarantined.
+#[test]
+fn concurrent_control_commands_threads_apply_each_once() {
+    let (_dir, paths) = temp_paths();
+    const PER_THREAD: usize = 20;
+
+    let spawn_enqueuer = |paths: MissionPaths, base: usize| {
+        std::thread::spawn(move || {
+            for i in 0..PER_THREAD {
+                let patch = json!({ "worker": { "note": format!("cmd-{}", base + i) } });
+                control::enqueue(&paths, &ControlCommand::ConfigChange { patch }).unwrap();
+            }
+        })
+    };
+
+    let t1 = spawn_enqueuer(paths.clone(), 0);
+    let t2 = spawn_enqueuer(paths.clone(), PER_THREAD);
+
+    let mut applied: Vec<String> = Vec::new();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while applied.len() < 2 * PER_THREAD && std::time::Instant::now() < deadline {
+        for (path, cmd) in control::drain(&paths).unwrap() {
+            if let ControlCommand::ConfigChange { patch } = &cmd {
+                applied.push(patch["worker"]["note"].as_str().unwrap().to_string());
+            }
+            control::acknowledge(&paths, &path).unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    t1.join().unwrap();
+    t2.join().unwrap();
+
+    // A final drain after both threads finished, in case anything landed
+    // between the last loop iteration and the join.
+    for (path, cmd) in control::drain(&paths).unwrap() {
+        if let ControlCommand::ConfigChange { patch } = &cmd {
+            applied.push(patch["worker"]["note"].as_str().unwrap().to_string());
+        }
+        control::acknowledge(&paths, &path).unwrap();
+    }
+
+    assert!(
+        control::drain(&paths).unwrap().is_empty(),
+        "a further drain must be empty"
+    );
+    applied.sort();
+    let mut expected: Vec<String> = (0..2 * PER_THREAD).map(|i| format!("cmd-{i}")).collect();
+    expected.sort();
+    assert_eq!(
+        applied, expected,
+        "all 40 commands applied exactly once, each"
+    );
+    assert!(
+        control_entries(&paths).iter().all(|n| !n.ends_with(".bad")),
+        "no quarantine: {:?}",
+        control_entries(&paths)
+    );
+}
+
+// ---------------------------------------------------------------------------
 // peek_interrupt
 // ---------------------------------------------------------------------------
 

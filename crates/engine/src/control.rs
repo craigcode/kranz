@@ -42,6 +42,10 @@ use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use subtle::ConstantTimeEq as _;
 
+/// How far behind the highest acknowledged control name a late-landing file
+/// may still land and drain. See [`crate::paths::CONTROL_REPLAY_WINDOW`].
+pub use crate::paths::CONTROL_REPLAY_WINDOW;
+
 /// Width of the zero-padded nanosecond prefix — the full `u64` decimal
 /// width, so names sort lexicographically for any conceivable timestamp.
 const TIMESTAMP_WIDTH: usize = 20;
@@ -83,11 +87,35 @@ fn sign(key: &[u8], mission_id: &str, name: &str, cmd: &ControlCommand) -> Resul
     ))
 }
 
-/// A file whose name is at or below the recorded control mark was already
-/// acknowledged once, or predates one that was: a replay, whatever its
-/// signature says. Names are fixed-width, so string order is time order.
+/// A file is a replay, whatever its signature says, when either:
+/// - its exact name is in the acknowledged set (it was already applied), or
+/// - its timestamp is more than [`CONTROL_REPLAY_WINDOW`] below the highest
+///   acknowledged timestamp (too old for any legitimate straggler), or
+/// - its timestamp prefix does not parse and its name is at or below the
+///   mark (the old, conservative fixed-width-string-order rule).
+///
+/// A name below the mark but within the window and not yet acknowledged is
+/// NOT a replay: it is a late-landing file from a process that minted its
+/// name before a concurrent `acknowledge` pushed the mark past it (follow-up
+/// review F-4).
 fn is_replayed(repo_root: &Path, mission_id: &str, name: &str) -> bool {
-    crate::paths::read_control_mark(repo_root, mission_id).is_some_and(|mark| name <= mark.as_str())
+    let Some(mark) = crate::paths::read_control_mark(repo_root, mission_id) else {
+        return false;
+    };
+    if crate::paths::read_acknowledged_control_names(repo_root, mission_id)
+        .iter()
+        .any(|n| n == name)
+    {
+        return true;
+    }
+    let Some(ts) = crate::paths::control_name_timestamp_nanos(name) else {
+        return name <= mark.as_str();
+    };
+    let Some(mark_ts) = crate::paths::control_name_timestamp_nanos(&mark) else {
+        return name <= mark.as_str();
+    };
+    let window_nanos = CONTROL_REPLAY_WINDOW.as_nanos() as u64;
+    mark_ts.saturating_sub(ts) > window_nanos
 }
 
 /// Why a queued file was refused. Distinguishing the two matters: a forged or
@@ -999,6 +1027,15 @@ mod replay_tests {
     use super::*;
     use tempfile::TempDir;
 
+    fn quarantined(paths: &MissionPaths) -> Vec<String> {
+        std::fs::read_dir(paths.control_dir())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".bad"))
+            .collect()
+    }
+
     /// A captured, correctly signed control file re-dropped after the engine
     /// acknowledged it must not drain again (follow-up review F-1).
     #[test]
@@ -1057,5 +1094,142 @@ mod replay_tests {
         )
         .unwrap();
         assert!(drain(&paths).unwrap().is_empty());
+    }
+
+    /// Plant a signed, correctly authenticated control file under an
+    /// arbitrary chosen `name`, the way `enqueue` would if it had minted
+    /// that name. Returns the signed JSON body (sans mutation) for reuse.
+    fn plant_signed(paths: &MissionPaths, name: &str, cmd: &ControlCommand) {
+        let key = crate::paths::load_or_create_authority_key(&paths.repo_root).unwrap();
+        let signature = sign(&key, &paths.mission_id, name, cmd).unwrap();
+        let mut value = serde_json::to_value(cmd).unwrap();
+        value
+            .as_object_mut()
+            .unwrap()
+            .insert(SIG_FIELD.to_string(), serde_json::Value::String(signature));
+        std::fs::create_dir_all(paths.control_dir()).unwrap();
+        std::fs::write(
+            paths.control_dir().join(name),
+            serde_json::to_string(&value).unwrap(),
+        )
+        .unwrap();
+    }
+
+    /// P1 mints N1 before P2 mints N2 > N1, but P2's file lands and is
+    /// acknowledged first. N1 then lands: it must still drain, not be
+    /// quarantined as a replay, even though N1 <= the mark left by N2
+    /// (follow-up review F-4).
+    #[test]
+    fn control_late_landing_older_name_is_drained() {
+        let tmp = TempDir::new().unwrap();
+        let paths = MissionPaths::new(tmp.path(), "m-1");
+        let n1 = "00000000000000000001-aaaaaaaa.json";
+        let n2 = "00000000000000000002-bbbbbbbb.json";
+        plant_signed(&paths, n2, &ControlCommand::Resume);
+
+        let drained = drain(&paths).unwrap();
+        assert_eq!(drained.len(), 1);
+        acknowledge(&paths, &drained[0].0).unwrap();
+
+        plant_signed(&paths, n1, &ControlCommand::Pause);
+        let drained = drain(&paths).unwrap();
+        assert_eq!(
+            drained.len(),
+            1,
+            "the late-landing older name must drain, not be refused"
+        );
+        assert!(matches!(drained[0].1, ControlCommand::Pause));
+        assert!(
+            quarantined(&paths).is_empty(),
+            "a legitimate late-landing file must not be quarantined"
+        );
+    }
+
+    /// Once a name has actually been acknowledged, re-landing it is still a
+    /// replay no matter how recent it is.
+    #[test]
+    fn control_late_landing_acknowledged_name_is_still_refused() {
+        let tmp = TempDir::new().unwrap();
+        let paths = MissionPaths::new(tmp.path(), "m-1");
+        let n1 = "00000000000000000001-aaaaaaaa.json";
+        let n2 = "00000000000000000002-bbbbbbbb.json";
+        plant_signed(&paths, n2, &ControlCommand::Resume);
+        let drained = drain(&paths).unwrap();
+        acknowledge(&paths, &drained[0].0).unwrap();
+
+        plant_signed(&paths, n1, &ControlCommand::Pause);
+        let drained = drain(&paths).unwrap();
+        acknowledge(&paths, &drained[0].0).unwrap();
+
+        for name in [n1, n2] {
+            plant_signed(&paths, name, &ControlCommand::Pause);
+        }
+        let again = drain(&paths).unwrap();
+        assert!(
+            again.is_empty(),
+            "re-landing either acknowledged name must not drain: {again:?}"
+        );
+        assert_eq!(
+            quarantined(&paths).len(),
+            2,
+            "both replays must be quarantined"
+        );
+    }
+
+    /// A name whose timestamp is further back than `CONTROL_REPLAY_WINDOW`
+    /// below the mark is too old to be a legitimate straggler and is
+    /// quarantined even though it was never actually acknowledged.
+    #[test]
+    fn control_late_landing_beyond_window_is_refused() {
+        let tmp = TempDir::new().unwrap();
+        let paths = MissionPaths::new(tmp.path(), "m-1");
+        let window_nanos = CONTROL_REPLAY_WINDOW.as_nanos() as u64;
+        let mark_nanos = 10_000_000_000_000_000u64;
+        let mark_name = format!(
+            "{mark_nanos:0width$}-bbbbbbbb.json",
+            width = TIMESTAMP_WIDTH
+        );
+        plant_signed(&paths, &mark_name, &ControlCommand::Resume);
+        let drained = drain(&paths).unwrap();
+        acknowledge(&paths, &drained[0].0).unwrap();
+
+        let old_nanos = mark_nanos - window_nanos - 1;
+        let old_name = format!("{old_nanos:0width$}-aaaaaaaa.json", width = TIMESTAMP_WIDTH);
+        plant_signed(&paths, &old_name, &ControlCommand::Pause);
+
+        let drained = drain(&paths).unwrap();
+        assert!(
+            drained.is_empty(),
+            "a name beyond the window must be refused: {drained:?}"
+        );
+        assert_eq!(quarantined(&paths), vec![format!("{old_name}.bad")]);
+    }
+
+    /// `read_control_mark` always returns the HIGHEST acknowledged name,
+    /// even when acknowledgements land out of order — the mark-file change
+    /// is additive, not a rewrite of what line 1 means.
+    #[test]
+    fn control_late_landing_mark_first_line_is_highest() {
+        let tmp = TempDir::new().unwrap();
+        let paths = MissionPaths::new(tmp.path(), "m-1");
+        let n1 = "00000000000000000001-aaaaaaaa.json";
+        let n2 = "00000000000000000002-bbbbbbbb.json";
+
+        plant_signed(&paths, n2, &ControlCommand::Resume);
+        let drained = drain(&paths).unwrap();
+        acknowledge(&paths, &drained[0].0).unwrap();
+        assert_eq!(
+            crate::paths::read_control_mark(tmp.path(), &paths.mission_id),
+            Some(n2.to_string())
+        );
+
+        plant_signed(&paths, n1, &ControlCommand::Pause);
+        let drained = drain(&paths).unwrap();
+        acknowledge(&paths, &drained[0].0).unwrap();
+        assert_eq!(
+            crate::paths::read_control_mark(tmp.path(), &paths.mission_id),
+            Some(n2.to_string()),
+            "acknowledging an older name must not lower the mark"
+        );
     }
 }

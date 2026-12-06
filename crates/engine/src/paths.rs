@@ -794,23 +794,93 @@ pub fn control_mark_path(repo_root: &Path, mission_id: &str) -> Option<PathBuf> 
     })
 }
 
-/// The recorded control mark, `None` when none was ever recorded.
-pub fn read_control_mark(repo_root: &Path, mission_id: &str) -> Option<String> {
-    let path = control_mark_path(repo_root, mission_id)?;
-    let text = std::fs::read_to_string(&path).ok()?;
-    let name = text.trim();
-    (!name.is_empty()).then(|| name.to_string())
+/// How far behind the highest acknowledged control name a late-landing file
+/// may still land and drain, rather than being quarantined as a replay.
+///
+/// Two processes can mint names out of order (a backwards wall-clock step,
+/// or two concurrent `enqueue` calls where the lower name's file lands
+/// after the higher name's file was already acknowledged). Both names
+/// legitimately belong to commands that were never applied, so a name
+/// merely being below the mark cannot by itself mean "replay" — only a name
+/// that is EITHER already in the acknowledged set, OR old enough that no
+/// legitimate straggler could still be in flight, is a replay.
+pub const CONTROL_REPLAY_WINDOW: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// Parse a control file name's leading zero-padded-nanosecond prefix (see
+/// `control::TIMESTAMP_WIDTH`), `None` if the name is not shaped that way.
+pub(crate) fn control_name_timestamp_nanos(name: &str) -> Option<u64> {
+    let prefix = name.split('-').next()?;
+    if prefix.len() != 20 || !prefix.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    prefix.parse().ok()
 }
 
-/// Record `name` as the last acknowledged control file. Never lowers.
+/// The recorded control mark: the highest acknowledged control file name,
+/// `None` when none was ever recorded. The mark file is additive (see
+/// [`record_control_mark`]) but this always returns only the first,
+/// highest-sorting line.
+pub fn read_control_mark(repo_root: &Path, mission_id: &str) -> Option<String> {
+    read_acknowledged_control_names(repo_root, mission_id)
+        .into_iter()
+        .next()
+}
+
+/// Every control file name acknowledged within [`CONTROL_REPLAY_WINDOW`] of
+/// the highest acknowledged name, highest first. Empty when none was ever
+/// recorded.
+pub fn read_acknowledged_control_names(repo_root: &Path, mission_id: &str) -> Vec<String> {
+    let Some(path) = control_mark_path(repo_root, mission_id) else {
+        return Vec::new();
+    };
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Record `name` as acknowledged. The mark file grows ADDITIVELY: line 1
+/// stays the highest acknowledged name ever seen (so [`read_control_mark`]
+/// never lowers), and every other line is an acknowledged name whose
+/// timestamp is within [`CONTROL_REPLAY_WINDOW`] of the highest — older
+/// names are pruned since a name that far back is unambiguously a replay by
+/// age alone ([`control::is_replayed`]).
+///
+/// Only the lock-holding engine ever acknowledges a control file, so this
+/// read-modify-write is single-writer and needs no extra locking of its own.
 pub fn record_control_mark(repo_root: &Path, mission_id: &str, name: &str) -> Result<()> {
     let Some(path) = control_mark_path(repo_root, mission_id) else {
         return Ok(());
     };
-    if read_control_mark(repo_root, mission_id).is_some_and(|current| current.as_str() >= name) {
-        return Ok(());
+    let mut names = read_acknowledged_control_names(repo_root, mission_id);
+    if !names.iter().any(|n| n == name) {
+        names.push(name.to_string());
     }
-    write_mark(&path, name)
+    let highest = names
+        .iter()
+        .max()
+        .cloned()
+        .unwrap_or_else(|| name.to_string());
+    let highest_ts = control_name_timestamp_nanos(&highest);
+    let window_nanos = CONTROL_REPLAY_WINDOW.as_nanos() as u64;
+    names.retain(|n| {
+        if n == &highest {
+            return true;
+        }
+        match (control_name_timestamp_nanos(n), highest_ts) {
+            (Some(ts), Some(h)) => h.saturating_sub(ts) <= window_nanos,
+            _ => false,
+        }
+    });
+    names.sort();
+    names.retain(|n| n != &highest);
+    let mut ordered = vec![highest];
+    ordered.extend(names);
+    write_mark(&path, &ordered.join("\n"))
 }
 
 /// The recorded high-water mark, `None` when none was ever recorded.

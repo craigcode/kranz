@@ -5,6 +5,13 @@ Notable user-visible changes are documented here. This project follows
 
 ## Unreleased
 
+- Fixed: a signed control command whose file name sorted below another
+  command's name that was acknowledged first (e.g. two processes enqueuing
+  concurrently, or a backwards wall-clock step) is now drained instead of
+  quarantined as a replay; the control mark now additionally tracks every
+  name acknowledged within a 10-minute window, not just the single highest
+  name, so a legitimate late-landing file is no longer indistinguishable
+  from a captured one re-dropped after acknowledgement.
 - Fixed: the mission event-log lock's steal generation is now anchored on a
   persisted, monotonically-increasing counter instead of the lock file's own
   line, which restarted at 0 every time the file was deleted and recreated;
