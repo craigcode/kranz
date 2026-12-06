@@ -1924,3 +1924,38 @@ fn tool_result_recorded_refusal_shapes_are_denied() {
         "expected at least one ToolResult to be checked"
     );
 }
+
+/// `hook` embedded inside another word on the first line (`webhooks`,
+/// `githooks`) must not qualify as the whole-word hook mention the
+/// `is_error:false` clause requires, even when that same first line also
+/// carries a genuine whole-word refusal verb.
+#[test]
+fn tool_result_hook_inside_another_word_on_first_line_is_not_denied() {
+    for text in [
+        "webhooks: delivery blocked by upstream rate limit",
+        "src/githooks/pre-commit.sh: rejected 2 files",
+    ] {
+        let events = parse_stream_line(&tool_result_line(text, false));
+        let AgentEvent::ToolResult { denied, .. } = &events[0] else {
+            panic!("expected ToolResult for {text:?}");
+        };
+        assert!(
+            !denied,
+            "'hook' embedded in another word must not count as a whole-word hook mention: {text:?}"
+        );
+    }
+
+    for text in [
+        "operation blocked by PreToolUse hook",
+        "PreToolUse:Bash hook error: kranz hook gate (out-of-contract-write) blocked Bash",
+    ] {
+        let events = parse_stream_line(&tool_result_line(text, false));
+        let AgentEvent::ToolResult { denied, .. } = &events[0] else {
+            panic!("expected ToolResult for {text:?}");
+        };
+        assert!(
+            denied,
+            "whole-word 'hook' plus a whole-word refusal verb on the first line must still be denied: {text:?}"
+        );
+    }
+}

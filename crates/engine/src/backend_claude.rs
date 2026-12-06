@@ -715,11 +715,15 @@ fn contains_whole_word(text: &str, word: &str) -> bool {
     false
 }
 
-/// Whether the first non-empty line mentions "hook" plus a whole-word
-/// "blocked"/"denied"/"rejected" — the `is_error:false` hook-denial shape.
+/// Whether the first non-empty line mentions a whole-word "hook"/"hooks"
+/// plus a whole-word "blocked"/"denied"/"rejected" — the `is_error:false`
+/// hook-denial shape. Requiring "hook"/"hooks" as a whole word keeps
+/// `webhook`, `webhooks`, and `githooks` from qualifying; a dotted name like
+/// `hooks.slack` still qualifies as a whole word (`.` is a boundary), so that
+/// residual risk remains (see the `parse_user` doc comment).
 fn hook_block_on_first_line(text: &str) -> bool {
     let line = first_non_empty_line_lower(text);
-    line.contains("hook")
+    (contains_whole_word(&line, "hook") || contains_whole_word(&line, "hooks"))
         && (contains_whole_word(&line, "blocked")
             || contains_whole_word(&line, "denied")
             || contains_whole_word(&line, "rejected"))
@@ -767,9 +771,12 @@ fn output_redirection_approval_literal(lower: &str) -> bool {
 /// `is_error` is `true` these two clauses keep their original anywhere-in-text
 /// match (no observed real denial regresses); when `is_error` is `false` they
 /// only look at the first non-empty line, and the hook clause additionally
-/// requires "blocked"/"denied"/"rejected" to appear as a whole word rather
-/// than a substring (so `block_actions` or `hooks.slack` embedded in command
-/// output never qualifies). One recorded refusal shape — the `cd`-plus-
+/// requires "hook"/"hooks" AND "blocked"/"denied"/"rejected" to each appear
+/// as a whole word rather than a substring (so `block_actions`, `webhook`,
+/// `webhooks`, or `githooks` embedded in command output never qualifies — but
+/// a dotted name like `hooks.slack` is a whole word, since `.` is a
+/// boundary, so it still qualifies; see the residual risk below). One
+/// recorded refusal shape — the `cd`-plus-
 /// redirection compound-command approval message — says "require explicit
 /// approval" rather than "blocked" or "requires approval", so it matched
 /// neither existing clause; it is now also recognized via its fixed-text
@@ -780,13 +787,16 @@ fn output_redirection_approval_literal(lower: &str) -> bool {
 /// original, unchanged `"contains expansion"` clause. Residual risk: an
 /// `is_error:false` result whose first line itself echoes refusal-shaped text
 /// (e.g. a file whose first line literally reads "This command requires
-/// approval") still false-positives, and an `is_error:true` failure for an
-/// unrelated reason whose output anywhere contains "hook" and
-/// "block"/"denied"/"reject" still false-positives — both narrower than
-/// before but not eliminated, mirroring the same trade-off kept in the other,
-/// already `is_error`-gated clauses: a false positive parks a visible
-/// deny-by-default grant, while a false negative silently aborts the
-/// session, and the miss is the more expensive failure.
+/// approval") still false-positives; a successful result whose first line
+/// carries a whole-word "hook"/"hooks" (including a dotted name like
+/// `hooks.slack`) together with a whole-word "blocked"/"denied"/"rejected"
+/// still false-positives; and an `is_error:true` failure for an unrelated
+/// reason whose output anywhere contains "hook" and "block"/"denied"/"reject"
+/// still false-positives — all narrower than before but not eliminated,
+/// mirroring the same trade-off kept in the other, already `is_error`-gated
+/// clauses: a false positive parks a visible deny-by-default grant, while a
+/// false negative silently aborts the session, and the miss is the more
+/// expensive failure.
 fn parse_user(value: Value) -> Vec<AgentEvent> {
     let blocks = value
         .pointer("/message/content")

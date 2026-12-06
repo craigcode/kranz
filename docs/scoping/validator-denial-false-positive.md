@@ -141,10 +141,13 @@ The next feature implementing this will:
 - When `is_error` is `false`, match the hook and output-redirection
   clauses only against the **first non-empty line** of the text, not the
   whole text:
-  - the hook clause requires `"hook"` plus a **whole word** `"blocked"`,
-    `"denied"`, or `"rejected"` on that first line (so a substring like
-    `block_actions` or a domain like `hooks.slack` embedded in output
-    text never qualifies — "block" must be its own word);
+  - the hook clause requires a **whole word** `"hook"` or `"hooks"` plus a
+    **whole word** `"blocked"`, `"denied"`, or `"rejected"` on that first
+    line (so a substring like `block_actions`, `webhook`, `webhooks`, or
+    `githooks` embedded in output text never qualifies — both "hook"/"hooks"
+    and the refusal verb must each be their own word; a dotted name like
+    `hooks.slack` is still a whole word, since `.` is a boundary, so that
+    case still qualifies — see residual risk below);
   - the output-redirection clause keeps requiring `"output redirection"`
     plus `"blocked"` on that first line. The fixed-prefix literal
     (`"commands that change directories and write via output redirection
@@ -166,6 +169,12 @@ hook/redirection block was found in 29,178 surveyed tool_result blocks.
   is literally `"This command requires approval"`, echoed back by `cat`)
   would still false-positive under the first-line rule. This is narrower
   than today's anywhere-in-text match but not eliminated.
+- An `is_error:false` tool result whose first line carries a whole-word
+  `"hook"`/`"hooks"` (including a dotted name like `hooks.slack`, since `.`
+  is a boundary) together with a whole-word `"blocked"`/`"denied"`/
+  `"rejected"` on that same first line would still false-positive. This is
+  narrower than the old plain-substring `"hook"` check (which also matched
+  `webhook`, `webhooks`, and `githooks`) but not eliminated.
 - An actually-erroring command (`is_error:true` for an unrelated reason,
   e.g. a nonzero exit from a lint failure) whose output anywhere contains
   "hook" and "block"/"denied"/"reject" would still false-positive, since
