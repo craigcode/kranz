@@ -5673,6 +5673,267 @@ async fn noncommand_finding_marked_command_broken_does_not_escalate() {
 }
 
 // ---------------------------------------------------------------------------
+// 3d-2a. commandBroken judgement in milestone validation rounds (f-2-1):
+// the escalation route, the product-finding refusal, and the ordinary
+// fix-feature route all work end-to-end with the functional validator
+// actually running (skip_functional: false).
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn harness_fault_judgement_command_broken_escalates_in_milestone_round() {
+    if !setup() {
+        return;
+    }
+    let (_dir, root) = init_repo();
+
+    // An ordinary command failure (missing file, exit 1/2 from the program
+    // itself) — none of the deterministic triggers (could-not-start,
+    // shell-rejected, same-digest-after-fix) apply, so the round reaches
+    // the conversion turn instead of blocking before it.
+    let contract = vec![assertion(
+        "a-1",
+        "the build succeeds",
+        Some("ls kranz-no-such-file"),
+    )];
+
+    let finding = json!([{
+        "subject": "a-1",
+        "severity": "major",
+        "evidence": "ls exited non-zero",
+        "suggestedFix": ""
+    }]);
+
+    let backend = Arc::new(MockBackend::with_scripts(vec![
+        worker_pass(),
+        orch_script(vec![
+            dirty_tree_commit_as_is(),
+            judgement("complete", ""),
+            command_broken_reply(
+                "a-1",
+                "the assertion checks a path this feature never touches",
+            ),
+        ]),
+        validator_with(finding),
+    ]));
+
+    let cfg = MissionConfig {
+        skip_functional: false,
+        ..test_cfg()
+    };
+    let mut engine = make_engine(&backend, &root, cfg);
+    engine.approve_plan(simple_plan(1, contract)).unwrap();
+
+    let status = timeout(TEST_TIMEOUT, engine.run())
+        .await
+        .expect("run must not hang")
+        .unwrap();
+    assert_eq!(status, MissionStatus::Blocked);
+    assert_eq!(
+        engine.state().mission.milestones[0].fix_cycles,
+        0,
+        "escalation must not spend a fix cycle"
+    );
+
+    let paths = engine.paths().clone();
+    drop(engine);
+    let events = read_log(&paths);
+    let types = event_types(&events);
+    assert!(
+        !types.contains(&"fixfeature.created"),
+        "escalation must not synthesize a fix feature: {types:?}"
+    );
+
+    let blocked = events
+        .iter()
+        .find_map(|e| match &e.kind {
+            EventKind::MilestoneBlocked {
+                reason,
+                block_context,
+                ..
+            } => Some((reason.clone(), *block_context)),
+            _ => None,
+        })
+        .expect("milestone.blocked event present");
+    assert_eq!(
+        blocked.1,
+        Some(BlockContext::engine(BlockCause::ContractBug)),
+        "block context must be the engine ContractBug cause"
+    );
+    assert!(
+        blocked.0.contains("a-1"),
+        "blocked reason names the assertion id: {}",
+        blocked.0
+    );
+    assert!(
+        blocked.0.to_lowercase().contains("evidence"),
+        "blocked reason mentions evidence: {}",
+        blocked.0
+    );
+
+    let finding = events
+        .iter()
+        .find_map(|e| match &e.kind {
+            EventKind::ValidationFinding { finding, .. } if finding.subject == "a-1" => {
+                Some(finding.clone())
+            }
+            _ => None,
+        })
+        .expect("a-1 finding recorded as a validation.finding event");
+    assert_eq!(
+        finding.class, "command-assertion",
+        "the due command assertion finding must be tagged command-assertion"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn harness_fault_judgement_command_broken_refused_for_product_finding() {
+    if !setup() {
+        return;
+    }
+    let (_dir, root) = init_repo();
+
+    // The one contract command assertion PASSES this round, so the
+    // deterministic harness-fault check never fires; the only finding is a
+    // product finding from the functional validator, which the conversion
+    // turn (wrongly) marks commandBroken.
+    let contract = vec![assertion("a-1", "the build succeeds", Some("true"))];
+
+    let finding = json!([{
+        "subject": "part 1 works",
+        "severity": "major",
+        "evidence": "the endpoint returns 500 on empty input",
+        "suggestedFix": "guard empty input"
+    }]);
+
+    let backend = Arc::new(MockBackend::with_scripts(vec![
+        worker_pass(),
+        orch_script(vec![
+            dirty_tree_commit_as_is(),
+            judgement("complete", ""),
+            command_broken_reply("part 1 works", "wrongly claimed author-broken"),
+            dirty_tree_commit_as_is(),
+            judgement("complete", ""),
+            no_lesson(),
+        ]),
+        validator_with(finding),
+        worker_pass(),
+        validator_with(json!([])),
+    ]));
+
+    let cfg = MissionConfig {
+        skip_functional: false,
+        ..test_cfg()
+    };
+    let mut engine = make_engine(&backend, &root, cfg);
+    engine.approve_plan(simple_plan(1, contract)).unwrap();
+
+    let status = timeout(TEST_TIMEOUT, engine.run())
+        .await
+        .expect("run must not hang")
+        .unwrap();
+    assert_eq!(status, MissionStatus::Complete);
+
+    let state = engine.state();
+    let ms = &state.mission.milestones[0];
+    assert_eq!(
+        ms.fix_cycles, 1,
+        "the mislabelled escalation must still be treated as a normal fix"
+    );
+
+    let paths = engine.paths().clone();
+    drop(engine);
+    let events = read_log(&paths);
+    let types = event_types(&events);
+    assert!(
+        types.contains(&"fixfeature.created"),
+        "the product finding must still route to a fix feature: {types:?}"
+    );
+    assert!(
+        !types.contains(&"milestone.blocked"),
+        "a refused commandBroken judgement on a product finding must not block: {types:?}"
+    );
+
+    let product_finding = events
+        .iter()
+        .find_map(|e| match &e.kind {
+            EventKind::ValidationFinding { finding, .. } if finding.subject == "part 1 works" => {
+                Some(finding.clone())
+            }
+            _ => None,
+        })
+        .expect("product finding recorded as a validation.finding event");
+    assert_eq!(
+        product_finding.class, "",
+        "the product finding must keep an empty class"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn harness_fault_product_finding_beside_passing_command_creates_fix_feature() {
+    if !setup() {
+        return;
+    }
+    let (_dir, root) = init_repo();
+
+    // One passing command assertion plus one product finding; the
+    // conversion turn answers with a normal fixFeatures decision (no
+    // commandBroken at all) — the ordinary fix-feature route.
+    let contract = vec![assertion("a-1", "the build succeeds", Some("true"))];
+
+    let finding = json!([{
+        "subject": "part 1 works",
+        "severity": "major",
+        "evidence": "the endpoint returns 500 on empty input",
+        "suggestedFix": "guard empty input"
+    }]);
+
+    let backend = Arc::new(MockBackend::with_scripts(vec![
+        worker_pass(),
+        orch_script(vec![
+            dirty_tree_commit_as_is(),
+            judgement("complete", ""),
+            fix_features(1),
+            dirty_tree_commit_as_is(),
+            judgement("complete", ""),
+            no_lesson(),
+        ]),
+        validator_with(finding),
+        worker_pass(),
+        validator_with(json!([])),
+    ]));
+
+    let cfg = MissionConfig {
+        skip_functional: false,
+        ..test_cfg()
+    };
+    let mut engine = make_engine(&backend, &root, cfg);
+    engine.approve_plan(simple_plan(1, contract)).unwrap();
+
+    let status = timeout(TEST_TIMEOUT, engine.run())
+        .await
+        .expect("run must not hang")
+        .unwrap();
+    assert_eq!(status, MissionStatus::Complete);
+
+    let state = engine.state();
+    let ms = &state.mission.milestones[0];
+    assert_eq!(ms.fix_cycles, 1);
+
+    let paths = engine.paths().clone();
+    drop(engine);
+    let events = read_log(&paths);
+    let types = event_types(&events);
+    assert!(
+        types.contains(&"fixfeature.created"),
+        "fixfeature event: {types:?}"
+    );
+    assert!(
+        !types.contains(&"milestone.blocked"),
+        "a clean product-finding fix round must not block: {types:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // 3d-2b. Deterministic harness-fault triggers block milestone validation
 // rounds with evidence, without spawning a fix feature (f-1-3)
 // ---------------------------------------------------------------------------
