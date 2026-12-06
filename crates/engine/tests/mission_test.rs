@@ -5673,6 +5673,343 @@ async fn noncommand_finding_marked_command_broken_does_not_escalate() {
 }
 
 // ---------------------------------------------------------------------------
+// 3d-2b. Deterministic harness-fault triggers block milestone validation
+// rounds with evidence, without spawning a fix feature (f-1-3)
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn harness_fault_trigger1_cannot_start_blocks_milestone_without_fix_features() {
+    if !setup() {
+        return;
+    }
+    let (_dir, root) = init_repo();
+
+    // check=command with no command text. `approve_plan` accepts this (the
+    // base-tree lint in contract_lint.rs just skips a commandless assertion,
+    // and contract_controls::validate only requires a command when a
+    // negative_control is attached), so the engine itself must detect the
+    // missing command when the validation round tries to run it
+    // (command_result::missing_command → could_not_start).
+    let contract = vec![Assertion {
+        id: "a-1".to_string(),
+        statement: "the build succeeds".to_string(),
+        check: AssertionCheck::Command,
+        command: None,
+        milestone: None,
+        negative_control: None,
+        timeout_secs: None,
+        pty_script: None,
+    }];
+
+    let finding = json!([{
+        "subject": "a-1",
+        "severity": "major",
+        "evidence": "could not run the assertion command",
+        "suggestedFix": ""
+    }]);
+
+    // The harness fault is detected and the round blocks BEFORE the
+    // conversion turn is ever reached (orchestrator.rs: the
+    // `due_records.iter().any(|r| !r.passed)` check short-circuits ahead of
+    // `convert_findings`), so the orchestrator script needs only the
+    // per-feature commit/judgement turns — scripting a conversion reply here
+    // would leave it unconsumed and desync the mock on a later test run.
+    let backend = Arc::new(MockBackend::with_scripts(vec![
+        worker_pass(),
+        orch_script(vec![dirty_tree_commit_as_is(), judgement("complete", "")]),
+        validator_with(finding),
+    ]));
+
+    let cfg = MissionConfig {
+        skip_functional: false,
+        ..test_cfg()
+    };
+    let mut engine = make_engine(&backend, &root, cfg);
+    engine.approve_plan(simple_plan(1, contract)).unwrap();
+
+    let status = timeout(TEST_TIMEOUT, engine.run())
+        .await
+        .expect("run must not hang")
+        .unwrap();
+    assert_eq!(status, MissionStatus::Blocked);
+    assert_eq!(
+        engine.state().mission.milestones[0].fix_cycles,
+        0,
+        "a harness fault must not spend a fix cycle"
+    );
+
+    let paths = engine.paths().clone();
+    drop(engine);
+    let events = read_log(&paths);
+    let types = event_types(&events);
+    assert!(
+        !types.contains(&"fixfeature.created"),
+        "a harness fault must not synthesize a fix feature: {types:?}"
+    );
+
+    let blocked = events
+        .iter()
+        .find_map(|e| match &e.kind {
+            EventKind::MilestoneBlocked {
+                reason,
+                block_context,
+                ..
+            } => Some((reason.clone(), *block_context)),
+            _ => None,
+        })
+        .expect("milestone.blocked event present");
+    assert_eq!(
+        blocked.1,
+        Some(BlockContext::engine(BlockCause::ContractBug)),
+        "block context must be the engine ContractBug cause"
+    );
+    assert!(
+        blocked.0.contains("a-1"),
+        "blocked reason names the assertion id: {}",
+        blocked.0
+    );
+    assert!(
+        blocked.0.to_lowercase().contains("evidence"),
+        "blocked reason mentions evidence: {}",
+        blocked.0
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn harness_fault_trigger1_shell_rejected_blocks_milestone_without_fix_features() {
+    if !setup() {
+        return;
+    }
+    let (_dir, root) = init_repo();
+
+    // Portable shell-syntax error: dash and bash-as-sh both reject an
+    // unterminated quoted string with exit code 2 before any program runs.
+    let contract = vec![assertion(
+        "a-1",
+        "the build succeeds",
+        Some(r#"echo "unterminated"#),
+    )];
+
+    let finding = json!([{
+        "subject": "a-1",
+        "severity": "major",
+        "evidence": "the shell rejected the command",
+        "suggestedFix": ""
+    }]);
+
+    let backend = Arc::new(MockBackend::with_scripts(vec![
+        worker_pass(),
+        orch_script(vec![dirty_tree_commit_as_is(), judgement("complete", "")]),
+        validator_with(finding),
+    ]));
+
+    let cfg = MissionConfig {
+        skip_functional: false,
+        ..test_cfg()
+    };
+    let mut engine = make_engine(&backend, &root, cfg);
+    engine.approve_plan(simple_plan(1, contract)).unwrap();
+
+    let status = timeout(TEST_TIMEOUT, engine.run())
+        .await
+        .expect("run must not hang")
+        .unwrap();
+    assert_eq!(status, MissionStatus::Blocked);
+    assert_eq!(
+        engine.state().mission.milestones[0].fix_cycles,
+        0,
+        "a harness fault must not spend a fix cycle"
+    );
+
+    let paths = engine.paths().clone();
+    drop(engine);
+    let events = read_log(&paths);
+    let types = event_types(&events);
+    assert!(
+        !types.contains(&"fixfeature.created"),
+        "a harness fault must not synthesize a fix feature: {types:?}"
+    );
+
+    let blocked = events
+        .iter()
+        .find_map(|e| match &e.kind {
+            EventKind::MilestoneBlocked {
+                reason,
+                block_context,
+                ..
+            } => Some((reason.clone(), *block_context)),
+            _ => None,
+        })
+        .expect("milestone.blocked event present");
+    assert_eq!(
+        blocked.1,
+        Some(BlockContext::engine(BlockCause::ContractBug)),
+        "block context must be the engine ContractBug cause"
+    );
+    assert!(
+        blocked.0.contains("a-1"),
+        "blocked reason names the assertion id: {}",
+        blocked.0
+    );
+    assert!(
+        blocked.0.to_lowercase().contains("evidence"),
+        "blocked reason mentions evidence: {}",
+        blocked.0
+    );
+    assert!(
+        blocked.0.contains("exit code 2"),
+        "blocked reason names the shell's exit code: {}",
+        blocked.0
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn harness_fault_trigger2_same_digest_after_fix_blocks_after_one_cycle() {
+    if !setup() {
+        return;
+    }
+    let (_dir, root) = init_repo();
+
+    // An ordinary command failure (not a could-not-start/shell-rejected
+    // harness fault on its own) that fails identically every round: the
+    // same assertion, same command, same checkout → the same
+    // failure_digest. Round 1 runs the normal fix path; round 2's identical
+    // failure, after a fix feature was created from round 1's finding, is
+    // the "same failure digest after a fix cycle meant to address it"
+    // trigger.
+    let contract = vec![assertion(
+        "a-1",
+        "the build succeeds",
+        Some("ls kranz-no-such-file"),
+    )];
+
+    let finding = json!([{
+        "subject": "a-1",
+        "severity": "major",
+        "evidence": "the build command still fails",
+        "suggestedFix": "investigate the missing file"
+    }]);
+
+    // Round 1: validator finds a-1 (an ordinary failure, no immediate
+    // trigger) → conversion turn wants one fix feature → fix worker "passes"
+    // → round 2: the SAME command fails with the SAME digest and the
+    // validator reports a-1 again → the harness-fault check now fires
+    // (same_failure_after_fix) and blocks immediately, without a second
+    // conversion turn.
+    let backend = Arc::new(MockBackend::with_scripts(vec![
+        worker_pass(),
+        orch_script(vec![
+            dirty_tree_commit_as_is(),
+            judgement("complete", ""),
+            fix_features(1),
+            dirty_tree_commit_as_is(),
+            judgement("complete", ""),
+        ]),
+        validator_with(finding.clone()),
+        worker_pass(),
+        validator_with(finding),
+    ]));
+
+    let cfg = MissionConfig {
+        skip_functional: false,
+        max_fix_cycles_per_milestone: 3,
+        ..test_cfg()
+    };
+    let mut engine = make_engine(&backend, &root, cfg);
+    engine.approve_plan(simple_plan(1, contract)).unwrap();
+
+    let status = timeout(TEST_TIMEOUT, engine.run())
+        .await
+        .expect("run must not hang")
+        .unwrap();
+    assert_eq!(status, MissionStatus::Blocked);
+    assert_eq!(
+        engine.state().mission.milestones[0].fix_cycles,
+        1,
+        "exactly one fix cycle ran, well below the cap of 3"
+    );
+
+    let paths = engine.paths().clone();
+    drop(engine);
+    let events = read_log(&paths);
+    let types = event_types(&events);
+
+    let fix_ids: Vec<&str> = events
+        .iter()
+        .filter_map(|e| match &e.kind {
+            EventKind::FixFeatureCreated { feature, .. } => Some(feature.id.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        fix_ids.len(),
+        1,
+        "exactly one cycle of fixfeature.created events: {types:?}"
+    );
+    assert!(
+        fix_ids.iter().all(|id| id.starts_with("ms-1-fix-1-")),
+        "fix feature ids start with ms-1-fix-1-: {fix_ids:?}"
+    );
+
+    // No second conversion turn: the orchestrator script's 5 replies were
+    // fully consumed by the time the mock backend ran out, which the engine
+    // would otherwise have hung waiting on (caught by TEST_TIMEOUT above);
+    // confirm explicitly that round 2 never asked for findings conversion.
+    assert_eq!(
+        types
+            .iter()
+            .filter(|t| **t == "milestone.validating")
+            .count(),
+        2,
+        "two validation rounds ran: {types:?}"
+    );
+
+    let digests: Vec<Option<String>> = events
+        .iter()
+        .filter_map(|e| match &e.kind {
+            EventKind::ContractCommandResult {
+                milestone_id,
+                result,
+            } if milestone_id == "ms-1" && result.assertion_id == "a-1" => {
+                Some(result.failure_digest.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        digests.len(),
+        2,
+        "one contract.command.result per round for a-1: {digests:?}"
+    );
+    assert!(
+        digests[0].is_some() && digests[0] == digests[1],
+        "both rounds recorded the same failure digest: {digests:?}"
+    );
+
+    let blocked = events
+        .iter()
+        .find_map(|e| match &e.kind {
+            EventKind::MilestoneBlocked {
+                reason,
+                block_context,
+                ..
+            } => Some((reason.clone(), *block_context)),
+            _ => None,
+        })
+        .expect("milestone.blocked event present");
+    assert_eq!(
+        blocked.1,
+        Some(BlockContext::engine(BlockCause::ContractBug)),
+        "block context must be the engine ContractBug cause"
+    );
+    assert!(
+        blocked.0.contains("a-1"),
+        "blocked reason names the assertion id: {}",
+        blocked.0
+    );
+}
+
+// ---------------------------------------------------------------------------
 // 3d-3. Declared pty-script assertions that never execute cannot green
 // (ticket pty-script-skip-vacuous-green)
 // ---------------------------------------------------------------------------
