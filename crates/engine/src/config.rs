@@ -1475,6 +1475,12 @@ pub fn validate(cfg: &MissionConfig) -> Result<()> {
         }
     }
 
+    if cfg.standard_gates.iter().any(|gate| gate.trim().is_empty()) {
+        return Err(EngineError::Config(
+            "standardGates entries must not be empty or whitespace-only".to_string(),
+        ));
+    }
+
     Ok(())
 }
 
@@ -3133,6 +3139,75 @@ mod tests {
             assert!(msg.contains("contractCommandTimeoutSecs"), "{msg}");
             assert!(msg.contains(&bad.to_string()), "{msg}");
             assert!(msg.contains("1..=14400"), "{msg}");
+        }
+    }
+
+    #[test]
+    fn standard_gates_config_global_layer_sets_the_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let global = dir.path().join("global.json");
+        std::fs::write(
+            &global,
+            serde_json::json!({ "standardGates": ["cargo test --workspace"] }).to_string(),
+        )
+        .unwrap();
+        let cfg = load_layers(&[global]).unwrap();
+        assert_eq!(
+            cfg.standard_gates,
+            vec!["cargo test --workspace".to_string()]
+        );
+    }
+
+    #[test]
+    fn standard_gates_config_project_layer_replaces_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let global = dir.path().join("global.json");
+        std::fs::write(
+            &global,
+            serde_json::json!({ "standardGates": ["cargo test --workspace"] }).to_string(),
+        )
+        .unwrap();
+        let project = dir.path().join("project.json");
+        std::fs::write(
+            &project,
+            serde_json::json!({ "standardGates": ["cargo clippy --workspace --all-targets -- -D warnings"] })
+                .to_string(),
+        )
+        .unwrap();
+        let cfg =
+            load_layers_with_roles(&[(global, Layer::Global), (project, Layer::Project)]).unwrap();
+        assert_eq!(
+            cfg.standard_gates,
+            vec!["cargo clippy --workspace --all-targets -- -D warnings".to_string()]
+        );
+    }
+
+    #[test]
+    fn standard_gates_config_absent_key_yields_an_empty_list() {
+        let cfg = load_layers(&[]).unwrap();
+        assert!(cfg.standard_gates.is_empty());
+    }
+
+    #[test]
+    fn standard_gates_config_blank_entry_is_refused() {
+        let cfg = MissionConfig {
+            standard_gates: vec!["   ".to_string()],
+            ..MissionConfig::default()
+        };
+        let err = validate(&cfg).expect_err("a blank standardGates entry must be refused");
+        assert!(err.to_string().contains("standardGates"), "{err}");
+    }
+
+    #[test]
+    fn standard_gates_config_runtime_patch_is_refused() {
+        for source in [PatchSource::Operator, PatchSource::Inbox] {
+            let err = check_runtime_patch(
+                &serde_json::json!({ "standardGates": ["cargo test --workspace"] }),
+                &serde_json::to_value(MissionConfig::default()).unwrap(),
+                source,
+            )
+            .expect_err("standardGates must not be runtime-patchable");
+            assert!(err.to_string().contains("standardGates"), "{err}");
         }
     }
 

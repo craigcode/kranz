@@ -69,6 +69,13 @@
 //!   file still exempts the gate (the heuristic only checks that `tee` ran,
 //!   not its target).
 //!
+//! A seventh gate, [`UNCOVERED_STANDARD_GATE`], lives in the sibling
+//! [`crate::contract_standard_gates`] module rather than here: it is
+//! approval-only (it is never registered by [`register_contract_gates`],
+//! so it never runs at the final gate or in pack surfaces) and compares the
+//! contract against an operator-configured list rather than inspecting
+//! command shape.
+//!
 //! WHY the analysis is deliberately conservative: these gates run over
 //! model-authored shell without a parser, so every rule only fires on a
 //! shape it can fully account for — an undeterminable path (glob, variable,
@@ -106,6 +113,9 @@ pub const HOST_SHELL_SYNTAX: &str = "host-shell-syntax";
 pub const PASSES_ON_BASE: &str = "passes-on-base";
 pub const ENV_SENSITIVE: &str = "env-sensitive";
 pub const SWALLOWED_OUTPUT: &str = "swallowed-output";
+/// Approval-only; see [`crate::contract_standard_gates`]. Not registered by
+/// [`register_contract_gates`].
+pub const UNCOVERED_STANDARD_GATE: &str = "uncovered-standard-gate";
 
 /// One command assertion reduced to what the static gates inspect.
 #[derive(Debug, Clone)]
@@ -250,7 +260,7 @@ pub fn render_verdict_block(header: &str, reports: &[GateReport]) -> String {
 
 /// Shared verdict shape: any findings means the gate FAILs and the findings
 /// become the artefact detail; none means PASS.
-fn outcome_from_findings(name: &str, findings: Vec<String>) -> GateOutcome {
+pub(crate) fn outcome_from_findings(name: &str, findings: Vec<String>) -> GateOutcome {
     let artefact = ArtefactRef::new(format!("contract gate {name}"));
     if findings.is_empty() {
         GateOutcome::pass(artefact)

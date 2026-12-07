@@ -1692,6 +1692,15 @@ impl MissionEngine {
             &self.paths.repo_root,
             &validation_shell,
         );
+        // uncovered-standard-gate (D-X1, advisory only, approval-only):
+        // compares the contract's command assertions against the
+        // operator-configured `standardGates` list and records which
+        // configured gates the contract leaves uncovered. Empty when no
+        // list is configured.
+        gate_reports.extend(crate::contract_standard_gates::standard_gate_reports(
+            &plan.validation_contract,
+            &self.state.config.standard_gates,
+        ));
         gate_reports.extend(control_reports);
         self.external_plan_checks(&plan, &base_sha, &gate_reports, actor)?;
 

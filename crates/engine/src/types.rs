@@ -1858,6 +1858,15 @@ pub struct MissionConfig {
     /// built in code does not depend on the host's free space. Operator-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk_floor_bytes: Option<u64>,
+    /// The repository's standard gate commands (ticket
+    /// `uncovered-standard-gate`): operator-configured, settable from
+    /// either the global or the project layer. Approval compares the
+    /// contract's command assertions against this list and records which
+    /// configured gates the contract leaves uncovered as an advisory
+    /// `uncovered-standard-gate` gate.result ([`crate::contract_standard_gates`]).
+    /// Absent or empty means no configured gates and no report.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub standard_gates: Vec<String>,
 }
 
 impl Default for MissionConfig {
@@ -1954,6 +1963,7 @@ impl Default for MissionConfig {
             agent_command_timeout_secs: None,
             contract_command_timeout_secs: None,
             disk_floor_bytes: None,
+            standard_gates: Vec::new(),
         }
     }
 }
