@@ -903,13 +903,23 @@ impl MissionEngine {
         for audit in &audits {
             reducer::apply(&mut self.state, audit)?;
         }
-        let snapshot = reducer::write_snapshot(&self.state, &self.paths.state_file());
-        if stream_delta && audits.is_empty() {
-            if let Err(e) = snapshot {
-                tracing::debug!(error = %e, "best-effort snapshot write failed on stream delta");
+        // Never write a snapshot whose last_seq is ahead of what is durable
+        // in events.jsonl: a stream delta that is still sitting in
+        // EventLog::buffer (buffer_age() == Some) has not reached disk yet,
+        // so skip the snapshot here and let it catch up once the buffer
+        // drains (the next non-delta append, or flush_if_due). A snapshot
+        // that lags the log is accepted as healthy; one that leads it is
+        // exactly what read_events_checked's rollback refusal exists to
+        // catch, including from the engine's own writer.
+        if self.log.buffer_age().is_none() {
+            let snapshot = reducer::write_snapshot(&self.state, &self.paths.state_file());
+            if stream_delta && audits.is_empty() {
+                if let Err(e) = snapshot {
+                    tracing::debug!(error = %e, "best-effort snapshot write failed on stream delta");
+                }
+            } else {
+                snapshot?;
             }
-        } else {
-            snapshot?;
         }
         Ok(event)
     }
@@ -11715,6 +11725,221 @@ pub(crate) mod tests {
         assert!(
             flushed,
             "idle Paused loop must age-flush the buffered delta to disk without a lifecycle event"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // f-2-1: live reader vs. live appender (rollback witness ahead of log)
+    // -----------------------------------------------------------------------
+
+    /// Shared setup for the `live_read_*` tests below: a throwaway git repo
+    /// and a fresh engine, built the same way as
+    /// `paused_idle_loop_age_flushes_buffered_delta`.
+    fn live_read_test_engine(throttle_ms: u64) -> Option<(MissionEngine, tempfile::TempDir)> {
+        let ok = std::process::Command::new("git")
+            .arg("--version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if !ok {
+            crate::test_capability::skip(
+                crate::test_capability::capability::GIT,
+                "git is not on PATH",
+            );
+            return None;
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir.path())
+                .output()
+                .expect("spawn git");
+            assert!(out.status.success(), "git {args:?} failed: {:?}", out);
+        };
+        if !std::process::Command::new("git")
+            .args(["init", "-b", "main"])
+            .current_dir(dir.path())
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+        {
+            run(&["init"]);
+            run(&["symbolic-ref", "HEAD", "refs/heads/main"]);
+        }
+        run(&["config", "user.name", "test"]);
+        run(&["config", "user.email", "test@example.com"]);
+        std::fs::write(dir.path().join("README.md"), "seed\n").unwrap();
+        run(&["add", "-A"]);
+        run(&["commit", "-m", "seed"]);
+        let root = std::fs::canonicalize(dir.path()).expect("canonicalize repo root");
+        // Keep `dir` alive for the lifetime of the returned engine by
+        // leaking it into the temp root's own cleanup: the engine only
+        // needs the path, not the TempDir guard, for the duration of these
+        // single-threaded/bounded tests.
+
+        let backend: Arc<dyn AgentBackend> = Arc::new(crate::backend_mock::MockBackend::new());
+        let cfg = MissionConfig {
+            event_stream_throttle_ms: throttle_ms,
+            worker_isolation: WorkerIsolation::Checkout,
+            ..MissionConfig::default()
+        };
+        let mut engine = MissionEngine::create(backend, &root, "goal", cfg).expect("create engine");
+        engine
+            .emit(EventKind::WorkerSpawned {
+                backend: None,
+                run_id: "test-run".to_string(),
+                role: Role::Worker,
+                feature_id: None,
+                milestone_id: None,
+                candidate: None,
+                executor_route: None,
+                sdk_session_id: "sdk-test".to_string(),
+                model: "sonnet".to_string(),
+                quant: "n/a".to_string(),
+                weight_hash: None,
+                prompt_hash: "prompt".to_string(),
+                transcript_path: "runs/test-run.jsonl".to_string(),
+            })
+            .expect("register run");
+        Some((engine, dir))
+    }
+
+    fn worker_message(content: &str) -> EventKind {
+        EventKind::WorkerMessage {
+            run_id: "test-run".to_string(),
+            tag: "text".to_string(),
+            content: content.to_string(),
+        }
+    }
+
+    /// The bug this feature fixes: a buffered stream delta advances
+    /// `state.json`'s `last_seq` before the bytes reach `events.jsonl`, so a
+    /// concurrent `read_events_checked` sees a witness ahead of the log and
+    /// refuses with a rollback error — even though nothing was ever lost.
+    /// With a large throttle the delta stays buffered long enough for this
+    /// to be deterministic rather than a timing race. Before the fix in
+    /// `MissionEngine::emit_event` (orchestrator.rs, guarding
+    /// `reducer::write_snapshot` on `self.log.buffer_age().is_none()`), this
+    /// test fails with `Err(LogCorruption(..))`; after the fix it is `Ok`.
+    #[test]
+    fn live_read_delta_snapshot_never_ahead_of_log() {
+        let Some((mut engine, _repo)) = live_read_test_engine(5_000) else {
+            return;
+        };
+        engine
+            .emit(worker_message("buffered delta"))
+            .expect("emit stream delta");
+
+        let result = crate::event_log::read_events_checked(&engine.paths);
+        assert!(
+            result.is_ok(),
+            "a snapshot write must never run ahead of the durable log, even for a \
+             still-buffered stream delta; got {result:?}"
+        );
+    }
+
+    /// One thread owns the engine and emits a bounded, fixed mix of stream
+    /// deltas and lifecycle events through the same `emit` path the run loop
+    /// uses; another thread repeatedly calls `read_events_checked` against a
+    /// cloned `MissionPaths` until the writer finishes. Any refusal during a
+    /// live, healthy run is the bug under test.
+    #[test]
+    fn live_read_reader_loop_against_live_appender() {
+        let Some((mut engine, _repo)) = live_read_test_engine(10) else {
+            return;
+        };
+        let paths = engine.paths.clone();
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reader_done = done.clone();
+        let reader_error: Arc<std::sync::Mutex<Option<String>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let reader_error_handle = reader_error.clone();
+
+        let reader = std::thread::spawn(move || {
+            while !reader_done.load(std::sync::atomic::Ordering::SeqCst) {
+                if let Err(e) = crate::event_log::read_events_checked(&paths) {
+                    *reader_error_handle.lock().unwrap() = Some(e.to_string());
+                    break;
+                }
+            }
+        });
+
+        for i in 0..300 {
+            if i % 10 == 0 {
+                engine
+                    .emit(EventKind::OrchestratorDecision {
+                        summary: format!("turn {i}"),
+                        detail: None,
+                        consumed_user_messages: Some(0),
+                    })
+                    .expect("emit lifecycle event");
+            } else {
+                engine
+                    .emit(worker_message(&format!("delta {i}")))
+                    .expect("emit stream delta");
+            }
+        }
+        done.store(true, std::sync::atomic::Ordering::SeqCst);
+        reader.join().expect("reader thread panicked");
+
+        assert!(
+            reader_error.lock().unwrap().is_none(),
+            "a live, healthy run must never be refused by read_events_checked: {:?}",
+            reader_error.lock().unwrap()
+        );
+        // One final read after the writer is done, buffer-draining Drop
+        // notwithstanding, confirms the log settles into a readable state.
+        engine.log.flush().expect("flush buffered deltas");
+        assert!(crate::event_log::read_events_checked(&engine.paths).is_ok());
+    }
+
+    /// The fix must not weaken the refusal itself: truncating `events.jsonl`
+    /// below the last durable event after a live run with deltas is still a
+    /// genuine rollback and `read_events_checked` must still refuse it.
+    #[test]
+    fn live_read_truncated_log_still_refused() {
+        let Some((mut engine, _repo)) = live_read_test_engine(10) else {
+            return;
+        };
+        for i in 0..5 {
+            engine
+                .emit(worker_message(&format!("delta {i}")))
+                .expect("emit stream delta");
+        }
+        engine
+            .emit(EventKind::OrchestratorDecision {
+                summary: "drain".to_string(),
+                detail: None,
+                consumed_user_messages: Some(0),
+            })
+            .expect("emit lifecycle event to drain the buffer");
+        engine.log.flush().expect("flush buffered deltas");
+
+        assert!(
+            crate::event_log::read_events_checked(&engine.paths).is_ok(),
+            "healthy log before truncation must read clean"
+        );
+
+        let events_path = engine.paths.events_file();
+        let bytes = std::fs::read(&events_path).expect("read events.jsonl");
+        // Drop the last complete line (event) entirely, so the file ends
+        // one full event short of what state.json's last_seq records.
+        let mut lines: Vec<&[u8]> = bytes.split(|&b| b == b'\n').collect();
+        lines.pop(); // trailing empty segment after the final '\n'
+        lines.pop(); // the last complete event
+        let mut truncated = Vec::new();
+        for line in lines {
+            truncated.extend_from_slice(line);
+            truncated.push(b'\n');
+        }
+        std::fs::write(&events_path, &truncated).expect("truncate events.jsonl");
+
+        let result = crate::event_log::read_events_checked(&engine.paths);
+        assert!(
+            matches!(result, Err(EngineError::LogCorruption(_))),
+            "a log truncated below its last durable event must still be refused; got {result:?}"
         );
     }
 
