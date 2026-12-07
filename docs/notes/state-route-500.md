@@ -225,3 +225,84 @@ which should be audited the same way:
 No retry and no weakening of `rollback_result` is proposed — the refusal
 itself is correct given a witness that is genuinely ahead of the log; the
 fix is to stop the witness from getting ahead in the first place.
+
+## Fix
+
+`MissionEngine::emit_event` (`crates/engine/src/orchestrator.rs:889-920`)
+now guards the `reducer::write_snapshot` call on `self.log.buffer_age()`:
+the snapshot is written only when `buffer_age()` is `None`, i.e. only when
+every appended line — the one just emitted and any still-buffered
+predecessor — has actually been drained to `events.jsonl` by
+`EventLog::append_redacting`. While a stream delta sits in
+`EventLog::buffer`, `state.json` is left untouched; `reducer::write_snapshot`
+runs on the next call to `emit_event` once the buffer has drained (the next
+non-delta append, or the idle-loop `flush_if_due` path), or is skipped
+indefinitely while the mission stays idle with a buffered delta — in which
+case `state.json` merely lags `events.jsonl`, which
+`a_snapshot_behind_the_log_is_not_a_rollback` already establishes as
+healthy, not a rollback.
+
+This does not weaken the refusal: `rollback_result`, `read_witnesses`, and
+`check_no_rollback` are unchanged. A witness that is genuinely ahead of a
+truncated log — the case those functions exist to catch — is still refused;
+see `live_read_truncated_log_still_refused` and the unchanged `#267`
+refusal tests in `event_log_test.rs` and `merge_test.rs`. The only thing
+that changes is that the engine's own writer no longer manufactures a false
+witness-ahead-of-log state against itself.
+
+Other `write_snapshot` call sites were audited for the same hazard and
+found safe without changes, because in every other case the write happens
+only after the event that advanced `last_seq` is already durably on disk:
+
+- `crates/engine/src/orchestrator.rs:567` and `:713` (mission create/resume)
+  snapshot a freshly created/re-read state against a log that was just
+  acquired with an empty buffer.
+- `crates/engine/src/orchestrator.rs:1336` (`catch_up`) calls
+  `self.log.flush()` — which drains the buffer — before writing the
+  snapshot.
+- `crates/engine/src/mission_catalog.rs:198`,
+  `crates/engine/src/standards_attestation.rs:221`,
+  `crates/engine/src/standards_waiver.rs:560`, and
+  `crates/engine/src/merge/external.rs:99` only ever append non-delta event
+  kinds (`MissionAbandoned`, `StandardsAttestationApproved`,
+  `StandardsWaiverApproved`, `OrchestratorDecision`/`GateEvaluationClosed`),
+  and `EventLog::append_redacting`'s non-delta branch
+  (`crates/engine/src/event_log.rs:859-871`) drains the buffer, writes,
+  flushes and `fsync`s the new line *before returning* — so by the time any
+  of these call `write_snapshot`, the event is already durable.
+
+The torn-final-line suspect (`parse_log_bytes`,
+`crates/engine/src/event_log.rs:983-1021`) was ruled out in "Other suspects
+examined" above and is untouched by this fix.
+
+### Test (1) before the fix
+
+With the `buffer_age()` guard reverted (temporarily, to capture this output)
+and `cargo test -p kranz-engine --lib live_read_delta_snapshot_never_ahead_of_log -- --nocapture` run:
+
+```
+thread 'orchestrator::tests::live_read_delta_snapshot_never_ahead_of_log' panicked at crates/engine/src/orchestrator.rs:11827:9:
+a snapshot write must never run ahead of the durable log, even for a still-buffered stream delta; got Err(LogCorruption("refusing to read mission 'm-6be81e': /private/var/folders/09/j5btthkd6_qb3trdtjs4wwd80000gn/T/kranz-worker-home-87abb07f-db80-40f6-8ff2-c69e00aebb68/home/tmp/.tmpP2Df1c/.kranz/missions/m-6be81e/events.jsonl ends at seq 2 but the last snapshot recorded seq 3. The log has lost 1 event(s) since it was written; serving it would report the rolled-back state as current. Restore the log from the mission branch or abandon the mission."))
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test orchestrator::tests::live_read_delta_snapshot_never_ahead_of_log ... FAILED
+
+failures:
+
+failures:
+    orchestrator::tests::live_read_delta_snapshot_never_ahead_of_log
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1749 filtered out; finished in 0.24s
+```
+
+### Test (1) after the fix
+
+With the guard restored, `cargo test -p kranz-engine --lib live_read_ -- --nocapture`:
+
+```
+running 3 tests
+test orchestrator::tests::live_read_delta_snapshot_never_ahead_of_log ... ok
+test orchestrator::tests::live_read_truncated_log_still_refused ... ok
+test orchestrator::tests::live_read_reader_loop_against_live_appender ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 1747 filtered out; finished in 0.81s
+```

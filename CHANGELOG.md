@@ -5,6 +5,11 @@ Notable user-visible changes are documented here. This project follows
 
 ## Unreleased
 
+- Fixed: `MissionEngine::emit_event` no longer writes `state.json` while a
+  stream delta is still buffered and not yet durable in `events.jsonl`,
+  which could make `GET /api/missions/{id}/state` intermittently refuse a
+  healthy running mission with a rollback error. See
+  `docs/notes/state-route-500.md`.
 - Added: a `standardGates` config key (global or per-repository, list
   replaces wholesale) naming the repository's standard gate commands. At
   plan approval, the engine compares the contract's command assertions
