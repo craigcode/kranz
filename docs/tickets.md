@@ -156,12 +156,13 @@ does `import-openspec`): import first, then commit the bundle and the tickets
 together. A bundle that is not committed is invisible to a worker.
 
 Before writing anything it checks the whole bundle and refuses on the first
-problem: a `bundle_schema` other than 1, 2 or 3, a bundle not marked `complete`,
-a missing field, a manifest path that leaves the bundle, a duplicate group
+problem: a `bundle_schema` other than 1 to 4, a bundle not marked `complete`,
+a missing field, a bundle that does not say what it starts from (see schema 4
+below), a manifest path that leaves the bundle, a duplicate group
 (two ids that differ only by letter case count as duplicates, since their
 tickets would be one file on a filesystem that ignores case), a dependency on
 an unknown group, a dependency cycle, a `depends_on_by_reference_only` list
-that a schema 3 group lacks, a schema 1 or 2 group has, or that names a group
+that a schema 3 or 4 group lacks, a schema 1 or 2 group has, or that names a group
 outside the group's `depends_on` or names one twice, a group id that cannot
 be part of a slug, a program its group's list repeats or leaves out, two
 groups sharing one facts file, and any difference between the directory and
@@ -186,6 +187,26 @@ What a ticket holds:
   loose ends and data sources from `groups.json`, and the instruction to read
   a packet's index before relying on the packet. Lists stop at 20 programs,
   10 loose ends and 10 data sources, each with an "N more in `<file>`" line.
+- A schema 4 bundle can start from a menu instead of one root program: its
+  closure starts from every program the menu's entries run. `bundle.json`
+  then has `root` null, the menu under `menu` and those programs under
+  `roots`; a bundle of one root program has that program as `root` and as the
+  only entry of `roots`, and `menu` null. The importer refuses a schema 4
+  bundle with no `roots`, with a root that is not a program of the bundle or
+  is named twice, with both a root program and a menu or neither, or whose
+  one root program is not its `roots`; it refuses a schema 1 to 3 bundle
+  without a root program or with `roots` or `menu`.
+  - For a menu bundle the "Root program of the bundle" line of `## Context`
+    becomes "Menu the bundle starts from": the menu id, the number of root
+    programs and the first 10 of them. When the menu has entries the bundle
+    did not follow (a computed program, no program stored, or a program
+    outside the documented output), the line counts them, because nothing
+    they run is in a ticket.
+  - A program reached only through a reference is measured from any root
+    program of a menu bundle, and its line says so.
+  - Everything else in a schema 4 ticket is as from schema 3: where this page
+    says "schema 3", schema 4 is meant too. A schema 4 bundle of one root
+    program gives the tickets schema 3 gives, apart from the schema number.
 - From a schema 3 bundle, `## Context` also holds what that schema adds:
   - The dependencies the group reaches by reference only
     (`depends_on_by_reference_only`), named by ticket. A program of the group

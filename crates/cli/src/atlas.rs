@@ -2,7 +2,8 @@
 //!
 //! A program bundle is a frozen work package the `mgatlas` command writes
 //! from a documented legacy application: the programs reachable from one
-//! root, grouped by static call dependency in callee-first order, with a
+//! root program, or from schema 4 on from the programs a menu's entries run,
+//! grouped by static call dependency in callee-first order, with a
 //! context packet per program, a facts file per group, and `bundle.json`
 //! recording the size and SHA-256 of every other file. The bundle's own
 //! `README.md` is the format reference; this importer reads only the
@@ -55,12 +56,15 @@ use sha2::{Digest as _, Sha256};
 
 const MANIFEST: &str = "bundle.json";
 const GROUPS: &str = "groups.json";
-const SUPPORTED_SCHEMAS: std::ops::RangeInclusive<u64> = 1..=3;
+const SUPPORTED_SCHEMAS: std::ops::RangeInclusive<u64> = 1..=4;
 /// The first schema that records links from expressions and properties,
 /// external invocations and uninterpreted operations, and with them
 /// `link_details`, `depends_on_by_reference_only` and reference links. From
 /// this schema on a loose end is shown with its fact id and its stored text.
 const LINK_SCHEMA: u64 = 3;
+/// The first schema that records `roots` and `menu`, and lets `root` be
+/// null: a bundle can start from the programs a menu's entries run.
+const ROOTS_SCHEMA: u64 = 4;
 const LINKS_AVAILABLE: &str = "available";
 const MAX_JSON_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_BUNDLE_BYTES: u64 = 1024 * 1024 * 1024;
@@ -224,7 +228,17 @@ impl ImportReport {
 
 #[derive(Deserialize)]
 struct Manifest {
-    root: ManifestRoot,
+    /// The one root program. Null in a schema 4 bundle that starts from a
+    /// menu; every earlier schema records it.
+    #[serde(default)]
+    root: Option<ManifestRoot>,
+    /// The programs the closure starts from. Schema 4 always records the
+    /// list; earlier schemas never do.
+    #[serde(default)]
+    roots: Option<Vec<ManifestRoot>>,
+    /// The menu a schema 4 bundle starts from, when it has no root program.
+    #[serde(default)]
+    menu: Option<ManifestMenu>,
     groups: Vec<ManifestGroup>,
     programs: Vec<ManifestProgram>,
     files: Vec<ManifestFile>,
@@ -233,6 +247,21 @@ struct Manifest {
 #[derive(Deserialize)]
 struct ManifestRoot {
     id: String,
+}
+
+/// The menu a bundle starts from. Only its id decides anything; the counts
+/// are shown, so a value of another shape reads as zero.
+#[derive(Deserialize)]
+struct ManifestMenu {
+    id: String,
+    /// Entries the bundle did not follow: the program is an expression, none
+    /// is stored, or it is outside the documented output.
+    #[serde(default, deserialize_with = "lenient")]
+    dynamic: u64,
+    #[serde(default, deserialize_with = "lenient")]
+    absent: u64,
+    #[serde(default, deserialize_with = "lenient")]
+    outside_selected_output: u64,
 }
 
 #[derive(Deserialize)]
@@ -935,6 +964,7 @@ fn check_manifest(manifest: &Manifest, schema: u64, bundle: &str) -> Result<()> 
     if program_groups.len() != manifest.programs.len() {
         bail!("{bundle}/{MANIFEST} holds a program id twice");
     }
+    check_start(manifest, schema, &program_groups, bundle)?;
     for program in &manifest.programs {
         if !group_ids.contains(program.group.as_str()) {
             bail!(
@@ -1029,6 +1059,65 @@ fn check_manifest(manifest: &Manifest, schema: u64, bundle: &str) -> Result<()> 
         );
     }
     check_acyclic(&manifest.groups)
+}
+
+/// What the bundle starts from. Before schema 4 that is one root program.
+/// From schema 4 on it is the programs of `roots`: the root program alone,
+/// or the programs a menu's entries run, and then `root` is null and `menu`
+/// names the menu. Every root is a program of the bundle and none repeats,
+/// so the list is no longer than the programs.
+fn check_start(
+    manifest: &Manifest,
+    schema: u64,
+    programs: &HashMap<&str, &str>,
+    bundle: &str,
+) -> Result<()> {
+    if schema < ROOTS_SCHEMA {
+        if manifest.roots.is_some() || manifest.menu.is_some() {
+            bail!(
+                "{bundle}/{MANIFEST} has roots or menu, which a schema {schema} bundle does \
+                 not record"
+            );
+        }
+        if manifest.root.is_none() {
+            bail!("{bundle}/{MANIFEST} has no root program");
+        }
+        return Ok(());
+    }
+    let Some(roots) = &manifest.roots else {
+        bail!("{bundle}/{MANIFEST} has no roots, which a schema {schema} bundle records");
+    };
+    if roots.is_empty() {
+        bail!("{bundle}/{MANIFEST} names no root program, so the bundle starts from nothing");
+    }
+    let mut seen = HashSet::new();
+    for root in roots {
+        if !programs.contains_key(root.id.as_str()) {
+            bail!(
+                "{bundle}/{MANIFEST} gives {} as a root program, which is not a program of \
+                 the bundle",
+                shown(&root.id)
+            );
+        }
+        if !seen.insert(root.id.as_str()) {
+            bail!(
+                "{bundle}/{MANIFEST} gives {} twice as a root program",
+                shown(&root.id)
+            );
+        }
+    }
+    match (&manifest.root, &manifest.menu) {
+        (Some(_), Some(_)) => bail!(
+            "{bundle}/{MANIFEST} has both a root program and a menu; a bundle starts from one"
+        ),
+        (None, None) => bail!("{bundle}/{MANIFEST} has neither a root program nor a menu"),
+        (Some(root), None) if roots.len() != 1 || roots[0].id != root.id => bail!(
+            "{bundle}/{MANIFEST} has the root program {}, but its roots are not that one \
+             program",
+            shown(&root.id)
+        ),
+        _ => Ok(()),
+    }
 }
 
 /// Refuse a dependency cycle among groups, naming one. Iterative on purpose:
@@ -1490,11 +1579,11 @@ fn render_context(
          \n\
          - Bundle: `{path}` (bundle schema {}); `{path}/README.md` describes every file.\n\
          - SHA-256 of `{path}/{MANIFEST}` at import: `{}`\n\
-         - Root program of the bundle: {}\n\
+         {}\
          - Group: `{}`, layer {}, {}; group {} of {} in callee-first order.\n",
         bundle.schema,
         bundle.manifest_sha256,
-        code(&bundle.manifest.root.id, MAX_ID_CHARS),
+        start_line(&bundle.manifest, &format!("`{path}/{MANIFEST}`")),
         group.id,
         group.layer,
         count(members.len(), "program"),
@@ -1506,6 +1595,7 @@ fn render_context(
         out.push_str(&reached_by_reference(
             members,
             &format!("`{path}/{MANIFEST}`"),
+            bundle.manifest.menu.is_some(),
         ));
     }
     if !bundle.links_recorded {
@@ -2088,6 +2178,54 @@ fn shared_ticket(programs: usize) -> String {
     )
 }
 
+/// The Context line that says what the bundle starts from: its root
+/// program, or the menu whose entries run its root programs. A menu line
+/// names at most `MAX_LISTED_LOOSE_ENDS` of them and counts the entries the
+/// bundle did not follow, because nothing those entries run is in a ticket.
+/// `manifest` is the manifest as the line names it.
+fn start_line(manifest: &Manifest, file: &str) -> String {
+    let Some(menu) = &manifest.menu else {
+        let root = manifest.root.as_ref().map_or("", |root| root.id.as_str());
+        return format!(
+            "- Root program of the bundle: {}\n",
+            code(root, MAX_ID_CHARS)
+        );
+    };
+    let roots = manifest.roots.as_deref().unwrap_or_default();
+    let listed: Vec<String> = roots
+        .iter()
+        .take(MAX_LISTED_LOOSE_ENDS)
+        .map(|root| code(&root.id, MAX_ID_CHARS))
+        .collect();
+    let more = match roots.len() - listed.len() {
+        0 => String::new(),
+        more => format!(", and {more} more that {file} lists under `roots`"),
+    };
+    let skipped = menu
+        .dynamic
+        .saturating_add(menu.absent)
+        .saturating_add(menu.outside_selected_output);
+    let not_followed = match skipped {
+        0 => String::new(),
+        n => format!(
+            " The bundle did not follow {n} {} of the menu ({} with a computed program, {} \
+             with no program stored, {} with a program outside the documented output); what \
+             they run is in no ticket.",
+            if n == 1 { "entry" } else { "entries" },
+            menu.dynamic,
+            menu.absent,
+            menu.outside_selected_output
+        ),
+    };
+    format!(
+        "- Menu the bundle starts from: {}. Its entries run the {} of the bundle: {}{more}.\
+         {not_followed}\n",
+        code(&menu.id, MAX_ID_CHARS),
+        count(roots.len(), "root program"),
+        listed.join(", ")
+    )
+}
+
 /// The Context line of a schema 3 ticket whose group holds a program the
 /// manifest marks `reached_only_through_references`; nothing when it holds
 /// none. When only some programs of the group are marked the line names
@@ -2095,8 +2233,9 @@ fn shared_ticket(programs: usize) -> String {
 /// `MAX_LISTED_LOOSE_ENDS` of them, and counts the others. The Programs list
 /// marks each one it shows; when a marked program is past the
 /// `MAX_LISTED_PROGRAMS` it shows, the line sends the reader to the manifest
-/// instead. `manifest` is the manifest as the line names it.
-fn reached_by_reference(members: &[&ManifestProgram], manifest: &str) -> String {
+/// instead. `manifest` is the manifest as the line names it; `from_menu`
+/// says the bundle has several root programs, those a menu's entries run.
+fn reached_by_reference(members: &[&ManifestProgram], manifest: &str, from_menu: bool) -> String {
     let marked: Vec<&&ManifestProgram> = members
         .iter()
         .filter(|program| program.reached_only_through_references)
@@ -2159,9 +2298,14 @@ fn reached_by_reference(members: &[&ManifestProgram], manifest: &str) -> String 
     } else {
         ""
     };
+    let start = if from_menu {
+        "a root program of the bundle"
+    } else {
+        "the bundle's root program"
+    };
     format!(
         "- Reached only through a reference{head}: no chain of calls, subform programs and \
-         selection programs leads from the bundle's root program to {target}, so every path \
+         selection programs leads from {start} to {target}, so every path \
          to {it} passes through a reference. A reference is a mention, not a call, and the \
          bundle cannot tell whether {is_run} ever run through one. Check that before \
          spending work on {it}; {manifest} {marks} `reached_only_through_references`.{others}\n"
@@ -3067,6 +3211,189 @@ mod tests {
         assert!(error.contains("not listed: 3 more"), "{error}");
     }
 
+    /// Turn a schema 3 bundle into a schema 4 bundle of one root program.
+    fn to_schema_4(dir: &Path) {
+        edit_json(&dir.join(GROUPS), |groups| {
+            groups["bundle_schema"] = json!(4)
+        });
+        edit_manifest(dir, |manifest| {
+            manifest["bundle_schema"] = json!(4);
+            manifest["roots"] = json!([manifest["root"].clone()]);
+            manifest["menu"] = json!(null);
+        });
+        seal(dir);
+    }
+
+    /// Make a schema 4 bundle start from a menu whose entries run `roots`.
+    fn from_menu(dir: &Path, roots: &[&str], menu: Value) {
+        edit_manifest(dir, |manifest| {
+            manifest["root"] = json!(null);
+            manifest["roots"] = roots.iter().map(|id| json!({ "id": id })).collect();
+            manifest["menu"] = menu;
+        });
+        seal(dir);
+    }
+
+    #[test]
+    fn a_schema_4_bundle_of_one_root_program_reads_as_schema_3_does() {
+        let mut tickets = Vec::new();
+        for schema_4 in [false, true] {
+            let repo = tempfile::tempdir().unwrap();
+            let dir = write_bundle(repo.path(), "bundles/app", &chain());
+            to_schema_3(&dir, Some("available"), &[]);
+            if schema_4 {
+                to_schema_4(&dir);
+            }
+            import(repo.path(), &dir).unwrap();
+            let sha = hex(&Sha256::digest(std::fs::read(dir.join(MANIFEST)).unwrap()));
+            tickets.push(
+                ["atlas-ga", "atlas-gb", "atlas-gc"]
+                    .map(|slug| read_ticket(repo.path(), slug).replace(&sha, "SHA")),
+            );
+        }
+        assert!(
+            tickets[1][0].contains("- Root program of the bundle: `app:program:1`\n"),
+            "{}",
+            tickets[1][0]
+        );
+        let renumbered = tickets[1]
+            .clone()
+            .map(|ticket| ticket.replace("(bundle schema 4)", "(bundle schema 3)"));
+        assert_eq!(renumbered, tickets[0]);
+    }
+
+    #[test]
+    fn a_schema_4_bundle_from_a_menu_names_the_menu_and_its_root_programs() {
+        let repo = tempfile::tempdir().unwrap();
+        let dir = write_bundle(repo.path(), "bundles/app", &chain());
+        to_schema_3(&dir, Some("available"), &[]);
+        to_schema_4(&dir);
+        from_menu(
+            &dir,
+            &["app:program:3", "app:program:1"],
+            json!({"id": "app:menu/0", "dynamic": 1, "absent": 0, "outside_selected_output": 2}),
+        );
+        import(repo.path(), &dir).unwrap();
+        let ticket = read_ticket(repo.path(), "atlas-ga");
+        assert!(
+            ticket.contains(
+                "- Menu the bundle starts from: `app:menu/0`. Its entries run the 2 root \
+                 programs of the bundle: `app:program:3`, `app:program:1`. The bundle did \
+                 not follow 3 entries of the menu (1 with a computed program, 0 with no \
+                 program stored, 2 with a program outside the documented output); what they \
+                 run is in no ticket.\n"
+            ),
+            "{ticket}"
+        );
+        assert!(!ticket.contains("Root program of the bundle"), "{ticket}");
+
+        // Every entry followed, and counts of another shape, add no warning.
+        let repo = tempfile::tempdir().unwrap();
+        let dir = write_bundle(repo.path(), "bundles/app", &chain());
+        to_schema_3(&dir, Some("available"), &[]);
+        to_schema_4(&dir);
+        from_menu(
+            &dir,
+            &["app:program:2"],
+            json!({"id": "app:menu", "dynamic": "many", "absent": null}),
+        );
+        import(repo.path(), &dir).unwrap();
+        let ticket = read_ticket(repo.path(), "atlas-ga");
+        assert!(
+            ticket.contains(
+                "- Menu the bundle starts from: `app:menu`. Its entries run the 1 root \
+                 program of the bundle: `app:program:2`.\n"
+            ),
+            "{ticket}"
+        );
+    }
+
+    #[test]
+    fn a_program_of_a_menu_bundle_reached_by_reference_is_measured_from_any_root() {
+        let line = |from_menu| {
+            let program = ManifestProgram {
+                id: "app:program:1".into(),
+                name: "Program A".into(),
+                missing_definition: false,
+                reached_only_through_references: true,
+                group: "ga".into(),
+                packets: "packets/index.json".into(),
+            };
+            reached_by_reference(&[&program], "`bundles/app/bundle.json`", from_menu)
+        };
+        assert!(line(false).contains("leads from the bundle's root program to this program"));
+        assert!(line(true).contains("leads from a root program of the bundle to this program"));
+    }
+
+    #[test]
+    fn a_bundle_that_does_not_say_what_it_starts_from_is_refused() {
+        type Edit = fn(&mut Value);
+        let cases: [(u64, Edit, &str); 10] = [
+            (
+                3,
+                |m| {
+                    m.as_object_mut().unwrap().remove("root");
+                },
+                "has no root program",
+            ),
+            (3, |m| m["root"] = json!(null), "has no root program"),
+            (
+                3,
+                |m| m["roots"] = json!([{"id": "app:program:1"}]),
+                "which a schema 3 bundle does not record",
+            ),
+            (
+                4,
+                |m| {
+                    m.as_object_mut().unwrap().remove("roots");
+                },
+                "has no roots",
+            ),
+            (4, |m| m["roots"] = json!([]), "names no root program"),
+            (
+                4,
+                |m| m["roots"] = json!([{"id": "app:program:9"}]),
+                "which is not a program of the bundle",
+            ),
+            (
+                4,
+                |m| {
+                    m["root"] = json!(null);
+                    m["menu"] = json!({"id": "app:menu"});
+                    m["roots"] = json!([{"id": "app:program:1"}, {"id": "app:program:1"}]);
+                },
+                "twice as a root program",
+            ),
+            (
+                4,
+                |m| m["menu"] = json!({"id": "app:menu"}),
+                "both a root program and a menu",
+            ),
+            (
+                4,
+                |m| m["root"] = json!(null),
+                "neither a root program nor a menu",
+            ),
+            (
+                4,
+                |m| m["roots"] = json!([{"id": "app:program:2"}]),
+                "its roots are not that one program",
+            ),
+        ];
+        for (schema, edit, expected) in cases {
+            let repo = tempfile::tempdir().unwrap();
+            let dir = write_bundle(repo.path(), "bundles/app", &chain());
+            to_schema_3(&dir, Some("available"), &[]);
+            if schema == 4 {
+                to_schema_4(&dir);
+            }
+            edit_manifest(&dir, edit);
+            seal(&dir);
+            let error = refusal(repo.path(), &dir);
+            assert!(error.contains(expected), "{expected}: {error}");
+        }
+    }
+
     #[test]
     fn an_unfinished_unsupported_or_incomplete_manifest_is_refused() {
         type Edit = fn(&mut Value);
@@ -3083,8 +3410,8 @@ mod tests {
             ),
             (|m| m["complete"] = json!("true"), "was not finished"),
             (
-                |m| m["bundle_schema"] = json!(4),
-                "unsupported bundle schema 4",
+                |m| m["bundle_schema"] = json!(5),
+                "unsupported bundle schema 5",
             ),
             (
                 |m| m["bundle_schema"] = json!(0),
