@@ -11038,6 +11038,119 @@ async fn gate_result_events_record_the_final_gate_ladder() {
     );
 }
 
+/// `uncovered-standard-gate` (D-X1) is appended only in `approve_plan`
+/// (contract_standard_gates.rs) and is deliberately absent from
+/// `contract_gates::register_contract_gates`, which the final gate
+/// (orchestrator/finalization.rs) consults. That split is permanent, not an
+/// oversight: a plan revision can never remove or change an already-approved
+/// assertion (`ensure_contract_extends` in reducer.rs), so re-running the
+/// standard-gates comparison at the final gate could only ever disagree with
+/// the approval-time verdict by consulting `standardGates` config the
+/// approver never saw — which would make the final gate second-guess a
+/// decision the approver already made with full information. So the
+/// comparison runs exactly once, at approval, and is advisory there too
+/// (D-X1): it never blocks the mission.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn standard_gates_final_gate_ladder_omits_the_approval_only_gate() {
+    if !setup() {
+        return;
+    }
+    let (_dir, root) = init_repo();
+
+    let contract = vec![assertion(
+        "",
+        "marker absent",
+        Some("! grep -q landed-marker kranz-no-such-file.txt"),
+    )];
+    let backend = Arc::new(MockBackend::with_scripts(vec![
+        worker_pass(),
+        orch_script(vec![
+            dirty_tree_commit_as_is(),
+            judgement("complete", ""),
+            no_lesson(),
+        ]),
+    ]));
+    let cfg = MissionConfig {
+        standard_gates: vec!["cargo test --workspace".to_string()],
+        ..test_cfg()
+    };
+    let mut engine = make_engine(&backend, &root, cfg);
+    engine.approve_plan(simple_plan(1, contract)).unwrap();
+
+    let status = timeout(TEST_TIMEOUT, engine.run())
+        .await
+        .expect("run must not hang")
+        .unwrap();
+    assert_eq!(status, MissionStatus::Complete);
+
+    let paths = engine.paths().clone();
+    drop(engine);
+    let events = read_log(&paths);
+
+    let approval_uncovered: Vec<&EventKind> = events
+        .iter()
+        .map(|e| &e.kind)
+        .filter(|kind| {
+            matches!(
+                kind,
+                EventKind::GateResult {
+                    gate,
+                    surface,
+                    verdict,
+                    ..
+                } if gate == "uncovered-standard-gate"
+                    && *surface == kranz_engine::gate::GateSurface::Approval
+                    && serde_json::to_value(verdict).unwrap().as_str().unwrap() == "fail"
+            )
+        })
+        .collect();
+    assert_eq!(
+        approval_uncovered.len(),
+        1,
+        "approval records exactly one failing uncovered-standard-gate result: {events:?}"
+    );
+
+    let ladder: Vec<(String, u32, String)> = events
+        .iter()
+        .filter_map(|e| match &e.kind {
+            EventKind::GateResult {
+                gate,
+                surface,
+                index,
+                verdict,
+                ..
+            } if *surface == kranz_engine::gate::GateSurface::FinalGate => Some((
+                gate.clone(),
+                *index,
+                serde_json::to_value(verdict)
+                    .unwrap()
+                    .as_str()
+                    .unwrap()
+                    .to_string(),
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        ladder,
+        vec![
+            ("vacuous-filter".to_string(), 0, "pass".to_string()),
+            ("wrong-polarity".to_string(), 1, "fail".to_string()),
+            ("host-shell-syntax".to_string(), 2, "pass".to_string()),
+            ("env-sensitive".to_string(), 3, "pass".to_string()),
+            ("swallowed-output".to_string(), 4, "pass".to_string()),
+        ],
+        "the final-gate floor is unchanged by standardGates config"
+    );
+    assert!(
+        ladder
+            .iter()
+            .all(|(gate, ..)| gate != "uncovered-standard-gate"),
+        "uncovered-standard-gate is approval-only and must never reach the final-gate surface"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn approve_plan_requires_considered_alternatives_for_large_scope() {
     kranz_engine::test_dirs::remove_git_config_at_exit();
