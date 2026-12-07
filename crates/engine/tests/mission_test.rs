@@ -15641,7 +15641,9 @@ async fn standard_gates_approval_uncovered_gate_is_recorded_and_approval_proceed
         .expect("plan.approved present");
     let swallowed_output_seq = events
         .iter()
-        .find(|e| matches!(&e.kind, EventKind::GateResult { gate, .. } if gate == "swallowed-output"))
+        .find(
+            |e| matches!(&e.kind, EventKind::GateResult { gate, .. } if gate == "swallowed-output"),
+        )
         .map(|e| e.seq)
         .expect("swallowed-output gate.result present");
 
@@ -15659,7 +15661,7 @@ async fn standard_gates_approval_uncovered_gate_is_recorded_and_approval_proceed
             verdict,
             artefact_detail,
             ..
-        } => (*surface, *kind, *index, verdict.clone(), artefact_detail.clone()),
+        } => (*surface, *kind, *index, *verdict, artefact_detail.clone()),
         _ => unreachable!(),
     };
     assert_eq!(surface, kranz_engine::gate::GateSurface::Approval);
@@ -15667,7 +15669,9 @@ async fn standard_gates_approval_uncovered_gate_is_recorded_and_approval_proceed
     assert_eq!(index, 6, "follows the six approval floor gates");
     assert_eq!(verdict, kranz_engine::gate::GateVerdict::Fail);
     assert!(
-        detail.unwrap_or_default().contains("cargo test --workspace"),
+        detail
+            .unwrap_or_default()
+            .contains("cargo test --workspace"),
         "{event:?}"
     );
     assert!(event.seq > approved_seq);
@@ -15717,7 +15721,7 @@ async fn standard_gates_approval_bare_and_wrapped_gate_passes() {
 
         let verdict = events.iter().find_map(|e| match &e.kind {
             EventKind::GateResult { gate, verdict, .. } if gate == "uncovered-standard-gate" => {
-                Some(verdict.clone())
+                Some(*verdict)
             }
             _ => None,
         });
@@ -15760,12 +15764,18 @@ async fn standard_gates_approval_contract_without_command_assertions_still_repor
         .iter()
         .find_map(|e| match &e.kind {
             EventKind::GateResult {
-                gate, index, verdict, ..
-            } if gate == "uncovered-standard-gate" => Some((*index, verdict.clone())),
+                gate,
+                index,
+                verdict,
+                ..
+            } if gate == "uncovered-standard-gate" => Some((*index, *verdict)),
             _ => None,
         })
         .expect("uncovered-standard-gate gate.result present");
-    assert_eq!(index, 0, "no command assertions means no earlier floor gates ran");
+    assert_eq!(
+        index, 0,
+        "no command assertions means no earlier floor gates ran"
+    );
     assert_eq!(verdict, kranz_engine::gate::GateVerdict::Fail);
 
     let decision_found = events.iter().any(|e| matches!(
