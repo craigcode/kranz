@@ -19,7 +19,9 @@ Seen on this workspace on 2026-12-06:
 
 The space is regenerable build output. Deleting `target/` by hand let m-3d0d9a finish.
 
-## D-X operator decision
+## D-X operator decision (DECIDED 2026-12-06: D-X1)
+
+The operator chose D-X1: the engine removes the mission worktree's configured build output at a milestone boundary only when free space is within a configured margin of the floor, and records the bytes recovered. The options are kept for the record.
 
 What does the engine do about build output at a milestone boundary?
 

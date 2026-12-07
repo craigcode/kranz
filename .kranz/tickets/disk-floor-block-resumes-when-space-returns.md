@@ -16,7 +16,9 @@ The block reason from `floor_block_reason` in `crates/engine/src/disk_footprint.
 
 The cause of this block is a measurement the engine can repeat. No judgement is needed to see that it has cleared.
 
-## D-X operator decision
+## D-X operator decision (DECIDED 2026-12-06: D-X1)
+
+The operator chose D-X1: on resume the engine re-measures free space, and above the floor it records the figures, unblocks the milestone and continues. The options are kept for the record.
 
 How does a disk-floor block clear?
 
