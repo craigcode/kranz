@@ -1,4 +1,6 @@
 ---
+state: done
+state-note: "Delivered by mission m-84568a in craigcode/kranz#273 on 2026-12-07. Cause: the state snapshot was written while stream deltas were still buffered, so it ran ahead of the durable log. One test fix was made by hand on top (the new engine test helper leaked its temp repository)."
 title: Find and fix the intermittent 500 from the mission state route while a mission runs
 priority: 1
 schedule: once
