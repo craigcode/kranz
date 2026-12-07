@@ -1,4 +1,6 @@
 ---
+state: done
+state-note: "Delivered by mission m-efb2ff in craigcode/kranz#275 on 2026-12-07. A milestone blocked only on the disk floor now re-measures free space when the mission is resumed and unblocks when space is at or above the floor (D-X1). Merged as the mission wrote it."
 title: Resume a disk-floor block when free space is back above the floor
 priority: 2
 schedule: once
