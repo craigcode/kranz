@@ -291,6 +291,7 @@ mod tests {
         EventKind::OrchestratorDecision {
             summary: summary.into(),
             detail: None,
+            consumed_user_messages: Some(0),
         }
     }
 

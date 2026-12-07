@@ -413,6 +413,10 @@ pub struct MissionEngine {
     /// `None` outside `run()` (unit tests calling `validation_round`
     /// directly skip the reset).
     pub(crate) workspace_provider: Option<Arc<dyn crate::workspace_provider::WorkspaceProvider>>,
+    /// Set once [`Self::plan_json`] has reported a tampered/stale on-disk
+    /// `plan.json` via `emit_decision`, so a mismatch found on a later call
+    /// (same engine instance) is not reported again.
+    plan_json_divergence_reported: bool,
     /// Test seam: forces the shell [`Self::validation_contract_shell`]
     /// reports, so approval's `host-shell-syntax` gate can be judged against
     /// `cmd` on a Unix test host. Compiled only into test builds; there is no
@@ -592,6 +596,7 @@ impl MissionEngine {
             grant_request_cap: GRANT_REQUEST_CAP,
             workspace_handle: None,
             workspace_provider: None,
+            plan_json_divergence_reported: false,
             #[cfg(test)]
             contract_shell_override: None,
         };
@@ -737,6 +742,7 @@ impl MissionEngine {
             grant_request_cap: GRANT_REQUEST_CAP,
             workspace_handle: None,
             workspace_provider: None,
+            plan_json_divergence_reported: false,
             #[cfg(test)]
             contract_shell_override: None,
         };
@@ -917,6 +923,26 @@ impl MissionEngine {
         self.emit(EventKind::OrchestratorDecision {
             summary: scrub::scrub_and_truncate(summary, DECISION_SUMMARY_MAX),
             detail: detail.map(|d| scrub::scrub(&d)),
+            consumed_user_messages: Some(0),
+        })?;
+        Ok(())
+    }
+
+    /// Like [`Engine::emit_decision`], but for a decision whose turn actually
+    /// consulted the queued user messages (`consult_user_messages`,
+    /// `handle_blocked`): `seen` is the number of messages the turn's prompt
+    /// contained, captured from the queue *before* the turn ran, so a
+    /// message that arrives mid-turn is not swept up by this fold.
+    pub(crate) fn emit_consult_decision(
+        &mut self,
+        summary: &str,
+        detail: Option<String>,
+        seen: usize,
+    ) -> Result<()> {
+        self.emit(EventKind::OrchestratorDecision {
+            summary: scrub::scrub_and_truncate(summary, DECISION_SUMMARY_MAX),
+            detail: detail.map(|d| scrub::scrub(&d)),
+            consumed_user_messages: Some(seen as u32),
         })?;
         Ok(())
     }
@@ -3005,9 +3031,16 @@ impl MissionEngine {
         // behavior at the surfaces that consume it (the final gate, the
         // role-prompt builders). No packDir ⇒ None ⇒ byte-identical run.
         // The summary stays short (decision summaries are length-capped);
-        // the full registration list rides in the detail.
-        if let Some(pack) = crate::pack::load_for_config(&self.state.config, &self.paths.repo_root)
-            .map_err(EngineError::Config)?
+        // the full registration list rides in the detail. Read at the
+        // mission's pinned base (`base_sha`) so a mission-branch edit to a
+        // tracked pack cannot reshape what run start registers.
+        if let Some(pack) = crate::pack::load_for_config_at_ref(
+            &self.state.config,
+            &self.repo,
+            &self.paths.repo_root,
+            self.state.mission.base_sha.as_deref(),
+        )
+        .map_err(EngineError::Config)?
         {
             self.emit_decision(
                 &format!(
@@ -3370,6 +3403,7 @@ impl MissionEngine {
                         self.emit(EventKind::OrchestratorDecision {
                             summary: format!("revision request ignored: {e}"),
                             detail: None,
+                            consumed_user_messages: Some(0),
                         })?;
                     }
                 }
@@ -3379,6 +3413,7 @@ impl MissionEngine {
                         self.emit(EventKind::OrchestratorDecision {
                             summary: format!("revision {revision} approval ignored: {e}"),
                             detail: None,
+                            consumed_user_messages: Some(0),
                         })?;
                     }
                 }
@@ -3388,6 +3423,7 @@ impl MissionEngine {
                         self.emit(EventKind::OrchestratorDecision {
                             summary: format!("revision {revision} rejection ignored: {e}"),
                             detail: None,
+                            consumed_user_messages: Some(0),
                         })?;
                     }
                 }
@@ -3401,6 +3437,7 @@ impl MissionEngine {
                         self.emit(EventKind::OrchestratorDecision {
                             summary: format!("grant approval for `{command}` ignored: {e}"),
                             detail: None,
+                            consumed_user_messages: Some(0),
                         })?;
                     }
                 }
@@ -3417,6 +3454,7 @@ impl MissionEngine {
                         self.emit(EventKind::OrchestratorDecision {
                             summary: format!("grant denial for `{command}` ignored: {e}"),
                             detail: None,
+                            consumed_user_messages: Some(0),
                         })?;
                     }
                 }
@@ -3450,6 +3488,7 @@ impl MissionEngine {
     /// the pending queue (reducer).
     async fn consult_user_messages(&mut self) -> Result<()> {
         let messages = self.state.pending_user_messages.clone();
+        let seen = messages.len();
         let rendered = messages
             .iter()
             .map(|m| format!("- {m}"))
@@ -3463,7 +3502,7 @@ impl MissionEngine {
             ))
             .await?;
         let summary = first_nonempty_line(&text).to_string();
-        self.emit_decision(&summary, Some(text))?;
+        self.emit_consult_decision(&summary, Some(text), seen)?;
         Ok(())
     }
 
@@ -3479,6 +3518,7 @@ impl MissionEngine {
             return Ok(Some(MissionStatus::Blocked));
         }
         let milestone_id = self.state.mission.milestones[mi].id.clone();
+        let seen = self.state.pending_user_messages.len();
         let messages = self.state.pending_user_messages.join("\n- ");
         let message = format!(
             "Milestone {milestone_id} is BLOCKED. The user sent:\n- {messages}\n\n\
@@ -3515,9 +3555,10 @@ impl MissionEngine {
                 None,
             ),
         };
-        self.emit_decision(
+        self.emit_consult_decision(
             &format!("unblock decision for {milestone_id}: {action}"),
             Some(text.clone()),
+            seen,
         )?;
 
         // A model disposition cannot waive an approval-pinned reviewer.
@@ -8273,7 +8314,10 @@ impl MissionEngine {
             self.append_planning_context(&mut seed)?;
             (seed, None)
         } else {
-            (digest::render_reseed(&self.state, &self.plan_json()?), None)
+            {
+                let plan_json = self.plan_json()?;
+                (digest::render_reseed(&self.state, &plan_json), None)
+            }
         };
         let reseeded = resume.is_none() && !planning;
 
@@ -8298,12 +8342,16 @@ impl MissionEngine {
                     self.append_planning_context(&mut seed)?;
                     seed
                 } else {
-                    digest::render_reseed(&self.state, &self.plan_json()?)
+                    {
+                        let plan_json = self.plan_json()?;
+                        digest::render_reseed(&self.state, &plan_json)
+                    }
                 };
                 box_future(|| self.start_orchestrator(seed, None)).await?;
                 self.emit(EventKind::OrchestratorDecision {
                     summary: "orchestrator session re-seeded".to_string(),
                     detail: None,
+                    consumed_user_messages: Some(0),
                 })?;
                 return Ok(());
             }
@@ -8313,6 +8361,7 @@ impl MissionEngine {
             self.emit(EventKind::OrchestratorDecision {
                 summary: "orchestrator session re-seeded".to_string(),
                 detail: None,
+                consumed_user_messages: Some(0),
             })?;
         }
         Ok(())
@@ -8573,14 +8622,29 @@ impl MissionEngine {
         Ok(())
     }
 
-    /// The approved plan JSON: `plan.json` from disk, else re-serialized from
-    /// state (the log always has plan.approved when milestones exist).
-    fn plan_json(&self) -> Result<String> {
-        match std::fs::read_to_string(self.paths.plan_file()) {
-            Ok(text) => Ok(text),
-            Err(_) => {
+    /// The approved plan JSON: the latest `plan.approved`/`plan.revised`
+    /// plan in the sealed event log, else (only when the log holds neither,
+    /// e.g. legacy missions) re-serialized from state.
+    ///
+    /// `plan.json` on disk (worker tree, and worktree-mode's integration
+    /// tree if different) is read ONLY to compare: a tampered or stale copy
+    /// never reaches the orchestrator or the report, but its divergence is
+    /// reported once per engine instance via `emit_decision` so a human
+    /// notices the mismatch.
+    fn plan_json(&mut self) -> Result<String> {
+        self.log.flush()?;
+        let events = EventLog::read_events(&self.paths.events_file())?;
+        let log_plan = events.iter().rev().find_map(|event| match &event.kind {
+            EventKind::PlanApproved { plan, .. } | EventKind::PlanRevised { plan, .. } => {
+                Some(plan.clone())
+            }
+            _ => None,
+        });
+        let log_plan = match log_plan {
+            Some(plan) => plan,
+            None => {
                 let mission = &self.state.mission;
-                let plan = Plan {
+                Plan {
                     goal: mission.goal.clone(),
                     validation_contract: mission.validation_contract.clone(),
                     milestones: mission
@@ -8607,10 +8671,51 @@ impl MissionEngine {
                     // the approved consent artifact.
                     standards_manifest: mission.standards_manifest.clone().map(Box::new),
                     reviewer_independence: mission.reviewer_independence,
-                };
-                Ok(serde_json::to_string_pretty(&plan)?)
+                }
+            }
+        };
+        let log_text = serde_json::to_string_pretty(&log_plan)?;
+        self.check_plan_json_divergence(&log_plan, &log_text)?;
+        Ok(log_text)
+    }
+
+    /// Compare on-disk `plan.json` (worker tree, and the active/worktree
+    /// tree if different) against the sealed log's plan; report a mismatch
+    /// at most once per engine instance (`plan_json_divergence_reported`).
+    /// A missing file is not a mismatch.
+    fn check_plan_json_divergence(&mut self, log_plan: &Plan, log_text: &str) -> Result<()> {
+        if self.plan_json_divergence_reported {
+            return Ok(());
+        }
+        let log_value = serde_json::to_value(log_plan)?;
+        let mut paths = vec![self.paths.plan_file()];
+        let active = self.active_paths().plan_file();
+        if !paths.contains(&active) {
+            paths.push(active);
+        }
+        for path in paths {
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let diverges = match serde_json::from_str::<serde_json::Value>(&text) {
+                Ok(disk_value) => disk_value != log_value,
+                Err(_) => true,
+            };
+            if diverges {
+                let disk_hash = crate::standards_waiver::sha256_hex(text.as_bytes());
+                let log_hash = crate::standards_waiver::sha256_hex(log_text.as_bytes());
+                self.emit_decision(
+                    "plan.json differs from the approved plan in the sealed event log — ignored",
+                    Some(format!(
+                        "path={}; sha256(disk)={disk_hash}; sha256(log)={log_hash}",
+                        path.display()
+                    )),
+                )?;
+                self.plan_json_divergence_reported = true;
+                return Ok(());
             }
         }
+        Ok(())
     }
 }
 
@@ -9710,6 +9815,7 @@ pub(crate) mod tests {
             .emit(EventKind::OrchestratorDecision {
                 summary: "a fold-valid decision".to_string(),
                 detail: None,
+                consumed_user_messages: Some(0),
             })
             .expect("a fold-valid emit must land");
 
@@ -10220,11 +10326,9 @@ pub(crate) mod tests {
         let detail = events
             .iter()
             .find_map(|e| match &e.kind {
-                EventKind::OrchestratorDecision { summary, detail }
-                    if summary.contains("standards pack edited") =>
-                {
-                    detail.clone()
-                }
+                EventKind::OrchestratorDecision {
+                    summary, detail, ..
+                } if summary.contains("standards pack edited") => detail.clone(),
                 _ => None,
             })
             .expect("the decision carries detail");
@@ -14485,6 +14589,73 @@ pub(crate) mod tests {
         );
     }
 
+    /// Regression for ticket `f-1-2`: an engine-written decision
+    /// (`emit_decision`, record-only — never ran an orchestrator turn over
+    /// the queue) must not consume `pending_user_messages`; only a consult
+    /// turn that actually saw the queued message may clear it, and its
+    /// `orchestrator.decision` event must record how many it saw.
+    #[tokio::test]
+    async fn user_message_consumption_consult_turn_clears_after_engine_decision() {
+        let mock = Arc::new(crate::backend_mock::MockBackend::with_scripts(vec![
+            lesson_orch_script("proceeding as requested"),
+        ]));
+        let Some((_dir, mut engine)) = question_events_engine_with(mock.clone()) else {
+            return;
+        };
+
+        engine
+            .emit(EventKind::UserMessage {
+                text: "please hurry".to_string(),
+                interrupt: false,
+            })
+            .unwrap();
+        assert_eq!(engine.state.pending_user_messages.len(), 1);
+
+        // An engine-written, record-only decision never consulted the
+        // queue, so it must leave the queued message in place.
+        engine
+            .emit_decision("an engine-written decision", None)
+            .unwrap();
+        assert_eq!(
+            engine.state.pending_user_messages,
+            vec!["please hurry"],
+            "a record-only decision must not consume a queue it never saw"
+        );
+
+        // The consult path DOES see the queue, and its decision drains it.
+        engine.consult_user_messages().await.unwrap();
+        let injected = mock.injected_messages();
+        assert!(
+            injected
+                .iter()
+                .flatten()
+                .any(|m| m.contains("please hurry")),
+            "the consult delivered the queued message to the orchestrator: {injected:?}"
+        );
+        assert!(
+            engine.state.pending_user_messages.is_empty(),
+            "the consult's decision drains the queue it actually saw"
+        );
+
+        let events = EventLog::read_events(&engine.paths.events_file()).expect("read events");
+        let consumed = events
+            .iter()
+            .rev()
+            .find_map(|e| match &e.kind {
+                EventKind::OrchestratorDecision {
+                    consumed_user_messages,
+                    ..
+                } => Some(*consumed_user_messages),
+                _ => None,
+            })
+            .flatten();
+        assert_eq!(
+            consumed,
+            Some(1),
+            "the consult's decision event must carry consumedUserMessages = 1"
+        );
+    }
+
     /// The answer cross-checks (engine-side, mirroring the grant echo
     /// discipline): unknown id, empty answer, out-of-range option, and
     /// option text that doesn't match the parked question are all refused
@@ -16506,9 +16677,9 @@ pub(crate) mod tests {
         let decision = events
             .iter()
             .find_map(|e| match &e.kind {
-                EventKind::OrchestratorDecision { summary, detail }
-                    if summary.starts_with("dispatch pool:") =>
-                {
+                EventKind::OrchestratorDecision {
+                    summary, detail, ..
+                } if summary.starts_with("dispatch pool:") => {
                     Some((summary.clone(), detail.clone().unwrap_or_default()))
                 }
                 _ => None,
@@ -16606,9 +16777,9 @@ pub(crate) mod tests {
         let decision = events
             .iter()
             .find_map(|e| match &e.kind {
-                EventKind::OrchestratorDecision { summary, detail }
-                    if summary.starts_with("dispatch pool:") =>
-                {
+                EventKind::OrchestratorDecision {
+                    summary, detail, ..
+                } if summary.starts_with("dispatch pool:") => {
                     Some(detail.clone().unwrap_or_default())
                 }
                 _ => None,
@@ -16721,11 +16892,9 @@ pub(crate) mod tests {
         let detail = events
             .iter()
             .find_map(|e| match &e.kind {
-                EventKind::OrchestratorDecision { summary, detail }
-                    if summary.starts_with("dispatch pool:") =>
-                {
-                    detail.clone()
-                }
+                EventKind::OrchestratorDecision {
+                    summary, detail, ..
+                } if summary.starts_with("dispatch pool:") => detail.clone(),
                 _ => None,
             })
             .expect("dispatch decision recorded");
@@ -16980,11 +17149,9 @@ pub(crate) mod tests {
         let detail = events
             .iter()
             .find_map(|e| match &e.kind {
-                EventKind::OrchestratorDecision { summary, detail }
-                    if summary.starts_with("dispatch pool:") =>
-                {
-                    detail.clone()
-                }
+                EventKind::OrchestratorDecision {
+                    summary, detail, ..
+                } if summary.starts_with("dispatch pool:") => detail.clone(),
                 _ => None,
             })
             .expect("dispatch decision recorded");
@@ -17092,11 +17259,9 @@ pub(crate) mod tests {
         let detail = events
             .iter()
             .find_map(|e| match &e.kind {
-                EventKind::OrchestratorDecision { summary, detail }
-                    if summary.starts_with("dispatch pool:") =>
-                {
-                    detail.clone()
-                }
+                EventKind::OrchestratorDecision {
+                    summary, detail, ..
+                } if summary.starts_with("dispatch pool:") => detail.clone(),
                 _ => None,
             })
             .expect("dispatch decision recorded");
@@ -17278,11 +17443,9 @@ pub(crate) mod tests {
         let detail = events
             .iter()
             .find_map(|e| match &e.kind {
-                EventKind::OrchestratorDecision { summary, detail }
-                    if summary.starts_with("dispatch pool:") =>
-                {
-                    detail.clone()
-                }
+                EventKind::OrchestratorDecision {
+                    summary, detail, ..
+                } if summary.starts_with("dispatch pool:") => detail.clone(),
                 _ => None,
             })
             .expect("dispatch decision recorded");

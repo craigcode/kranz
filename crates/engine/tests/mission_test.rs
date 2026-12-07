@@ -2813,9 +2813,9 @@ async fn remote_workspace_teardown_failure_keeps_the_terminal_outcome() {
     let decision = events
         .iter()
         .find_map(|e| match &e.kind {
-            EventKind::OrchestratorDecision { summary, detail }
-                if summary.starts_with("workspace teardown (destroy) failed") =>
-            {
+            EventKind::OrchestratorDecision {
+                summary, detail, ..
+            } if summary.starts_with("workspace teardown (destroy) failed") => {
                 Some((summary.clone(), detail.clone()))
             }
             _ => None,
@@ -5097,6 +5097,7 @@ async fn waive_completes_milestone() {
             EventKind::OrchestratorDecision {
                 summary,
                 detail: Some(detail),
+                ..
             } if summary.starts_with("waived") => Some((summary.clone(), detail.clone())),
             _ => None,
         })
@@ -6988,9 +6989,9 @@ async fn backgrounded_command_stall_is_recorded_and_credited_once() {
     let stall_decisions: Vec<(&str, Option<&str>)> = events
         .iter()
         .filter_map(|e| match &e.kind {
-            EventKind::OrchestratorDecision { summary, detail }
-                if summary.contains("command moved to the background") =>
-            {
+            EventKind::OrchestratorDecision {
+                summary, detail, ..
+            } if summary.contains("command moved to the background") => {
                 Some((summary.as_str(), detail.as_deref()))
             }
             _ => None,
@@ -9549,6 +9550,7 @@ async fn orchestrator_decision_detail_is_scrubbed() {
             EventKind::OrchestratorDecision {
                 summary,
                 detail: Some(detail),
+                ..
             } if summary.starts_with("judgement for") => Some((summary.clone(), detail.clone())),
             _ => None,
         })
@@ -9852,6 +9854,155 @@ async fn force_reseed_reseeds_with_digest_and_plan() {
         &e.kind,
         EventKind::OrchestratorDecision { summary, .. } if summary.contains("re-seeded")
     )));
+}
+
+// ---------------------------------------------------------------------------
+// 7a. Sealed plan source: the approved plan comes from the event log, not
+// mutable plan.json (f-1-3)
+// ---------------------------------------------------------------------------
+
+/// Drive one mission through planning + approval + a forced re-seed, writing
+/// `plan.json` on disk as `disk_plan_json` right before the re-seed. Returns
+/// the re-seed's streaming seed text and the events logged afterward.
+async fn run_sealed_plan_reseed_scenario(disk_plan_json: Option<&str>) -> (String, Vec<Event>) {
+    assert!(setup());
+    let (_dir, root) = init_repo();
+
+    let plan_json = json!({
+        "goal": GOAL,
+        "validationContract": [],
+        "milestones": [{
+            "title": "M1",
+            "features": [
+                { "title": "feature 1", "spec": "build part 1", "validationCriteria": ["part 1 works"] }
+            ]
+        }]
+    })
+    .to_string();
+
+    let backend = Arc::new(MockBackend::with_scripts(vec![
+        orch_script(vec![
+            "Understood. One feature under one milestone; no open questions.".to_string(),
+            plan_json,
+        ]),
+        worker_pass(),
+        orch_script(vec![
+            dirty_tree_commit_as_is(),
+            judgement("complete", ""),
+            no_lesson(),
+        ]),
+    ]));
+
+    let mut engine = make_engine(&backend, &root, test_cfg());
+
+    let reply = timeout(
+        TEST_TIMEOUT,
+        engine.planning_turn("plan one feature please"),
+    )
+    .await
+    .expect("planning turn must not hang")
+    .unwrap();
+    assert!(reply.contains("no open questions"));
+    let plan = match timeout(TEST_TIMEOUT, engine.request_plan())
+        .await
+        .expect("request_plan must not hang")
+        .unwrap()
+    {
+        PlanRequest::Ready(plan) => plan,
+        PlanRequest::NotReady(text) => panic!("scripted plan JSON must parse, got: {text}"),
+        PlanRequest::WrongPlan { reason } => {
+            panic!("scripted plan JSON must parse, got a wrong-plan escalation: {reason}")
+        }
+    };
+    engine.approve_plan(plan).unwrap();
+
+    if let Some(tampered) = disk_plan_json {
+        std::fs::write(engine.paths().plan_file(), tampered).unwrap();
+    }
+
+    engine.force_reseed();
+
+    let status = timeout(TEST_TIMEOUT, engine.run())
+        .await
+        .expect("run must not hang")
+        .unwrap();
+    assert_eq!(status, MissionStatus::Complete);
+
+    let specs = backend.started_specs();
+    let streaming: Vec<_> = specs
+        .iter()
+        .filter(|s| matches!(s.prompt, PromptMode::Streaming(_)))
+        .collect();
+    assert_eq!(streaming.len(), 2, "exactly two orchestrator sessions");
+    let seed = match &streaming[1].prompt {
+        PromptMode::Streaming(seed) => seed.clone(),
+        other => panic!("orchestrator must be streaming, got {other:?}"),
+    };
+
+    let paths = engine.paths().clone();
+    drop(engine);
+    let events = read_log(&paths);
+    (seed, events)
+}
+
+/// A tampered `plan.json` on disk must never reach the orchestrator's
+/// re-seed: the approved goal (from the sealed event log) appears in the
+/// seed, the tampered goal does not, and the divergence is reported as an
+/// `orchestrator.decision`.
+#[tokio::test(flavor = "multi_thread")]
+async fn sealed_plan_reseed_ignores_tampered_plan_json() {
+    if !setup() {
+        return;
+    }
+    let tampered = json!({
+        "goal": "TAMPERED GOAL",
+        "validationContract": [],
+        "milestones": [{
+            "title": "M1",
+            "features": [
+                { "title": "feature 1", "spec": "build part 1", "validationCriteria": ["part 1 works"] }
+            ]
+        }]
+    })
+    .to_string();
+
+    let (seed, events) = run_sealed_plan_reseed_scenario(Some(&tampered)).await;
+
+    assert!(
+        seed.contains(GOAL),
+        "approved goal must be in the seed: {seed}"
+    );
+    assert!(
+        !seed.contains("TAMPERED GOAL"),
+        "tampered goal must never reach the seed: {seed}"
+    );
+    assert!(
+        events.iter().any(|e| matches!(
+            &e.kind,
+            EventKind::OrchestratorDecision { summary, .. }
+                if summary.contains("plan.json differs")
+        )),
+        "a plan.json divergence must be reported as a decision"
+    );
+}
+
+/// An untouched `plan.json` (matching the sealed log) produces no divergence
+/// decision.
+#[tokio::test(flavor = "multi_thread")]
+async fn sealed_plan_matching_plan_json_reports_nothing() {
+    if !setup() {
+        return;
+    }
+    let (_seed, events) = run_sealed_plan_reseed_scenario(None).await;
+
+    assert!(
+        !events.iter().any(|e| matches!(
+            &e.kind,
+            EventKind::OrchestratorDecision { summary, .. }
+                if summary.contains("plan.json differs")
+        )),
+        "an untampered plan.json must not be reported as diverging"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -10196,11 +10347,9 @@ async fn approval_lint_surfaces_suspects_in_plan_md_and_decision() {
     drop(engine);
     let events = read_log(&paths);
     let decision = events.iter().find_map(|e| match &e.kind {
-        EventKind::OrchestratorDecision { summary, detail }
-            if summary.contains("contract lint") =>
-        {
-            Some((summary.clone(), detail.clone()))
-        }
+        EventKind::OrchestratorDecision {
+            summary, detail, ..
+        } if summary.contains("contract lint") => Some((summary.clone(), detail.clone())),
         _ => None,
     });
     let (summary, detail) = decision.expect("contract lint orchestrator.decision emitted");
@@ -10246,11 +10395,9 @@ async fn contract_timeout_approval_names_timed_out_command_in_decision_and_plan_
     drop(engine);
     let events = read_log(&paths);
     let decision = events.iter().find_map(|e| match &e.kind {
-        EventKind::OrchestratorDecision { summary, detail }
-            if summary.contains("contract lint") =>
-        {
-            Some((summary.clone(), detail.clone()))
-        }
+        EventKind::OrchestratorDecision {
+            summary, detail, ..
+        } if summary.contains("contract lint") => Some((summary.clone(), detail.clone())),
         _ => None,
     });
     let (summary, detail) = decision.expect("contract lint orchestrator.decision emitted");
@@ -10557,11 +10704,9 @@ async fn contract_gate_named_verdicts_reach_plan_md_and_decision() {
     drop(engine);
     let events = read_log(&paths);
     let decision = events.iter().find_map(|e| match &e.kind {
-        EventKind::OrchestratorDecision { summary, detail }
-            if summary.contains("contract lint") =>
-        {
-            Some((summary.clone(), detail.clone()))
-        }
+        EventKind::OrchestratorDecision {
+            summary, detail, ..
+        } if summary.contains("contract lint") => Some((summary.clone(), detail.clone())),
         _ => None,
     });
     let (summary, detail) = decision.expect("contract lint orchestrator.decision emitted");
@@ -10629,9 +10774,9 @@ async fn contract_gate_final_gate_decision_names_vacuous_green() {
     drop(engine);
     let events = read_log(&paths);
     let decision = events.iter().find_map(|e| match &e.kind {
-        EventKind::OrchestratorDecision { summary, detail }
-            if summary.contains("contract gates (final gate)") =>
-        {
+        EventKind::OrchestratorDecision {
+            summary, detail, ..
+        } if summary.contains("contract gates (final gate)") => {
             Some((summary.clone(), detail.clone()))
         }
         _ => None,
@@ -13054,6 +13199,114 @@ async fn spoofed_meta_subject_commit_counts_as_deliverable() {
     );
 }
 
+/// Feature f-1-1: the net-diff check closes the revert-pair hole in the
+/// f-2-2 safety net. A real commit followed by its own revert leaves 2
+/// non-meta commits (passing the commit-count check) but a net diff of
+/// zero once mission records are excluded — the mission must still fail.
+#[tokio::test(flavor = "multi_thread")]
+async fn net_empty_deliverable_revert_pair_fails() {
+    if !setup() {
+        return;
+    }
+    let (_dir, root) = init_repo();
+
+    let backend = Arc::new(MockBackend::with_scripts(vec![
+        worker_pass_no_write(),
+        orch_script(vec![judgement("complete", "")]),
+    ]));
+
+    let mut engine = make_engine(&backend, &root, test_cfg());
+    engine.approve_plan(simple_plan(1, vec![])).unwrap();
+
+    std::fs::write(root.join("src_extra.txt"), "extra\n").unwrap();
+    raw_git(&root, &["add", "src_extra.txt"]);
+    raw_git(&root, &["commit", "-m", "feat: add extra"]);
+    raw_git(&root, &["revert", "--no-edit", "HEAD"]);
+
+    let status = timeout(TEST_TIMEOUT, engine.run())
+        .await
+        .expect("run must not hang")
+        .unwrap();
+    assert_eq!(status, MissionStatus::Failed);
+
+    let paths = engine.paths().clone();
+    drop(engine);
+
+    let events = read_log(&paths);
+    let types = event_types(&events);
+    assert!(
+        types.contains(&"mission.failed"),
+        "expected mission.failed: {types:?}"
+    );
+    assert!(
+        !types.contains(&"mission.completed"),
+        "a revert pair must never complete: {types:?}"
+    );
+    let reason = events
+        .iter()
+        .find_map(|e| match &e.kind {
+            EventKind::MissionFailed { reason } => Some(reason.clone()),
+            _ => None,
+        })
+        .expect("mission.failed event carries a reason");
+    assert!(
+        reason.contains("net deliverable diff"),
+        "reason must name the net-diff check: {reason}"
+    );
+}
+
+/// Feature f-1-1: an `--allow-empty` commit with an ordinary (non-meta)
+/// subject counts as a non-meta commit but changes no paths at all, so the
+/// net diff is empty — the mission must fail, not complete.
+#[tokio::test(flavor = "multi_thread")]
+async fn net_empty_deliverable_allow_empty_commit_fails() {
+    if !setup() {
+        return;
+    }
+    let (_dir, root) = init_repo();
+
+    let backend = Arc::new(MockBackend::with_scripts(vec![
+        worker_pass_no_write(),
+        orch_script(vec![judgement("complete", "")]),
+    ]));
+
+    let mut engine = make_engine(&backend, &root, test_cfg());
+    engine.approve_plan(simple_plan(1, vec![])).unwrap();
+
+    raw_git(&root, &["commit", "--allow-empty", "-m", "feat: nothing"]);
+
+    let status = timeout(TEST_TIMEOUT, engine.run())
+        .await
+        .expect("run must not hang")
+        .unwrap();
+    assert_eq!(status, MissionStatus::Failed);
+
+    let paths = engine.paths().clone();
+    drop(engine);
+
+    let events = read_log(&paths);
+    let types = event_types(&events);
+    assert!(
+        types.contains(&"mission.failed"),
+        "expected mission.failed: {types:?}"
+    );
+    assert!(
+        !types.contains(&"mission.completed"),
+        "an allow-empty commit must never complete: {types:?}"
+    );
+    let reason = events
+        .iter()
+        .find_map(|e| match &e.kind {
+            EventKind::MissionFailed { reason } => Some(reason.clone()),
+            _ => None,
+        })
+        .expect("mission.failed event carries a reason");
+    assert!(
+        reason.contains("net deliverable diff"),
+        "reason must name the net-diff check: {reason}"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // 13. Checkpoint secret-scan refusals (§4.4 dirty-tree turn meets the scan)
 // ---------------------------------------------------------------------------
@@ -13873,9 +14126,9 @@ fn pack_contract_decisions(events: &[Event]) -> Vec<(String, Option<String>)> {
     events
         .iter()
         .filter_map(|e| match &e.kind {
-            EventKind::OrchestratorDecision { summary, detail } => {
-                Some((summary.clone(), detail.clone()))
-            }
+            EventKind::OrchestratorDecision {
+                summary, detail, ..
+            } => Some((summary.clone(), detail.clone())),
             _ => None,
         })
         .collect()
@@ -13965,6 +14218,232 @@ async fn pack_contract_gate_runs_and_prompt_reaches_worker() {
         worker_prompt_hash(&events),
         kranz_engine::prompts::hash(Role::Worker),
         "a pack-extended prompt must not record the bare template hash"
+    );
+}
+
+/// Pinned-base pack loading (ticket pack-at-base, feature f-2-2): a TRACKED
+/// repo-relative pack edited and committed on the mission branch AFTER
+/// approval must not reshape the worker prompt or the final gate — both
+/// read the pack as committed at the mission's pinned base (`base_sha`),
+/// never the mutable branch tip. This test must fail without
+/// `load_for_config_at_ref` wired into run start, the worker/validator
+/// prompt builders, and the final gate's no-standards-pin fallback.
+#[tokio::test(flavor = "multi_thread")]
+async fn pack_at_base_mission_branch_edit_ignored_by_gates_and_prompts() {
+    if !setup() {
+        return;
+    }
+    let (_dir, root) = init_repo();
+    let pack_dir = root.join("kpack");
+    std::fs::create_dir_all(pack_dir.join("prompts")).unwrap();
+    std::fs::write(
+        pack_dir.join("pack.toml"),
+        "[pack]\nname = \"zz-base-pack\"\nschema = 3\n\n\
+         [[gate]]\nname = \"base-gate\"\ncommand = \"true\"\n\n\
+         [[prompt]]\nname = \"zz-base-prompt\"\nrole = \"worker\"\ntextFile = \"prompts/worker.md\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        pack_dir.join("prompts/worker.md"),
+        "BASE PACK MARKER: synthetic guidance from the pinned base.\n",
+    )
+    .unwrap();
+    raw_git(&root, &["add", "-A"]);
+    raw_git(&root, &["commit", "-m", "add kpack"]);
+
+    let backend = Arc::new(MockBackend::with_scripts(pack_contract_scripts()));
+    let cfg = MissionConfig {
+        pack_dir: Some("kpack".to_string()),
+        ..test_cfg()
+    };
+    let mut engine = make_engine(&backend, &root, cfg);
+    engine.approve_plan(simple_plan(1, vec![])).unwrap();
+
+    // Checkout mode: approval already checked the primary out onto the
+    // mission branch. Rewrite the pack there and commit — the 'pack edited
+    // on the mission branch' case the pinned base must ignore.
+    std::fs::write(
+        pack_dir.join("pack.toml"),
+        "[pack]\nname = \"zz-base-pack\"\nschema = 3\n\n\
+         [[gate]]\nname = \"edited-gate\"\ncommand = \"true\"\n\n\
+         [[prompt]]\nname = \"zz-base-prompt\"\nrole = \"worker\"\ntextFile = \"prompts/worker.md\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        pack_dir.join("prompts/worker.md"),
+        "EDITED PACK MARKER: this must never reach a gate or a prompt.\n",
+    )
+    .unwrap();
+    raw_git(&root, &["add", "-A"]);
+    raw_git(&root, &["commit", "-m", "edit kpack on mission branch"]);
+
+    let status = timeout(TEST_TIMEOUT, engine.run())
+        .await
+        .expect("run must not hang")
+        .unwrap();
+    assert_eq!(status, MissionStatus::Complete);
+    let paths = engine.paths().clone();
+    drop(engine);
+
+    let events = read_log(&paths);
+
+    let worker_prompt = worker_system_prompt(&backend);
+    assert!(
+        worker_prompt.contains("BASE PACK MARKER"),
+        "the worker prompt must carry the pinned-base pack prompt: {worker_prompt}"
+    );
+    assert!(
+        !worker_prompt.contains("EDITED PACK MARKER"),
+        "a mission-branch pack edit must never reach the worker prompt: {worker_prompt}"
+    );
+
+    let gate_names: Vec<&str> = events
+        .iter()
+        .filter_map(|e| match &e.kind {
+            EventKind::GateResult { gate, .. } => Some(gate.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        gate_names.contains(&"base-gate"),
+        "the pinned-base gate must run: {gate_names:?}"
+    );
+    assert!(
+        !gate_names.contains(&"edited-gate"),
+        "a mission-branch pack edit must never reshape the final gate: {gate_names:?}"
+    );
+}
+
+/// Pinned-base pack loading, scrutiny-validator surface (ticket pack-at-base,
+/// feature ms-2-fix-1-2): a TRACKED repo-relative pack edited and committed on
+/// the mission branch AFTER approval must not reshape the SCRUTINY
+/// VALIDATOR's prompt, nor the run-start pack-contract decision — both must
+/// read the pack at the mission's pinned base (`base_sha`), never the mutable
+/// branch tip. This is the validator/run-start half of the pinned-base
+/// surface the sibling test above only checks for the worker prompt and the
+/// final-gate verdict; it must fail without `load_for_config_at_ref` wired
+/// into `run_validator_in` (runner.rs) and the run-start registration
+/// (orchestrator.rs).
+#[tokio::test(flavor = "multi_thread")]
+async fn pack_at_base_validator_prompt_and_run_start_decision_use_base_sha() {
+    if !setup() {
+        return;
+    }
+    let (_dir, root) = init_repo();
+    let pack_dir = root.join("kpack");
+    std::fs::create_dir_all(pack_dir.join("prompts")).unwrap();
+    std::fs::write(
+        pack_dir.join("pack.toml"),
+        "[pack]\nname = \"zz-base-pack\"\nschema = 3\n\n\
+         [[gate]]\nname = \"base-gate\"\ncommand = \"true\"\n\n\
+         [[prompt]]\nname = \"zz-base-prompt\"\nrole = \"worker\"\ntextFile = \"prompts/worker.md\"\n\n\
+         [[prompt]]\nname = \"zz-base-validator-prompt\"\nrole = \"validator-scrutiny\"\n\
+         text = \"BASE VALIDATOR MARKER: synthetic guidance from the pinned base.\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        pack_dir.join("prompts/worker.md"),
+        "BASE PACK MARKER: synthetic guidance from the pinned base.\n",
+    )
+    .unwrap();
+    raw_git(&root, &["add", "-A"]);
+    raw_git(&root, &["commit", "-m", "add kpack"]);
+
+    let contract = vec![assertion("a-1", "the build succeeds", None)];
+    let backend = Arc::new(MockBackend::with_scripts(vec![
+        worker_pass(),
+        orch_script(vec![
+            dirty_tree_commit_as_is(),
+            judgement("complete", ""),
+            verdicts_pass(&["a-1"]),
+            no_lesson(),
+        ]),
+        validator_with(json!([])),
+    ]));
+    let cfg = MissionConfig {
+        pack_dir: Some("kpack".to_string()),
+        skip_scrutiny: false,
+        ..test_cfg()
+    };
+    let mut engine = make_engine(&backend, &root, cfg);
+    engine.approve_plan(simple_plan(1, contract)).unwrap();
+
+    // Checkout mode: approval already checked the primary out onto the
+    // mission branch. Rewrite the pack there and commit — the 'pack edited
+    // on the mission branch' case the pinned base must ignore.
+    std::fs::write(
+        pack_dir.join("pack.toml"),
+        "[pack]\nname = \"zz-base-pack\"\nschema = 3\n\n\
+         [[gate]]\nname = \"edited-gate\"\ncommand = \"true\"\n\n\
+         [[prompt]]\nname = \"zz-base-prompt\"\nrole = \"worker\"\ntextFile = \"prompts/worker.md\"\n\n\
+         [[prompt]]\nname = \"zz-base-validator-prompt\"\nrole = \"validator-scrutiny\"\n\
+         text = \"EDITED VALIDATOR MARKER: this must never reach a prompt or a decision.\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        pack_dir.join("prompts/worker.md"),
+        "EDITED PACK MARKER: this must never reach a gate or a prompt.\n",
+    )
+    .unwrap();
+    raw_git(&root, &["add", "-A"]);
+    raw_git(&root, &["commit", "-m", "edit kpack on mission branch"]);
+
+    let status = timeout(TEST_TIMEOUT, engine.run())
+        .await
+        .expect("run must not hang")
+        .unwrap();
+    assert_eq!(status, MissionStatus::Complete);
+    let paths = engine.paths().clone();
+    drop(engine);
+
+    let events = read_log(&paths);
+
+    // The scrutiny validator's rendered prompt carries the pinned-base
+    // validator-prompt marker, never the mission-branch-edited one. Only the
+    // scrutiny validator ran (skip_functional stays true from test_cfg()),
+    // so its SingleShot task is the sole "Validate milestone" session.
+    let specs = backend.started_specs();
+    let validator_specs: Vec<_> = specs
+        .iter()
+        .filter(|s| {
+            matches!(&s.prompt, PromptMode::SingleShot(task) if task.contains("Validate milestone"))
+        })
+        .collect();
+    assert_eq!(
+        validator_specs.len(),
+        1,
+        "exactly one (scrutiny) validator session"
+    );
+    let validator_prompt = validator_specs[0]
+        .append_system_prompt
+        .clone()
+        .expect("the scrutiny validator session carries an append_system_prompt");
+    assert!(
+        validator_prompt.contains("BASE VALIDATOR MARKER"),
+        "the scrutiny validator prompt must carry the pinned-base pack prompt: {validator_prompt}"
+    );
+    assert!(
+        !validator_prompt.contains("EDITED VALIDATOR MARKER"),
+        "a mission-branch pack edit must never reach the scrutiny validator prompt: {validator_prompt}"
+    );
+
+    // The run-start pack-contract registration decision names the
+    // pinned-base gate, never the mission-branch-edited one.
+    let decisions = pack_contract_decisions(&events);
+    let (_, detail) = decisions
+        .iter()
+        .find(|(summary, _)| {
+            summary.starts_with("pack contract: pack `zz-base-pack` (schema 3) registered:")
+        })
+        .expect("run-start pack-contract decision missing");
+    let detail = detail.as_deref().expect("pack-contract decision detail");
+    assert!(
+        detail.contains("base-gate"),
+        "the run-start decision must name the pinned-base gate: {detail}"
+    );
+    assert!(
+        !detail.contains("edited-gate"),
+        "the run-start decision must never name a mission-branch-edited gate: {detail}"
     );
 }
 
@@ -14786,7 +15265,9 @@ fn disk_decisions<'a>(events: &'a [Event], prefix: &str) -> Vec<(&'a str, serde_
     events
         .iter()
         .filter_map(|e| match &e.kind {
-            EventKind::OrchestratorDecision { summary, detail } if summary.starts_with(prefix) => {
+            EventKind::OrchestratorDecision {
+                summary, detail, ..
+            } if summary.starts_with(prefix) => {
                 let detail = detail
                     .as_deref()
                     .unwrap_or_else(|| panic!("disk footprint decision missing detail: {summary}"));

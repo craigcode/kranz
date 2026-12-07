@@ -741,6 +741,7 @@ fn status_renders_tree_icons_totals_messages_and_decisions() {
             EventKind::OrchestratorDecision {
                 summary: "looks good".to_string(),
                 detail: None,
+                consumed_user_messages: Some(0),
             },
             EventKind::UserMessage {
                 text: "hurry up".to_string(),
@@ -2209,6 +2210,7 @@ fn renderer_tags_worker_lines_and_truncates() {
         EventKind::OrchestratorDecision {
             summary: "carry on".to_string(),
             detail: None,
+            consumed_user_messages: Some(0),
         },
     );
     assert_eq!(renderer.render(&decision), "[orch] decision: carry on");

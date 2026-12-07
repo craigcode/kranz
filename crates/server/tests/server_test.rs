@@ -616,6 +616,7 @@ async fn workspace_summary_surfaces_isolation_sandbox_and_preflight_without_gran
         log.append(EventKind::OrchestratorDecision {
             summary: "preflight: 1 issue(s): [warn] cargo missing".into(),
             detail: None,
+            consumed_user_messages: Some(0),
         })
         .unwrap();
     }
@@ -649,6 +650,7 @@ async fn workspace_summary_surfaces_isolation_sandbox_and_preflight_without_gran
         log.append(EventKind::OrchestratorDecision {
             summary: kranz_engine::preflight::PREFLIGHT_CLEAR_SUMMARY.into(),
             detail: None,
+            consumed_user_messages: Some(0),
         })
         .unwrap();
     }
@@ -696,6 +698,7 @@ async fn workspace_summary_surfaces_isolation_sandbox_and_preflight_without_gran
         log.append(EventKind::OrchestratorDecision {
             summary: "workspace bootstrap: 3/3 commands ok".into(),
             detail: None,
+            consumed_user_messages: Some(0),
         })
         .unwrap();
         log.append(EventKind::OrchestratorDecision {
@@ -703,6 +706,7 @@ async fn workspace_summary_surfaces_isolation_sandbox_and_preflight_without_gran
                 "workspace readiness: FAILED at check 1/2 — blocking mission (owner: repo-setup)"
                     .into(),
             detail: None,
+            consumed_user_messages: Some(0),
         })
         .unwrap();
     }
@@ -2606,6 +2610,7 @@ fn mark_mission_complete_at_tip(paths: &MissionPaths, id: &str, tip: &str) {
     log.append(EventKind::OrchestratorDecision {
         summary: format!("{}{tip}", kranz_engine::merge::VALIDATED_TIP_DECISION),
         detail: None,
+        consumed_user_messages: Some(0),
     })
     .unwrap();
     log.append(EventKind::MissionCompleted {}).unwrap();
@@ -2688,6 +2693,7 @@ async fn rollback_read_merge_route_refuses_truncated_log() {
         log.append(EventKind::OrchestratorDecision {
             summary: "post-completion note".into(),
             detail: None,
+            consumed_user_messages: Some(0),
         })
         .unwrap();
     }

@@ -1645,8 +1645,19 @@ async fn build_worker_spec(
     // template flows through, so no new prompt path is invented. The load
     // validates and fails closed (an invalid pack errors the spawn rather
     // than silently dropping the pack the operator configured). No packDir
-    // ⇒ None ⇒ the prompt and its recorded hash are byte-identical.
-    let pack = crate::pack::load_for_config(cfg, repo_root).map_err(EngineError::Config)?;
+    // ⇒ None ⇒ the prompt and its recorded hash are byte-identical. Read at
+    // the mission's pinned base so a mission-branch edit to a tracked pack
+    // cannot reshape the prompt guiding this worker.
+    // The repository is opened only when a pack is configured: a run with
+    // no packDir needs no git lookup and must not fail outside a checkout.
+    let pack = match cfg.pack_dir {
+        None => None,
+        Some(_) => {
+            let repo = crate::git_ops::GitRepo::open(repo_root)?;
+            crate::pack::load_for_config_at_ref(cfg, &repo, repo_root, base_sha)
+                .map_err(EngineError::Config)?
+        }
+    };
     let mut extended_prompt_hash = None;
     if let Some(pack) = &pack {
         let section = pack.prompt_section(role);
@@ -2021,7 +2032,18 @@ pub async fn run_validator_in(
     // the worker path — a configured pack's prompts for this validator role
     // append to the rendered role prompt through the same channel; the load
     // fails closed and no packDir leaves prompt and hash byte-identical.
-    let pack = crate::pack::load_for_config(cfg, &paths.repo_root).map_err(EngineError::Config)?;
+    // Read at the mission's pinned base so a mission-branch edit to a
+    // tracked pack cannot reshape the prompt guiding this validator.
+    // As on the worker path, the repository is opened only when a pack is
+    // configured.
+    let pack = match cfg.pack_dir {
+        None => None,
+        Some(_) => {
+            let repo = crate::git_ops::GitRepo::open(&paths.repo_root)?;
+            crate::pack::load_for_config_at_ref(cfg, &repo, &paths.repo_root, base_sha)
+                .map_err(EngineError::Config)?
+        }
+    };
     let mut extended_prompt_hash = None;
     if let Some(pack) = &pack {
         let section = pack.prompt_section(kind);

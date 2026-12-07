@@ -74,12 +74,18 @@ impl MissionEngine {
             self.emit(EventKind::MissionValidating {})?;
         }
 
-        // Deterministic non-emptiness safety net (feature f-2-2): a mission
-        // whose deliverable diff against the pinned base is empty (no
-        // non-meta feature commits on the mission branch) must terminate
-        // Failed, independent of and BEFORE any contract assertion — a green
-        // contract can never override an empty deliverable. This runs
-        // first, ahead of the command/agent-judgement assertions below.
+        // Deterministic non-emptiness safety net (feature f-2-2, tightened by
+        // f-1-1): a mission whose deliverable diff against the pinned base
+        // is empty must terminate Failed, independent of and BEFORE any
+        // contract assertion — a green contract can never override an empty
+        // deliverable. Two checks run here, in order, both ahead of the
+        // command/agent-judgement assertions below:
+        //   1. commit-count: no non-meta feature commits landed at all.
+        //   2. net-diff (f-1-1): non-meta commits landed, but their combined
+        //      effect on the tree is empty once mission-record paths are
+        //      excluded — e.g. a commit immediately reverted, or an
+        //      `--allow-empty` commit with an ordinary subject. Both pass
+        //      check 1 (commit count > 0) yet deliver nothing.
         let base = match self.state.mission.base_sha.as_deref() {
             Some(sha) if !sha.is_empty() => sha.to_string(),
             _ => self.state.mission.base_branch.clone(),
@@ -130,6 +136,30 @@ impl MissionEngine {
                     "no deliverable commits landed on the mission branch: \
                      {base}..HEAD contains 0 feature commits (only engine/meta \
                      commits). Refusing to COMPLETE on an empty deliverable diff."
+                ),
+            })?;
+            return Ok(Some(MissionStatus::Failed));
+        }
+
+        // Net-diff check (feature f-1-1): non-meta commits exist, but a
+        // commit followed by its revert, or an `--allow-empty` commit with
+        // an ordinary subject, both land a non-meta commit while changing
+        // nothing. Diff the two trees directly (not per-commit) so an
+        // add-then-revert pair cancels out, and drop mission-record paths
+        // (plan.json, plan.md, revised-plan.md, research.md, report.md,
+        // .kranz/missions/index.md) before judging emptiness.
+        let net_changed_paths = self.active_repo().changed_paths(&base, "HEAD")?;
+        let net_non_record_paths = net_changed_paths
+            .iter()
+            .filter(|path| !contract_sweep::is_mission_record_path(&gate_mission_id, path))
+            .count();
+        if net_non_record_paths == 0 {
+            self.clear_open_questions("mission failed", |_| true)?;
+            self.emit(EventKind::MissionFailed {
+                reason: format!(
+                    "net deliverable diff {base}..HEAD is empty once mission records are \
+                     excluded: {non_meta_commit_count} non-meta commit(s) cancel out. \
+                     Refusing to COMPLETE on an empty deliverable diff."
                 ),
             })?;
             return Ok(Some(MissionStatus::Failed));
@@ -512,8 +542,16 @@ impl MissionEngine {
         let (pack_name, pinned_gate_decls) = if let Some(pin) = standards_pin.as_ref() {
             (Some(pin.pack_name.clone()), pin.gates.clone())
         } else {
-            let pack = match crate::pack::load_for_config(&self.state.config, &self.paths.repo_root)
-                .map_err(EngineError::Config)
+            // No standards pin: fall back to the pack's own gate decls, read
+            // at the mission's pinned base so a mission-branch edit to a
+            // tracked pack cannot reshape what the final gate judges.
+            let pack = match crate::pack::load_for_config_at_ref(
+                &self.state.config,
+                &self.repo,
+                &self.paths.repo_root,
+                self.state.mission.base_sha.as_deref(),
+            )
+            .map_err(EngineError::Config)
             {
                 Ok(pack) => pack,
                 Err(error) => {

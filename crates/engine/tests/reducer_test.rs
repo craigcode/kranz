@@ -1986,6 +1986,7 @@ fn decisions_cap_at_ten_and_clear_pending_messages() {
         EventKind::OrchestratorDecision {
             summary: "d-1".into(),
             detail: Some("why".into()),
+            consumed_user_messages: None,
         },
     );
     assert!(
@@ -2000,6 +2001,7 @@ fn decisions_cap_at_ten_and_clear_pending_messages() {
             EventKind::OrchestratorDecision {
                 summary: format!("d-{i}"),
                 detail: None,
+                consumed_user_messages: None,
             },
         );
     }
@@ -2008,6 +2010,144 @@ fn decisions_cap_at_ten_and_clear_pending_messages() {
     assert_eq!(
         state.recent_decisions, expected,
         "oldest dropped, newest last"
+    );
+}
+
+#[test]
+fn user_message_consumption_engine_decision_keeps_queue() {
+    let mut state = fold(&[ev(1, created())]).unwrap();
+    apply(
+        &mut state,
+        &ev(
+            2,
+            EventKind::UserMessage {
+                text: "a".into(),
+                interrupt: false,
+            },
+        ),
+    )
+    .unwrap();
+    apply(
+        &mut state,
+        &ev(
+            3,
+            EventKind::OrchestratorDecision {
+                summary: "engine-written decision".into(),
+                detail: None,
+                consumed_user_messages: Some(0),
+            },
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        state.pending_user_messages,
+        vec!["a"],
+        "a record-only decision must not consume a queue it never saw"
+    );
+}
+
+#[test]
+fn user_message_consumption_consult_consumes_seen_count() {
+    let mut state = fold(&[ev(1, created())]).unwrap();
+    apply(
+        &mut state,
+        &ev(
+            2,
+            EventKind::UserMessage {
+                text: "a".into(),
+                interrupt: false,
+            },
+        ),
+    )
+    .unwrap();
+    apply(
+        &mut state,
+        &ev(
+            3,
+            EventKind::UserMessage {
+                text: "b".into(),
+                interrupt: false,
+            },
+        ),
+    )
+    .unwrap();
+    apply(
+        &mut state,
+        &ev(
+            4,
+            EventKind::OrchestratorDecision {
+                summary: "consult decision".into(),
+                detail: None,
+                consumed_user_messages: Some(1),
+            },
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        state.pending_user_messages,
+        vec!["b"],
+        "only the messages the turn actually saw are removed"
+    );
+}
+
+#[test]
+fn user_message_consumption_legacy_decision_clears_queue() {
+    let mut state = fold(&[ev(1, created())]).unwrap();
+    apply(
+        &mut state,
+        &ev(
+            2,
+            EventKind::UserMessage {
+                text: "a".into(),
+                interrupt: false,
+            },
+        ),
+    )
+    .unwrap();
+    apply(
+        &mut state,
+        &ev(
+            3,
+            EventKind::OrchestratorDecision {
+                summary: "explicit None".into(),
+                detail: None,
+                consumed_user_messages: None,
+            },
+        ),
+    )
+    .unwrap();
+    assert!(
+        state.pending_user_messages.is_empty(),
+        "an explicit None (legacy-equivalent) clears the whole queue"
+    );
+
+    // A raw legacy event with no `consumedUserMessages` key at all must
+    // deserialize to `None` (via `#[serde(default)]`) and clear the queue
+    // exactly the same way.
+    let mut state = fold(&[ev(1, created())]).unwrap();
+    apply(
+        &mut state,
+        &ev(
+            2,
+            EventKind::UserMessage {
+                text: "a".into(),
+                interrupt: false,
+            },
+        ),
+    )
+    .unwrap();
+    let legacy_json = r#"{
+        "seq": 3,
+        "ts": "2026-01-02T03:04:08Z",
+        "missionId": "m-1",
+        "type": "orchestrator.decision",
+        "payload": { "summary": "legacy decision", "detail": null }
+    }"#;
+    let legacy_event: Event = serde_json::from_str(legacy_json).unwrap();
+    apply(&mut state, &legacy_event).unwrap();
+    assert!(
+        state.pending_user_messages.is_empty(),
+        "legacy log JSON without the key still clears the whole queue"
     );
 }
 
@@ -2451,6 +2591,7 @@ fn interpret(actions: &[Action]) -> Vec<Event> {
             Action::Decision(summary) => EventKind::OrchestratorDecision {
                 summary: summary.clone(),
                 detail: None,
+                consumed_user_messages: None,
             },
             Action::ConfigPatch(i) => EventKind::ConfigChanged {
                 patch: patches[*i as usize % patches.len()].clone(),

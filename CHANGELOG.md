@@ -5,6 +5,22 @@ Notable user-visible changes are documented here. This project follows
 
 ## Unreleased
 
+- Fixed: the final gate now also fails a mission whose non-meta commits
+  cancel out — a commit immediately reverted, or an `--allow-empty` commit —
+  by diffing the two trees directly and excluding mission-record paths,
+  instead of only counting non-meta commits.
+- Fixed: an engine-written `orchestrator.decision` (record-only, no
+  orchestrator turn) no longer clears queued operator messages; only the
+  consult and blocked-milestone turns that actually saw the queue may clear
+  it, and their decision records how many messages they saw.
+- Fixed: the orchestrator re-seed and the mission report now take the
+  approved plan from the latest `plan.approved`/`plan.revised` event in the
+  sealed event log instead of `plan.json` on disk; a differing on-disk file
+  is reported as a decision and ignored.
+- Fixed: a tracked repo-relative `packDir` is now read at the mission's
+  pinned `base_sha` for run start, worker/validator prompts, and the final
+  gate's pack gates, instead of the mutable working tree; absolute and
+  untracked packs still load from disk.
 - Fixed: `kranz status`, `permission list`, and the other CLI read commands
   now load a mission's event log through `read_events_checked` instead of
   the plain fold, so a log truncated at a line boundary is refused with a

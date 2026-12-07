@@ -106,6 +106,7 @@ impl MissionEngine {
                 let event = self.emit_event(EventKind::OrchestratorDecision {
                     summary: format!("external gate check {}: exit {exit_code:?}", assertion.id),
                     detail: Some(crate::scrub::scrub_and_truncate(&output, 8192)),
+                    consumed_user_messages: Some(0),
                 })?;
                 observed.push(ObservedCheck {
                     check_id: check_id.clone(),

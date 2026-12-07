@@ -2,7 +2,7 @@
 title: Tracked vs runtime files
 owner: human
 freshness: check-on-touch
-last_verified: 2026-12-04
+last_verified: 2026-12-06
 verified_against:
   - AGENTS.md
   - crates/engine/src/workspace_contract.rs
@@ -12,6 +12,8 @@ verified_against:
   - crates/engine/src/hook_status.rs
   - crates/engine/src/migrate_state.rs
 ---
+
+Rechecked 2026-12-06 (UTC) by an agent under the human-note rule in `CONVENTIONS.md`, against `AGENTS.md`'s rule 8 change: the delivery gate now also fails a mission whose net diff against `base_sha` is empty once mission records are excluded. Nothing in this note changed.
 
 Rechecked 2026-12-04 (UTC) by an agent under the human-note rule in
 `CONVENTIONS.md`: the commit landing `AGENTS.md`'s change recorded at
