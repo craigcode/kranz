@@ -11735,7 +11735,7 @@ pub(crate) mod tests {
     /// Shared setup for the `live_read_*` tests below: a throwaway git repo
     /// and a fresh engine, built the same way as
     /// `paused_idle_loop_age_flushes_buffered_delta`.
-    fn live_read_test_engine(throttle_ms: u64) -> Option<MissionEngine> {
+    fn live_read_test_engine(throttle_ms: u64) -> Option<(MissionEngine, tempfile::TempDir)> {
         let ok = std::process::Command::new("git")
             .arg("--version")
             .output()
@@ -11778,7 +11778,6 @@ pub(crate) mod tests {
         // leaking it into the temp root's own cleanup: the engine only
         // needs the path, not the TempDir guard, for the duration of these
         // single-threaded/bounded tests.
-        std::mem::forget(dir);
 
         let backend: Arc<dyn AgentBackend> = Arc::new(crate::backend_mock::MockBackend::new());
         let cfg = MissionConfig {
@@ -11804,7 +11803,7 @@ pub(crate) mod tests {
                 transcript_path: "runs/test-run.jsonl".to_string(),
             })
             .expect("register run");
-        Some(engine)
+        Some((engine, dir))
     }
 
     fn worker_message(content: &str) -> EventKind {
@@ -11826,7 +11825,7 @@ pub(crate) mod tests {
     /// test fails with `Err(LogCorruption(..))`; after the fix it is `Ok`.
     #[test]
     fn live_read_delta_snapshot_never_ahead_of_log() {
-        let Some(mut engine) = live_read_test_engine(5_000) else {
+        let Some((mut engine, _repo)) = live_read_test_engine(5_000) else {
             return;
         };
         engine
@@ -11848,7 +11847,7 @@ pub(crate) mod tests {
     /// live, healthy run is the bug under test.
     #[test]
     fn live_read_reader_loop_against_live_appender() {
-        let Some(mut engine) = live_read_test_engine(10) else {
+        let Some((mut engine, _repo)) = live_read_test_engine(10) else {
             return;
         };
         let paths = engine.paths.clone();
@@ -11901,7 +11900,7 @@ pub(crate) mod tests {
     /// genuine rollback and `read_events_checked` must still refuse it.
     #[test]
     fn live_read_truncated_log_still_refused() {
-        let Some(mut engine) = live_read_test_engine(10) else {
+        let Some((mut engine, _repo)) = live_read_test_engine(10) else {
             return;
         };
         for i in 0..5 {
