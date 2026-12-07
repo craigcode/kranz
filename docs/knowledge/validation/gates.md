@@ -2,8 +2,11 @@
 title: Mission gates and deterministic safety nets
 owner: agent
 freshness: check-on-touch
-last_verified: 2026-12-06
+last_verified: 2026-12-07
 verified_against:
+  - crates/engine/src/contract_standard_gates.rs
+  - crates/engine/src/report_render.rs
+  - docs/notes/contract-standard-gates.md
   - crates/engine/src/command_output.rs
   - crates/engine/src/permissions.rs
   - crates/engine/src/contract_timeout.rs
@@ -74,6 +77,16 @@ verified_against:
   - crates/engine/src/pack.rs
   - docs/pack-contract.md
 ---
+
+Rechecked 2026-12-07 (UTC): added the approval-only `uncovered-standard-gate`
+report (`contract_standard_gates.rs`, new) to the named-gate list below. It
+compares the contract's `command` assertions against an operator-configured
+`standardGates` list and records which configured gates no assertion covers;
+advisory, recorded only after `plan.approved`, never registered through the
+`GatePipeline` so it never reaches the final gate or pack surfaces. See
+[docs/notes/contract-standard-gates.md](../../notes/contract-standard-gates.md)
+for the matching rule and the decision not to re-run the comparison at the
+final gate. No other gate, order, or verdict rule changed.
 
 Rechecked 2026-12-06 (UTC) against the four trust-source changes: the empty-deliverable gate in `finalization.rs` now also fails a mission whose net diff `base_sha..HEAD`, excluding mission-record paths, is empty even though non-meta commits exist; a tracked repo-relative `packDir` is now read at the pinned `base_sha` via `pack::load_for_config_at_ref` for run start, worker/validator prompts and the final gate's pack gates, with absolute and untracked packs still loading from disk; and engine-written `orchestrator.decision` events no longer clear queued operator messages — only the consult and blocked-milestone turns consume what their prompt showed. See `docs/pack-contract.md` and `docs/notes/empty-deliverable-safety-net.md`. No gate order or verdict rule changed beyond what is described here.
 
@@ -463,7 +476,13 @@ POSIX syntax points at the contract, not at the work.
 `host-shell-syntax`, `passes-on-base` (approval only), `env-sensitive` and
 `swallowed-output`. All are advisory: they record a verdict in the approval
 decision, in plan.md and at the final gate, and never refuse approval or add
-findings. `swallowed-output` flags an assertion shape that leaves no
+findings. A seventh, `uncovered-standard-gate`
+(`contract_standard_gates.rs`), is approval only and only appears when the
+operator has configured `standardGates`: advisory, like the rest, it
+compares the contract's command assertions against that configured list and
+records which configured gates the contract leaves uncovered. See
+[docs/notes/contract-standard-gates.md](../../notes/contract-standard-gates.md)
+for the matching rule and scope. `swallowed-output` flags an assertion shape that leaves no
 evidence on failure — a command whose own stdout/stderr never reaches the
 gate's own stdout or stderr, such as `NAME=$(cmd 2>&1) && printf '%s' "$NAME"
 | grep -q …` (captured but never printed) or `cmd 2>&1 | grep -qE …` (piped

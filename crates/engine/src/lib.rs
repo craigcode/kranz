@@ -41,6 +41,7 @@ pub mod contract_health;
 pub mod contract_lint;
 pub(crate) mod contract_scope;
 pub(crate) mod contract_shell;
+pub(crate) mod contract_standard_gates;
 pub mod contract_sweep;
 pub(crate) mod contract_timeout;
 pub mod corpus_export;

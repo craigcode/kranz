@@ -103,12 +103,14 @@ pub const SCHEMA_STANDARDS: u32 = 4;
 /// External evaluator declarations, additive to the schema-4 contract.
 pub const SCHEMA_EVALUATORS: u32 = 5;
 
-/// Engine gate names a pack gate may never claim. The first six are the
-/// contract-defect floor gates ([`crate::contract_gates`]); `merge-gate-suite`
-/// is the repo-owned merge gate ([`crate::merge_gate::MergeSuiteGate`]).
-/// Sharing a name would make a pack verdict indistinguishable from a floor
-/// verdict in every report — the one way a pack could appear to displace the
-/// floor — so it fails closed at load.
+/// Engine gate names a pack gate may never claim. The first seven are the
+/// contract-defect gates ([`crate::contract_gates`]), including the
+/// approval-only `uncovered-standard-gate`
+/// ([`crate::contract_standard_gates`]); `merge-gate-suite` is the
+/// repo-owned merge gate ([`crate::merge_gate::MergeSuiteGate`]). Sharing a
+/// name would make a pack verdict indistinguishable from a floor verdict in
+/// every report — the one way a pack could appear to displace the floor —
+/// so it fails closed at load.
 pub const RESERVED_GATE_NAMES: &[&str] = &[
     crate::contract_gates::VACUOUS_FILTER,
     crate::contract_gates::WRONG_POLARITY,
@@ -116,6 +118,7 @@ pub const RESERVED_GATE_NAMES: &[&str] = &[
     crate::contract_gates::PASSES_ON_BASE,
     crate::contract_gates::ENV_SENSITIVE,
     crate::contract_gates::SWALLOWED_OUTPUT,
+    crate::contract_gates::UNCOVERED_STANDARD_GATE,
     "merge-gate-suite",
 ];
 
@@ -1301,6 +1304,14 @@ kind = "local-dir"
     fn swallowed_output_name_is_reserved_for_packs() {
         let manifest =
             "[pack]\nname = \"x\"\nschema = 3\n\n[[gate]]\nname = \"swallowed-output\"\ncommand = \"true\"\n";
+        let (_tmp, dir) = pack_dir_with(manifest, &[]);
+        let err = Pack::load(&dir).expect_err("must fail");
+        assert!(err.contains("reserved for an engine floor gate"), "{err}");
+    }
+
+    #[test]
+    fn standard_gates_reserved_pack_gate_name_is_refused() {
+        let manifest = "[pack]\nname = \"x\"\nschema = 3\n\n[[gate]]\nname = \"uncovered-standard-gate\"\ncommand = \"true\"\n";
         let (_tmp, dir) = pack_dir_with(manifest, &[]);
         let err = Pack::load(&dir).expect_err("must fail");
         assert!(err.contains("reserved for an engine floor gate"), "{err}");

@@ -2,8 +2,9 @@
 title: Glossary
 owner: mixed
 freshness: check-on-touch
-last_verified: 2026-12-06
+last_verified: 2026-12-07
 verified_against:
+  - crates/engine/src/contract_standard_gates.rs
   - crates/engine/src/command_output.rs
   - crates/engine/src/contract_timeout.rs
   - crates/engine/src/contract_lint.rs
@@ -27,6 +28,13 @@ verified_against:
   - crates/slack/src/format.rs
   - AGENTS.md
 ---
+
+Rechecked 2026-12-07 (UTC) against the `standardGates` config key
+(`types.rs`'s `MissionConfig::standard_gates`, config.rs validation) and the
+new approval-only `uncovered-standard-gate` report
+(`contract_standard_gates.rs`, new, wired into `orchestrator.rs`'s
+`approve_plan`). Nothing this note states changed. See
+`docs/notes/contract-standard-gates.md`.
 
 Rechecked 2026-12-06 (UTC) against the milestone-round harness-fault rule: `orchestrator.rs` now blocks a validation round when a due contract command could not start, was rejected by the shell, or fails with the same digest after a fix cycle, and `findings.rs` documents that `command-assertion` findings also come from milestone rounds. `validation/gates.md` describes the rule. Nothing this note states changed.
 
