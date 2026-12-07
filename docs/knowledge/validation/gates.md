@@ -78,6 +78,17 @@ verified_against:
   - docs/pack-contract.md
 ---
 
+Rechecked 2026-12-07 (UTC) against the disk-floor resume change
+(`orchestrator.rs`'s `handle_blocked`, `disk_footprint.rs`,
+`escalation_metrics.rs`): a milestone blocked with the typed cause
+engine/disk is re-measured on the next run and continues once free space is
+back at or above the live `diskFloorBytes` floor, without consuming a fix
+cycle, without a worker respawn, and without counting as an operator
+intervention; the engine records the measured free space and floor as an
+`orchestrator.decision`. No gate, gate order or verdict rule changed; every
+other block still reaches `MilestoneBlocked` and waits for guidance as
+described below. See `architecture/mission-pipeline.md`.
+
 Rechecked 2026-12-07 (UTC): added the approval-only `uncovered-standard-gate`
 report (`contract_standard_gates.rs`, new) to the named-gate list below. It
 compares the contract's `command` assertions against an operator-configured

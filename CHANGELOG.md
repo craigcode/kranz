@@ -5,6 +5,13 @@ Notable user-visible changes are documented here. This project follows
 
 ## Unreleased
 
+- Fixed: a milestone blocked solely by the disk floor (typed cause
+  engine/disk) now re-measures free space on the worktree volume at the top
+  of the next `kranz run` and continues automatically, without operator
+  guidance, once it is back at or above `diskFloorBytes`; the engine records
+  the measured free space and floor as an `orchestrator.decision`, spends no
+  fix cycle, and respawns no worker. Every other blocked milestone still
+  waits for guidance as before.
 - Fixed: `MissionEngine::emit_event` no longer writes `state.json` while a
   stream delta is still buffered and not yet durable in `events.jsonl`,
   which could make `GET /api/missions/{id}/state` intermittently refuse a

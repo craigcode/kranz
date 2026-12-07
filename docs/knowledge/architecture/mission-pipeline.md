@@ -46,7 +46,21 @@ verified_against:
   - docs/design.md
   - crates/engine/src/orchestrator/finalization.rs
   - crates/engine/src/contract_sweep.rs
+  - crates/engine/src/disk_footprint.rs
+  - crates/engine/src/escalation_metrics.rs
 ---
+
+Rechecked 2026-12-07 (UTC) against the disk-floor resume change
+(`orchestrator.rs`'s `handle_blocked`, `disk_footprint.rs`,
+`escalation_metrics.rs`): on each run, a milestone whose latest block carries
+the typed cause engine/disk is re-measured before the loop consults the
+operator; when free space on the worktree volume is back at or above the live
+`diskFloorBytes` floor (or the floor is 0), the engine records an
+`orchestrator.decision` naming the figures, emits `milestone.unblocked` with
+block context engine/disk, and continues without a fix cycle or worker
+respawn — otherwise it records the figures and stays blocked. Every other
+block is unchanged. The run-loop paragraph above now describes this
+exception; see `validation/gates.md` and `decisions/inviolable-invariants.md`.
 
 Rechecked 2026-12-07 (UTC) against the `standardGates` config key
 (`types.rs`'s `MissionConfig::standard_gates`, additive) and the new
@@ -374,8 +388,17 @@ is further held to the runtime-knob allowlist (`PatchSource::Inbox`), so
 consent-bearing keys still need an operator surface. The loop then returns on
 Complete/Failed; parks while Paused
 or while a revision/capability grant awaits a human decision; then finds the
-first incomplete milestone (none ⇒ `final_gate`). A Blocked milestone waits
-for guidance; queued messages consult the orchestrator; a Pending milestone
+first incomplete milestone (none ⇒ `final_gate`). A Blocked milestone is
+re-measured first: when its latest block carries the typed cause engine/disk
+(never matched by reason text), `handle_blocked` re-reads free space on the
+worktree volume and, if it is at or above the live `diskFloorBytes` floor (or
+the floor is 0), records an `orchestrator.decision` naming the measured free
+space and floor, emits `milestone.unblocked` with block context engine/disk,
+and continues from the boundary that blocked — validation re-runs, or the
+first feature starts — spending no fix cycle and respawning no worker;
+otherwise it records the current figures and the milestone stays blocked.
+Every other block still waits for guidance; queued messages consult the
+orchestrator; a Pending milestone
 records `start_sha`; then the next feature runs or the milestone enters
 `validation_round`. Parallel batches remain opt-in via
 `max_parallel_workers > 1`.

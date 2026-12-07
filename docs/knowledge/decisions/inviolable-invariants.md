@@ -47,6 +47,19 @@ verified_against:
   - crates/engine/src/events.rs
 ---
 
+Rechecked 2026-12-07 (UTC) against the disk-floor resume change
+(`orchestrator.rs`'s `handle_blocked`, `disk_footprint.rs`,
+`escalation_metrics.rs`): a milestone blocked with the typed cause
+engine/disk is re-measured on the next run and, once free space is back at
+or above the live `diskFloorBytes` floor, continues deterministically — the
+engine records the measured free space and floor as an `orchestrator.decision`
+and the resume is not counted as an operator intervention. Every other block
+still reaches the operator-consult path unchanged. No invariant changed: the
+engine still never acts without a recorded decision, and nothing here widens
+what the engine may do without human consent beyond the already-approved
+disk-floor measurement. See `architecture/mission-pipeline.md` and
+`validation/gates.md`.
+
 Rechecked 2026-12-07 (UTC) against the `standardGates` config key
 (`types.rs`'s `MissionConfig::standard_gates`, one additive
 `#[serde(default)]` field, contract files stay additive-only), the new
