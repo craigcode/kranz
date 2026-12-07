@@ -1,4 +1,6 @@
 ---
+state: done
+state-note: "Delivered by mission m-5d208e in craigcode/kranz#269 on 2026-12-06. The mission ended COMPLETE with 29 workspace tests failing, which its contract did not run; two fixes were made by hand on top (the runner opens the repository for pack loading only when a pack is configured, and one digest test fixture)."
 title: Read orchestrator inputs from approved or sealed sources
 priority: 3
 schedule: once

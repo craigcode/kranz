@@ -14,7 +14,9 @@ Seen on this workspace on 2026-12-05. `kranz clean --mission m-8b9251 --remove-i
 
 A command that names one mission and offers to delete twenty is a data-loss risk: the other directories hold event logs and runtime state for missions that are parked, blocked or still wanted as evidence.
 
-## D-X operator decision
+## D-X operator decision (DECIDED 2026-12-06: D-X1)
+
+The operator chose D-X1: `--remove-ignored` with `--mission` is scoped to the named mission. The options are kept for the record.
 
 What does `--remove-ignored` mean when `--mission` is given?
 
