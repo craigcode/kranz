@@ -2,8 +2,9 @@
 title: Inviolable invariants
 owner: agent
 freshness: check-on-touch
-last_verified: 2026-12-06
+last_verified: 2026-12-07
 verified_against:
+  - crates/engine/src/contract_standard_gates.rs
   - crates/engine/src/command_output.rs
   - crates/engine/src/permissions.rs
   - crates/engine/src/contract_timeout.rs
@@ -45,6 +46,16 @@ verified_against:
   - crates/engine/src/reducer.rs
   - crates/engine/src/events.rs
 ---
+
+Rechecked 2026-12-07 (UTC) against the `standardGates` config key
+(`types.rs`'s `MissionConfig::standard_gates`, one additive
+`#[serde(default)]` field, contract files stay additive-only), the new
+approval-only `uncovered-standard-gate` report
+(`contract_standard_gates.rs`, new, wired into `orchestrator.rs`'s
+`approve_plan`, advisory — approval is never refused over it), and its name
+added to `pack.rs`'s `RESERVED_GATE_NAMES` (a pack still cannot claim an
+engine floor gate name). No invariant changed. See
+`docs/notes/contract-standard-gates.md`.
 
 Rechecked 2026-12-06 (UTC) against the four trust-source changes: `final_gate` now also fails a mission whose net diff `base_sha..HEAD`, excluding mission-record paths (`contract_sweep::is_mission_record_path`), is empty even though non-meta commits exist (a commit plus its revert, or an `--allow-empty` commit); the orchestrator re-seed and the mission report now take the approved plan from the latest `plan.approved`/`plan.revised` event in the sealed log rather than `plan.json` on disk; an `orchestrator.decision` now clears queued operator messages only per its optional `consumedUserMessages` field, so engine-written decisions leave the queue alone and only the consult and blocked-milestone turns consume what their prompt showed; and a tracked repo-relative `packDir` is now read at the pinned `base_sha` (via `pack::load_for_config_at_ref`) for run start, worker/validator prompts and the final gate's pack gates, while absolute and untracked packs still load from disk. `docs/knowledge/validation/gates.md`, `docs/pack-contract.md` and `docs/notes/empty-deliverable-safety-net.md` describe these. No invariant changed; the empty-deliverable gate and the event-log invariants are tightened, not relaxed.
 
