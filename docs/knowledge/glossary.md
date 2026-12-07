@@ -29,6 +29,15 @@ verified_against:
   - AGENTS.md
 ---
 
+Rechecked 2026-12-07 (UTC) against the disk-floor resume change
+(`orchestrator.rs`'s `handle_blocked`, `disk_footprint.rs`,
+`escalation_metrics.rs`): a milestone blocked with the typed cause
+engine/disk is now re-measured and can continue on the next run without
+operator guidance once free space is back at or above the `diskFloorBytes`
+floor; this is not counted as an operator intervention. No term defined here
+changed; this glossary does not define "Blocked". See
+`architecture/mission-pipeline.md`.
+
 Rechecked 2026-12-07 (UTC) against the `standardGates` config key
 (`types.rs`'s `MissionConfig::standard_gates`, config.rs validation) and the
 new approval-only `uncovered-standard-gate` report

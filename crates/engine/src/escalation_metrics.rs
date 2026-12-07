@@ -223,13 +223,18 @@ pub(crate) fn grant_kind_str(kind: &crate::types::GrantKind) -> &'static str {
     }
 }
 
-/// True for an engine-owned workspace-gate lift. Typed context is authoritative;
-/// only legacy events without context use the historical exact reason. `pub(crate)` so the provenance
-/// replay excludes the same lift from its human-decision chain — one
-/// classification rule, no drift between the two folds.
+/// True for an engine-owned lift: a workspace-gate lift, or the engine's own
+/// disk-floor re-measurement on resume (`handle_blocked`). Typed context is
+/// authoritative; only legacy events without context use the historical
+/// exact reason. `pub(crate)` so the provenance replay excludes the same
+/// lift from its human-decision chain — one classification rule, no drift
+/// between the two folds.
 pub(crate) fn is_engine_lift(reason: &str, context: Option<&crate::types::BlockContext>) -> bool {
     match context {
-        Some(context) => context.is_workspace_gate(),
+        Some(context) => {
+            context.is_workspace_gate()
+                || *context == crate::types::BlockContext::engine(crate::types::BlockCause::Disk)
+        }
         None => reason == crate::workspace_gate::GATE_LIFT_REASON,
     }
 }
@@ -1150,6 +1155,75 @@ mod tests {
         ];
         let fold = mission_escalation("m-1", &events);
         assert_eq!(fold.interventions, 1);
+    }
+
+    #[test]
+    fn disk_floor_resume_engine_disk_unblock_is_not_an_operator_intervention() {
+        let disk_context = crate::types::BlockContext::engine(crate::types::BlockCause::Disk);
+        let fix_cycle_context =
+            crate::types::BlockContext::engine(crate::types::BlockCause::FixCycleCap);
+
+        assert!(is_engine_lift("disk floor cleared", Some(&disk_context)));
+        assert!(!is_engine_lift(
+            "operator said proceed",
+            Some(&crate::types::BlockContext::OPERATOR)
+        ));
+        assert!(!is_engine_lift(
+            "fix cycle cap lifted",
+            Some(&fix_cycle_context)
+        ));
+
+        let disk_events = vec![
+            ev(
+                1,
+                "m-1",
+                0,
+                EventKind::MilestoneBlocked {
+                    block_context: Some(disk_context),
+                    milestone_id: "ms-1".into(),
+                    reason: "disk floor reached at ms-1 validation: fake".into(),
+                },
+            ),
+            ev(
+                2,
+                "m-1",
+                1_000,
+                EventKind::MilestoneUnblocked {
+                    block_context: Some(disk_context),
+                    milestone_id: "ms-1".into(),
+                    reason: "disk floor cleared at ms-1: ...".into(),
+                    validator_guidance: None,
+                },
+            ),
+        ];
+        let counts = mission_interventions("m-1", &disk_events);
+        assert_eq!(counts.operator_unblocks, 0);
+
+        let operator_events = vec![
+            ev(
+                1,
+                "m-1",
+                0,
+                EventKind::MilestoneBlocked {
+                    block_context: Some(crate::types::BlockContext::OPERATOR),
+                    milestone_id: "ms-1".into(),
+                    reason: "blocked".into(),
+                },
+            ),
+            ev(
+                2,
+                "m-1",
+                1_000,
+                EventKind::MilestoneUnblocked {
+                    block_context: Some(crate::types::BlockContext::OPERATOR),
+                    milestone_id: "ms-1".into(),
+                    reason: "operator resolved".into(),
+                    validator_guidance: None,
+                },
+            ),
+        ];
+        let counts = mission_interventions("m-1", &operator_events);
+        assert_eq!(counts.operator_unblocks, 1);
     }
 
     #[test]

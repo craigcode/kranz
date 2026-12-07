@@ -15701,6 +15701,434 @@ async fn disk_footprint_floor_above_free_space_blocks_the_milestone() {
 }
 
 // ---------------------------------------------------------------------------
+// Disk-floor resume (mission m-efb2ff, f-1-2): a milestone blocked only on
+// the disk floor clears itself on the next `kranz run` once re-measured free
+// space meets the floor, with no operator message, no fix cycle, and no
+// worker respawn; every other block cause keeps today's behaviour.
+// ---------------------------------------------------------------------------
+
+/// A disk-floor block raised only at the validation boundary (the floor was
+/// clear at milestone start, then raised mid-milestone) clears itself on
+/// resume once the floor is lowered back below the re-measured free space:
+/// no operator message is needed, the validator starts directly, no worker
+/// is respawned, no fix feature is created, and the fix-cycle count stays at
+/// zero.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn disk_floor_resume_validation_block_clears_and_validation_starts_without_a_message() {
+    if !setup() {
+        return;
+    }
+    let (_dir, root) = init_repo();
+
+    // Phase 1: the floor is clear at milestone start (default Some(0)), then
+    // raised to an unreachable ceiling once the worker session starts — so
+    // only the validation-boundary check trips, exactly like
+    // `disk_floor_breached_only_at_validation_blocks_the_milestone`.
+    let cfg = MissionConfig {
+        skip_functional: false,
+        ..test_cfg()
+    };
+    let backend1 = Arc::new(MockBackend::with_scripts(vec![
+        worker_pass(),
+        orch_script(vec![dirty_tree_commit_as_is(), judgement("complete", "")]),
+    ]));
+    let mut engine = make_engine(&backend1, &root, cfg);
+    engine.approve_plan(simple_plan(1, vec![])).unwrap();
+    let paths = engine.paths().clone();
+    let mission_id = engine.mission_id().to_string();
+
+    let raised = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    {
+        let paths_cl = paths.clone();
+        let raised_cl = Arc::clone(&raised);
+        backend1.observe_start(move |_spec| {
+            if !raised_cl.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                control::enqueue(
+                    &paths_cl,
+                    &ControlCommand::ConfigChange {
+                        patch: json!({"diskFloorBytes": u64::MAX}),
+                    },
+                )
+                .unwrap();
+            }
+        });
+    }
+
+    let status = timeout(TEST_TIMEOUT, engine.run())
+        .await
+        .expect("run must not hang")
+        .unwrap();
+    assert_eq!(status, MissionStatus::Blocked);
+
+    let events = read_log(&paths);
+    let blocked = events
+        .iter()
+        .find_map(|e| match &e.kind {
+            EventKind::MilestoneBlocked {
+                milestone_id,
+                reason,
+                block_context,
+            } if milestone_id == "ms-1" => Some((e.seq, reason.clone(), *block_context)),
+            _ => None,
+        })
+        .expect("milestone.blocked for ms-1");
+    let block_seq = blocked.0;
+    assert_eq!(
+        blocked.2,
+        Some(BlockContext::engine(BlockCause::Disk)),
+        "block context must be the engine disk cause"
+    );
+    assert!(
+        blocked.1.contains("ms-1 validation"),
+        "reason must name the validation boundary: {}",
+        blocked.1
+    );
+    assert!(
+        !events.iter().any(|e| matches!(
+            &e.kind,
+            EventKind::WorkerSpawned {
+                role: Role::ValidatorScrutiny | Role::ValidatorFunctional,
+                ..
+            }
+        )),
+        "no validator must have run before the block"
+    );
+    drop(engine);
+
+    // Phase 2: lower the floor back below the re-measured free space, send
+    // NO operator message, and resume. The validator for the pending
+    // validation round starts first; the orchestrator session only runs for
+    // the completion lesson turn.
+    control::enqueue(
+        &paths,
+        &ControlCommand::ConfigChange {
+            patch: json!({"diskFloorBytes": 1}),
+        },
+    )
+    .unwrap();
+    let backend2 = Arc::new(MockBackend::with_scripts(vec![
+        validator_with(json!([])),
+        orch_script(vec![no_lesson()]),
+    ]));
+    let backend2_dyn: Arc<dyn AgentBackend> = Arc::clone(&backend2) as Arc<dyn AgentBackend>;
+    let mut engine = MissionEngine::resume(backend2_dyn, &root, &mission_id, LockForce::No)
+        .expect("resume mission");
+    engine.seed_worker_auth_verdict_for_test(AuthVerdict::Inconclusive);
+    let status = timeout(TEST_TIMEOUT, engine.run())
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "run must not hang; started specs: {:?}",
+                backend2
+                    .started_specs()
+                    .iter()
+                    .map(|s| &s.prompt)
+                    .collect::<Vec<_>>()
+            )
+        })
+        .unwrap();
+    assert_eq!(status, MissionStatus::Complete);
+
+    let fix_cycles = engine.state().mission.milestones[0].fix_cycles;
+    assert_eq!(
+        fix_cycles, 0,
+        "disk-floor resume must not consume a fix cycle"
+    );
+    drop(engine);
+
+    let events = read_log(&paths);
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(&e.kind, EventKind::UserMessage { .. })),
+        "disk-floor resume must not emit an operator message"
+    );
+
+    let unblock_seq = events
+        .iter()
+        .find_map(|e| match &e.kind {
+            EventKind::MilestoneUnblocked {
+                milestone_id,
+                block_context,
+                ..
+            } if milestone_id == "ms-1" && e.seq > block_seq => {
+                assert_eq!(
+                    *block_context,
+                    Some(BlockContext::engine(BlockCause::Disk)),
+                    "unblock must carry the engine disk cause"
+                );
+                Some(e.seq)
+            }
+            _ => None,
+        })
+        .expect("missing ms-1 MilestoneUnblocked after the block");
+
+    let decision_detail = events
+        .iter()
+        .find_map(|e| match &e.kind {
+            EventKind::OrchestratorDecision {
+                summary, detail, ..
+            } if e.seq > block_seq
+                && e.seq < unblock_seq
+                && summary.starts_with("disk floor cleared at ms-1") =>
+            {
+                Some(detail.clone())
+            }
+            _ => None,
+        })
+        .expect("missing 'disk floor cleared at ms-1' decision between block and unblock");
+    let detail: serde_json::Value =
+        serde_json::from_str(&decision_detail.expect("decision must carry detail")).unwrap();
+    assert!(detail["freeBytes"].as_u64().unwrap() >= 1);
+    assert_eq!(detail["floorBytes"].as_u64().unwrap(), 1);
+
+    let validating_seq = events
+        .iter()
+        .find_map(|e| match &e.kind {
+            EventKind::MilestoneValidating { milestone_id }
+                if milestone_id == "ms-1" && e.seq > unblock_seq =>
+            {
+                Some(e.seq)
+            }
+            _ => None,
+        })
+        .expect("missing ms-1 MilestoneValidating after the unblock");
+
+    assert!(
+        events.iter().any(|e| {
+            e.seq > validating_seq
+                && matches!(
+                    &e.kind,
+                    EventKind::WorkerSpawned {
+                        role: Role::ValidatorScrutiny | Role::ValidatorFunctional,
+                        ..
+                    }
+                )
+        }),
+        "a validator must start after the post-unblock MilestoneValidating"
+    );
+    assert!(
+        !events.iter().any(|e| {
+            e.seq > block_seq
+                && matches!(
+                    &e.kind,
+                    EventKind::WorkerSpawned {
+                        role: Role::Worker,
+                        ..
+                    }
+                )
+        }),
+        "no worker must be respawned by a disk-floor resume"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(&e.kind, EventKind::FixFeatureCreated { .. })),
+        "no fix feature must be created by a disk-floor resume"
+    );
+}
+
+/// A disk-floor block that is re-measured on resume but still below the
+/// (now-raised) floor stays blocked: a decision records the figures, but no
+/// unblock is emitted and no session starts at all.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn disk_floor_resume_still_below_floor_stays_blocked_and_starts_no_session() {
+    if !setup() {
+        return;
+    }
+    let (_dir, root) = init_repo();
+
+    // Phase 1: the floor is unreachable from the start, so the milestone
+    // blocks at the start boundary before any session runs.
+    let cfg = MissionConfig {
+        disk_floor_bytes: Some(u64::MAX),
+        ..test_cfg()
+    };
+    let backend1 = Arc::new(MockBackend::with_scripts(vec![]));
+    let mut engine = make_engine(&backend1, &root, cfg);
+    engine.approve_plan(simple_plan(1, vec![])).unwrap();
+    let status = timeout(TEST_TIMEOUT, engine.run())
+        .await
+        .expect("run must not hang")
+        .unwrap();
+    assert_eq!(status, MissionStatus::Blocked);
+    let mission_id = engine.mission_id().to_string();
+    let paths = engine.paths().clone();
+    drop(engine);
+
+    let block_seq = read_log(&paths)
+        .iter()
+        .find_map(|e| match &e.kind {
+            EventKind::MilestoneBlocked { milestone_id, .. } if milestone_id == "ms-1" => {
+                Some(e.seq)
+            }
+            _ => None,
+        })
+        .expect("milestone.blocked for ms-1");
+
+    // Phase 2: no control commands at all — the floor stays at u64::MAX.
+    let backend2 = Arc::new(MockBackend::with_scripts(vec![]));
+    let backend2_dyn: Arc<dyn AgentBackend> = Arc::clone(&backend2) as Arc<dyn AgentBackend>;
+    let mut engine = MissionEngine::resume(backend2_dyn, &root, &mission_id, LockForce::No)
+        .expect("resume mission");
+    engine.seed_worker_auth_verdict_for_test(AuthVerdict::Inconclusive);
+    let status = timeout(TEST_TIMEOUT, engine.run())
+        .await
+        .expect("run must not hang")
+        .unwrap();
+    assert_eq!(status, MissionStatus::Blocked);
+    drop(engine);
+
+    assert!(
+        backend2.started_specs().is_empty(),
+        "still-below-floor resume must not start any session"
+    );
+
+    let events = read_log(&paths);
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(&e.kind, EventKind::MilestoneUnblocked { .. })),
+        "must not unblock while still below the floor"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(&e.kind, EventKind::WorkerSpawned { .. })),
+        "must not spawn any session"
+    );
+
+    let decision_detail = events
+        .iter()
+        .find_map(|e| match &e.kind {
+            EventKind::OrchestratorDecision {
+                summary, detail, ..
+            } if e.seq > block_seq && summary.starts_with("disk floor still reached at ms-1") => {
+                Some(detail.clone())
+            }
+            _ => None,
+        })
+        .expect("missing 'disk floor still reached at ms-1' decision");
+    let detail: serde_json::Value =
+        serde_json::from_str(&decision_detail.expect("decision must carry detail")).unwrap();
+    assert_eq!(detail["floorBytes"].as_u64().unwrap(), u64::MAX);
+    assert!(detail["freeBytes"].is_number(), "{detail:?}");
+}
+
+/// A block from any other cause (here: the fix-cycle cap) is left entirely
+/// to today's behaviour: a resumed run with the disk floor met and no
+/// operator message starts no session and never unblocks the milestone.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn disk_floor_resume_other_block_cause_is_not_unblocked() {
+    if !setup() {
+        return;
+    }
+    let (_dir, root) = init_repo();
+
+    // Phase 1: block at the fix-cycle cap (same shape as
+    // `fix_id_unique_repair_then_finding_completes`'s phase 1): one fix
+    // round consumes the only cycle, a second failing round blocks the
+    // milestone.
+    let finding = json!([{
+        "subject": "part 1 works",
+        "severity": "major",
+        "evidence": "fmt check fails",
+        "suggestedFix": ""
+    }]);
+    let backend1 = Arc::new(MockBackend::with_scripts(vec![
+        worker_pass(),
+        orch_script(vec![
+            dirty_tree_commit_as_is(),
+            judgement("complete", ""),
+            fix_features(1),
+            dirty_tree_commit_as_is(),
+            judgement("complete", ""),
+            fix_features(1),
+        ]),
+        validator_with(finding.clone()),
+        worker_pass(),
+        validator_with(finding),
+    ]));
+    let cfg = MissionConfig {
+        skip_functional: false,
+        max_fix_cycles_per_milestone: 1,
+        ..test_cfg()
+    };
+    let mut engine = make_engine(&backend1, &root, cfg);
+    engine.approve_plan(simple_plan(1, vec![])).unwrap();
+    let status = timeout(TEST_TIMEOUT, engine.run())
+        .await
+        .expect("run must not hang")
+        .unwrap();
+    assert_eq!(status, MissionStatus::Blocked);
+    let mission_id = engine.mission_id().to_string();
+    let paths = engine.paths().clone();
+    drop(engine);
+
+    let blocked_context = read_log(&paths)
+        .iter()
+        .find_map(|e| match &e.kind {
+            EventKind::MilestoneBlocked {
+                milestone_id,
+                block_context,
+                ..
+            } if milestone_id == "ms-1" => Some(*block_context),
+            _ => None,
+        })
+        .expect("milestone.blocked for ms-1");
+    assert_ne!(
+        blocked_context,
+        Some(BlockContext::engine(BlockCause::Disk)),
+        "the fix-cycle-cap block must not carry the disk-floor cause"
+    );
+
+    // Phase 2: the disk floor is clearly met, and no operator message is
+    // sent — a disk-floor resume would ignore this block entirely, so it
+    // must stay blocked without starting any session.
+    control::enqueue(
+        &paths,
+        &ControlCommand::ConfigChange {
+            patch: json!({"diskFloorBytes": 1}),
+        },
+    )
+    .unwrap();
+    let backend2 = Arc::new(MockBackend::with_scripts(vec![]));
+    let backend2_dyn: Arc<dyn AgentBackend> = Arc::clone(&backend2) as Arc<dyn AgentBackend>;
+    let mut engine = MissionEngine::resume(backend2_dyn, &root, &mission_id, LockForce::No)
+        .expect("resume mission");
+    engine.seed_worker_auth_verdict_for_test(AuthVerdict::Inconclusive);
+    let status = timeout(TEST_TIMEOUT, engine.run())
+        .await
+        .expect("run must not hang")
+        .unwrap();
+    assert_eq!(status, MissionStatus::Blocked);
+    drop(engine);
+
+    assert!(
+        backend2.started_specs().is_empty(),
+        "a non-disk block must not start any session on resume"
+    );
+
+    let events = read_log(&paths);
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(&e.kind, EventKind::MilestoneUnblocked { .. })),
+        "a fix-cycle-cap block must not be unblocked by the disk-floor resume path"
+    );
+    assert!(
+        !events.iter().any(|e| matches!(
+            &e.kind,
+            EventKind::OrchestratorDecision { summary, .. } if summary.starts_with("disk floor cleared")
+        )),
+        "no disk-floor-cleared decision must be recorded for a non-disk block"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // uncovered-standard-gate at approval (D-X1): compares the contract's
 // command assertions against operator-configured `standardGates` and
 // records which configured gates the contract leaves uncovered. Advisory

@@ -272,6 +272,71 @@ pub fn footprint_summary(
     )
 }
 
+/// Decide, from the flushed event log, whether the latest block/unblock of
+/// `milestone_id` is a still-standing disk-floor block. Mirrors
+/// `workspace_gate::latest_block_is_gate_owned`'s reverse walk: the first
+/// `MilestoneBlocked`/`MilestoneUnblocked` for this milestone decides,
+/// earlier events are irrelevant. A block only counts when its typed
+/// `block_context` is exactly `engine/Disk` — a `None` context (legacy) or
+/// any other context is never matched by reason text, since the free-text
+/// reason is unstable and this must never misclassify an old or differently
+/// caused block as a disk-floor one.
+pub(crate) fn latest_block_is_disk_floor(
+    events: &[crate::events::Event],
+    milestone_id: &str,
+) -> bool {
+    events.iter().rev().find_map(|event| match &event.kind {
+        crate::events::EventKind::MilestoneBlocked {
+            milestone_id: id,
+            block_context,
+            ..
+        } if id == milestone_id => Some(
+            *block_context
+                == Some(crate::types::BlockContext::engine(
+                    crate::types::BlockCause::Disk,
+                )),
+        ),
+        crate::events::EventKind::MilestoneUnblocked {
+            milestone_id: id, ..
+        } if id == milestone_id => Some(false),
+        _ => None,
+    }) == Some(true)
+}
+
+/// Decision summary recorded when a disk-floor block clears on resume:
+/// free space, re-measured, is now at or above the floor.
+pub(crate) fn floor_cleared_summary(
+    milestone_id: &str,
+    free_bytes: Option<u64>,
+    floor_bytes: u64,
+) -> String {
+    let free_display = free_bytes
+        .map(render_bytes)
+        .unwrap_or_else(|| "unknown".to_string());
+    format!(
+        "disk floor cleared at {milestone_id}: {free_display} free, at or above the {} floor; \
+         resuming",
+        render_bytes(floor_bytes),
+    )
+}
+
+/// Decision summary recorded when a disk-floor block is re-measured on
+/// resume but free space is still below the floor.
+pub(crate) fn floor_still_below_summary(
+    milestone_id: &str,
+    free_bytes: Option<u64>,
+    floor_bytes: u64,
+) -> String {
+    let free_display = free_bytes
+        .map(render_bytes)
+        .unwrap_or_else(|| "unknown".to_string());
+    format!(
+        "disk floor still reached at {milestone_id}: {free_display} free, below the {} floor; \
+         staying blocked",
+        render_bytes(floor_bytes),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -442,5 +507,95 @@ mod tests {
             summary.starts_with("disk footprint at ms-1 start:"),
             "{summary}"
         );
+    }
+
+    fn ev(seq: u64, kind: crate::events::EventKind) -> crate::events::Event {
+        crate::events::Event {
+            seq,
+            ts: chrono::Utc::now(),
+            mission_id: "m-test".to_string(),
+            kind,
+        }
+    }
+
+    fn blocked(
+        seq: u64,
+        milestone_id: &str,
+        reason: &str,
+        block_context: Option<crate::types::BlockContext>,
+    ) -> crate::events::Event {
+        ev(
+            seq,
+            crate::events::EventKind::MilestoneBlocked {
+                block_context,
+                milestone_id: milestone_id.to_string(),
+                reason: reason.to_string(),
+            },
+        )
+    }
+
+    fn unblocked(seq: u64, milestone_id: &str) -> crate::events::Event {
+        ev(
+            seq,
+            crate::events::EventKind::MilestoneUnblocked {
+                block_context: Some(crate::types::BlockContext::engine(
+                    crate::types::BlockCause::Disk,
+                )),
+                milestone_id: milestone_id.to_string(),
+                reason: "disk floor cleared".to_string(),
+                validator_guidance: None,
+            },
+        )
+    }
+
+    #[test]
+    fn disk_floor_resume_latest_block_reads_the_typed_cause() {
+        let disk_reason = "disk floor reached at ms-1 validation: fake";
+
+        let events = vec![blocked(
+            1,
+            "ms-1",
+            disk_reason,
+            Some(crate::types::BlockContext::engine(
+                crate::types::BlockCause::Disk,
+            )),
+        )];
+        assert!(latest_block_is_disk_floor(&events, "ms-1"));
+
+        let events = vec![blocked(1, "ms-1", disk_reason, None)];
+        assert!(!latest_block_is_disk_floor(&events, "ms-1"));
+
+        let events = vec![blocked(
+            1,
+            "ms-1",
+            disk_reason,
+            Some(crate::types::BlockContext::engine(
+                crate::types::BlockCause::FixCycleCap,
+            )),
+        )];
+        assert!(!latest_block_is_disk_floor(&events, "ms-1"));
+
+        let events = vec![
+            blocked(
+                1,
+                "ms-1",
+                disk_reason,
+                Some(crate::types::BlockContext::engine(
+                    crate::types::BlockCause::Disk,
+                )),
+            ),
+            unblocked(2, "ms-1"),
+        ];
+        assert!(!latest_block_is_disk_floor(&events, "ms-1"));
+
+        let events = vec![blocked(
+            1,
+            "ms-2",
+            disk_reason,
+            Some(crate::types::BlockContext::engine(
+                crate::types::BlockCause::Disk,
+            )),
+        )];
+        assert!(!latest_block_is_disk_floor(&events, "ms-1"));
     }
 }
