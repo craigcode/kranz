@@ -34,7 +34,7 @@ Evidence behind the approved plan (roadmap M1 / repo-knowledge-store slice 1). C
 - diskFloorBytes is operator-only, refused from the project layer, runtime-patchable — `crates/engine/src/config.rs CONFIG_TRUST_RULES ~line 568`
 - There is no free-space test seam today; tests force a block with disk_floor_bytes = u64::MAX — `crates/engine/tests/mission_test.rs ~line 15640; orchestrator.rs ~line 12237`
 - .kranz/config.json is gitignored runtime config, so the mission cannot commit the repository's buildOutputDirs value — `docs/knowledge/operations/tracked-vs-runtime.md`
-- The volume had 33 GiB free at planning time, below the ~45 GiB the m-3d0d9a lesson recommends for workspace-wide gates — `df -h on /Users/craigmartin/Data/kranz`
+- The volume had 33 GiB free at planning time, below the ~45 GiB the m-3d0d9a lesson recommends for workspace-wide gates — `df -h on /work/kranz`
 
 ## Ambiguities & stale docs
 
