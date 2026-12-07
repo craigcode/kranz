@@ -28,6 +28,7 @@ pub mod agent_env;
 pub(crate) mod appcontainer_windows;
 pub mod auth_verify;
 pub mod backend_readiness;
+pub mod build_output;
 pub mod command_exec;
 pub mod command_output;
 pub mod command_result;

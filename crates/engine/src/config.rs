@@ -571,6 +571,18 @@ const CONFIG_TRUST_RULES: &[ConfigTrustRule] = &[
         "it sets the free-space floor below which the engine blocks a mission; a repository \
          may not set it, but the operator may change it on a running mission",
     ),
+    ConfigTrustRule::operator_only(
+        "buildOutputDirs",
+        PatchClass::Runtime,
+        "it names worktree directories the engine will delete; a repository may not set it, \
+         but the operator may change it on a running mission",
+    ),
+    ConfigTrustRule::operator_only(
+        "buildOutputMarginBytes",
+        PatchClass::Runtime,
+        "it tunes when the engine removes build output relative to the disk floor; a \
+         repository may not set it, but the operator may change it on a running mission",
+    ),
 ];
 
 fn config_trust_rule(normalized: &str) -> Option<&'static ConfigTrustRule> {
@@ -804,6 +816,7 @@ pub fn load(repo_root: &Path) -> Result<MissionConfig> {
     // carries it.
     cfg.disk_floor_bytes
         .get_or_insert(crate::disk_footprint::DEFAULT_DISK_FLOOR_BYTES);
+    validate_build_output_dirs(&cfg.build_output_dirs)?;
     validate_claude_binary(&cfg, repo_root)?;
     Ok(cfg)
 }
@@ -864,8 +877,11 @@ pub fn load_layers_with_roles(layers: &[(PathBuf, Layer)]) -> Result<MissionConf
         deep_merge(&mut merged, &patch);
     }
 
-    serde_json::from_value(merged)
-        .map_err(|e| EngineError::Config(format!("merged configuration does not deserialize: {e}")))
+    let cfg: MissionConfig = serde_json::from_value(merged).map_err(|e| {
+        EngineError::Config(format!("merged configuration does not deserialize: {e}"))
+    })?;
+    validate_build_output_dirs(&cfg.build_output_dirs)?;
+    Ok(cfg)
 }
 
 /// Recursively merge `patch` into `base`: objects merge key-wise, everything
@@ -1481,6 +1497,48 @@ pub fn validate(cfg: &MissionConfig) -> Result<()> {
         ));
     }
 
+    validate_build_output_dirs(&cfg.build_output_dirs)?;
+
+    Ok(())
+}
+
+/// Refuse a `buildOutputDirs` entry that is empty, absolute, escapes the
+/// worktree via `..`, contains a bare `.` or empty component (e.g. `a//b`),
+/// or contains a NUL byte. Public so the build-output removal feature can
+/// reuse the same safety check it was validated with.
+pub fn validate_build_output_dirs(dirs: &[String]) -> Result<()> {
+    for dir in dirs {
+        if dir.is_empty() {
+            return Err(EngineError::Config(
+                "buildOutputDirs entries must not be empty".to_string(),
+            ));
+        }
+        if dir.contains('\0') {
+            return Err(EngineError::Config(format!(
+                "buildOutputDirs entry {dir:?} must not contain a NUL byte"
+            )));
+        }
+        if dir.starts_with('/') || dir.starts_with('\\') {
+            return Err(EngineError::Config(format!(
+                "buildOutputDirs entry {dir:?} must be worktree-relative, not absolute"
+            )));
+        }
+        // Windows drive prefix, e.g. `C:\...` or `C:/...`.
+        let bytes = dir.as_bytes();
+        if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
+            return Err(EngineError::Config(format!(
+                "buildOutputDirs entry {dir:?} must be worktree-relative, not absolute"
+            )));
+        }
+        for component in dir.split(['/', '\\']) {
+            if component.is_empty() || component == "." || component == ".." {
+                return Err(EngineError::Config(format!(
+                    "buildOutputDirs entry {dir:?} must be a clean worktree-relative path \
+                     with no empty, \".\", or \"..\" components"
+                )));
+            }
+        }
+    }
     Ok(())
 }
 
@@ -3124,6 +3182,79 @@ mod tests {
         )
         .expect("diskFloorBytes must be runtime-patchable from the control inbox");
         assert_eq!(merged.disk_floor_bytes, Some(0));
+    }
+
+    #[test]
+    fn build_output_config_keys_round_trip() {
+        let json = serde_json::json!({
+            "buildOutputDirs": ["target", "build/out"],
+            "buildOutputMarginBytes": 42,
+        });
+        let cfg: MissionConfig = serde_json::from_value(json).unwrap();
+        assert_eq!(
+            cfg.build_output_dirs,
+            vec!["target".to_string(), "build/out".to_string()]
+        );
+        assert_eq!(cfg.build_output_margin_bytes, Some(42));
+        let back = serde_json::to_value(&cfg).unwrap();
+        assert_eq!(
+            back["buildOutputDirs"],
+            serde_json::json!(["target", "build/out"])
+        );
+        assert_eq!(back["buildOutputMarginBytes"], serde_json::json!(42));
+
+        let default = MissionConfig::default();
+        assert!(default.build_output_dirs.is_empty());
+        assert_eq!(default.build_output_margin_bytes, None);
+
+        assert_eq!(
+            crate::disk_footprint::effective_build_output_margin(None),
+            15 * 1024 * 1024 * 1024
+        );
+        assert_eq!(
+            crate::disk_footprint::effective_build_output_margin(Some(7)),
+            7
+        );
+    }
+
+    #[test]
+    fn build_output_config_keys_are_refused_from_the_project_layer() {
+        for (key, value) in [
+            ("buildOutputDirs", serde_json::json!(["target"])),
+            ("buildOutputMarginBytes", serde_json::json!(1024)),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let project = dir.path().join("project.json");
+            std::fs::write(&project, serde_json::json!({ key: value }).to_string()).unwrap();
+            let err = load_layers_with_roles(&[(project, Layer::Project)])
+                .expect_err(&format!("{key} must be refused from the project layer"));
+            let msg = err.to_string();
+            assert!(msg.contains(key), "the refusal must name the key: {msg}");
+        }
+    }
+
+    #[test]
+    fn build_output_config_keys_are_runtime_patchable_by_the_operator() {
+        let merged = apply_validated_patch_from(
+            &MissionConfig::default(),
+            &serde_json::json!({ "buildOutputDirs": ["target"], "buildOutputMarginBytes": 123 }),
+            PatchSource::Inbox,
+        )
+        .expect("buildOutputDirs/buildOutputMarginBytes must be runtime-patchable");
+        assert_eq!(merged.build_output_dirs, vec!["target".to_string()]);
+        assert_eq!(merged.build_output_margin_bytes, Some(123));
+    }
+
+    #[test]
+    fn build_output_config_rejects_unsafe_entries() {
+        for bad in ["", "/abs", "../x", "a/../b", ".", "a//b"] {
+            let err = validate_build_output_dirs(&[bad.to_string()])
+                .expect_err(&format!("{bad:?} must be refused"));
+            let msg = err.to_string();
+            assert!(msg.contains("buildOutputDirs"), "{msg}");
+        }
+        validate_build_output_dirs(&["target".to_string(), "build/out".to_string()])
+            .expect("target and build/out must be accepted");
     }
 
     #[test]
