@@ -33,7 +33,8 @@ schema = 3                  # required: 2 (base manifest), 3 (contract),
 name = "lint-rules"         # required, unique among gates; engine floor
                             # names (vacuous-filter, wrong-polarity,
                             # passes-on-base, env-sensitive,
-                            # merge-gate-suite) are reserved
+                            # uncovered-standard-gate, merge-gate-suite)
+                            # are reserved
 command = "./lint.sh"       # required, non-empty, single line
 # kind = "deterministic"    # optional; the ONLY accepted value. Packs may
                             # not declare model-judged gates in this slice —
@@ -152,7 +153,8 @@ offending field** — never a silently-skipped section:
 - empty value (gate command, names, checklist items)
 - duplicate names within a section
 - `kind = "model-judged"` (or anything but `deterministic`)
-- a gate name reserved for an engine floor gate
+- a gate name reserved for an engine floor gate (e.g. `vacuous-filter`,
+  `uncovered-standard-gate`, `merge-gate-suite`)
 - prompt: both/neither of `text`/`textFile`, an unsupported role target
   (orchestrator is engine-only in this slice), a `textFile` that escapes
   the pack or cannot be read

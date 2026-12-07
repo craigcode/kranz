@@ -307,6 +307,21 @@ neither can strip a safety floor, so they are not findings:
   600-second default; every value is clamped to 1..=14400 regardless of
   source (`crates/engine/src/contract_timeout.rs`). Validation rounds and
   the final gate resolve and enforce the same limit.
+- **`standardGates`** (config.rs, `crates/engine/src/contract_standard_gates.rs`):
+  the repository's standard gate commands, compared at plan approval against
+  the contract's command assertions to record which configured gates the
+  contract leaves uncovered (the advisory `uncovered-standard-gate`
+  `gate.result`, D-X1). A repository-layer list REPLACES the global one
+  wholesale, like every other config array here — but this is an accepted
+  exception rather than a finding: the check is purely advisory (it never
+  executes any configured command and never refuses approval), so a
+  repository narrowing or clearing the operator's global list cannot make
+  anything unsafe run — it only changes which gap gets pointed out to the
+  approver. A per-repository standard-gate list legitimately differs from a
+  global default one, unlike a safety floor such as a deny list. Absent or
+  empty means no gate and no `gate.result`. A blank entry is refused at
+  validation; not runtime-patchable. See
+  [docs/notes/contract-standard-gates.md](notes/contract-standard-gates.md).
 - **`diskFloorBytes`**: the free-space floor, in bytes, on the integration
   worktree's volume. When no config file sets it, `config::load` applies
   `disk_footprint::DEFAULT_DISK_FLOOR_BYTES` (5 GiB); `0` disables the

@@ -5,6 +5,13 @@ Notable user-visible changes are documented here. This project follows
 
 ## Unreleased
 
+- Added: a `standardGates` config key (global or per-repository, list
+  replaces wholesale) naming the repository's standard gate commands. At
+  plan approval, the engine compares the contract's command assertions
+  against this list and records which configured gates the contract leaves
+  uncovered as an advisory, approval-only `uncovered-standard-gate`
+  `gate.result` — approval is never refused over it. See
+  `docs/notes/contract-standard-gates.md`.
 - Fixed: the final gate now also fails a mission whose non-meta commits
   cancel out — a commit immediately reverted, or an `--allow-empty` commit —
   by diffing the two trees directly and excluding mission-record paths,

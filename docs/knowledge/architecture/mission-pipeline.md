@@ -2,8 +2,9 @@
 title: Mission pipeline & event-sourced core
 owner: agent
 freshness: check-on-touch
-last_verified: 2026-12-06
+last_verified: 2026-12-07
 verified_against:
+  - crates/engine/src/contract_standard_gates.rs
   - crates/engine/src/command_output.rs
   - crates/engine/src/contract_timeout.rs
   - crates/engine/src/contract_lint.rs
@@ -46,6 +47,14 @@ verified_against:
   - crates/engine/src/orchestrator/finalization.rs
   - crates/engine/src/contract_sweep.rs
 ---
+
+Rechecked 2026-12-07 (UTC) against the `standardGates` config key
+(`types.rs`'s `MissionConfig::standard_gates`, additive) and the new
+approval-time `uncovered-standard-gate` report
+(`contract_standard_gates.rs`, new) wired into `orchestrator.rs`'s
+`approve_plan` alongside the other named contract gates: additive only,
+nothing this note states about the plan-approval pipeline changed. See
+`validation/gates.md` and `docs/notes/contract-standard-gates.md`.
 
 Rechecked 2026-12-06 (UTC) against the empty-deliverable tightening (feature f-1-1): `final_gate` now also fails a mission whose net diff `base_sha..HEAD`, excluding mission-record paths (`contract_sweep::is_mission_record_path`), is empty even though non-meta commits exist — a commit plus its revert, or an `--allow-empty` commit. See `validation/gates.md` and `decisions/inviolable-invariants.md`. Nothing else this note states changed.
 

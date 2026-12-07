@@ -1692,6 +1692,15 @@ impl MissionEngine {
             &self.paths.repo_root,
             &validation_shell,
         );
+        // uncovered-standard-gate (D-X1, advisory only, approval-only):
+        // compares the contract's command assertions against the
+        // operator-configured `standardGates` list and records which
+        // configured gates the contract leaves uncovered. Empty when no
+        // list is configured.
+        gate_reports.extend(crate::contract_standard_gates::standard_gate_reports(
+            &plan.validation_contract,
+            &self.state.config.standard_gates,
+        ));
         gate_reports.extend(control_reports);
         self.external_plan_checks(&plan, &base_sha, &gate_reports, actor)?;
 
@@ -1930,6 +1939,20 @@ impl MissionEngine {
                 contract_gates::render_gate_verdicts(&gate_reports)
             );
             self.emit_decision(&headline, Some(detail))?;
+        } else {
+            // The lint report is empty (e.g. a contract with no `check:
+            // command` assertions), so the branch above never fires — but a
+            // named contract gate (such as uncovered-standard-gate, D-X1)
+            // can still have failed and needs its own decision surfaced.
+            let failed_gates = contract_gates::failed_gate_names(&gate_reports);
+            if !failed_gates.is_empty() {
+                let headline = format!(
+                    "contract gates: named contract gate(s) failed: {} — advisory only",
+                    failed_gates.join(", ")
+                );
+                let detail = contract_gates::render_gate_verdicts(&gate_reports);
+                self.emit_decision(&headline, Some(detail))?;
+            }
         }
 
         Ok(())

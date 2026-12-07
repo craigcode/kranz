@@ -258,6 +258,17 @@ pub fn render_plan_markdown(
                 crate::contract_gates::render_gate_verdicts(gate_reports)
             );
         }
+    } else if !gate_reports.is_empty() {
+        // No `check: command` assertions means the lint report above is
+        // empty and its section never renders — but a named contract gate
+        // (such as uncovered-standard-gate, D-X1) can still have a verdict
+        // that needs surfacing in plan.md.
+        let _ = writeln!(md, "## Contract gates\n");
+        let _ = writeln!(
+            md,
+            "{}\n",
+            crate::contract_gates::render_gate_verdicts(gate_reports)
+        );
     }
 
     for (mi, m) in plan.milestones.iter().enumerate() {

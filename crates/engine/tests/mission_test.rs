@@ -10795,6 +10795,10 @@ async fn contract_gate_final_gate_decision_names_vacuous_green() {
 /// stated verdict, and the gate-local artefact handle. The events land
 /// AFTER plan.approved (the "Git first" invariant: no event until approval
 /// cannot fail) and before the advisory lint decision.
+///
+/// No `standardGates` configured here, so the approval-only
+/// `uncovered-standard-gate` gate is absent from this ladder; see the
+/// `standard_gates_approval_` tests for that gate's own ladder position.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn gate_result_events_record_the_approval_ladder() {
@@ -10961,6 +10965,11 @@ async fn gate_result_events_record_the_approval_ladder() {
 /// unix-only for the same reason as
 /// contract_gate_final_gate_decision_names_vacuous_green (the
 /// vacuous-green shape needs shell negation).
+///
+/// No `standardGates` configured here, so the approval-only
+/// `uncovered-standard-gate` gate is absent from this ladder; see the
+/// `standard_gates_approval_` / `standard_gates_final_gate_` tests for that
+/// gate's own ladder position.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn gate_result_events_record_the_final_gate_ladder() {
@@ -11026,6 +11035,119 @@ async fn gate_result_events_record_the_final_gate_ladder() {
             ("swallowed-output".to_string(), 4, "pass".to_string()),
         ],
         "the final-gate floor, in pipeline order, passes and failures alike"
+    );
+}
+
+/// `uncovered-standard-gate` (D-X1) is appended only in `approve_plan`
+/// (contract_standard_gates.rs) and is deliberately absent from
+/// `contract_gates::register_contract_gates`, which the final gate
+/// (orchestrator/finalization.rs) consults. That split is permanent, not an
+/// oversight: a plan revision can never remove or change an already-approved
+/// assertion (`ensure_contract_extends` in reducer.rs), so re-running the
+/// standard-gates comparison at the final gate could only ever disagree with
+/// the approval-time verdict by consulting `standardGates` config the
+/// approver never saw — which would make the final gate second-guess a
+/// decision the approver already made with full information. So the
+/// comparison runs exactly once, at approval, and is advisory there too
+/// (D-X1): it never blocks the mission.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn standard_gates_final_gate_ladder_omits_the_approval_only_gate() {
+    if !setup() {
+        return;
+    }
+    let (_dir, root) = init_repo();
+
+    let contract = vec![assertion(
+        "",
+        "marker absent",
+        Some("! grep -q landed-marker kranz-no-such-file.txt"),
+    )];
+    let backend = Arc::new(MockBackend::with_scripts(vec![
+        worker_pass(),
+        orch_script(vec![
+            dirty_tree_commit_as_is(),
+            judgement("complete", ""),
+            no_lesson(),
+        ]),
+    ]));
+    let cfg = MissionConfig {
+        standard_gates: vec!["cargo test --workspace".to_string()],
+        ..test_cfg()
+    };
+    let mut engine = make_engine(&backend, &root, cfg);
+    engine.approve_plan(simple_plan(1, contract)).unwrap();
+
+    let status = timeout(TEST_TIMEOUT, engine.run())
+        .await
+        .expect("run must not hang")
+        .unwrap();
+    assert_eq!(status, MissionStatus::Complete);
+
+    let paths = engine.paths().clone();
+    drop(engine);
+    let events = read_log(&paths);
+
+    let approval_uncovered: Vec<&EventKind> = events
+        .iter()
+        .map(|e| &e.kind)
+        .filter(|kind| {
+            matches!(
+                kind,
+                EventKind::GateResult {
+                    gate,
+                    surface,
+                    verdict,
+                    ..
+                } if gate == "uncovered-standard-gate"
+                    && *surface == kranz_engine::gate::GateSurface::Approval
+                    && serde_json::to_value(verdict).unwrap().as_str().unwrap() == "fail"
+            )
+        })
+        .collect();
+    assert_eq!(
+        approval_uncovered.len(),
+        1,
+        "approval records exactly one failing uncovered-standard-gate result: {events:?}"
+    );
+
+    let ladder: Vec<(String, u32, String)> = events
+        .iter()
+        .filter_map(|e| match &e.kind {
+            EventKind::GateResult {
+                gate,
+                surface,
+                index,
+                verdict,
+                ..
+            } if *surface == kranz_engine::gate::GateSurface::FinalGate => Some((
+                gate.clone(),
+                *index,
+                serde_json::to_value(verdict)
+                    .unwrap()
+                    .as_str()
+                    .unwrap()
+                    .to_string(),
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        ladder,
+        vec![
+            ("vacuous-filter".to_string(), 0, "pass".to_string()),
+            ("wrong-polarity".to_string(), 1, "fail".to_string()),
+            ("host-shell-syntax".to_string(), 2, "pass".to_string()),
+            ("env-sensitive".to_string(), 3, "pass".to_string()),
+            ("swallowed-output".to_string(), 4, "pass".to_string()),
+        ],
+        "the final-gate floor is unchanged by standardGates config"
+    );
+    assert!(
+        ladder
+            .iter()
+            .all(|(gate, ..)| gate != "uncovered-standard-gate"),
+        "uncovered-standard-gate is approval-only and must never reach the final-gate surface"
     );
 }
 
@@ -15575,5 +15697,251 @@ async fn disk_footprint_floor_above_free_space_blocks_the_milestone() {
             }
         )),
         "no worker must be spawned once the milestone is blocked on disk"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// uncovered-standard-gate at approval (D-X1): compares the contract's
+// command assertions against operator-configured `standardGates` and
+// records which configured gates the contract leaves uncovered. Advisory
+// only — approval is never refused over this report.
+// ---------------------------------------------------------------------------
+
+/// D-X1 approve-anyway: a configured standard gate the contract never
+/// exercises still records a FAIL gate.result, but `approve_plan` succeeds
+/// regardless — advisory only, never a block.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn standard_gates_approval_uncovered_gate_is_recorded_and_approval_proceeds() {
+    if !setup() {
+        return;
+    }
+    let (_dir, root) = init_repo();
+    let backend = Arc::new(MockBackend::new());
+    let cfg = MissionConfig {
+        standard_gates: vec!["cargo test --workspace".to_string()],
+        ..test_cfg()
+    };
+    let mut engine = make_engine(&backend, &root, cfg);
+
+    let contract = vec![assertion(
+        "",
+        "filtered test gate",
+        Some(
+            "out=$(cargo test -p kranz-engine --lib foo_ 2>&1); rc=$?; printf '%s\\n' \"$out\"; \
+             [ \"$rc\" -eq 0 ] && printf '%s\\n' \"$out\" | grep -qE 'test result: ok\\. [1-9]'",
+        ),
+    )];
+    let plan = simple_plan(1, contract);
+    let result = engine.approve_plan(plan);
+    assert!(result.is_ok(), "{result:?}");
+
+    let paths = engine.paths().clone();
+    drop(engine);
+    let events = read_log(&paths);
+
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e.kind, EventKind::PlanApproved { .. })),
+        "approval must succeed and record plan.approved"
+    );
+
+    let approved_seq = events
+        .iter()
+        .find(|e| matches!(e.kind, EventKind::PlanApproved { .. }))
+        .map(|e| e.seq)
+        .expect("plan.approved present");
+    let swallowed_output_seq = events
+        .iter()
+        .find(
+            |e| matches!(&e.kind, EventKind::GateResult { gate, .. } if gate == "swallowed-output"),
+        )
+        .map(|e| e.seq)
+        .expect("swallowed-output gate.result present");
+
+    let uncovered: Vec<&Event> = events
+        .iter()
+        .filter(|e| matches!(&e.kind, EventKind::GateResult { gate, .. } if gate == "uncovered-standard-gate"))
+        .collect();
+    assert_eq!(uncovered.len(), 1, "{uncovered:?}");
+    let event = uncovered[0];
+    let (surface, kind, index, verdict, detail) = match &event.kind {
+        EventKind::GateResult {
+            surface,
+            kind,
+            index,
+            verdict,
+            artefact_detail,
+            ..
+        } => (*surface, *kind, *index, *verdict, artefact_detail.clone()),
+        _ => unreachable!(),
+    };
+    assert_eq!(surface, kranz_engine::gate::GateSurface::Approval);
+    assert_eq!(kind, kranz_engine::gate::GateKind::Deterministic);
+    assert_eq!(index, 6, "follows the six approval floor gates");
+    assert_eq!(verdict, kranz_engine::gate::GateVerdict::Fail);
+    assert!(
+        detail
+            .unwrap_or_default()
+            .contains("cargo test --workspace"),
+        "{event:?}"
+    );
+    assert!(event.seq > approved_seq);
+    assert!(event.seq > swallowed_output_seq);
+
+    let decision_found = events.iter().any(|e| matches!(
+        &e.kind,
+        EventKind::OrchestratorDecision { summary, .. } if summary.contains("uncovered-standard-gate")
+    ));
+    assert!(decision_found, "decision must name uncovered-standard-gate");
+
+    let md = std::fs::read_to_string(paths.plan_md_file()).expect("plan.md written");
+    assert!(md.contains("uncovered-standard-gate"), "{md}");
+}
+
+/// A configured gate exercised bare, or in the anti-vacuity wrapper, is
+/// covered: the gate.result verdict is PASS either way.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn standard_gates_approval_bare_and_wrapped_gate_passes() {
+    if !setup() {
+        return;
+    }
+
+    for command in [
+        "cargo test --workspace".to_string(),
+        "out=$(cargo test --workspace 2>&1); rc=$?; printf '%s\\n' \"$out\"; \
+         [ \"$rc\" -eq 0 ] && printf '%s\\n' \"$out\" | grep -qE 'test result: ok\\. [1-9]'"
+            .to_string(),
+    ] {
+        let (_dir, root) = init_repo();
+        let backend = Arc::new(MockBackend::new());
+        let cfg = MissionConfig {
+            standard_gates: vec!["cargo test --workspace".to_string()],
+            ..test_cfg()
+        };
+        let mut engine = make_engine(&backend, &root, cfg);
+
+        let contract = vec![assertion("", "workspace test gate", Some(&command))];
+        let plan = simple_plan(1, contract);
+        let result = engine.approve_plan(plan);
+        assert!(result.is_ok(), "{result:?}");
+
+        let paths = engine.paths().clone();
+        drop(engine);
+        let events = read_log(&paths);
+
+        let verdict = events.iter().find_map(|e| match &e.kind {
+            EventKind::GateResult { gate, verdict, .. } if gate == "uncovered-standard-gate" => {
+                Some(*verdict)
+            }
+            _ => None,
+        });
+        assert_eq!(
+            verdict,
+            Some(kranz_engine::gate::GateVerdict::Pass),
+            "command: {command}"
+        );
+    }
+}
+
+/// A contract with no `check: command` assertions at all still records the
+/// uncovered-standard-gate verdict (FAIL at index 0 — there are no earlier
+/// command-based gates to exercise) and surfaces it in both the decision
+/// and plan.md.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn standard_gates_approval_contract_without_command_assertions_still_reports() {
+    if !setup() {
+        return;
+    }
+    let (_dir, root) = init_repo();
+    let backend = Arc::new(MockBackend::new());
+    let cfg = MissionConfig {
+        standard_gates: vec!["cargo test --workspace".to_string()],
+        ..test_cfg()
+    };
+    let mut engine = make_engine(&backend, &root, cfg);
+
+    let contract = vec![assertion("", "agent judgement only", None)];
+    let plan = simple_plan(1, contract);
+    let result = engine.approve_plan(plan);
+    assert!(result.is_ok(), "{result:?}");
+
+    let paths = engine.paths().clone();
+    drop(engine);
+    let events = read_log(&paths);
+
+    let (index, verdict) = events
+        .iter()
+        .find_map(|e| match &e.kind {
+            EventKind::GateResult {
+                gate,
+                index,
+                verdict,
+                ..
+            } if gate == "uncovered-standard-gate" => Some((*index, *verdict)),
+            _ => None,
+        })
+        .expect("uncovered-standard-gate gate.result present");
+    assert_eq!(
+        index, 0,
+        "no command assertions means no earlier floor gates ran"
+    );
+    assert_eq!(verdict, kranz_engine::gate::GateVerdict::Fail);
+
+    let decision_found = events.iter().any(|e| matches!(
+        &e.kind,
+        EventKind::OrchestratorDecision { summary, .. } if summary.contains("uncovered-standard-gate")
+    ));
+    assert!(decision_found, "decision must name uncovered-standard-gate");
+
+    let md = std::fs::read_to_string(paths.plan_md_file()).expect("plan.md written");
+    assert!(md.contains("uncovered-standard-gate"), "{md}");
+}
+
+/// Absence over invention: with no `standardGates` configured, no
+/// `uncovered-standard-gate` gate.result is ever recorded, and no decision
+/// mentions it.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn standard_gates_approval_unconfigured_records_no_gate() {
+    if !setup() {
+        return;
+    }
+    let (_dir, root) = init_repo();
+    let backend = Arc::new(MockBackend::new());
+    let mut engine = make_engine(&backend, &root, test_cfg());
+
+    let contract = vec![assertion(
+        "",
+        "filtered test gate",
+        Some(
+            "out=$(cargo test -p kranz-engine --lib foo_ 2>&1); rc=$?; printf '%s\\n' \"$out\"; \
+             [ \"$rc\" -eq 0 ] && printf '%s\\n' \"$out\" | grep -qE 'test result: ok\\. [1-9]'",
+        ),
+    )];
+    let plan = simple_plan(1, contract);
+    let result = engine.approve_plan(plan);
+    assert!(result.is_ok(), "{result:?}");
+
+    let paths = engine.paths().clone();
+    drop(engine);
+    let events = read_log(&paths);
+
+    assert!(
+        !events.iter().any(|e| matches!(
+            &e.kind,
+            EventKind::GateResult { gate, .. } if gate == "uncovered-standard-gate"
+        )),
+        "no standardGates configured means no gate.result for it"
+    );
+    assert!(
+        !events.iter().any(|e| matches!(
+            &e.kind,
+            EventKind::OrchestratorDecision { summary, .. } if summary.contains("uncovered-standard-gate")
+        )),
+        "no decision should mention uncovered-standard-gate when unconfigured"
     );
 }
