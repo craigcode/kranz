@@ -1,4 +1,6 @@
 ---
+state: done
+state-note: "Delivered by mission m-7ecb5a in craigcode/kranz#271 on 2026-12-06 with no changes on top. The check reports nothing until the operator sets standardGates in the config."
 title: Flag a plan whose contract leaves out the repository's standard gates
 priority: 2
 schedule: once
