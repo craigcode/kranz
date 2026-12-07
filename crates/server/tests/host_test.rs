@@ -231,7 +231,8 @@ async fn get_json(app: &axum::Router, uri: &str) -> (StatusCode, Value) {
     let value = if bytes.is_empty() {
         Value::Null
     } else {
-        serde_json::from_slice(&bytes).unwrap()
+        serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()))
     };
     (status, value)
 }
@@ -259,7 +260,8 @@ async fn post_json(
     let value = if bytes.is_empty() {
         Value::Null
     } else {
-        serde_json::from_slice(&bytes).unwrap()
+        serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()))
     };
     (status, value)
 }
@@ -1868,7 +1870,11 @@ async fn second_start_and_planning_turns_conflict_while_running() {
     assert_eq!(status, StatusCode::ACCEPTED);
     wait_for_status(&app, &id, "running").await;
     let (status, state) = get_json(&app, &format!("/api/missions/{id}/state")).await;
-    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "state route returned {status}: {state}"
+    );
     assert_eq!(state["mission"]["status"], "running");
 }
 
