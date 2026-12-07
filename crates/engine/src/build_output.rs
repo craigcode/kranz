@@ -1,5 +1,5 @@
 //! Symlink-safe, worktree-confined removal of operator-configured build
-//! output (ticket `mission-build-output-growth`).
+//! output (ticket `mission-build-output-bound`).
 //!
 //! This is a pure removal step: given a worktree root and the configured
 //! relative directories, it measures and removes each one that is safe to
@@ -40,6 +40,8 @@ pub enum RemovalOutcome {
     /// The entry exists but is not a directory.
     SkippedNotDirectory,
     /// Git tracks files under it; removing could delete mission work.
+    /// `tracked_files: 0` means the tracked-file check itself failed, which
+    /// is treated as tracked (fail closed).
     SkippedTracked { tracked_files: usize },
     /// The entry fails `buildOutputDirs` config validation.
     SkippedInvalid(String),
@@ -166,6 +168,9 @@ pub fn render_removals(removals: &[BuildOutputRemoval]) -> String {
                 RemovalOutcome::Absent => "skipped (absent)".to_string(),
                 RemovalOutcome::SkippedSymlink => "skipped (symlink)".to_string(),
                 RemovalOutcome::SkippedNotDirectory => "skipped (not a directory)".to_string(),
+                RemovalOutcome::SkippedTracked { tracked_files: 0 } => {
+                    "skipped (tracked-file check failed)".to_string()
+                }
                 RemovalOutcome::SkippedTracked { tracked_files } => {
                     format!("skipped (tracked files: {tracked_files})")
                 }
