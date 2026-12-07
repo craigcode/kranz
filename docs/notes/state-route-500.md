@@ -85,25 +85,28 @@ the following non-delta `OrchestratorDecision` drains the buffer, the second
 
 ## Cause
 
-Sequence of writes, both inside `MissionEngine::emit_event`
-(`crates/engine/src/orchestrator.rs:886-911`):
+Line numbers in this section refer to the pre-fix code as it stood at commit
+`60a9e555`; the upcoming engine fix will move them.
 
-1. `crates/engine/src/orchestrator.rs:897` — `self.log.append_with_redaction_audits(kind)`
+Sequence of writes, both inside `MissionEngine::emit_event`
+(`crates/engine/src/orchestrator.rs:889-915`):
+
+1. `crates/engine/src/orchestrator.rs:900` — `self.log.append_with_redaction_audits(kind)`
    is called. For a stream delta (`EventKind::WorkerMessage`,
    `is_stream_delta() == true`), `EventLog::append_redacting`
-   (`crates/engine/src/event_log.rs:836-842`) pushes the sealed line into
+   (`crates/engine/src/event_log.rs:850-858`) pushes the sealed line into
    `self.buffer` and returns **without** writing it to `events.jsonl` unless
-   the buffer has already aged past the throttle
-   (`crates/engine/src/event_log.rs:843-846`). With the default 250ms
-   throttle (`crates/engine/src/types.rs:1941`) — or the 5000ms used in the
-   repro to make the window observable — the bytes stay in memory only.
-2. `crates/engine/src/orchestrator.rs:898` — `reducer::apply(&mut self.state, &event)`
+   the buffer has already aged past the throttle, checked in the same block.
+   With the default 250ms throttle (`crates/engine/src/types.rs:1941`) — or
+   the 5000ms used in the repro to make the window observable — the bytes
+   stay in memory only.
+2. `crates/engine/src/orchestrator.rs:902` — `reducer::apply(&mut self.state, &event)`
    folds the event into in-memory `MissionState`, advancing `self.state.last_seq`
    to the new seq regardless of whether step 1 actually reached disk.
-3. `crates/engine/src/orchestrator.rs:902` — `reducer::write_snapshot(&self.state, &self.paths.state_file())`
+3. `crates/engine/src/orchestrator.rs:906` — `reducer::write_snapshot(&self.state, &self.paths.state_file())`
    is called **unconditionally** (not gated on whether the delta was
    buffered or drained). For a stream delta its `Err` is merely logged at
-   `crates/engine/src/orchestrator.rs:903-906`, but the call itself always
+   `crates/engine/src/orchestrator.rs:907-910`, but the call itself always
    runs first and, on `Ok`, `state.json` now claims `last_seq` for an event
    whose bytes are still sitting in `EventLog::buffer`, not in
    `events.jsonl`.
@@ -125,10 +128,10 @@ invariant the reader relies on: "the engine writes the log first, then the
 high-water mark, then `state.json`" — and that reading witnesses before the
 log means they can only ever be *behind* it. That invariant holds for every
 *non-delta* append (the `else` branch of `append_redacting`,
-`crates/engine/src/event_log.rs:858-868`, drains the buffer and
+`crates/engine/src/event_log.rs:859-871`, drains the buffer and
 `fsync`s before `state.json` is touched). It does **not** hold for a
 *buffered* stream delta: `write_snapshot` at
-`crates/engine/src/orchestrator.rs:902` runs on every `emit_event` call,
+`crates/engine/src/orchestrator.rs:906` runs on every `emit_event` call,
 delta or not, so `state.json` is written ahead of the log precisely in the
 case the invariant assumes can't happen. The witness is not merely *read*
 early — relative to the actual on-disk log bytes, it is *written* early.
@@ -173,19 +176,19 @@ lands in the gap.
   (`crates/engine/src/orchestrator.rs:935-947`) record how many queued
   operator messages a turn's prompt contained before the turn ran. This
   path still calls the ordinary `self.emit` →
-  `MissionEngine::emit_event` (`crates/engine/src/orchestrator.rs:886`), and
+  `MissionEngine::emit_event` (`crates/engine/src/orchestrator.rs:889`), and
   `OrchestratorDecision` is not a stream delta, so it drains the buffer and
   writes a mandatory snapshot like any other lifecycle event
-  (`crates/engine/src/event_log.rs:858-868`). It changes *what* gets
+  (`crates/engine/src/event_log.rs:859-871`). It changes *what* gets
   recorded, not the append/snapshot ordering that produces the race.
   Verdict: unrelated; not attempted as a repro target per the instructions.
 
 ## Proposed fix location
 
-In `MissionEngine::emit_event` (`crates/engine/src/orchestrator.rs:886-912`),
+In `MissionEngine::emit_event` (`crates/engine/src/orchestrator.rs:889-915`),
 never write a snapshot whose `last_seq` exceeds what is durably on disk: skip
 (or defer) the `reducer::write_snapshot` call at
-`crates/engine/src/orchestrator.rs:902` while `self.log.buffer_age()` is
+`crates/engine/src/orchestrator.rs:906` while `self.log.buffer_age()` is
 `Some` (i.e. while the just-applied event, or an earlier one, is still
 sitting in `EventLog::buffer`). The snapshot should instead be written once
 the buffer has actually drained (on the eventual non-delta append, or the
@@ -205,6 +208,19 @@ this out:
 alongside snapshot/log access in the same pattern as
 `crates/engine/src/orchestrator.rs:553` and `:661`; each should be checked
 for whether it, too, can write `state.json` ahead of an undrained buffer.)
+
+A `grep -rn write_snapshot crates/engine/src` turns up the remaining call
+sites of `reducer::write_snapshot` (excluding its definition in
+`reducer.rs` and the `orchestrator.rs:906` call already covered above),
+which should be audited the same way:
+
+- `crates/engine/src/mission_catalog.rs:198`
+- `crates/engine/src/standards_attestation.rs:221`
+- `crates/engine/src/standards_waiver.rs:560`
+- `crates/engine/src/orchestrator.rs:567`
+- `crates/engine/src/orchestrator.rs:713`
+- `crates/engine/src/orchestrator.rs:1336`
+- `crates/engine/src/merge/external.rs:99`
 
 No retry and no weakening of `rollback_result` is proposed — the refusal
 itself is correct given a witness that is genuinely ahead of the log; the
