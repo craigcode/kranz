@@ -1939,6 +1939,20 @@ impl MissionEngine {
                 contract_gates::render_gate_verdicts(&gate_reports)
             );
             self.emit_decision(&headline, Some(detail))?;
+        } else {
+            // The lint report is empty (e.g. a contract with no `check:
+            // command` assertions), so the branch above never fires — but a
+            // named contract gate (such as uncovered-standard-gate, D-X1)
+            // can still have failed and needs its own decision surfaced.
+            let failed_gates = contract_gates::failed_gate_names(&gate_reports);
+            if !failed_gates.is_empty() {
+                let headline = format!(
+                    "contract gates: named contract gate(s) failed: {} — advisory only",
+                    failed_gates.join(", ")
+                );
+                let detail = contract_gates::render_gate_verdicts(&gate_reports);
+                self.emit_decision(&headline, Some(detail))?;
+            }
         }
 
         Ok(())
