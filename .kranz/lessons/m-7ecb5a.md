@@ -1,0 +1,3 @@
+When a feature edits knowledge notes (`docs/knowledge/**`), spec it to keep re-running `cargo run --locked --package kranz -- knowledge-ref…
+
+When a feature edits knowledge notes (`docs/knowledge/**`), spec it to keep re-running `cargo run --locked --package kranz -- knowledge-refresh` until it exits 0, and size it for that. Rechecking a note makes stale any note that cites it in `verified_against`, such as `lessons.md` citing `inviolable-invariants.md`. It also bumps `last_verified` to the UTC date (`date -u +%F`), which can be a day ahead of local time. Keep the freshness pass in its own small feature, or leave turns for it, rather than adding it to the end of a large docs feature.
