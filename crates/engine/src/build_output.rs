@@ -1,0 +1,394 @@
+//! Symlink-safe, worktree-confined removal of operator-configured build
+//! output (ticket `mission-build-output-growth`).
+//!
+//! This is a pure removal step: given a worktree root and the configured
+//! relative directories, it measures and removes each one that is safe to
+//! remove, and reports what it did. It is not wired into the orchestrator —
+//! a later feature calls it at a milestone boundary when the disk floor is
+//! close.
+//!
+//! Reuses `disk_footprint`'s no-follow cap_std technique (open the parent
+//! ambient, then `open_dir_nofollow` each child) so a symlinked entry or a
+//! symlinked parent component is detected and refused rather than followed,
+//! and reuses `disk_footprint::measure_tree` to record the pre-removal size.
+
+use crate::config::validate_build_output_dirs;
+use crate::disk_footprint::{self, MILESTONE_WALK_LIMITS};
+use crate::error::Result;
+use cap_fs_ext::DirExt as _;
+use cap_std::ambient_authority;
+use cap_std::fs::Dir;
+use std::path::Path;
+
+/// One configured directory's removal outcome.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuildOutputRemoval {
+    pub dir: String,
+    pub outcome: RemovalOutcome,
+}
+
+/// What happened to a single configured `buildOutputDirs` entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemovalOutcome {
+    /// Removed. `bytes`/`complete` are the pre-removal size from
+    /// [`disk_footprint::measure_tree`].
+    Removed { bytes: u64, complete: bool },
+    /// Nothing exists at that path.
+    Absent,
+    /// The entry itself, or a parent path component, is a symlink.
+    SkippedSymlink,
+    /// The entry exists but is not a directory.
+    SkippedNotDirectory,
+    /// Git tracks files under it; removing could delete mission work.
+    SkippedTracked { tracked_files: usize },
+    /// The entry fails `buildOutputDirs` config validation.
+    SkippedInvalid(String),
+    /// An IO error occurred while removing.
+    Failed(String),
+}
+
+/// Remove each entry of `dirs` under `worktree_root`, in order, reporting
+/// what happened to each. `is_tracked` returns the number of git-tracked
+/// files under a relative dir; an `Err` is treated as "tracked" (fail
+/// closed). An empty `dirs` touches nothing and returns an empty `Vec`.
+pub fn remove_build_output(
+    worktree_root: &Path,
+    dirs: &[String],
+    is_tracked: &dyn Fn(&str) -> Result<usize>,
+) -> Vec<BuildOutputRemoval> {
+    dirs.iter()
+        .map(|dir| BuildOutputRemoval {
+            dir: dir.clone(),
+            outcome: remove_one(worktree_root, dir, is_tracked),
+        })
+        .collect()
+}
+
+fn remove_one(
+    worktree_root: &Path,
+    dir: &str,
+    is_tracked: &dyn Fn(&str) -> Result<usize>,
+) -> RemovalOutcome {
+    if let Err(err) = validate_build_output_dirs(std::slice::from_ref(&dir.to_string())) {
+        return RemovalOutcome::SkippedInvalid(err.to_string());
+    }
+
+    let root = match Dir::open_ambient_dir(worktree_root, ambient_authority()) {
+        Ok(d) => d,
+        Err(err) => return RemovalOutcome::Failed(err.to_string()),
+    };
+
+    let components: Vec<&str> = dir.split('/').collect();
+    let (parents, &[final_name]) = components.split_at(components.len() - 1) else {
+        return RemovalOutcome::SkippedInvalid(format!("{dir:?} has no final component"));
+    };
+
+    let mut current = root;
+    for component in parents {
+        match step_into(&current, component) {
+            Ok(Some(next)) => current = next,
+            Ok(None) => return RemovalOutcome::Absent,
+            Err(outcome) => return outcome,
+        }
+    }
+
+    let final_meta = match current.symlink_metadata(final_name) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return RemovalOutcome::Absent,
+        Err(err) => return RemovalOutcome::Failed(err.to_string()),
+    };
+    if final_meta.file_type().is_symlink() {
+        return RemovalOutcome::SkippedSymlink;
+    }
+    if !final_meta.is_dir() {
+        return RemovalOutcome::SkippedNotDirectory;
+    }
+
+    match is_tracked(dir) {
+        Ok(0) => {}
+        Ok(tracked_files) => return RemovalOutcome::SkippedTracked { tracked_files },
+        Err(_) => return RemovalOutcome::SkippedTracked { tracked_files: 0 },
+    }
+
+    let size = disk_footprint::measure_tree(&worktree_root.join(dir), MILESTONE_WALK_LIMITS);
+    match current.remove_dir_all(final_name) {
+        Ok(()) => RemovalOutcome::Removed {
+            bytes: size.bytes,
+            complete: size.complete,
+        },
+        Err(err) => RemovalOutcome::Failed(err.to_string()),
+    }
+}
+
+/// Open one non-final path component under `current`, no-follow. `Ok(None)`
+/// means the component does not exist (the whole entry is `Absent`); the
+/// `Err` variant carries the terminal outcome for a symlink or non-directory
+/// component.
+fn step_into(current: &Dir, component: &str) -> std::result::Result<Option<Dir>, RemovalOutcome> {
+    match current.symlink_metadata(component) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(RemovalOutcome::SkippedSymlink);
+            }
+            if !meta.is_dir() {
+                return Err(RemovalOutcome::SkippedNotDirectory);
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(RemovalOutcome::Failed(err.to_string())),
+    }
+    match current.open_dir_nofollow(component) {
+        Ok(next) => Ok(Some(next)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(RemovalOutcome::SkippedSymlink),
+    }
+}
+
+/// Count of git-tracked files under `rel_dir`, via [`crate::git_ops::GitRepo`].
+pub fn git_tracked_file_count(repo: &crate::git_ops::GitRepo, rel_dir: &str) -> Result<usize> {
+    repo.ls_files_tracked_count(rel_dir)
+}
+
+/// Render a decision-summary line per entry, e.g.
+/// `target: removed 1.2 GiB (1288490188 bytes); build: skipped (tracked files)`.
+pub fn render_removals(removals: &[BuildOutputRemoval]) -> String {
+    removals
+        .iter()
+        .map(|r| {
+            let detail = match &r.outcome {
+                RemovalOutcome::Removed { bytes, complete } => {
+                    let size = disk_footprint::render_size(disk_footprint::TreeSize {
+                        bytes: *bytes,
+                        complete: *complete,
+                    });
+                    format!("removed {size}")
+                }
+                RemovalOutcome::Absent => "skipped (absent)".to_string(),
+                RemovalOutcome::SkippedSymlink => "skipped (symlink)".to_string(),
+                RemovalOutcome::SkippedNotDirectory => "skipped (not a directory)".to_string(),
+                RemovalOutcome::SkippedTracked { tracked_files } => {
+                    format!("skipped (tracked files: {tracked_files})")
+                }
+                RemovalOutcome::SkippedInvalid(reason) => format!("skipped (invalid: {reason})"),
+                RemovalOutcome::Failed(reason) => format!("failed ({reason})"),
+            };
+            format!("{}: {detail}", r.dir)
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::{Command, Output};
+
+    fn never_tracked(_: &str) -> Result<usize> {
+        Ok(0)
+    }
+
+    #[test]
+    fn build_output_removal_removes_a_configured_directory_and_reports_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let worktree = dir.path();
+        std::fs::create_dir_all(worktree.join("target").join("nested")).unwrap();
+        std::fs::write(worktree.join("target").join("top"), [0_u8; 10]).unwrap();
+        std::fs::write(
+            worktree.join("target").join("nested").join("leaf"),
+            [0_u8; 20],
+        )
+        .unwrap();
+        std::fs::create_dir_all(worktree.join("src")).unwrap();
+        std::fs::write(worktree.join("src").join("main.rs"), b"fn main() {}").unwrap();
+
+        let dirs = vec!["target".to_string()];
+        let removals = remove_build_output(worktree, &dirs, &never_tracked);
+
+        assert_eq!(removals.len(), 1);
+        assert_eq!(removals[0].dir, "target");
+        assert_eq!(
+            removals[0].outcome,
+            RemovalOutcome::Removed {
+                bytes: 30,
+                complete: true
+            }
+        );
+        assert!(!worktree.join("target").exists());
+        assert!(worktree.join("src").join("main.rs").exists());
+    }
+
+    #[test]
+    fn build_output_removal_with_no_configured_dirs_removes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let worktree = dir.path();
+        std::fs::create_dir_all(worktree.join("target")).unwrap();
+        std::fs::write(worktree.join("target").join("x"), b"data").unwrap();
+        std::fs::create_dir_all(worktree.join("src")).unwrap();
+        std::fs::write(worktree.join("src").join("main.rs"), b"fn main() {}").unwrap();
+
+        let removals = remove_build_output(worktree, &[], &never_tracked);
+
+        assert!(removals.is_empty());
+        assert!(worktree.join("target").join("x").exists());
+        assert!(worktree.join("src").join("main.rs").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn build_output_removal_never_follows_a_symlinked_entry() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let worktree = dir.path();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("file"), b"secret").unwrap();
+        symlink(outside.path(), worktree.join("target")).unwrap();
+
+        let dirs = vec!["target".to_string()];
+        let removals = remove_build_output(worktree, &dirs, &never_tracked);
+
+        assert_eq!(removals[0].outcome, RemovalOutcome::SkippedSymlink);
+        assert!(outside.path().join("file").exists());
+        assert!(worktree.join("target").exists());
+        assert!(std::fs::symlink_metadata(worktree.join("target"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn build_output_removal_never_follows_a_symlinked_parent() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let worktree = dir.path();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(outside.path().join("out")).unwrap();
+        std::fs::write(outside.path().join("out").join("file"), b"secret").unwrap();
+        symlink(outside.path(), worktree.join("build")).unwrap();
+
+        let dirs = vec!["build/out".to_string()];
+        let removals = remove_build_output(worktree, &dirs, &never_tracked);
+
+        assert_eq!(removals[0].outcome, RemovalOutcome::SkippedSymlink);
+        assert!(outside.path().join("out").join("file").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn build_output_removal_symlink_inside_does_not_reach_outside() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let worktree = dir.path();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("file"), b"secret").unwrap();
+        std::fs::create_dir_all(worktree.join("target")).unwrap();
+        std::fs::write(worktree.join("target").join("real"), [0_u8; 5]).unwrap();
+        symlink(outside.path(), worktree.join("target").join("escape")).unwrap();
+
+        let dirs = vec!["target".to_string()];
+        let removals = remove_build_output(worktree, &dirs, &never_tracked);
+
+        assert!(matches!(
+            removals[0].outcome,
+            RemovalOutcome::Removed { .. }
+        ));
+        assert!(!worktree.join("target").exists());
+        assert!(outside.path().exists());
+        assert!(outside.path().join("file").exists());
+    }
+
+    #[test]
+    fn build_output_removal_skips_a_directory_with_tracked_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let worktree = dir.path();
+        std::fs::create_dir_all(worktree.join("target")).unwrap();
+        std::fs::write(worktree.join("target").join("x"), b"data").unwrap();
+
+        let dirs = vec!["target".to_string()];
+        let removals = remove_build_output(worktree, &dirs, &|_| Ok(2));
+        assert_eq!(
+            removals[0].outcome,
+            RemovalOutcome::SkippedTracked { tracked_files: 2 }
+        );
+        assert!(worktree.join("target").join("x").exists());
+
+        let removals = remove_build_output(worktree, &dirs, &|_| {
+            Err(crate::error::EngineError::Git("boom".to_string()))
+        });
+        assert!(matches!(
+            removals[0].outcome,
+            RemovalOutcome::SkippedTracked { .. }
+        ));
+        assert!(worktree.join("target").join("x").exists());
+    }
+
+    #[test]
+    fn build_output_removal_refuses_invalid_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let worktree = dir.path();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("important"), b"keep").unwrap();
+
+        let dirs = vec!["../outside".to_string(), "/abs".to_string()];
+        let removals = remove_build_output(worktree, &dirs, &never_tracked);
+
+        assert_eq!(removals.len(), 2);
+        assert!(matches!(
+            removals[0].outcome,
+            RemovalOutcome::SkippedInvalid(_)
+        ));
+        assert!(matches!(
+            removals[1].outcome,
+            RemovalOutcome::SkippedInvalid(_)
+        ));
+        assert!(outside.path().join("important").exists());
+    }
+
+    fn test_git(root: &Path, args: &[&str]) -> Output {
+        Command::new("git")
+            .args(args)
+            .current_dir(root)
+            .output()
+            .expect("spawn git")
+    }
+
+    fn init_test_repo(root: &Path) {
+        if !test_git(root, &["init", "-b", "main"]).status.success() {
+            assert!(test_git(root, &["init"]).status.success());
+        }
+        assert!(test_git(root, &["config", "user.name", "kranz-test"])
+            .status
+            .success());
+        assert!(
+            test_git(root, &["config", "user.email", "test@kranz.local"])
+                .status
+                .success()
+        );
+    }
+
+    #[test]
+    fn build_output_removal_counts_git_tracked_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_test_repo(root);
+        std::fs::create_dir_all(root.join("keep")).unwrap();
+        std::fs::write(root.join("keep").join("a.txt"), b"hello").unwrap();
+        std::fs::create_dir_all(root.join("target")).unwrap();
+        std::fs::write(root.join("target").join("x"), b"ignored").unwrap();
+        std::fs::write(root.join(".gitignore"), b"target/\n").unwrap();
+        assert!(test_git(root, &["add", "-A"]).status.success());
+        let commit = Command::new("git")
+            .args(["-c", "commit.gpgsign=false", "commit", "-m", "seed"])
+            .current_dir(root)
+            .output()
+            .expect("spawn git commit");
+        assert!(commit.status.success(), "git commit failed: {commit:?}");
+
+        let repo = crate::git_ops::GitRepo::open(root).unwrap();
+        assert_eq!(git_tracked_file_count(&repo, "keep").unwrap(), 1);
+        assert_eq!(git_tracked_file_count(&repo, "target").unwrap(), 0);
+    }
+}
