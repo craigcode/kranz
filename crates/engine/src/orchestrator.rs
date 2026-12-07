@@ -3547,10 +3547,41 @@ impl MissionEngine {
     /// in which case the orchestrator decides via a JSON turn how to proceed.
     /// Returns `Some(status)` to make `run()` return, `None` to continue.
     async fn handle_blocked(&mut self, mi: usize) -> Result<Option<MissionStatus>> {
+        let milestone_id = self.state.mission.milestones[mi].id.clone();
+        self.log.flush()?;
+        let events = EventLog::read_events(&self.paths.events_file())?;
+        if disk_footprint::latest_block_is_disk_floor(&events, &milestone_id) {
+            let path = self.active_repo().root().to_path_buf();
+            let free = disk_preflight::available_bytes(&path);
+            let floor = disk_footprint::effective_floor(self.state.config.disk_floor_bytes);
+            let cleared = floor == 0 || matches!(free, Some(f) if f >= floor);
+            let detail = serde_json::json!({
+                "milestoneId": milestone_id,
+                "worktreePath": path.display().to_string(),
+                "freeBytes": free,
+                "floorBytes": floor,
+                "cleared": cleared,
+            })
+            .to_string();
+            if cleared {
+                let summary = disk_footprint::floor_cleared_summary(&milestone_id, free, floor);
+                self.emit_decision(&summary, Some(detail))?;
+                let validator_guidance =
+                    self.state.mission.milestones[mi].validator_guidance.clone();
+                self.emit(EventKind::MilestoneUnblocked {
+                    block_context: Some(BlockContext::engine(BlockCause::Disk)),
+                    milestone_id,
+                    reason: summary,
+                    validator_guidance,
+                })?;
+                return Ok(None);
+            }
+            let summary = disk_footprint::floor_still_below_summary(&milestone_id, free, floor);
+            self.emit_decision(&summary, Some(detail))?;
+        }
         if self.state.pending_user_messages.is_empty() {
             return Ok(Some(MissionStatus::Blocked));
         }
-        let milestone_id = self.state.mission.milestones[mi].id.clone();
         let seen = self.state.pending_user_messages.len();
         let messages = self.state.pending_user_messages.join("\n- ");
         let message = format!(
@@ -12241,6 +12272,209 @@ pub(crate) mod tests {
             blocked.0.contains("ms-1 validation"),
             "reason must name the validation boundary: {}",
             blocked.0
+        );
+    }
+
+    /// `handle_blocked` on resume re-measures a disk-floor block: once the
+    /// operator has freed space (simulated here by lowering the configured
+    /// floor to something the measured free space clears), the next run
+    /// lifts the block itself — no operator message, no worker, no fix
+    /// cycle — and the milestone returns to Active so the run loop
+    /// continues from where it blocked.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn disk_floor_resume_validation_block_clears_when_the_floor_is_met() {
+        let Some((_dir, root)) = lessons_test_repo() else {
+            return;
+        };
+        let mock = Arc::new(crate::backend_mock::MockBackend::with_scripts(vec![]));
+        let backend: Arc<dyn AgentBackend> = mock;
+        let cfg = MissionConfig {
+            skip_functional: true,
+            worker_isolation: WorkerIsolation::Checkout,
+            disk_floor_bytes: Some(u64::MAX),
+            ..MissionConfig::default()
+        };
+        let mut engine = MissionEngine::create(backend, &root, "goal", cfg).unwrap();
+        engine.state.mission.milestones.push(Milestone {
+            id: "ms-1".to_string(),
+            title: "m".to_string(),
+            features: vec![],
+            status: MilestoneStatus::Active,
+            fix_cycles: 0,
+            start_sha: Some(engine.repo.head_sha().unwrap()),
+            validator_guidance: None,
+        });
+
+        engine.validation_round(0).await.unwrap();
+        assert_eq!(
+            engine.state.mission.milestones[0].status,
+            MilestoneStatus::Blocked
+        );
+
+        engine.state.config.disk_floor_bytes = Some(1);
+        let result = engine.handle_blocked(0).await.unwrap();
+        assert_eq!(result, None);
+        assert_eq!(
+            engine.state.mission.milestones[0].status,
+            MilestoneStatus::Active
+        );
+        assert_eq!(engine.state.mission.milestones[0].fix_cycles, 0);
+
+        let events = EventLog::read_events(&engine.paths.events_file()).expect("read events");
+        assert!(
+            events.iter().any(|e| matches!(
+                &e.kind,
+                EventKind::MilestoneUnblocked { milestone_id, block_context, .. }
+                    if milestone_id == "ms-1"
+                        && *block_context == Some(BlockContext::engine(BlockCause::Disk))
+            )),
+            "missing disk-floor MilestoneUnblocked: {:?}",
+            events.iter().map(|e| &e.kind).collect::<Vec<_>>()
+        );
+        let decision = events
+            .iter()
+            .find_map(|e| match &e.kind {
+                EventKind::OrchestratorDecision {
+                    summary, detail, ..
+                } if summary.starts_with("disk floor cleared at ms-1") => Some(detail.clone()),
+                _ => None,
+            })
+            .expect("missing disk floor cleared decision");
+        let detail: serde_json::Value =
+            serde_json::from_str(&decision.expect("decision must carry detail")).unwrap();
+        assert!(detail["freeBytes"].as_u64().unwrap() >= 1);
+        assert_eq!(detail["floorBytes"].as_u64().unwrap(), 1);
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(&e.kind, EventKind::WorkerSpawned { .. })),
+            "resume must not spawn a worker: {:?}",
+            events.iter().map(|e| &e.kind).collect::<Vec<_>>()
+        );
+    }
+
+    /// A disk-floor block that is re-measured but still below the floor
+    /// stays blocked: a decision records the figures, but no unblock is
+    /// emitted and no worker is spawned.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn disk_floor_resume_still_below_floor_stays_blocked() {
+        let Some((_dir, root)) = lessons_test_repo() else {
+            return;
+        };
+        let mock = Arc::new(crate::backend_mock::MockBackend::with_scripts(vec![]));
+        let backend: Arc<dyn AgentBackend> = mock;
+        let cfg = MissionConfig {
+            skip_functional: true,
+            worker_isolation: WorkerIsolation::Checkout,
+            disk_floor_bytes: Some(u64::MAX),
+            ..MissionConfig::default()
+        };
+        let mut engine = MissionEngine::create(backend, &root, "goal", cfg).unwrap();
+        engine.state.mission.milestones.push(Milestone {
+            id: "ms-1".to_string(),
+            title: "m".to_string(),
+            features: vec![],
+            status: MilestoneStatus::Active,
+            fix_cycles: 0,
+            start_sha: Some(engine.repo.head_sha().unwrap()),
+            validator_guidance: None,
+        });
+
+        engine.validation_round(0).await.unwrap();
+        assert_eq!(
+            engine.state.mission.milestones[0].status,
+            MilestoneStatus::Blocked
+        );
+
+        let result = engine.handle_blocked(0).await.unwrap();
+        assert_eq!(result, Some(MissionStatus::Blocked));
+
+        let events = EventLog::read_events(&engine.paths.events_file()).expect("read events");
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(&e.kind, EventKind::MilestoneUnblocked { .. })),
+            "must not unblock while still below the floor: {:?}",
+            events.iter().map(|e| &e.kind).collect::<Vec<_>>()
+        );
+        let decision = events
+            .iter()
+            .find_map(|e| match &e.kind {
+                EventKind::OrchestratorDecision {
+                    summary, detail, ..
+                } if summary.starts_with("disk floor still reached at ms-1") => {
+                    Some(detail.clone())
+                }
+                _ => None,
+            })
+            .expect("missing disk floor still reached decision");
+        let detail: serde_json::Value =
+            serde_json::from_str(&decision.expect("decision must carry detail")).unwrap();
+        assert_eq!(detail["floorBytes"].as_u64().unwrap(), u64::MAX);
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(&e.kind, EventKind::WorkerSpawned { .. })),
+            "must not spawn a worker: {:?}",
+            events.iter().map(|e| &e.kind).collect::<Vec<_>>()
+        );
+    }
+
+    /// A block from any other cause must be left entirely to today's
+    /// behaviour: no disk-floor re-measurement, no decision, no unblock —
+    /// even when its free-text reason happens to mention the disk floor.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn disk_floor_resume_other_cause_is_left_alone() {
+        let Some((_dir, root)) = lessons_test_repo() else {
+            return;
+        };
+        let mock = Arc::new(crate::backend_mock::MockBackend::with_scripts(vec![]));
+        let backend: Arc<dyn AgentBackend> = mock;
+        let cfg = MissionConfig {
+            skip_functional: true,
+            worker_isolation: WorkerIsolation::Checkout,
+            disk_floor_bytes: Some(0),
+            ..MissionConfig::default()
+        };
+        let mut engine = MissionEngine::create(backend, &root, "goal", cfg).unwrap();
+        engine.state.mission.milestones.push(Milestone {
+            id: "ms-1".to_string(),
+            title: "m".to_string(),
+            features: vec![],
+            status: MilestoneStatus::Active,
+            fix_cycles: 0,
+            start_sha: Some(engine.repo.head_sha().unwrap()),
+            validator_guidance: None,
+        });
+        engine
+            .emit(EventKind::MilestoneBlocked {
+                block_context: Some(BlockContext::engine(BlockCause::FixCycleCap)),
+                milestone_id: "ms-1".to_string(),
+                reason: "disk floor reached at ms-1 validation: fake".to_string(),
+            })
+            .unwrap();
+
+        let result = engine.handle_blocked(0).await.unwrap();
+        assert_eq!(result, Some(MissionStatus::Blocked));
+
+        let events = EventLog::read_events(&engine.paths.events_file()).expect("read events");
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(&e.kind, EventKind::MilestoneUnblocked { .. })),
+            "other-cause block must never be unblocked by the disk path: {:?}",
+            events.iter().map(|e| &e.kind).collect::<Vec<_>>()
+        );
+        assert!(
+            !events.iter().any(|e| matches!(
+                &e.kind,
+                EventKind::OrchestratorDecision { summary, .. } if summary.starts_with("disk floor")
+            )),
+            "other-cause block must not trigger a disk-floor decision: {:?}",
+            events.iter().map(|e| &e.kind).collect::<Vec<_>>()
         );
     }
 
