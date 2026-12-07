@@ -17,7 +17,9 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
 use kranz_engine::backend::AgentBackend;
-use kranz_engine::backend_mock::{mock_init, mock_result_text, mock_text, MockBackend, MockScript};
+use kranz_engine::backend_mock::{
+    mock_init, mock_result_json, mock_result_text, mock_text, MockBackend, MockScript,
+};
 use kranz_engine::event_log::{EventLog, LockForce};
 use kranz_engine::events::EventKind;
 use kranz_engine::paths::MissionPaths;
@@ -193,6 +195,36 @@ fn worker_pass() -> MockScript {
         "testEvidence": "all green",
         "commits": []
     }))
+    .writes_file(&path, "delivered by the mock worker\n")
+}
+
+/// Like [`worker_pass`] but with many interleaved `Text` events before the
+/// terminal `Result`, so the worker session emits a long run of buffered
+/// `worker.message` stream deltas — widening the window in which a snapshot
+/// write could race the undrained event-log buffer (see
+/// `docs/notes/state-route-500.md`).
+fn worker_pass_wide() -> MockScript {
+    static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let path = format!("delivered-wide-{n}.txt");
+    let report = json!({
+        "result": "pass",
+        "summary": "implemented and tested",
+        "filesTouched": [path],
+        "testsAdded": [],
+        "testEvidence": "all green",
+        "commits": []
+    });
+    let mut events = vec![mock_init("mock-session")];
+    for i in 0..40 {
+        events.push(mock_text(&format!("working step {i}")));
+    }
+    events.push(mock_text(&report.to_string()));
+    events.push(mock_result_json(&report));
+    MockScript {
+        events,
+        ..Default::default()
+    }
     .writes_file(&path, "delivered by the mock worker\n")
 }
 
@@ -1876,6 +1908,97 @@ async fn second_start_and_planning_turns_conflict_while_running() {
         "state route returned {status}: {state}"
     );
     assert_eq!(state["mission"]["status"], "running");
+}
+
+/// Route-level regression for the intermittent 500 described in
+/// `docs/notes/state-route-500.md`: a snapshot write (`state.json`'s
+/// `last_seq`) must never run ahead of the on-disk event log while a stream
+/// delta sits buffered. Modeled on
+/// `second_start_and_planning_turns_conflict_while_running` above: the
+/// judgement turn's batch is deliberately missing so the run parks in the
+/// orchestrator turn, keeping the mission "running" for the whole poll loop.
+/// The worker and orchestrator scripts each emit many `Text` events (→
+/// buffered `worker.message` deltas) to widen the race window as far as a
+/// mock-backed run can. Every one of a fixed number of state-route polls
+/// must return 200 — a single non-200 fails the test outright, with no
+/// retry.
+#[tokio::test(flavor = "multi_thread")]
+async fn live_read_state_route_never_500s_while_run_streams() {
+    if !setup() {
+        return;
+    }
+    let (_dir, root) = init_repo();
+    let mut cleanup = LiveRunCleanup {
+        repo: root.clone(),
+        mission_id: None,
+    };
+
+    let mut orch_events = vec![mock_init("orch-live-read")];
+    for i in 0..40 {
+        orch_events.push(mock_text(&format!("orchestrating step {i}")));
+    }
+    orch_events.push(mock_result_text("ready"));
+    let orch = MockScript {
+        events: orch_events,
+        streaming: true,
+        ..Default::default()
+    };
+    let backend = Arc::new(MockBackend::with_scripts(vec![
+        MockScript::single_shot("ack"),
+        worker_pass_wide(),
+        orch,
+    ]));
+    let app = hosted_app(&root, backend);
+
+    let (status, body) = post_json(
+        &app,
+        "/api/missions",
+        Some(TOKEN),
+        json!({ "goal": "ship the demo" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let id = body["id"].as_str().unwrap().to_string();
+    cleanup.mission_id = Some(id.clone());
+
+    let (status, body) = post_json(
+        &app,
+        &format!("/api/missions/{id}/approve"),
+        Some(TOKEN),
+        json!({ "plan": plan_json() }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, _) = post_json(
+        &app,
+        &format!("/api/missions/{id}/start"),
+        Some(TOKEN),
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+
+    let uri = format!("/api/missions/{id}/state");
+    const POLLS: usize = 400;
+    for i in 0..POLLS {
+        if i == POLLS / 2 {
+            let (status, _) = post_json(
+                &app,
+                &format!("/api/missions/{id}/control"),
+                Some(TOKEN),
+                json!({ "kind": "msg", "text": "focus", "interrupt": false }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::ACCEPTED);
+        }
+        let (status, state) = get_json(&app, &uri).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "state route returned {status} on poll {i}: {state}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------

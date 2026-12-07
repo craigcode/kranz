@@ -306,3 +306,33 @@ test orchestrator::tests::live_read_reader_loop_against_live_appender ... ok
 
 test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 1747 filtered out; finished in 0.81s
 ```
+
+### Route-level regression test: `live_read_state_route_never_500s_while_run_streams`
+
+Unlike the route-level poll loops described in "How it was reproduced"
+above (which never reproduced the 500 after 24,000 polls), a new test
+`live_read_state_route_never_500s_while_run_streams`
+(`crates/server/tests/host_test.rs`) now reliably reproduces it at the
+HTTP route level. It widens the vulnerable window by making the worker
+AND the orchestrator session each emit 40 `Text` events (buffered
+`worker.message` deltas) instead of the one or two the earlier attempts
+used, then polls `GET /api/missions/{id}/state` 400 times with a
+`/control` message injected part-way, asserting every response is `200`
+with no retry.
+
+With `MissionEngine::emit_event`'s `buffer_age()` guard reverted
+(`git show 50612edc -- crates/engine/src | git apply -R`, restored
+afterwards with `git checkout -- crates/engine/src`), running
+`cargo test -p kranz-server --test host_test live_read_state_route_never_500s_while_run_streams -- --nocapture`
+**10 times failed all 10 times** (every run hit the 500 somewhere between
+poll 285 and poll 339). One representative panic body:
+
+```
+thread 'live_read_state_route_never_500s_while_run_streams' panicked at crates/server/tests/host_test.rs:1996:9:
+assertion `left == right` failed: state route returned 500 Internal Server Error on poll 335: {"error":"event log corruption: refusing to read mission 'm-f6f617': /.../.kranz/missions/m-f6f617/events.jsonl ends at seq 11 but the last snapshot recorded seq 12. The log has lost 1 event(s) since it was written; serving it would report the rolled-back state as current. Restore the log from the mission branch or abandon the mission."}
+  left: 500
+ right: 200
+```
+
+With the guard restored, the same test passes consistently (verified
+across 4 consecutive runs, ~1.1-1.5s each).
