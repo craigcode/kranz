@@ -81,4 +81,4 @@ Approved plans, newest last.
 - 2026-12-07 · [m-84568a](m-84568a/plan.md) — Find, state and fix the cause of the intermittent 500 from GET /api/missions/{id}/state on a healthy running mission, pr… [truncated] · [report](m-84568a/report.md)
 - 2026-12-07 · [m-efb2ff](m-efb2ff/plan.md) — A milestone blocked only by the disk floor (typed block cause engine/disk) continues on the next `kranz run`, with no op… [truncated] · [report](m-efb2ff/report.md)
 - 2026-12-07 · [m-a3eef5](m-a3eef5/plan.md) — When the mission integration worktree's operator-configured build output is why free space is close to the disk floor, t… [truncated]
-- 2026-12-08 · [m-4a7065](m-4a7065/plan.md) — At milestone start and at the top of each validation round, when buildOutputDirs is non-empty, the active repo is this m… [truncated]
+- 2026-12-08 · [m-4a7065](m-4a7065/plan.md) — At milestone start and at the top of each validation round, when buildOutputDirs is non-empty, the active repo is this m… [truncated] · [report](m-4a7065/report.md)
