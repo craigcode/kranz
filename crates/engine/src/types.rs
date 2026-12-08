@@ -1858,6 +1858,19 @@ pub struct MissionConfig {
     /// built in code does not depend on the host's free space. Operator-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk_floor_bytes: Option<u64>,
+    /// Worktree-relative directories that count as regenerable build output
+    /// for the mission integration worktree (e.g. `target`, `build/out`).
+    /// Absent or empty (the default) means the engine never removes
+    /// anything. Operator-only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub build_output_dirs: Vec<String>,
+    /// Margin above `disk_floor_bytes`, in bytes. When free space is below
+    /// floor + margin at a milestone boundary, the engine removes the
+    /// directories named in `build_output_dirs`. Absent means
+    /// `disk_footprint::DEFAULT_BUILD_OUTPUT_MARGIN_BYTES` (15 GiB).
+    /// Operator-only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_output_margin_bytes: Option<u64>,
     /// The repository's standard gate commands (ticket
     /// `uncovered-standard-gate`): operator-configured, settable from
     /// either the global or the project layer. Approval compares the
@@ -1963,6 +1976,8 @@ impl Default for MissionConfig {
             agent_command_timeout_secs: None,
             contract_command_timeout_secs: None,
             disk_floor_bytes: None,
+            build_output_dirs: Vec::new(),
+            build_output_margin_bytes: None,
             standard_gates: Vec::new(),
         }
     }

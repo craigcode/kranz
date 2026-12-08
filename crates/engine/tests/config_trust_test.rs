@@ -52,6 +52,10 @@ fn sensitive_keys_and_children_preserve_project_operator_and_inbox_policies() {
         // Same exception for the disk-floor safeguard: the project layer
         // must not relax it, but an operator may tune it at runtime.
         ("diskFloorBytes".to_owned(), true, true),
+        // Same exception for build-output removal tuning: the project
+        // layer must not set it, but an operator may tune it at runtime.
+        ("buildOutputDirs".to_owned(), true, true),
+        ("buildOutputMarginBytes".to_owned(), true, true),
     ];
     for key in [
         "workerIsolation",

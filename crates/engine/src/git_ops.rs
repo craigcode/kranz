@@ -2198,6 +2198,32 @@ impl GitRepo {
         }
     }
 
+    /// Count of tracked paths under `rel_dir`: `git ls-files -z -- <rel_dir>`,
+    /// NUL-separated so a path with embedded whitespace cannot merge two
+    /// entries into one. Used by build-output removal (`build_output`
+    /// module) to decide whether a directory the operator wants swept
+    /// actually holds no tracked files before removing it.
+    pub fn ls_files_tracked_count(&self, rel_dir: &str) -> Result<usize> {
+        if rel_dir.starts_with('-') {
+            return Err(EngineError::Git(format!(
+                "refusing ls-files with flag-shaped path {rel_dir:?}"
+            )));
+        }
+        let out = self.probe(&["ls-files", "-z", "--", rel_dir])?;
+        if !out.status.success() {
+            return Err(EngineError::Git(format!(
+                "git ls-files -z -- {rel_dir} failed ({}): {}",
+                out.status,
+                failure_detail(&out)
+            )));
+        }
+        Ok(out
+            .stdout
+            .split(|b| *b == 0)
+            .filter(|seg| !seg.is_empty())
+            .count())
+    }
+
     /// Recursive `git ls-tree -r -l <refname> -- <prefix>`: every entry under
     /// `prefix` at `refname` with its git mode, object kind, and blob size.
     /// The Flight Rules loader (KRZ-341) reads a standards corpus from a

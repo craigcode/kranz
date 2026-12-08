@@ -162,6 +162,18 @@ pub fn effective_floor(configured: Option<u64>) -> u64 {
     configured.unwrap_or(0)
 }
 
+/// Default margin above the disk floor at which the engine removes
+/// configured build output: 15 GiB.
+pub const DEFAULT_BUILD_OUTPUT_MARGIN_BYTES: u64 = 15 * 1024 * 1024 * 1024;
+
+/// The margin that actually applies: the configured value, or
+/// [`DEFAULT_BUILD_OUTPUT_MARGIN_BYTES`] when none was configured. The
+/// feature itself is off unless `buildOutputDirs` is non-empty, so this
+/// default never causes a removal on its own.
+pub fn effective_build_output_margin(configured: Option<u64>) -> u64 {
+    configured.unwrap_or(DEFAULT_BUILD_OUTPUT_MARGIN_BYTES)
+}
+
 /// The decision a floor check reaches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FloorCheck {
