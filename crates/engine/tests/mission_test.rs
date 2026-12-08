@@ -16373,3 +16373,339 @@ async fn standard_gates_approval_unconfigured_records_no_gate() {
         "no decision should mention uncovered-standard-gate when unconfigured"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Build output reclaim at milestone boundaries, end to end (mission
+// m-4a7065, f-1-2): in worktree mode, with a build-output margin breached,
+// the engine removes configured build-output dirs via
+// `build_output::remove_build_output` before the disk-footprint record and
+// floor check, at both milestone start and the top of each validation
+// round, and records one `orchestrator.decision` per reclaim.
+// ---------------------------------------------------------------------------
+
+#[cfg(unix)]
+const BUILD_OUTPUT_GIB: u64 = 1024 * 1024 * 1024;
+#[cfg(unix)]
+const BUILD_OUTPUT_MIB: u64 = 1024 * 1024;
+
+#[cfg(unix)]
+/// Commits a `.gitignore` covering `target/` and `linked` (no trailing
+/// slash, so it also matches a top-level symlink) to the repo root, before
+/// plan approval branches the mission off it.
+fn commit_build_output_gitignore(root: &Path) {
+    std::fs::write(root.join(".gitignore"), "target/\nlinked\n").unwrap();
+    raw_git(root, &["add", "-A"]);
+    raw_git(
+        root,
+        &[
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-m",
+            "gitignore build output",
+        ],
+    );
+}
+
+#[cfg(unix)]
+/// Probe returning `while_bytes` while `watch` exists on disk, and
+/// `otherwise_bytes` once it is gone — mirrors how removing the configured
+/// build-output dir changes free space.
+fn build_output_probe_while_exists(
+    watch: PathBuf,
+    while_bytes: u64,
+    otherwise_bytes: u64,
+) -> impl Fn(&Path) -> Option<u64> + Send + Sync + 'static {
+    move |_: &Path| {
+        if watch.exists() {
+            Some(while_bytes)
+        } else {
+            Some(otherwise_bytes)
+        }
+    }
+}
+
+#[cfg(unix)]
+/// Worktree-mode config with a 10 GiB disk floor and a 5 GiB build-output
+/// margin, so "within the margin" means free space under 15 GiB.
+fn build_output_test_cfg(dirs: Vec<&str>) -> MissionConfig {
+    MissionConfig {
+        worker_isolation: WorkerIsolation::Worktree,
+        disk_floor_bytes: Some(10 * BUILD_OUTPUT_GIB),
+        build_output_margin_bytes: Some(5 * BUILD_OUTPUT_GIB),
+        build_output_dirs: dirs.into_iter().map(str::to_string).collect(),
+        ..test_cfg()
+    }
+}
+
+#[cfg(unix)]
+/// Fires once (on the ms-1 worker's session start, the first session any of
+/// these tests spawns): symlinks `target/escape` to `keep_target` (an
+/// escape hatch INSIDE the configured `target` dir) and, when
+/// `linked_target` is given, symlinks a top-level `linked` entry to it too.
+fn build_output_escape_observer(
+    keep_target: PathBuf,
+    linked_target: Option<PathBuf>,
+) -> impl Fn(&kranz_engine::backend::SessionSpec) + Send + Sync + 'static {
+    let done = std::sync::atomic::AtomicBool::new(false);
+    move |spec: &kranz_engine::backend::SessionSpec| {
+        if done.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        let escape = spec.cwd.join("target/escape");
+        std::fs::create_dir_all(escape.parent().expect("target/escape has a parent")).unwrap();
+        std::os::unix::fs::symlink(&keep_target, &escape).unwrap();
+        if let Some(linked_target) = &linked_target {
+            std::os::unix::fs::symlink(linked_target, spec.cwd.join("linked")).unwrap();
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn build_output_cleanup_reclaims_target_and_passes_the_boundary_without_a_floor_block() {
+    if !setup() {
+        return;
+    }
+    let (_dir, root) = init_repo();
+    commit_build_output_gitignore(&root);
+
+    let keep_dir = tempfile::tempdir().expect("outside keep dir");
+    std::fs::write(keep_dir.path().join("keep.txt"), "kept\n").unwrap();
+    let keep_target = std::fs::canonicalize(keep_dir.path()).expect("canonicalize keep dir");
+
+    let big_content = "x".repeat(4 * BUILD_OUTPUT_MIB as usize);
+    let backend = Arc::new(MockBackend::with_scripts(vec![
+        worker_pass().writes_file("target/debug/big.bin", &big_content),
+        orch_script(vec![
+            dirty_tree_commit_as_is(),
+            judgement("complete", ""),
+            no_lesson(),
+        ]),
+    ]));
+    backend.observe_start(build_output_escape_observer(keep_target.clone(), None));
+
+    let cfg = build_output_test_cfg(vec!["target"]);
+    let mut engine = make_engine(&backend, &root, cfg);
+    engine.approve_plan(simple_plan(1, vec![])).unwrap();
+    let mission_id = engine.mission_id().to_string();
+    let target =
+        kranz_engine::orchestrator::mission_worktree_path(&root, &mission_id).join("target");
+    engine.set_free_space_probe(build_output_probe_while_exists(
+        target,
+        BUILD_OUTPUT_GIB,
+        100 * BUILD_OUTPUT_GIB,
+    ));
+
+    let status = timeout(TEST_TIMEOUT, engine.run())
+        .await
+        .expect("run must not hang")
+        .unwrap();
+    assert_eq!(status, MissionStatus::Complete);
+
+    let paths = engine.paths().clone();
+    drop(engine);
+    let events = read_log(&paths);
+
+    assert!(
+        !events.iter().any(|e| matches!(
+            &e.kind,
+            EventKind::MilestoneBlocked {
+                block_context: Some(bc),
+                ..
+            } if *bc == BlockContext::engine(BlockCause::Disk)
+        )),
+        "a target big enough to trip the margin must be reclaimed before the floor check, \
+         so no engine/disk block is expected"
+    );
+
+    let reclaimed = disk_decisions(&events, "build output reclaimed at ms-1 validation:");
+    assert_eq!(reclaimed.len(), 1, "exactly one reclaim decision expected");
+    let detail = &reclaimed[0].1;
+    let removals = detail["removals"].as_array().expect("removals array");
+    let target_removal = removals
+        .iter()
+        .find(|r| r["dir"] == "target")
+        .expect("target removal entry");
+    assert_eq!(target_removal["outcome"], "removed");
+    assert!(
+        target_removal["bytes"].as_u64().unwrap() >= 4 * BUILD_OUTPUT_MIB,
+        "{target_removal:?}"
+    );
+
+    assert!(
+        keep_target.join("keep.txt").exists(),
+        "the outside file reachable through target/escape must survive the removal"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn build_output_cleanup_never_removes_outside_the_worktree_through_a_symlink() {
+    if !setup() {
+        return;
+    }
+    let (_dir, root) = init_repo();
+    commit_build_output_gitignore(&root);
+
+    let keep_dir = tempfile::tempdir().expect("outside keep dir");
+    std::fs::write(keep_dir.path().join("keep.txt"), "kept\n").unwrap();
+    let keep_target = std::fs::canonicalize(keep_dir.path()).expect("canonicalize keep dir");
+
+    let keep2_dir = tempfile::tempdir().expect("outside keep2 dir");
+    std::fs::write(keep2_dir.path().join("keep2.txt"), "kept too\n").unwrap();
+    let keep2_target = std::fs::canonicalize(keep2_dir.path()).expect("canonicalize keep2 dir");
+
+    let big_content = "x".repeat(4 * BUILD_OUTPUT_MIB as usize);
+    let backend = Arc::new(MockBackend::with_scripts(vec![
+        worker_pass().writes_file("target/debug/big.bin", &big_content),
+        orch_script(vec![
+            dirty_tree_commit_as_is(),
+            judgement("complete", ""),
+            no_lesson(),
+        ]),
+    ]));
+    backend.observe_start(build_output_escape_observer(
+        keep_target.clone(),
+        Some(keep2_target.clone()),
+    ));
+
+    let cfg = build_output_test_cfg(vec!["target", "linked"]);
+    let mut engine = make_engine(&backend, &root, cfg);
+    engine.approve_plan(simple_plan(1, vec![])).unwrap();
+    let mission_id = engine.mission_id().to_string();
+    let target =
+        kranz_engine::orchestrator::mission_worktree_path(&root, &mission_id).join("target");
+    engine.set_free_space_probe(build_output_probe_while_exists(
+        target,
+        BUILD_OUTPUT_GIB,
+        100 * BUILD_OUTPUT_GIB,
+    ));
+
+    let status = timeout(TEST_TIMEOUT, engine.run())
+        .await
+        .expect("run must not hang")
+        .unwrap();
+    assert_eq!(status, MissionStatus::Complete);
+
+    let paths = engine.paths().clone();
+    drop(engine);
+    let events = read_log(&paths);
+
+    let reclaimed = disk_decisions(&events, "build output reclaimed at ms-1 validation:");
+    assert_eq!(reclaimed.len(), 1, "exactly one reclaim decision expected");
+    let detail = &reclaimed[0].1;
+    let removals = detail["removals"].as_array().expect("removals array");
+
+    let target_removal = removals
+        .iter()
+        .find(|r| r["dir"] == "target")
+        .expect("target removal entry");
+    assert_eq!(target_removal["outcome"], "removed");
+
+    let linked_removal = removals
+        .iter()
+        .find(|r| r["dir"] == "linked")
+        .expect("linked removal entry");
+    assert_eq!(linked_removal["outcome"], "skipped-symlink");
+
+    assert!(
+        keep_target.join("keep.txt").exists(),
+        "the outside file reachable through target/escape must survive the removal"
+    );
+    assert!(
+        keep2_target.join("keep2.txt").exists(),
+        "the outside directory reachable through the configured `linked` symlink must survive"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn build_output_cleanup_no_configured_dirs_removes_nothing_and_blocks_on_the_floor() {
+    if !setup() {
+        return;
+    }
+    let (_dir, root) = init_repo();
+    commit_build_output_gitignore(&root);
+
+    let keep_dir = tempfile::tempdir().expect("outside keep dir");
+    std::fs::write(keep_dir.path().join("keep.txt"), "kept\n").unwrap();
+    let keep_target = std::fs::canonicalize(keep_dir.path()).expect("canonicalize keep dir");
+
+    let big_content = "x".repeat(4 * BUILD_OUTPUT_MIB as usize);
+    let backend = Arc::new(MockBackend::with_scripts(vec![
+        worker_pass().writes_file("target/debug/big.bin", &big_content),
+        orch_script(vec![dirty_tree_commit_as_is(), judgement("complete", "")]),
+    ]));
+    backend.observe_start(build_output_escape_observer(keep_target.clone(), None));
+
+    let cfg = build_output_test_cfg(vec![]);
+    let mut engine = make_engine(&backend, &root, cfg);
+    engine.approve_plan(simple_plan(1, vec![])).unwrap();
+    let mission_id = engine.mission_id().to_string();
+    let worktree_path = kranz_engine::orchestrator::mission_worktree_path(&root, &mission_id);
+    let target = worktree_path.join("target");
+    engine.set_free_space_probe(build_output_probe_while_exists(
+        target,
+        BUILD_OUTPUT_GIB,
+        100 * BUILD_OUTPUT_GIB,
+    ));
+
+    let status = timeout(TEST_TIMEOUT, engine.run())
+        .await
+        .expect("run must not hang")
+        .unwrap();
+    assert_eq!(status, MissionStatus::Blocked);
+
+    let paths = engine.paths().clone();
+    drop(engine);
+
+    // `Blocked` is not a terminal status, so the engine deliberately keeps
+    // the integration worktree for operator inspection/resume. Remove it
+    // ourselves so this test leaves no temp directory behind (mirrors how
+    // the disk_floor_resume tests end with no leftover mission state).
+    if let Ok(repo) = GitRepo::open(&root) {
+        let _ = repo.remove_worktree(&worktree_path);
+    }
+
+    let events = read_log(&paths);
+
+    assert!(
+        disk_decisions(&events, "build output reclaimed at ms-1").is_empty(),
+        "no configured build-output dirs means no reclaim decision must be recorded"
+    );
+
+    let blocked = events
+        .iter()
+        .find_map(|e| match &e.kind {
+            EventKind::MilestoneBlocked {
+                milestone_id,
+                block_context,
+                ..
+            } if milestone_id == "ms-1" => Some(*block_context),
+            _ => None,
+        })
+        .expect("milestone.blocked for ms-1");
+    assert_eq!(
+        blocked,
+        Some(BlockContext::engine(BlockCause::Disk)),
+        "block context must be the engine disk cause"
+    );
+
+    let footprint = disk_decisions(&events, "disk footprint at ms-1 validation:");
+    assert_eq!(
+        footprint.len(),
+        1,
+        "exactly one footprint decision expected"
+    );
+    let worktree_bytes = footprint[0].1["worktreeBytes"].as_u64().unwrap();
+    assert!(
+        worktree_bytes >= 4 * BUILD_OUTPUT_MIB,
+        "target/ must still be measured since it was never reclaimed: {worktree_bytes}"
+    );
+
+    assert!(
+        keep_target.join("keep.txt").exists(),
+        "the outside file must be untouched when nothing is reclaimed"
+    );
+}

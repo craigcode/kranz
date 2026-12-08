@@ -2,7 +2,7 @@
 title: Mission pipeline & event-sourced core
 owner: agent
 freshness: check-on-touch
-last_verified: 2026-12-07
+last_verified: 2026-12-08
 verified_against:
   - crates/engine/src/contract_standard_gates.rs
   - crates/engine/src/command_output.rs
@@ -48,7 +48,31 @@ verified_against:
   - crates/engine/src/contract_sweep.rs
   - crates/engine/src/disk_footprint.rs
   - crates/engine/src/escalation_metrics.rs
+  - crates/engine/src/build_output.rs
 ---
+
+Rechecked 2026-12-08 (UTC) against the build-output reclaim step
+(`orchestrator.rs`'s `reclaim_build_output` and
+`active_tree_is_own_integration_worktree`, which wire the pre-existing
+`build_output.rs` into the two milestone boundaries): at
+milestone start (`begin_milestone`) and at the top of each validation round
+(`validation_round`), BEFORE `record_disk_footprint` runs, the engine calls
+`reclaim_build_output`. It is a no-op unless the operator-configured
+`buildOutputDirs` is non-empty and the active tree is this mission's own
+integration worktree (never the primary checkout, determined by
+`active_tree_is_own_integration_worktree`, which compares canonicalised
+paths and fails closed) — and even then only runs the
+removal once a free-space probe on that worktree's volume reports a value
+below `diskFloorBytes + buildOutputMarginBytes` (a probe failure, e.g. on a
+non-Unix host, also skips the removal). When it runs, each configured
+build output directory is removed via `build_output::remove_build_output`, which never
+follows a symlinked entry or parent and skips a directory holding
+git-tracked files, and exactly one `orchestrator.decision` is recorded,
+naming every directory's outcome and bytes plus the measured free space
+before and after, even when every entry was skipped or absent. This ordering
+means `record_disk_footprint`'s subsequent floor check always sees
+post-reclaim free space. See `validation/gates.md` and
+`decisions/inviolable-invariants.md`.
 
 Rechecked 2026-12-07 (UTC) against the disk-floor resume change
 (`orchestrator.rs`'s `handle_blocked`, `disk_footprint.rs`,
