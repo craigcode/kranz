@@ -19,7 +19,7 @@
 //! All tests skip cleanly when `git` is not on PATH.
 
 use kranz_engine::auth_verify::AuthVerdict;
-use kranz_engine::backend::{AgentBackend, PromptMode, SessionSpec};
+use kranz_engine::backend::{AgentBackend, PromptMode};
 use kranz_engine::backend_claude::parse_stream_line;
 use kranz_engine::backend_mock::{
     mock_denied, mock_init, mock_result_error, mock_result_json, mock_result_text, mock_text,
@@ -16383,9 +16383,12 @@ async fn standard_gates_approval_unconfigured_records_no_gate() {
 // round, and records one `orchestrator.decision` per reclaim.
 // ---------------------------------------------------------------------------
 
+#[cfg(unix)]
 const BUILD_OUTPUT_GIB: u64 = 1024 * 1024 * 1024;
+#[cfg(unix)]
 const BUILD_OUTPUT_MIB: u64 = 1024 * 1024;
 
+#[cfg(unix)]
 /// Commits a `.gitignore` covering `target/` and `linked` (no trailing
 /// slash, so it also matches a top-level symlink) to the repo root, before
 /// plan approval branches the mission off it.
@@ -16404,6 +16407,7 @@ fn commit_build_output_gitignore(root: &Path) {
     );
 }
 
+#[cfg(unix)]
 /// Probe returning `while_bytes` while `watch` exists on disk, and
 /// `otherwise_bytes` once it is gone — mirrors how removing the configured
 /// build-output dir changes free space.
@@ -16421,6 +16425,7 @@ fn build_output_probe_while_exists(
     }
 }
 
+#[cfg(unix)]
 /// Worktree-mode config with a 10 GiB disk floor and a 5 GiB build-output
 /// margin, so "within the margin" means free space under 15 GiB.
 fn build_output_test_cfg(dirs: Vec<&str>) -> MissionConfig {
@@ -16433,6 +16438,7 @@ fn build_output_test_cfg(dirs: Vec<&str>) -> MissionConfig {
     }
 }
 
+#[cfg(unix)]
 /// Fires once (on the ms-1 worker's session start, the first session any of
 /// these tests spawns): symlinks `target/escape` to `keep_target` (an
 /// escape hatch INSIDE the configured `target` dir) and, when
@@ -16440,9 +16446,9 @@ fn build_output_test_cfg(dirs: Vec<&str>) -> MissionConfig {
 fn build_output_escape_observer(
     keep_target: PathBuf,
     linked_target: Option<PathBuf>,
-) -> impl Fn(&SessionSpec) + Send + Sync + 'static {
+) -> impl Fn(&kranz_engine::backend::SessionSpec) + Send + Sync + 'static {
     let done = std::sync::atomic::AtomicBool::new(false);
-    move |spec: &SessionSpec| {
+    move |spec: &kranz_engine::backend::SessionSpec| {
         if done.swap(true, std::sync::atomic::Ordering::SeqCst) {
             return;
         }

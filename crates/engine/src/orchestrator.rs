@@ -374,7 +374,7 @@ pub struct MissionEngine {
     /// Test override of the grant-request wait; `None` reads the mission
     /// config (see [`Self::grant_request_timeout`]).
     grant_request_timeout_override: Option<Duration>,
-    /// Free-space measurement seam (ticket `build-output-reclaim-and-scope-lint`):
+    /// Free-space measurement seam (ticket `build-output-reclaim-at-boundary`):
     /// defaults to [`disk_preflight::available_bytes`], overridden by tests via
     /// [`Self::set_free_space_probe`] so disk-floor/build-output-margin paths
     /// can be exercised without a real near-full volume.
@@ -1017,7 +1017,7 @@ impl MissionEngine {
     }
 
     /// Reclaim operator-configured build output (ticket
-    /// `build-output-reclaim-and-scope-lint`) at a milestone boundary
+    /// `build-output-reclaim-at-boundary`) at a milestone boundary
     /// (`"start"` or `"validation"`), BEFORE [`Self::record_disk_footprint`].
     /// A no-op unless `buildOutputDirs` is configured, the active tree is
     /// this mission's own integration worktree (never the primary checkout),
@@ -3501,7 +3501,7 @@ impl MissionEngine {
     }
 
     /// The milestone-start boundary (f): emit `MilestoneStarted`, reclaim
-    /// configured build output (ticket `build-output-reclaim-and-scope-lint`)
+    /// configured build output (ticket `build-output-reclaim-at-boundary`)
     /// before the footprint record, record the disk footprint, and block on
     /// the operator floor if it's breached. Returns `true` when the
     /// milestone blocked (caller must `continue` without touching features),
@@ -12451,8 +12451,10 @@ pub(crate) mod tests {
         );
     }
 
+    #[cfg(unix)]
     const GIB: u64 = 1024 * 1024 * 1024;
 
+    #[cfg(unix)]
     /// Base config shared by the `build_output_boundary_*` tests: a 10 GiB
     /// floor and a 5 GiB build-output margin, so "within the margin" means
     /// free space under 15 GiB.
@@ -12468,6 +12470,7 @@ pub(crate) mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn push_ms_1(engine: &mut MissionEngine) {
         engine.state.mission.milestones.push(Milestone {
             id: "ms-1".to_string(),
@@ -12480,6 +12483,7 @@ pub(crate) mod tests {
         });
     }
 
+    #[cfg(unix)]
     /// Probe returning `while_bytes` while `watch` exists, `otherwise_bytes`
     /// once it is gone (mirrors the removal of a configured build-output dir
     /// changing free space).
@@ -12497,6 +12501,7 @@ pub(crate) mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn reclaimed_decision<'a>(
         events: &'a [Event],
         milestone_id: &str,
