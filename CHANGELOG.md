@@ -14,6 +14,12 @@ Notable user-visible changes are documented here. This project follows
   bytes of each as an `orchestrator.decision`. A milestone already blocked
   on the disk floor is only re-measured on resume, not reclaimed — the
   reclaim runs at the next boundary. See `docs/config-composition.md`.
+- Added: `kranz ticket import-atlas` reads bundle schema 4, which every
+  bundle of a current Magic Atlas has. Such a bundle can start from a menu
+  instead of one root program; its tickets then name the menu, the root
+  programs its entries run and the entries the bundle did not follow. A
+  schema 4 bundle of one root program gives the tickets schema 3 gives, and
+  schema 1 to 3 bundles import as before. See `docs/tickets.md`.
 - Fixed: a milestone blocked solely by the disk floor (typed cause
   engine/disk) now re-measures free space on the worktree volume at the top
   of the next `kranz run` and continues automatically, without operator
