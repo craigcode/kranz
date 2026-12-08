@@ -2,7 +2,7 @@
 title: Glossary
 owner: mixed
 freshness: check-on-touch
-last_verified: 2026-12-07
+last_verified: 2026-12-08
 verified_against:
   - crates/engine/src/contract_standard_gates.rs
   - crates/engine/src/command_output.rs
@@ -28,6 +28,17 @@ verified_against:
   - crates/slack/src/format.rs
   - AGENTS.md
 ---
+
+Rechecked 2026-12-08 (UTC) against the build-output reclaim step
+(`orchestrator.rs`'s `reclaim_build_output`, which wires the pre-existing
+`build_output.rs` into the milestone start and validation boundaries): at
+each boundary, when `buildOutputDirs` is configured, the active repo is the
+mission's own worktree, and free space is below `diskFloorBytes` plus
+`buildOutputMarginBytes`, the engine removes the configured build output and
+records one `orchestrator.decision` with each directory's outcome and bytes
+plus free space before and after, before the footprint record and floor
+check. No term defined here changed. See
+`architecture/mission-pipeline.md` and `validation/gates.md`.
 
 Rechecked 2026-12-07 (UTC) against the disk-floor resume change
 (`orchestrator.rs`'s `handle_blocked`, `disk_footprint.rs`,

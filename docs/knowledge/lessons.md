@@ -2,7 +2,7 @@
 title: Lessons — curated index
 owner: mixed
 freshness: check-on-touch
-last_verified: 2026-12-07
+last_verified: 2026-12-08
 verified_against:
   - .kranz/lessons/index.md
   - crates/engine/src/lessons.rs
@@ -10,6 +10,8 @@ verified_against:
   - AGENTS.md
   - docs/knowledge/decisions/inviolable-invariants.md
 ---
+
+Rechecked 2026-12-08 (UTC) against `inviolable-invariants.md`'s recheck line for the build-output reclaim step wired into `orchestrator.rs`'s milestone start and validation boundaries. No lesson entry here changed.
 
 Rechecked 2026-12-07 (UTC) against `inviolable-invariants.md`'s recheck line for the `standardGates` config key and the approval-only `uncovered-standard-gate` report. No lesson entry here changed.
 
