@@ -11,8 +11,9 @@ Notable user-visible changes are documented here. This project follows
   integration worktree, and measured free space is below `diskFloorBytes +
   buildOutputMarginBytes`, the engine removes the configured directories
   before the footprint record and floor check, and records the outcome and
-  bytes of each as an `orchestrator.decision`. See
-  `docs/config-composition.md`.
+  bytes of each as an `orchestrator.decision`. A milestone already blocked
+  on the disk floor is only re-measured on resume, not reclaimed — the
+  reclaim runs at the next boundary. See `docs/config-composition.md`.
 - Fixed: a milestone blocked solely by the disk floor (typed cause
   engine/disk) now re-measures free space on the worktree volume at the top
   of the next `kranz run` and continues automatically, without operator

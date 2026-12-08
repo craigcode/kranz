@@ -53,13 +53,15 @@ verified_against:
 
 Rechecked 2026-12-08 (UTC) against the build-output reclaim step
 (`orchestrator.rs`'s `reclaim_build_output` and
-`active_tree_is_own_integration_worktree`, new `build_output.rs`): at
+`active_tree_is_own_integration_worktree`, which wire the pre-existing
+`build_output.rs` into the two milestone boundaries): at
 milestone start (`begin_milestone`) and at the top of each validation round
 (`validation_round`), BEFORE `record_disk_footprint` runs, the engine calls
 `reclaim_build_output`. It is a no-op unless the operator-configured
 `buildOutputDirs` is non-empty and the active tree is this mission's own
-integration worktree (never the primary checkout, resolved the same way
-disk-floor resume checks the active tree) — and even then only runs the
+integration worktree (never the primary checkout, determined by
+`active_tree_is_own_integration_worktree`, which compares canonicalised
+paths and fails closed) — and even then only runs the
 removal once a free-space probe on that worktree's volume reports a value
 below `diskFloorBytes + buildOutputMarginBytes` (a probe failure, e.g. on a
 non-Unix host, also skips the removal). When it runs, each configured

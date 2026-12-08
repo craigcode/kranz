@@ -361,7 +361,7 @@ neither can strip a safety floor, so they are not findings:
   space before and after, even when every entry was skipped. The cost: the
   next build in that worktree starts cold. Known limit: a milestone already
   blocked on the disk floor is only re-measured on resume
-  (`Engine::handle_blocked`), not reclaimed — the next reclaim runs at the
+  (`MissionEngine::handle_blocked`), not reclaimed — the next reclaim runs at the
   following boundary (the next milestone start or validation round), not on
   resume itself.
 - **`buildOutputMarginBytes`**: the margin, in bytes, added to

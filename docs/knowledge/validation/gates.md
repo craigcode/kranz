@@ -81,7 +81,8 @@ verified_against:
 ---
 
 Rechecked 2026-12-08 (UTC) against the build-output reclaim step
-(`orchestrator.rs`'s `reclaim_build_output`, new `build_output.rs`): at
+(`orchestrator.rs`'s `reclaim_build_output`, which wires the pre-existing
+`build_output.rs` into the milestone boundaries): at
 milestone start and at the top of each validation round, when
 operator-configured `buildOutputDirs` is non-empty, the active tree is the
 mission's own integration worktree, and measured free space is below

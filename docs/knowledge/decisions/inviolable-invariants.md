@@ -50,7 +50,8 @@ verified_against:
 ---
 
 Rechecked 2026-12-08 (UTC) against the build-output reclaim step
-(`orchestrator.rs`'s `reclaim_build_output`, new `build_output.rs`): the
+(`orchestrator.rs`'s `reclaim_build_output`, which wires the pre-existing
+`build_output.rs` into the milestone boundaries): the
 engine may now delete files without per-action human consent — see the new
 "Build output reclaim" section below for the full list of limits. This
 widens what the engine may do under operator configuration; no other
@@ -413,7 +414,7 @@ the mission branch in, or commit to, the primary tree from run/approve/validatio
 ## Build output reclaim is the one place the engine deletes files without per-action consent
 
 The engine may now delete files — operator-configured build output — without
-per-action human consent, via `Engine::reclaim_build_output`
+per-action human consent, via `MissionEngine::reclaim_build_output`
 ([orchestrator.rs](../../../crates/engine/src/orchestrator.rs)) calling
 [`build_output::remove_build_output`](../../../crates/engine/src/build_output.rs).
 This widens what the engine may do under operator configuration; no other
@@ -424,7 +425,7 @@ invariant changed, and every limit below holds:
   entry is re-validated (relative, no `.`, `..`, or empty component) before
   removal.
 - Only inside the mission's own integration worktree in worktree isolation
-  (`Engine::active_tree_is_own_integration_worktree`) — never the primary
+  (`MissionEngine::active_tree_is_own_integration_worktree`) — never the primary
   checkout, another mission's worktree, a validator snapshot, or a shared
   cache. Any ambiguity (no active tree, a canonicalize failure, a path that
   happens to equal the primary repo root) resolves to refusing the reclaim.
@@ -435,7 +436,9 @@ invariant changed, and every limit below holds:
   tracked-file check is treated as tracked, fail closed.
 - Only at milestone start or the top of a validation round
   (`begin_milestone`/`validation_round`), with no worker or validator
-  session running at that boundary.
+  session running at that boundary — called at `begin_milestone` (after
+  `MilestoneStarted`) and `validation_round` (after `MilestoneValidating`),
+  both before `record_disk_footprint`.
 - Only when measured free space on the worktree's volume is below
   `diskFloorBytes + buildOutputMarginBytes`; a free-space probe that cannot
   measure (e.g. a non-Unix host) means nothing is removed.
