@@ -1,4 +1,6 @@
 ---
+state: done
+state-note: "Delivered in two parts on 2026-12-08: the design note, config keys and removal step by mission m-a3eef5 in craigcode/kranz#278 (that mission was abandoned after milestone 1 over an unscoped contract assertion), and the boundary wiring, tests and docs by mission m-4a7065 in craigcode/kranz#281 under ticket build-output-reclaim-at-boundary. Off until the operator sets buildOutputDirs."
 title: Bound a running mission's build output so it does not reach the disk floor
 priority: 2
 schedule: once
