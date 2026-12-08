@@ -334,6 +334,45 @@ neither can strip a safety floor, so they are not findings:
   config file only shapes future missions, not one already running. Checked
   at milestone boundaries (`crates/engine/src/disk_footprint.rs`); falling
   below the floor blocks the milestone with `BlockCause::Disk`.
+- **`buildOutputDirs`**: worktree-relative directories (e.g. `target`) the
+  engine may delete to reclaim disk space. Default empty, which turns the
+  feature off entirely. Each entry is validated
+  (`config::validate_build_output_dirs`): it must be relative, non-empty,
+  and contain no `.`, `..`, or empty path component; an invalid entry is
+  refused at config load, and the removal step independently re-validates
+  each entry before touching it. Operator-only — refused from the project
+  layer (a repository must not name its own directories for the engine to
+  delete), but runtime-patchable by an operator on a running mission
+  (`PatchClass::Runtime` in `crates/engine/src/config.rs`'s
+  `CONFIG_TRUST_RULES`) through `POST /api/missions/<id>/control` with body
+  `{"kind":"config-change","patch":{"buildOutputDirs":["target"]}}`, or set
+  in `~/.kranz/config.json` for future missions. At milestone start and at
+  the top of each validation round, when this list is non-empty and the
+  active tree is this mission's own integration worktree (never the primary
+  checkout), the engine probes free space on that worktree's volume and,
+  only if it is below `diskFloorBytes + buildOutputMarginBytes`, removes
+  each configured directory (`build_output::remove_build_output`) before
+  the footprint record and floor check run. Where free space cannot be
+  measured (e.g. a non-Unix host without a probe), nothing is removed. A
+  symlinked entry or a symlinked parent component is never followed or
+  removed, a directory holding git-tracked files is skipped, and nothing
+  outside the worktree is touched. One `orchestrator.decision` is recorded
+  per reclaim attempt, naming each directory's outcome and bytes plus free
+  space before and after, even when every entry was skipped. The cost: the
+  next build in that worktree starts cold. Known limit: a milestone already
+  blocked on the disk floor is only re-measured on resume
+  (`MissionEngine::handle_blocked`), not reclaimed — the next reclaim runs at the
+  following boundary (the next milestone start or validation round), not on
+  resume itself.
+- **`buildOutputMarginBytes`**: the margin, in bytes, added to
+  `diskFloorBytes` to decide whether a build-output reclaim runs: it runs
+  when measured free space is below `diskFloorBytes + buildOutputMarginBytes`
+  (so with a `0` floor, below the margin alone). When unset,
+  `disk_footprint::DEFAULT_BUILD_OUTPUT_MARGIN_BYTES` (15 GiB) applies.
+  Operator-only with the same refusal/patch shape as `buildOutputDirs` —
+  refused from the project layer, runtime-patchable through
+  `POST /api/missions/<id>/control` with body
+  `{"kind":"config-change","patch":{"buildOutputMarginBytes":<bytes>}}`.
 
 ## Findings and dispositions
 

@@ -5,6 +5,15 @@ Notable user-visible changes are documented here. This project follows
 
 ## Unreleased
 
+- Added: operator-only `buildOutputDirs` and `buildOutputMarginBytes` config
+  keys. At milestone start and at the top of each validation round, when
+  `buildOutputDirs` is non-empty, the active tree is the mission's own
+  integration worktree, and measured free space is below `diskFloorBytes +
+  buildOutputMarginBytes`, the engine removes the configured directories
+  before the footprint record and floor check, and records the outcome and
+  bytes of each as an `orchestrator.decision`. A milestone already blocked
+  on the disk floor is only re-measured on resume, not reclaimed — the
+  reclaim runs at the next boundary. See `docs/config-composition.md`.
 - Added: `kranz ticket import-atlas` reads bundle schema 4, which every
   bundle of a current Magic Atlas has. Such a bundle can start from a menu
   instead of one root program; its tickets then name the menu, the root
