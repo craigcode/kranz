@@ -5,6 +5,23 @@ Notable user-visible changes are documented here. This project follows
 
 ## Unreleased
 
+## 0.6.0 - 2026-12-08
+
+Upgrade notes:
+
+- The project license changed from MIT to Apache 2.0. Releases up to and
+  including 0.5.0 remain available under MIT.
+- `kranz serve --token`/`--read-token` and `kranz release --token` no longer
+  accept a value on the command line. Use `--token-file`/`--read-token-file`
+  or `$KRANZ_TOKEN`/`$KRANZ_READ_TOKEN`.
+- `kranz serve` requires the mutation token on every request that is not GET
+  or HEAD.
+- Workers may not run `git stash` unless an operator grants it.
+
+Known limitation: on macOS the `fs+net` sandbox allows outbound TCP to every
+loopback port, not only the session's egress proxy. A sandboxed session can
+reach any service listening on localhost.
+
 - Added: operator-only `buildOutputDirs` and `buildOutputMarginBytes` config
   keys. At milestone start and at the top of each validation round, when
   `buildOutputDirs` is non-empty, the active tree is the mission's own
