@@ -12451,6 +12451,484 @@ pub(crate) mod tests {
         );
     }
 
+    const GIB: u64 = 1024 * 1024 * 1024;
+
+    /// Base config shared by the `build_output_boundary_*` tests: a 10 GiB
+    /// floor and a 5 GiB build-output margin, so "within the margin" means
+    /// free space under 15 GiB.
+    fn build_output_test_config(dirs: Vec<&str>, isolation: WorkerIsolation) -> MissionConfig {
+        MissionConfig {
+            build_output_dirs: dirs.into_iter().map(str::to_string).collect(),
+            disk_floor_bytes: Some(10 * GIB),
+            build_output_margin_bytes: Some(5 * GIB),
+            worker_isolation: isolation,
+            skip_functional: true,
+            skip_scrutiny: true,
+            ..MissionConfig::default()
+        }
+    }
+
+    fn push_ms_1(engine: &mut MissionEngine) {
+        engine.state.mission.milestones.push(Milestone {
+            id: "ms-1".to_string(),
+            title: "m".to_string(),
+            features: vec![],
+            status: MilestoneStatus::Active,
+            fix_cycles: 0,
+            start_sha: Some(engine.active_repo().head_sha().unwrap()),
+            validator_guidance: None,
+        });
+    }
+
+    /// Probe returning `while_bytes` while `watch` exists, `otherwise_bytes`
+    /// once it is gone (mirrors the removal of a configured build-output dir
+    /// changing free space).
+    fn probe_while_exists(
+        watch: PathBuf,
+        while_bytes: u64,
+        otherwise_bytes: u64,
+    ) -> impl Fn(&Path) -> Option<u64> + Send + Sync + 'static {
+        move |_: &Path| {
+            if watch.exists() {
+                Some(while_bytes)
+            } else {
+                Some(otherwise_bytes)
+            }
+        }
+    }
+
+    fn reclaimed_decision<'a>(
+        events: &'a [Event],
+        milestone_id: &str,
+        boundary: &str,
+    ) -> Option<(&'a str, serde_json::Value)> {
+        let prefix = format!("build output reclaimed at {milestone_id} {boundary}:");
+        events.iter().find_map(|e| match &e.kind {
+            EventKind::OrchestratorDecision { summary, detail, .. }
+                if summary.starts_with(&prefix) =>
+            {
+                let detail: serde_json::Value =
+                    serde_json::from_str(detail.as_deref().unwrap_or("{}")).unwrap();
+                Some((summary.as_str(), detail))
+            }
+            _ => None,
+        })
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn build_output_boundary_validation_removes_when_free_is_within_the_margin() {
+        let Some((_dir, root)) = lessons_test_repo() else {
+            return;
+        };
+        std::fs::write(root.join(".gitignore"), "target/\n").unwrap();
+        std::process::Command::new("git")
+            .args(["add", "-A"])
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        std::process::Command::new("git")
+            .args(["-c", "commit.gpgsign=false", "commit", "-m", "gitignore"])
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        let mock = Arc::new(crate::backend_mock::MockBackend::with_scripts(vec![]));
+        let backend: Arc<dyn AgentBackend> = mock;
+        let cfg = build_output_test_config(vec!["target"], WorkerIsolation::Worktree);
+        let mut engine = MissionEngine::create(backend, &root, "goal", cfg).unwrap();
+        push_ms_1(&mut engine);
+
+        let (wt_path, wt_repo) = engine.setup_mission_worktree().unwrap();
+        engine.active_tree = Some((wt_path.clone(), wt_repo));
+        let target = wt_path.join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("big"), [0_u8; 1024]).unwrap();
+
+        engine.set_free_space_probe(probe_while_exists(target.clone(), GIB, 100 * GIB));
+
+        engine.validation_round(0).await.unwrap();
+
+        assert!(!target.exists(), "target must be removed");
+
+        let events = EventLog::read_events(&engine.paths.events_file()).expect("read events");
+        let (_, detail) = reclaimed_decision(&events, "ms-1", "validation")
+            .expect("build output reclaimed decision");
+        let removals = detail["removals"].as_array().unwrap();
+        assert_eq!(removals[0]["dir"], "target");
+        assert_eq!(removals[0]["outcome"], "removed");
+        assert!(removals[0]["bytes"].as_u64().unwrap() > 0);
+        assert_eq!(detail["freeBeforeBytes"], GIB);
+        assert_eq!(detail["freeAfterBytes"], 100 * GIB);
+
+        let reclaimed_idx = events
+            .iter()
+            .position(|e| {
+                matches!(&e.kind, EventKind::OrchestratorDecision { summary, .. }
+                    if summary.starts_with("build output reclaimed"))
+            })
+            .unwrap();
+        let footprint_idx = events
+            .iter()
+            .position(|e| {
+                matches!(&e.kind, EventKind::OrchestratorDecision { summary, .. }
+                    if summary.starts_with("disk footprint at ms-1 validation"))
+            })
+            .unwrap();
+        assert!(
+            reclaimed_idx < footprint_idx,
+            "reclaim decision must precede the footprint record"
+        );
+        assert!(
+            !events.iter().any(|e| matches!(&e.kind,
+                EventKind::MilestoneBlocked { block_context: Some(bc), .. }
+                    if *bc == BlockContext::engine(BlockCause::Disk))),
+            "post-removal free space is above the floor; no disk block expected"
+        );
+
+        engine.teardown_mission_worktree();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn build_output_boundary_validation_keeps_output_at_floor_plus_margin() {
+        let Some((_dir, root)) = lessons_test_repo() else {
+            return;
+        };
+        let mock = Arc::new(crate::backend_mock::MockBackend::with_scripts(vec![]));
+        let backend: Arc<dyn AgentBackend> = mock;
+        let cfg = build_output_test_config(vec!["target"], WorkerIsolation::Worktree);
+        let mut engine = MissionEngine::create(backend, &root, "goal", cfg).unwrap();
+        push_ms_1(&mut engine);
+
+        let (wt_path, wt_repo) = engine.setup_mission_worktree().unwrap();
+        engine.active_tree = Some((wt_path.clone(), wt_repo));
+        let target = wt_path.join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("big"), [0_u8; 1024]).unwrap();
+
+        engine.set_free_space_probe(probe_while_exists(target.clone(), 15 * GIB, 100 * GIB));
+
+        engine.validation_round(0).await.unwrap();
+
+        assert!(target.exists(), "target must be kept");
+        let events = EventLog::read_events(&engine.paths.events_file()).expect("read events");
+        assert!(reclaimed_decision(&events, "ms-1", "validation").is_none());
+
+        engine.teardown_mission_worktree();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn build_output_boundary_validation_keeps_output_above_floor_plus_margin() {
+        let Some((_dir, root)) = lessons_test_repo() else {
+            return;
+        };
+        let mock = Arc::new(crate::backend_mock::MockBackend::with_scripts(vec![]));
+        let backend: Arc<dyn AgentBackend> = mock;
+        let cfg = build_output_test_config(vec!["target"], WorkerIsolation::Worktree);
+        let mut engine = MissionEngine::create(backend, &root, "goal", cfg).unwrap();
+        push_ms_1(&mut engine);
+
+        let (wt_path, wt_repo) = engine.setup_mission_worktree().unwrap();
+        engine.active_tree = Some((wt_path.clone(), wt_repo));
+        let target = wt_path.join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("big"), [0_u8; 1024]).unwrap();
+
+        engine.set_free_space_probe(probe_while_exists(target.clone(), 20 * GIB, 100 * GIB));
+
+        engine.validation_round(0).await.unwrap();
+
+        assert!(target.exists(), "target must be kept");
+        let events = EventLog::read_events(&engine.paths.events_file()).expect("read events");
+        assert!(reclaimed_decision(&events, "ms-1", "validation").is_none());
+
+        engine.teardown_mission_worktree();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn build_output_boundary_validation_no_configured_dirs_removes_nothing() {
+        let Some((_dir, root)) = lessons_test_repo() else {
+            return;
+        };
+        let mock = Arc::new(crate::backend_mock::MockBackend::with_scripts(vec![]));
+        let backend: Arc<dyn AgentBackend> = mock;
+        let cfg = build_output_test_config(vec![], WorkerIsolation::Worktree);
+        let mut engine = MissionEngine::create(backend, &root, "goal", cfg).unwrap();
+        push_ms_1(&mut engine);
+
+        let (wt_path, wt_repo) = engine.setup_mission_worktree().unwrap();
+        engine.active_tree = Some((wt_path.clone(), wt_repo));
+        let target = wt_path.join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("big"), [0_u8; 1024]).unwrap();
+
+        engine.set_free_space_probe(probe_while_exists(target.clone(), GIB, 100 * GIB));
+
+        engine.validation_round(0).await.unwrap();
+
+        assert!(target.exists(), "target must be kept: no configured dirs");
+        let events = EventLog::read_events(&engine.paths.events_file()).expect("read events");
+        assert!(reclaimed_decision(&events, "ms-1", "validation").is_none());
+        assert!(
+            events.iter().any(|e| matches!(&e.kind,
+                EventKind::MilestoneBlocked { block_context: Some(bc), .. }
+                    if *bc == BlockContext::engine(BlockCause::Disk))),
+            "disk floor block must still happen as before"
+        );
+
+        engine.teardown_mission_worktree();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn build_output_boundary_validation_never_cleans_a_non_worktree_checkout() {
+        let Some((_dir, root)) = lessons_test_repo() else {
+            return;
+        };
+        std::fs::write(root.join(".gitignore"), "target/\n").unwrap();
+        std::process::Command::new("git")
+            .args(["add", "-A"])
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        std::process::Command::new("git")
+            .args(["-c", "commit.gpgsign=false", "commit", "-m", "gitignore"])
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        let mock = Arc::new(crate::backend_mock::MockBackend::with_scripts(vec![]));
+        let backend: Arc<dyn AgentBackend> = mock;
+        let cfg = build_output_test_config(vec!["target"], WorkerIsolation::Checkout);
+        let mut engine = MissionEngine::create(backend, &root, "goal", cfg).unwrap();
+        push_ms_1(&mut engine);
+
+        let target = root.join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("big"), [0_u8; 1024]).unwrap();
+
+        engine.set_free_space_probe(probe_while_exists(target.clone(), GIB, 100 * GIB));
+
+        engine.validation_round(0).await.unwrap();
+
+        assert!(target.exists(), "target must be kept: active tree is the primary checkout");
+        let events = EventLog::read_events(&engine.paths.events_file()).expect("read events");
+        assert!(reclaimed_decision(&events, "ms-1", "validation").is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn build_output_boundary_validation_unmeasurable_free_space_removes_nothing() {
+        let Some((_dir, root)) = lessons_test_repo() else {
+            return;
+        };
+        let mock = Arc::new(crate::backend_mock::MockBackend::with_scripts(vec![]));
+        let backend: Arc<dyn AgentBackend> = mock;
+        let cfg = build_output_test_config(vec!["target"], WorkerIsolation::Worktree);
+        let mut engine = MissionEngine::create(backend, &root, "goal", cfg).unwrap();
+        push_ms_1(&mut engine);
+
+        let (wt_path, wt_repo) = engine.setup_mission_worktree().unwrap();
+        engine.active_tree = Some((wt_path.clone(), wt_repo));
+        let target = wt_path.join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("big"), [0_u8; 1024]).unwrap();
+
+        engine.set_free_space_probe(|_: &Path| None);
+
+        engine.validation_round(0).await.unwrap();
+
+        assert!(target.exists(), "target must be kept: free space unmeasurable");
+        let events = EventLog::read_events(&engine.paths.events_file()).expect("read events");
+        assert!(reclaimed_decision(&events, "ms-1", "validation").is_none());
+
+        engine.teardown_mission_worktree();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn build_output_boundary_records_a_decision_when_every_entry_is_skipped() {
+        let Some((_dir, root)) = lessons_test_repo() else {
+            return;
+        };
+        let mock = Arc::new(crate::backend_mock::MockBackend::with_scripts(vec![]));
+        let backend: Arc<dyn AgentBackend> = mock;
+        let cfg = build_output_test_config(vec!["keep", "missing"], WorkerIsolation::Worktree);
+        let mut engine = MissionEngine::create(backend, &root, "goal", cfg).unwrap();
+        push_ms_1(&mut engine);
+
+        let (wt_path, wt_repo) = engine.setup_mission_worktree().unwrap();
+        engine.active_tree = Some((wt_path.clone(), wt_repo));
+        let keep = wt_path.join("keep");
+        std::fs::create_dir_all(&keep).unwrap();
+        std::fs::write(keep.join("tracked.txt"), b"hello").unwrap();
+        std::process::Command::new("git")
+            .args(["add", "-A"])
+            .current_dir(&wt_path)
+            .output()
+            .unwrap();
+        std::process::Command::new("git")
+            .args(["-c", "commit.gpgsign=false", "commit", "-m", "track keep"])
+            .current_dir(&wt_path)
+            .output()
+            .unwrap();
+
+        engine.set_free_space_probe(|_: &Path| Some(GIB));
+
+        engine.validation_round(0).await.unwrap();
+
+        assert!(keep.join("tracked.txt").exists(), "tracked dir must be kept");
+        let events = EventLog::read_events(&engine.paths.events_file()).expect("read events");
+        let (_, detail) = reclaimed_decision(&events, "ms-1", "validation")
+            .expect("decision must be emitted even when every entry is skipped");
+        let removals = detail["removals"].as_array().unwrap();
+        assert_eq!(removals.len(), 2);
+        assert_eq!(removals[0]["dir"], "keep");
+        assert_eq!(removals[0]["outcome"], "skipped-tracked");
+        assert_eq!(removals[1]["dir"], "missing");
+        assert_eq!(removals[1]["outcome"], "absent");
+
+        engine.teardown_mission_worktree();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn build_output_boundary_start_removes_when_free_is_within_the_margin() {
+        let Some((_dir, root)) = lessons_test_repo() else {
+            return;
+        };
+        std::fs::write(root.join(".gitignore"), "target/\n").unwrap();
+        std::process::Command::new("git")
+            .args(["add", "-A"])
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        std::process::Command::new("git")
+            .args(["-c", "commit.gpgsign=false", "commit", "-m", "gitignore"])
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        let mock = Arc::new(crate::backend_mock::MockBackend::with_scripts(vec![]));
+        let backend: Arc<dyn AgentBackend> = mock;
+        let cfg = build_output_test_config(vec!["target"], WorkerIsolation::Worktree);
+        let mut engine = MissionEngine::create(backend, &root, "goal", cfg).unwrap();
+        engine.state.mission.milestones.push(Milestone {
+            id: "ms-1".to_string(),
+            title: "m".to_string(),
+            features: vec![],
+            status: MilestoneStatus::Pending,
+            fix_cycles: 0,
+            start_sha: None,
+            validator_guidance: None,
+        });
+
+        let (wt_path, wt_repo) = engine.setup_mission_worktree().unwrap();
+        engine.active_tree = Some((wt_path.clone(), wt_repo));
+        let target = wt_path.join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("big"), [0_u8; 1024]).unwrap();
+
+        engine.set_free_space_probe(probe_while_exists(target.clone(), GIB, 100 * GIB));
+
+        let blocked = engine.begin_milestone(0).await.unwrap();
+
+        assert!(!blocked, "post-removal free space is above the floor");
+        assert!(!target.exists(), "target must be removed");
+
+        let events = EventLog::read_events(&engine.paths.events_file()).expect("read events");
+        let (summary, detail) = reclaimed_decision(&events, "ms-1", "start")
+            .expect("build output reclaimed decision");
+        assert!(summary.starts_with("build output reclaimed at ms-1 start:"));
+        let removals = detail["removals"].as_array().unwrap();
+        assert_eq!(removals[0]["dir"], "target");
+        assert_eq!(removals[0]["outcome"], "removed");
+
+        engine.teardown_mission_worktree();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn build_output_boundary_start_keeps_output_at_or_above_floor_plus_margin() {
+        let Some((_dir, root)) = lessons_test_repo() else {
+            return;
+        };
+        let mock = Arc::new(crate::backend_mock::MockBackend::with_scripts(vec![]));
+        let backend: Arc<dyn AgentBackend> = mock;
+        let cfg = build_output_test_config(vec!["target"], WorkerIsolation::Worktree);
+        let mut engine = MissionEngine::create(backend, &root, "goal", cfg).unwrap();
+        engine.state.mission.milestones.push(Milestone {
+            id: "ms-1".to_string(),
+            title: "m".to_string(),
+            features: vec![],
+            status: MilestoneStatus::Pending,
+            fix_cycles: 0,
+            start_sha: None,
+            validator_guidance: None,
+        });
+
+        let (wt_path, wt_repo) = engine.setup_mission_worktree().unwrap();
+        engine.active_tree = Some((wt_path.clone(), wt_repo));
+        let target = wt_path.join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("big"), [0_u8; 1024]).unwrap();
+
+        engine.set_free_space_probe(probe_while_exists(target.clone(), 15 * GIB, 100 * GIB));
+
+        let blocked = engine.begin_milestone(0).await.unwrap();
+
+        assert!(!blocked);
+        assert!(target.exists(), "target must be kept");
+        let events = EventLog::read_events(&engine.paths.events_file()).expect("read events");
+        assert!(reclaimed_decision(&events, "ms-1", "start").is_none());
+
+        engine.teardown_mission_worktree();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn build_output_boundary_start_never_cleans_a_non_worktree_checkout() {
+        let Some((_dir, root)) = lessons_test_repo() else {
+            return;
+        };
+        std::fs::write(root.join(".gitignore"), "target/\n").unwrap();
+        std::process::Command::new("git")
+            .args(["add", "-A"])
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        std::process::Command::new("git")
+            .args(["-c", "commit.gpgsign=false", "commit", "-m", "gitignore"])
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        let mock = Arc::new(crate::backend_mock::MockBackend::with_scripts(vec![]));
+        let backend: Arc<dyn AgentBackend> = mock;
+        let cfg = build_output_test_config(vec!["target"], WorkerIsolation::Checkout);
+        let mut engine = MissionEngine::create(backend, &root, "goal", cfg).unwrap();
+        engine.state.mission.milestones.push(Milestone {
+            id: "ms-1".to_string(),
+            title: "m".to_string(),
+            features: vec![],
+            status: MilestoneStatus::Pending,
+            fix_cycles: 0,
+            start_sha: None,
+            validator_guidance: None,
+        });
+
+        let target = root.join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("big"), [0_u8; 1024]).unwrap();
+
+        engine.set_free_space_probe(probe_while_exists(target.clone(), GIB, 100 * GIB));
+
+        let _blocked = engine.begin_milestone(0).await.unwrap();
+
+        assert!(target.exists(), "target must be kept: active tree is the primary checkout");
+        let events = EventLog::read_events(&engine.paths.events_file()).expect("read events");
+        assert!(reclaimed_decision(&events, "ms-1", "start").is_none());
+    }
+
     /// `handle_blocked` on resume re-measures a disk-floor block: once the
     /// operator has freed space (simulated here by lowering the configured
     /// floor to something the measured free space clears), the next run
