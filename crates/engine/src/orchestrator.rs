@@ -40,6 +40,7 @@ use crate::auth_verify::AuthVerdict;
 use crate::backend::{
     AgentBackend, AgentEvent, AgentSession, PromptMode, SessionExit, SessionSpec,
 };
+use crate::build_output;
 use crate::command_exec::{run_shell_command_sandboxed, tail_chars};
 use crate::config;
 use crate::contract_gates;
@@ -373,6 +374,11 @@ pub struct MissionEngine {
     /// Test override of the grant-request wait; `None` reads the mission
     /// config (see [`Self::grant_request_timeout`]).
     grant_request_timeout_override: Option<Duration>,
+    /// Free-space measurement seam (ticket `build-output-reclaim-and-scope-lint`):
+    /// defaults to [`disk_preflight::available_bytes`], overridden by tests via
+    /// [`Self::set_free_space_probe`] so disk-floor/build-output-margin paths
+    /// can be exercised without a real near-full volume.
+    free_space_probe: Arc<dyn Fn(&Path) -> Option<u64> + Send + Sync>,
     /// When the currently-parked grant request was raised, for the timeout →
     /// deny-default valve. Set alongside `pending_grant_request`, cleared when
     /// it resolves. Ephemeral: a restart re-arms the clock, but the parked
@@ -589,6 +595,7 @@ impl MissionEngine {
             primary_branch_at_start: None,
             worker_auth_verdict: None,
             grant_request_timeout_override: None,
+            free_space_probe: Arc::new(disk_preflight::available_bytes),
             grant_requested_at: None,
             grant_requests: HashMap::new(),
             grant_respawns: HashMap::new(),
@@ -735,6 +742,7 @@ impl MissionEngine {
             primary_branch_at_start: None,
             worker_auth_verdict: None,
             grant_request_timeout_override: None,
+            free_space_probe: Arc::new(disk_preflight::available_bytes),
             grant_requested_at: None,
             grant_requests: HashMap::new(),
             grant_respawns: HashMap::new(),
@@ -813,6 +821,15 @@ impl MissionEngine {
     /// deny-default path without waiting an hour).
     pub fn set_grant_request_timeout(&mut self, timeout: Duration) {
         self.grant_request_timeout_override = Some(timeout);
+    }
+
+    /// Test seam: override the free-space probe used by
+    /// [`Self::record_disk_footprint`], the disk-floor resume re-measure in
+    /// [`Self::handle_blocked`], and [`Self::reclaim_build_output`], so tests
+    /// can simulate near-full or unmeasurable volumes without a real disk.
+    #[doc(hidden)]
+    pub fn set_free_space_probe(&mut self, probe: impl Fn(&Path) -> Option<u64> + Send + Sync + 'static) {
+        self.free_space_probe = Arc::new(probe);
     }
 
     /// Respawns of `feature_id` that do not count against `max_respawns`:
@@ -965,6 +982,148 @@ impl MissionEngine {
         self.emit_decision(summary, detail)
     }
 
+    /// True only when the active tree ([`Self::active_root`]) IS this
+    /// mission's own integration worktree (current or legacy path shape),
+    /// and not the primary checkout. Any ambiguity — no active tree, a
+    /// canonicalize failure, a path that happens to equal the primary repo
+    /// root — resolves to `false`: [`Self::reclaim_build_output`] must never
+    /// remove anything from a checkout a human or another process might be
+    /// using.
+    fn active_tree_is_own_integration_worktree(&self) -> bool {
+        let Some((active_root, _)) = &self.active_tree else {
+            return false;
+        };
+        let Ok(active_canonical) = std::fs::canonicalize(active_root) else {
+            return false;
+        };
+        let candidates = [
+            mission_worktree_path(&self.paths.repo_root, &self.state.mission.id),
+            legacy_mission_worktree_path(&self.state.mission.id),
+        ];
+        let matches_own_worktree = candidates.iter().any(|candidate| {
+            std::fs::canonicalize(candidate)
+                .is_ok_and(|canonical| canonical == active_canonical)
+        });
+        if !matches_own_worktree {
+            return false;
+        }
+        match std::fs::canonicalize(&self.paths.repo_root) {
+            Ok(repo_canonical) => repo_canonical != active_canonical,
+            Err(_) => false,
+        }
+    }
+
+    /// Reclaim operator-configured build output (ticket
+    /// `build-output-reclaim-and-scope-lint`) at a milestone boundary
+    /// (`"start"` or `"validation"`), BEFORE [`Self::record_disk_footprint`].
+    /// A no-op unless `buildOutputDirs` is configured, the active tree is
+    /// this mission's own integration worktree (never the primary checkout),
+    /// and the probed free space is below `diskFloorBytes +
+    /// buildOutputMarginBytes`. When it runs, removes each configured
+    /// directory via [`build_output::remove_build_output`] and records
+    /// exactly one `orchestrator.decision`, even when every entry was
+    /// skipped, so the removal attempt is always auditable.
+    fn reclaim_build_output(&mut self, milestone_id: &str, boundary: &str) -> Result<()> {
+        let dirs = self.state.config.build_output_dirs.clone();
+        if dirs.is_empty() || !self.active_tree_is_own_integration_worktree() {
+            return Ok(());
+        }
+        let root = self.active_root().to_path_buf();
+        let Some(free_before) = (self.free_space_probe)(&root) else {
+            return Ok(());
+        };
+        let floor = disk_footprint::effective_floor(self.state.config.disk_floor_bytes);
+        let margin = disk_footprint::effective_build_output_margin(
+            self.state.config.build_output_margin_bytes,
+        );
+        if free_before >= floor.saturating_add(margin) {
+            return Ok(());
+        }
+
+        let repo = self.active_repo();
+        let removals = build_output::remove_build_output(&root, &dirs, &|d| {
+            build_output::git_tracked_file_count(repo, d)
+        });
+        let free_after = (self.free_space_probe)(&root);
+
+        let free_before_display = disk_footprint::render_bytes(free_before);
+        let free_after_display = free_after
+            .map(disk_footprint::render_bytes)
+            .unwrap_or_else(|| "unknown".to_string());
+        let summary = format!(
+            "build output reclaimed at {milestone_id} {boundary}: {free_before_display} free \
+             before, {free_after_display} free after (floor {}, margin {}); {}",
+            disk_footprint::render_bytes(floor),
+            disk_footprint::render_bytes(margin),
+            build_output::render_removals(&removals),
+        );
+        let removal_entries: Vec<serde_json::Value> = removals
+            .iter()
+            .map(|r| {
+                let mut entry = serde_json::Map::new();
+                entry.insert("dir".to_string(), serde_json::Value::String(r.dir.clone()));
+                let outcome_name = match &r.outcome {
+                    build_output::RemovalOutcome::Removed { .. } => "removed",
+                    build_output::RemovalOutcome::Absent => "absent",
+                    build_output::RemovalOutcome::SkippedSymlink => "skipped-symlink",
+                    build_output::RemovalOutcome::SkippedNotDirectory => "skipped-not-directory",
+                    build_output::RemovalOutcome::SkippedTracked { .. } => "skipped-tracked",
+                    build_output::RemovalOutcome::SkippedInvalid(_) => "skipped-invalid",
+                    build_output::RemovalOutcome::Failed(_) => "failed",
+                };
+                entry.insert(
+                    "outcome".to_string(),
+                    serde_json::Value::String(outcome_name.to_string()),
+                );
+                match &r.outcome {
+                    build_output::RemovalOutcome::Removed { bytes, complete } => {
+                        entry.insert(
+                            "bytes".to_string(),
+                            serde_json::Value::Number((*bytes).into()),
+                        );
+                        entry.insert(
+                            "complete".to_string(),
+                            serde_json::Value::Bool(*complete),
+                        );
+                    }
+                    build_output::RemovalOutcome::SkippedTracked { tracked_files } => {
+                        entry.insert(
+                            "trackedFiles".to_string(),
+                            serde_json::Value::Number((*tracked_files).into()),
+                        );
+                    }
+                    build_output::RemovalOutcome::SkippedInvalid(reason) => {
+                        entry.insert(
+                            "reason".to_string(),
+                            serde_json::Value::String(reason.clone()),
+                        );
+                    }
+                    build_output::RemovalOutcome::Failed(reason) => {
+                        entry.insert(
+                            "reason".to_string(),
+                            serde_json::Value::String(reason.clone()),
+                        );
+                    }
+                    _ => {}
+                }
+                serde_json::Value::Object(entry)
+            })
+            .collect();
+        let detail = serde_json::json!({
+            "boundary": boundary,
+            "milestoneId": milestone_id,
+            "worktreePath": root.display().to_string(),
+            "freeBeforeBytes": free_before,
+            "freeAfterBytes": free_after,
+            "floorBytes": floor,
+            "marginBytes": margin,
+            "removals": removal_entries,
+        })
+        .to_string();
+        self.emit_decision(&summary, Some(detail))?;
+        Ok(())
+    }
+
     /// Measure the integration worktree at a milestone boundary (`"start"`
     /// or `"validation"`), record it as an `orchestrator.decision`, and
     /// return the measured size plus whether free space on the worktree's
@@ -979,7 +1138,7 @@ impl MissionEngine {
     ) -> Result<(disk_footprint::TreeSize, FloorCheck)> {
         let path = self.active_repo().root().to_path_buf();
         let size = disk_footprint::measure_tree(&path, disk_footprint::MILESTONE_WALK_LIMITS);
-        let free = disk_preflight::available_bytes(&path);
+        let free = (self.free_space_probe)(&path);
         let floor = disk_footprint::effective_floor(self.state.config.disk_floor_bytes);
         let path_display = path.display();
         let summary = disk_footprint::footprint_summary(
@@ -3310,35 +3469,10 @@ impl MissionEngine {
             }
 
             // (f) milestone start + next feature, else (g) validation round.
-            if self.state.mission.milestones[mi].status == MilestoneStatus::Pending {
-                let start_sha = self.active_repo().head_sha()?;
-                let milestone_id = self.state.mission.milestones[mi].id.clone();
-                self.emit(EventKind::MilestoneStarted {
-                    milestone_id: milestone_id.clone(),
-                    start_sha,
-                })?;
-                let (size, floor_check) = self.record_disk_footprint(&milestone_id, "start")?;
-                if let FloorCheck::Below {
-                    free_bytes,
-                    floor_bytes,
-                } = floor_check
-                {
-                    let path = self.active_repo().root().display().to_string();
-                    let reason = disk_footprint::floor_block_reason(
-                        &milestone_id,
-                        "start",
-                        &path,
-                        size,
-                        free_bytes,
-                        floor_bytes,
-                    );
-                    self.emit(EventKind::MilestoneBlocked {
-                        block_context: Some(BlockContext::engine(BlockCause::Disk)),
-                        milestone_id,
-                        reason,
-                    })?;
-                    continue;
-                }
+            if self.state.mission.milestones[mi].status == MilestoneStatus::Pending
+                && box_future(|| self.begin_milestone(mi)).await?
+            {
+                continue;
             }
 
             // Parallel-within-milestone (roadmap M3), STRICTLY gated: only when
@@ -3364,6 +3498,47 @@ impl MissionEngine {
                 None => box_future(|| self.validation_round(mi)).await?,
             }
         }
+    }
+
+    /// The milestone-start boundary (f): emit `MilestoneStarted`, reclaim
+    /// configured build output (ticket `build-output-reclaim-and-scope-lint`)
+    /// before the footprint record, record the disk footprint, and block on
+    /// the operator floor if it's breached. Returns `true` when the
+    /// milestone blocked (caller must `continue` without touching features),
+    /// `false` to fall through to feature dispatch / validation. Split out
+    /// of [`Self::run`] so a unit test can call it directly without driving
+    /// the whole mission loop.
+    async fn begin_milestone(&mut self, mi: usize) -> Result<bool> {
+        let start_sha = self.active_repo().head_sha()?;
+        let milestone_id = self.state.mission.milestones[mi].id.clone();
+        self.emit(EventKind::MilestoneStarted {
+            milestone_id: milestone_id.clone(),
+            start_sha,
+        })?;
+        self.reclaim_build_output(&milestone_id, "start")?;
+        let (size, floor_check) = self.record_disk_footprint(&milestone_id, "start")?;
+        if let FloorCheck::Below {
+            free_bytes,
+            floor_bytes,
+        } = floor_check
+        {
+            let path = self.active_repo().root().display().to_string();
+            let reason = disk_footprint::floor_block_reason(
+                &milestone_id,
+                "start",
+                &path,
+                size,
+                free_bytes,
+                floor_bytes,
+            );
+            self.emit(EventKind::MilestoneBlocked {
+                block_context: Some(BlockContext::engine(BlockCause::Disk)),
+                milestone_id,
+                reason,
+            })?;
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     // -----------------------------------------------------------------------
@@ -3552,7 +3727,7 @@ impl MissionEngine {
         let events = EventLog::read_events(&self.paths.events_file())?;
         if disk_footprint::latest_block_is_disk_floor(&events, &milestone_id) {
             let path = self.active_repo().root().to_path_buf();
-            let free = disk_preflight::available_bytes(&path);
+            let free = (self.free_space_probe)(&path);
             let floor = disk_footprint::effective_floor(self.state.config.disk_floor_bytes);
             let cleared = floor == 0 || matches!(free, Some(f) if f >= floor);
             let detail = serde_json::json!({
@@ -6436,6 +6611,7 @@ impl MissionEngine {
         self.emit(EventKind::MilestoneValidating {
             milestone_id: milestone_id.clone(),
         })?;
+        self.reclaim_build_output(&milestone_id, "validation")?;
         let (size, floor_check) = self.record_disk_footprint(&milestone_id, "validation")?;
         if let FloorCheck::Below {
             free_bytes,

@@ -3,9 +3,11 @@
 //!
 //! This is a pure removal step: given a worktree root and the configured
 //! relative directories, it measures and removes each one that is safe to
-//! remove, and reports what it did. It is not wired into the orchestrator —
-//! a later feature calls it at a milestone boundary when the disk floor is
-//! close.
+//! remove, and reports what it did. Wired into the orchestrator at two
+//! milestone boundaries — `MissionEngine::begin_milestone`'s milestone-start
+//! call and `MissionEngine::validation_round`'s top — both via
+//! `MissionEngine::reclaim_build_output`, which calls `remove_build_output`
+//! when the disk floor plus the configured build-output margin is close.
 //!
 //! Reuses `disk_footprint`'s no-follow cap_std technique (open the parent
 //! ambient, then `open_dir_nofollow` each child) so a symlinked entry or a
