@@ -16687,7 +16687,11 @@ async fn build_output_cleanup_no_configured_dirs_removes_nothing_and_blocks_on_t
     );
 
     let footprint = disk_decisions(&events, "disk footprint at ms-1 validation:");
-    assert_eq!(footprint.len(), 1, "exactly one footprint decision expected");
+    assert_eq!(
+        footprint.len(),
+        1,
+        "exactly one footprint decision expected"
+    );
     let worktree_bytes = footprint[0].1["worktreeBytes"].as_u64().unwrap();
     assert!(
         worktree_bytes >= 4 * BUILD_OUTPUT_MIB,
