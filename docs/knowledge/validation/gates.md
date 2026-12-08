@@ -2,8 +2,10 @@
 title: Mission gates and deterministic safety nets
 owner: agent
 freshness: check-on-touch
-last_verified: 2026-12-07
+last_verified: 2026-12-08
 verified_against:
+  - crates/engine/src/build_output.rs
+  - crates/engine/src/disk_footprint.rs
   - crates/engine/src/contract_standard_gates.rs
   - crates/engine/src/report_render.rs
   - docs/notes/contract-standard-gates.md
@@ -77,6 +79,19 @@ verified_against:
   - crates/engine/src/pack.rs
   - docs/pack-contract.md
 ---
+
+Rechecked 2026-12-08 (UTC) against the build-output reclaim step
+(`orchestrator.rs`'s `reclaim_build_output`, new `build_output.rs`): at
+milestone start and at the top of each validation round, when
+operator-configured `buildOutputDirs` is non-empty, the active tree is the
+mission's own integration worktree, and measured free space is below
+`diskFloorBytes + buildOutputMarginBytes`, the engine removes the
+configured build output before `record_disk_footprint` runs, so the
+disk-floor check right after it measures post-removal free space. No gate,
+gate order, or verdict changed — the reclaim is not itself a gate and
+cannot produce a finding; it only changes what free-space figure the
+existing floor check sees. See `architecture/mission-pipeline.md` and
+`decisions/inviolable-invariants.md`.
 
 Rechecked 2026-12-07 (UTC) against the disk-floor resume change
 (`orchestrator.rs`'s `handle_blocked`, `disk_footprint.rs`,

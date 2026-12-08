@@ -2,8 +2,10 @@
 title: Inviolable invariants
 owner: agent
 freshness: check-on-touch
-last_verified: 2026-12-07
+last_verified: 2026-12-08
 verified_against:
+  - crates/engine/src/build_output.rs
+  - crates/engine/src/disk_footprint.rs
   - crates/engine/src/contract_standard_gates.rs
   - crates/engine/src/command_output.rs
   - crates/engine/src/permissions.rs
@@ -46,6 +48,14 @@ verified_against:
   - crates/engine/src/reducer.rs
   - crates/engine/src/events.rs
 ---
+
+Rechecked 2026-12-08 (UTC) against the build-output reclaim step
+(`orchestrator.rs`'s `reclaim_build_output`, new `build_output.rs`): the
+engine may now delete files without per-action human consent — see the new
+"Build output reclaim" section below for the full list of limits. This
+widens what the engine may do under operator configuration; no other
+invariant changed. See `architecture/mission-pipeline.md` and
+`validation/gates.md`.
 
 Rechecked 2026-12-07 (UTC) against the disk-floor resume change
 (`orchestrator.rs`'s `handle_blocked`, `disk_footprint.rs`,
@@ -399,6 +409,43 @@ sweep asserts the primary is still on `primary_branch_at_start` and
 WHY: the primary checkout must survive a mission byte-untouched; never check out
 the mission branch in, or commit to, the primary tree from run/approve/validation
 (AGENTS.md rule 7).
+
+## Build output reclaim is the one place the engine deletes files without per-action consent
+
+The engine may now delete files — operator-configured build output — without
+per-action human consent, via `Engine::reclaim_build_output`
+([orchestrator.rs](../../../crates/engine/src/orchestrator.rs)) calling
+[`build_output::remove_build_output`](../../../crates/engine/src/build_output.rs).
+This widens what the engine may do under operator configuration; no other
+invariant changed, and every limit below holds:
+
+- Only entries the operator configured in `buildOutputDirs` are candidates;
+  an empty list (the default) disables the feature entirely, and every
+  entry is re-validated (relative, no `.`, `..`, or empty component) before
+  removal.
+- Only inside the mission's own integration worktree in worktree isolation
+  (`Engine::active_tree_is_own_integration_worktree`) — never the primary
+  checkout, another mission's worktree, a validator snapshot, or a shared
+  cache. Any ambiguity (no active tree, a canonicalize failure, a path that
+  happens to equal the primary repo root) resolves to refusing the reclaim.
+- Never a symlinked entry or a symlinked parent component, and never
+  through a symlink: `remove_build_output` opens each path component
+  no-follow and skips rather than follows.
+- Never a directory holding git-tracked files (`SkippedTracked`); a failed
+  tracked-file check is treated as tracked, fail closed.
+- Only at milestone start or the top of a validation round
+  (`begin_milestone`/`validation_round`), with no worker or validator
+  session running at that boundary.
+- Only when measured free space on the worktree's volume is below
+  `diskFloorBytes + buildOutputMarginBytes`; a free-space probe that cannot
+  measure (e.g. a non-Unix host) means nothing is removed.
+- Always recorded as exactly one `orchestrator.decision`, naming every
+  configured directory's outcome and bytes plus the measured free space
+  before and after, even when every entry was skipped or absent — so the
+  removal attempt is always auditable from the event log.
+
+See `architecture/mission-pipeline.md` and `validation/gates.md` for how
+this fits into the milestone-boundary ordering.
 
 ## Full-workspace gates, bare exit codes, fmt before done
 
