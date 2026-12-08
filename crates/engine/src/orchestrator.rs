@@ -378,6 +378,7 @@ pub struct MissionEngine {
     /// defaults to [`disk_preflight::available_bytes`], overridden by tests via
     /// [`Self::set_free_space_probe`] so disk-floor/build-output-margin paths
     /// can be exercised without a real near-full volume.
+    #[allow(clippy::type_complexity)]
     free_space_probe: Arc<dyn Fn(&Path) -> Option<u64> + Send + Sync>,
     /// When the currently-parked grant request was raised, for the timeout →
     /// deny-default valve. Set alongside `pending_grant_request`, cleared when
@@ -828,7 +829,10 @@ impl MissionEngine {
     /// [`Self::handle_blocked`], and [`Self::reclaim_build_output`], so tests
     /// can simulate near-full or unmeasurable volumes without a real disk.
     #[doc(hidden)]
-    pub fn set_free_space_probe(&mut self, probe: impl Fn(&Path) -> Option<u64> + Send + Sync + 'static) {
+    pub fn set_free_space_probe(
+        &mut self,
+        probe: impl Fn(&Path) -> Option<u64> + Send + Sync + 'static,
+    ) {
         self.free_space_probe = Arc::new(probe);
     }
 
@@ -1001,8 +1005,7 @@ impl MissionEngine {
             legacy_mission_worktree_path(&self.state.mission.id),
         ];
         let matches_own_worktree = candidates.iter().any(|candidate| {
-            std::fs::canonicalize(candidate)
-                .is_ok_and(|canonical| canonical == active_canonical)
+            std::fs::canonicalize(candidate).is_ok_and(|canonical| canonical == active_canonical)
         });
         if !matches_own_worktree {
             return false;
@@ -1081,10 +1084,7 @@ impl MissionEngine {
                             "bytes".to_string(),
                             serde_json::Value::Number((*bytes).into()),
                         );
-                        entry.insert(
-                            "complete".to_string(),
-                            serde_json::Value::Bool(*complete),
-                        );
+                        entry.insert("complete".to_string(), serde_json::Value::Bool(*complete));
                     }
                     build_output::RemovalOutcome::SkippedTracked { tracked_files } => {
                         entry.insert(
@@ -12504,9 +12504,9 @@ pub(crate) mod tests {
     ) -> Option<(&'a str, serde_json::Value)> {
         let prefix = format!("build output reclaimed at {milestone_id} {boundary}:");
         events.iter().find_map(|e| match &e.kind {
-            EventKind::OrchestratorDecision { summary, detail, .. }
-                if summary.starts_with(&prefix) =>
-            {
+            EventKind::OrchestratorDecision {
+                summary, detail, ..
+            } if summary.starts_with(&prefix) => {
                 let detail: serde_json::Value =
                     serde_json::from_str(detail.as_deref().unwrap_or("{}")).unwrap();
                 Some((summary.as_str(), detail))
@@ -12712,7 +12712,10 @@ pub(crate) mod tests {
 
         engine.validation_round(0).await.unwrap();
 
-        assert!(target.exists(), "target must be kept: active tree is the primary checkout");
+        assert!(
+            target.exists(),
+            "target must be kept: active tree is the primary checkout"
+        );
         let events = EventLog::read_events(&engine.paths.events_file()).expect("read events");
         assert!(reclaimed_decision(&events, "ms-1", "validation").is_none());
     }
@@ -12739,7 +12742,10 @@ pub(crate) mod tests {
 
         engine.validation_round(0).await.unwrap();
 
-        assert!(target.exists(), "target must be kept: free space unmeasurable");
+        assert!(
+            target.exists(),
+            "target must be kept: free space unmeasurable"
+        );
         let events = EventLog::read_events(&engine.paths.events_file()).expect("read events");
         assert!(reclaimed_decision(&events, "ms-1", "validation").is_none());
 
@@ -12778,7 +12784,10 @@ pub(crate) mod tests {
 
         engine.validation_round(0).await.unwrap();
 
-        assert!(keep.join("tracked.txt").exists(), "tracked dir must be kept");
+        assert!(
+            keep.join("tracked.txt").exists(),
+            "tracked dir must be kept"
+        );
         let events = EventLog::read_events(&engine.paths.events_file()).expect("read events");
         let (_, detail) = reclaimed_decision(&events, "ms-1", "validation")
             .expect("decision must be emitted even when every entry is skipped");
@@ -12837,8 +12846,8 @@ pub(crate) mod tests {
         assert!(!target.exists(), "target must be removed");
 
         let events = EventLog::read_events(&engine.paths.events_file()).expect("read events");
-        let (summary, detail) = reclaimed_decision(&events, "ms-1", "start")
-            .expect("build output reclaimed decision");
+        let (summary, detail) =
+            reclaimed_decision(&events, "ms-1", "start").expect("build output reclaimed decision");
         assert!(summary.starts_with("build output reclaimed at ms-1 start:"));
         let removals = detail["removals"].as_array().unwrap();
         assert_eq!(removals[0]["dir"], "target");
@@ -12924,7 +12933,10 @@ pub(crate) mod tests {
 
         let _blocked = engine.begin_milestone(0).await.unwrap();
 
-        assert!(target.exists(), "target must be kept: active tree is the primary checkout");
+        assert!(
+            target.exists(),
+            "target must be kept: active tree is the primary checkout"
+        );
         let events = EventLog::read_events(&engine.paths.events_file()).expect("read events");
         assert!(reclaimed_decision(&events, "ms-1", "start").is_none());
     }
