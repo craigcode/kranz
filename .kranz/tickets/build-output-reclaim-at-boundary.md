@@ -1,6 +1,6 @@
 ---
 state: done
-state-note: "Delivered by mission m-4a7065 in craigcode/kranz#281 on 2026-12-08. Merged as the mission wrote it. Known limit: a disk-floor resume re-measures but does not reclaim; the reclaim runs at the next boundary."
+state-note: "Delivered by mission m-4a7065 in craigcode/kranz#281 on 2026-12-08. Merged with one fix made by hand on top: the new test helpers were gated to unix so the Windows build compiles. Known limit: a disk-floor resume re-measures but does not reclaim; the reclaim runs at the next boundary."
 title: Reclaim configured build output at a milestone boundary before the disk floor blocks
 priority: 1
 schedule: once
