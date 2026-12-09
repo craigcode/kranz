@@ -5,7 +5,7 @@ Notable user-visible changes are documented here. This project follows
 
 ## Unreleased
 
-## 0.6.0 - 2026-12-08
+## 0.6.0 - 2026-12-09
 
 Upgrade notes:
 
