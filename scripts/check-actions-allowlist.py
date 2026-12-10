@@ -774,9 +774,12 @@ jobs:
                 self.assertIn(bad_entry, str(ctx.exception))
 
     def test_rejects_non_newline_linebreak_character_hiding_a_uses_line(self) -> None:
-        # U+2028 makes `str.splitlines()` see a fake `- run: |` header at
-        # column 0, hiding the real `uses:` line that follows behind it.
-        for bad_char in ("\u2028", "\x85"):
+        # Each of these makes `str.splitlines()` see a fake `- run: |` header
+        # at column 0, hiding the real `uses:` line that follows behind it.
+        self.assertEqual(
+            set(map(ord, FORBIDDEN_LINEBREAK_CHARS)), set(FORBIDDEN_LINEBREAK_NAMES)
+        )
+        for bad_char in FORBIDDEN_LINEBREAK_CHARS:
             with self.subTest(char=repr(bad_char)), tempfile.TemporaryDirectory() as tmp:
                 allowlist_path, wf = self._write_fixture(
                     Path(tmp),
@@ -785,8 +788,16 @@ jobs:
                     "        uses: untrusted/action@v1\n",
                 )
                 _, errors = verify_workflows(allowlist_path, wf)
+                matching = [err for err in errors if "ci.yml:4:" in err]
+                self.assertTrue(matching, f"expected ci.yml:4: in {errors}")
+                name = FORBIDDEN_LINEBREAK_NAMES[ord(bad_char)]
                 self.assertTrue(
-                    any("ci.yml:4:" in err for err in errors), f"expected ci.yml:4: in {errors}"
+                    any(name in err for err in matching),
+                    f"expected {name!r} in {matching}",
+                )
+                self.assertTrue(
+                    all(bad_char not in err for err in matching),
+                    f"raw {bad_char!r} must not be echoed in {matching}",
                 )
 
     def test_rejects_extra_documents_and_directives(self) -> None:
