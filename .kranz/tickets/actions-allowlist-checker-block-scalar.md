@@ -1,4 +1,6 @@
 ---
+state: done
+state-note: "Delivered by mission m-c6c5b2 in craigcode/kranz#289 on 2026-12-10."
 title: Make the actions allowlist checker refuse a uses value it cannot read on one line
 priority: 2
 schedule: once
