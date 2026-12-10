@@ -8,6 +8,7 @@ Notable user-visible changes are documented here. This project follows
 - Changed: a `buildOutputDirs` entry containing a backslash is now refused at config load and as a runtime patch; use `/` as the separator.
 - Fixed: the `buildOutputDirs` tracked-file check now counts the entry's exact path, literally and case-insensitively, and a failed check records its reason in the decision.
 - Fixed: a `buildOutputDirs` entry whose spelling differs from the directory on disk (for example by case) is skipped, not removed.
+- Fixed: `scripts/check-actions-allowlist.py` now refuses, with a file and line error, a workflow `uses` reference it cannot read from one line, for example a block scalar, anchor, alias, tag, flow collection, explicit key, extra YAML document or non-newline line break.
 
 ## 0.6.0 - 2026-12-09
 

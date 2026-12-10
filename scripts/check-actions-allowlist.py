@@ -27,7 +27,9 @@ ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_ALLOWLIST = ROOT / ".github" / "actions-allowlist.json"
 DEFAULT_WORKFLOWS_DIR = ROOT / ".github" / "workflows"
 
-USES_LINE_RE = re.compile(r"^(?P<prefix>\s*(?:-\s+)?)uses\s*:\s*(?P<rest>.*?)\s*$")
+USES_LINE_RE = re.compile(
+    r"^(?P<prefix>\s*(?:-\s+)*)(?P<key>uses)\s*:\s*(?P<rest>.*?)\s*$", re.IGNORECASE
+)
 BLOCK_SCALAR_RE = re.compile(
     r"^(?P<indent>\s*)(?:-\s*(?P<seq_key>[A-Za-z0-9_.-]+\s*:\s*)?|[A-Za-z0-9_.-]+\s*:\s*)"
     r"[|>][0-9+-]*(?:\s+#.*)?\s*$"
@@ -36,12 +38,44 @@ FLOW_USES_RE = re.compile(r"(?<!\$)\{[^{}]*\buses\s*:")
 # A quoted mapping key (`"uses": x`, `'uses': x`) or an explicit one (`? uses`).
 # YAML reads these as the same key the plain-key pattern above matches, so a
 # checker that only knows the plain spelling would wave the reference through.
-QUOTED_KEY_RE = re.compile(r"""^\s*(?:-\s+)?(?P<quote>["'])(?P<key>.*?)(?P=quote)\s*:""")
-EXPLICIT_KEY_RE = re.compile(r"^\s*(?:-\s+)?\?\s")
+QUOTED_KEY_RE = re.compile(r"""^\s*(?:-\s+)*(?P<quote>["'])(?P<key>.*?)(?P=quote)\s*:""")
+EXPLICIT_KEY_RE = re.compile(r"^\s*(?:-\s+)*\?(?:\s|$)")
+EXPLICIT_VALUE_RE = re.compile(r"^\s*(?:-\s+)*:(?:\s|$)")
+# A `&anchor`, `*alias` or `!tag` node property starting a node: either right
+# at the start of a (possibly nested-sequence) line, or right after `key: `.
+# Any of these can carry a `uses` key out of the plain-key regex's view.
+NODE_PROPERTY_RE = re.compile(
+    r"""^\s*(?:-\s+)*(?:(?:[A-Za-z_][\w.-]*|"[^"\\]*"|'[^']*')\s*:\s+)?[&*!]"""
+)
+# A `{` that begins a node (flow mapping) or a `[` that begins a node (flow
+# sequence), in either a sequence-entry or a mapping-value position.
+FLOW_MAP_START_RE = re.compile(
+    r"""^\s*(?:-\s+)*(?:(?:[A-Za-z_][\w.-]*|"[^"\\]*"|'[^']*')\s*:\s+)?\{"""
+)
+FLOW_SEQ_START_RE = re.compile(
+    r"""^\s*(?:-\s+)*(?:(?:[A-Za-z_][\w.-]*|"[^"\\]*"|'[^']*')\s*:\s+)?\["""
+)
+# Line-break characters `str.splitlines()` treats as breaks but YAML 1.2 does
+# not; a line hidden behind one of these is invisible to our `\n`-based
+# line reader even though a real YAML parser reads it as one physical line.
+FORBIDDEN_LINEBREAK_CHARS = "\v\f\x1c\x1d\x1e\x85\u2028\u2029"
+FORBIDDEN_LINEBREAK_NAMES = {
+    0x0B: "U+000B (vertical tab)",
+    0x0C: "U+000C (form feed)",
+    0x1C: "U+001C (file separator)",
+    0x1D: "U+001D (group separator)",
+    0x1E: "U+001E (record separator)",
+    0x85: "U+0085 (NEL)",
+    0x2028: "U+2028 (line separator)",
+    0x2029: "U+2029 (paragraph separator)",
+}
 ACTION_REF_RE = re.compile(
     r"^(?P<owner>[A-Za-z0-9_.-]+)/(?P<repo>[A-Za-z0-9_.-]+)(?P<subpath>(?:/[A-Za-z0-9_.-]+)*)@(?P<ref>.+)$"
 )
 SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
+# A block-scalar header value with nothing but the `|`/`>` indicator and
+# optional chomping/indentation digits, e.g. `|-`, `>+`, `|2+`.
+BLOCK_SCALAR_VALUE_RE = re.compile(r"^[|>][0-9+-]*$")
 
 
 def strip_yaml_comment(raw: str) -> str:
@@ -118,12 +152,84 @@ def load_allowlist(path: Path) -> tuple[bool, list[str]]:
     return github_owned, entries
 
 
+def _flow_sequence_closes_safely(after_bracket: str) -> bool:
+    """True if a `[` flow sequence holds only plain/quoted scalars and closes
+    on this same line: no nested `{`, no `?` entry, and no `:` that would
+    read as a mapping entry rather than part of a plain scalar."""
+    depth = 1
+    in_single = False
+    in_double = False
+    idx = 0
+    length = len(after_bracket)
+    while idx < length:
+        ch = after_bracket[idx]
+        if in_single:
+            if ch == "'":
+                in_single = False
+            idx += 1
+            continue
+        if in_double:
+            if ch == "\\":
+                idx += 2
+                continue
+            if ch == '"':
+                in_double = False
+            idx += 1
+            continue
+        if ch == "'":
+            in_single = True
+        elif ch == '"':
+            in_double = True
+        elif ch == "{":
+            return False
+        elif ch == "[":
+            depth += 1
+        elif ch == "]":
+            depth -= 1
+            if depth == 0:
+                return True
+        elif ch == "?" and (idx == 0 or after_bracket[idx - 1] in " \t,["):
+            return False
+        elif ch == ":":
+            prev_ch = after_bracket[idx - 1] if idx > 0 else ""
+            next_ch = after_bracket[idx + 1] if idx + 1 < length else ""
+            if prev_ch in ("'", '"') or next_ch == "" or next_ch in " \t,]":
+                return False
+        idx += 1
+    return False
+
+
+def _next_relevant_indent(lines: list[str], after_lineno: int) -> int | None:
+    """Indent of the next non-blank, non-comment-only line after `after_lineno` (1-based)."""
+    for other in lines[after_lineno:]:
+        s = other.strip()
+        if not s or s.startswith("#"):
+            continue
+        return len(other) - len(other.lstrip(" "))
+    return None
+
+
 def extract_workflow_uses(path: Path) -> tuple[list[tuple[int, str]], list[str]]:
     uses_entries: list[tuple[int, str]] = []
     errors: list[str] = []
     block_min_indent: int | None = None
+    seen_content = False
+    suppress_colon_value_line = False
 
-    for lineno, raw_line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+    text = path.read_text(encoding="utf-8")
+    for idx, ch in enumerate(text):
+        if ch in FORBIDDEN_LINEBREAK_CHARS:
+            lineno = text.count("\n", 0, idx) + 1
+            errors.append(
+                f"{path}:{lineno}: line contains {FORBIDDEN_LINEBREAK_NAMES[ord(ch)]}, "
+                "which Python's line splitting treats as a break but YAML does not; forbidden"
+            )
+            return uses_entries, errors
+
+    # Split on `\n` only (dropping a trailing `\r`), not `str.splitlines()`,
+    # which also breaks on characters the scan above has already refused.
+    lines = [line[:-1] if line.endswith("\r") else line for line in text.split("\n")]
+    for lineno, raw_line in enumerate(lines, start=1):
         stripped = raw_line.strip()
         if not stripped:
             continue
@@ -134,6 +240,138 @@ def extract_workflow_uses(path: Path) -> tuple[list[tuple[int, str]], list[str]]
             block_min_indent = None
 
         if stripped.startswith("#"):
+            continue
+
+        if suppress_colon_value_line:
+            suppress_colon_value_line = False
+            if EXPLICIT_VALUE_RE.match(raw_line):
+                seen_content = True
+                continue
+
+        if raw_line[:1] == "%":
+            errors.append(f"{path}:{lineno}: YAML directive is forbidden")
+            seen_content = True
+            continue
+
+        comment_stripped = strip_yaml_comment(raw_line).strip()
+        if indent == 0 and comment_stripped == "---":
+            if seen_content:
+                errors.append(
+                    f"{path}:{lineno}: a second YAML document ('---') is forbidden"
+                )
+            seen_content = True
+            continue
+        if indent == 0 and comment_stripped.startswith("---"):
+            errors.append(
+                f"{path}:{lineno}: content after the '---' document-start marker "
+                "is forbidden"
+            )
+            seen_content = True
+            continue
+        if indent == 0 and comment_stripped.startswith("..."):
+            errors.append(
+                f"{path}:{lineno}: a YAML document-end marker ('...') is forbidden"
+            )
+            seen_content = True
+            continue
+        seen_content = True
+
+        # A plain-spelled `uses:` key is handled in full here, before the
+        # generic block-scalar skip below: that regex's seq_key group also
+        # matches `- uses: |-`, which would otherwise swallow the line (and
+        # its indented content) as an ordinary skipped block scalar without
+        # ever recording or refusing it.
+        uses_match = USES_LINE_RE.match(raw_line)
+        if uses_match is not None:
+            key_col = len(uses_match.group("prefix"))
+
+            if uses_match.group("key") != "uses":
+                errors.append(
+                    f"{path}:{lineno}: `{uses_match.group('key')}:` key differs from "
+                    "`uses:` only by case, which is forbidden"
+                )
+                continue
+
+            if uses_match.group("prefix").count("-") > 1:
+                errors.append(
+                    f"{path}:{lineno}: a `uses:` key nested under more than one `- ` "
+                    "sequence marker is forbidden"
+                )
+                continue
+
+            core = strip_yaml_comment(uses_match.group("rest")).strip()
+
+            if BLOCK_SCALAR_VALUE_RE.match(core):
+                errors.append(
+                    f"{path}:{lineno}: block-scalar `uses:` value is forbidden; "
+                    "write the reference as a plain or quoted single-line scalar"
+                )
+                block_min_indent = key_col
+                continue
+
+            if core[:1] in ("&", "*", "!"):
+                errors.append(
+                    f"{path}:{lineno}: anchored/aliased/tagged `uses:` value `{core}` "
+                    "is forbidden; write a plain or quoted single-line scalar"
+                )
+                continue
+
+            if core[:1] in ("{", "[", "@", "`", "%"):
+                errors.append(
+                    f"{path}:{lineno}: `uses:` value `{core}` is not a plain or quoted "
+                    "single-line scalar"
+                )
+                continue
+
+            if core[:1] in ("'", '"'):
+                quote = core[0]
+                if len(core) < 2 or core[-1] != quote:
+                    errors.append(
+                        f"{path}:{lineno}: quoted `uses:` value does not close on the "
+                        "same line (or has content after the closing quote other than "
+                        "a ` #` comment)"
+                    )
+                    continue
+                uses_entries.append((lineno, unquote_yaml_scalar(uses_match.group("rest"))))
+                continue
+
+            if core == "":
+                uses_entries.append((lineno, ""))
+                continue
+
+            next_indent = _next_relevant_indent(lines, lineno)
+            if next_indent is not None and next_indent > key_col:
+                errors.append(
+                    f"{path}:{lineno}: `uses:` value continues onto a following line; "
+                    "it must be a single-line scalar"
+                )
+                continue
+
+            uses_entries.append((lineno, core))
+            continue
+
+        uncommented = strip_yaml_comment(raw_line)
+
+        if NODE_PROPERTY_RE.match(uncommented):
+            errors.append(
+                f"{path}:{lineno}: an anchor/alias/tag node property is forbidden; "
+                "use standard block YAML"
+            )
+            continue
+
+        if FLOW_MAP_START_RE.match(uncommented):
+            errors.append(
+                f"{path}:{lineno}: flow-mapping `uses:` syntax is forbidden; use standard block YAML"
+            )
+            continue
+
+        seq_match = FLOW_SEQ_START_RE.match(uncommented)
+        if seq_match is not None:
+            if not _flow_sequence_closes_safely(uncommented[seq_match.end() :]):
+                errors.append(
+                    f"{path}:{lineno}: flow-sequence syntax that may hide a mapping "
+                    "entry is forbidden; use standard block YAML"
+                )
             continue
 
         block_match = BLOCK_SCALAR_RE.match(raw_line)
@@ -153,7 +391,6 @@ def extract_workflow_uses(path: Path) -> tuple[list[tuple[int, str]], list[str]]
                 block_min_indent = len(indent_prefix)
             continue
 
-        uncommented = strip_yaml_comment(raw_line)
         if FLOW_USES_RE.search(uncommented):
             errors.append(
                 f"{path}:{lineno}: flow-mapping `uses:` syntax is forbidden; use standard block YAML"
@@ -175,14 +412,14 @@ def extract_workflow_uses(path: Path) -> tuple[list[tuple[int, str]], list[str]]
             errors.append(
                 f"{path}:{lineno}: explicit `? key` mapping syntax is forbidden; use standard block YAML"
             )
+            suppress_colon_value_line = True
             continue
-
-        match = USES_LINE_RE.match(raw_line)
-        if match is None:
+        if EXPLICIT_VALUE_RE.match(raw_line):
+            errors.append(
+                f"{path}:{lineno}: explicit `: value` mapping syntax is forbidden; "
+                "use standard block YAML"
+            )
             continue
-
-        value = unquote_yaml_scalar(match.group("rest"))
-        uses_entries.append((lineno, value))
 
     return uses_entries, errors
 
@@ -195,7 +432,10 @@ def check_action_ref(
     patterns_allowed: list[str],
 ) -> str | None:
     if not ref_value:
-        return f"{workflow}:{lineno}: empty `uses:` reference"
+        return (
+            f"{workflow}:{lineno}: empty `uses:` reference; the value must be on the "
+            "same line as the key"
+        )
     if ref_value.startswith("./") or ref_value.startswith("docker://"):
         return f"{workflow}:{lineno}: unpinned local/docker `uses:` reference `{ref_value}` is not allowed"
 
@@ -443,6 +683,76 @@ jobs:
                 verify_workflows(allowlist_path, wf)
             self.assertIn("github_owned_allowed", str(ctx.exception))
 
+    def test_rejects_unreadable_single_line_uses_shapes(self) -> None:
+        # Each case places a valid reference alongside the evasion so the
+        # "zero references" backstop is never what fails the file.
+        prefix = "jobs:\n  a:\n    steps:\n" f"      - uses: actions/checkout@{self.SHA_A}\n"
+        cases = [
+            ("literal |", "      - uses: |\n          some-owner/some-action@main\n", 5),
+            ("literal |-", "      - uses: |-\n          some-owner/some-action@main\n", 5),
+            ("literal |2+", "      - uses: |2+\n          some-owner/some-action@main\n", 5),
+            ("folded >", "      - uses: >\n          some-owner/some-action@main\n", 5),
+            ("folded >-", "      - uses: >-\n          some-owner/some-action@main\n", 5),
+            (
+                "block scalar with trailing comment",
+                "      - uses: |- # comment\n          some-owner/some-action@main\n",
+                5,
+            ),
+            (
+                "block scalar uses not first key of step",
+                "      - name: x\n        uses: >\n          some-owner/some-action@main\n",
+                6,
+            ),
+            ("anchor", "      - uses: &anchor actions/checkout@v4\n", 5),
+            ("alias", "      - uses: *anchor\n", 5),
+            ("tag", "      - uses: !tag actions/checkout@v4\n", 5),
+            ("flow mapping value", "      - uses: {a: b}\n", 5),
+            ("flow sequence value", "      - uses: [a, b]\n", 5),
+            ("at-sign value", "      - uses: @weird\n", 5),
+            ("backtick value", "      - uses: `weird\n", 5),
+            ("percent value", "      - uses: %weird\n", 5),
+            ("unclosed double quote", '      - uses: "untrusted/action@v1\n', 5),
+            ("unclosed single quote", "      - uses: 'untrusted/action@v1\n", 5),
+            (
+                "content after closing quote",
+                '      - uses: "untrusted/action@v1" extra\n',
+                5,
+            ),
+            ("bare empty value", "      - uses:\n", 5),
+            ("empty value with comment", "      - uses: # comment\n", 5),
+            (
+                "empty value with intervening comment line",
+                "      - uses:\n        # comment\n          untrusted/action@v1\n",
+                5,
+            ),
+            (
+                "plain value continues onto next line",
+                "      - uses: untrusted\n          /action@v1\n",
+                5,
+            ),
+        ]
+        for label, body, expected_line in cases:
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as tmp:
+                allowlist_path, wf = self._write_fixture(Path(tmp), prefix + body)
+                _, errors = verify_workflows(allowlist_path, wf)
+                self.assertTrue(errors, f"expected a refusal for {label}: {errors}")
+                self.assertTrue(
+                    any(f"ci.yml:{expected_line}:" in err for err in errors),
+                    f"expected ci.yml:{expected_line}: in errors for {label}: {errors}",
+                )
+
+        # A sibling key at the same column as `uses:` is not a continuation.
+        with tempfile.TemporaryDirectory() as tmp:
+            allowlist_path, wf = self._write_fixture(
+                Path(tmp),
+                prefix.replace(
+                    f"      - uses: actions/checkout@{self.SHA_A}\n",
+                    f"      - uses: actions/checkout@{self.SHA_A}\n        with:\n          fetch-depth: 0\n",
+                ),
+            )
+            _, errors = verify_workflows(allowlist_path, wf)
+            self.assertEqual(errors, [])
+
     def test_wildcard_patterns_allowed_entries_are_refused(self) -> None:
         for bad_entry in (
             "dtolnay/rust-toolchain@*",
@@ -462,6 +772,153 @@ jobs:
                 with self.assertRaises(ValueError) as ctx:
                     verify_workflows(allowlist_path, wf)
                 self.assertIn(bad_entry, str(ctx.exception))
+
+    def test_rejects_non_newline_linebreak_character_hiding_a_uses_line(self) -> None:
+        # Each of these makes `str.splitlines()` see a fake `- run: |` header
+        # at column 0, hiding the real `uses:` line that follows behind it.
+        self.assertEqual(
+            set(map(ord, FORBIDDEN_LINEBREAK_CHARS)), set(FORBIDDEN_LINEBREAK_NAMES)
+        )
+        for bad_char in FORBIDDEN_LINEBREAK_CHARS:
+            with self.subTest(char=repr(bad_char)), tempfile.TemporaryDirectory() as tmp:
+                allowlist_path, wf = self._write_fixture(
+                    Path(tmp),
+                    "jobs:\n  a:\n    steps:\n"
+                    f"      - name: foo # {bad_char}- run: |\n"
+                    "        uses: untrusted/action@v1\n",
+                )
+                _, errors = verify_workflows(allowlist_path, wf)
+                matching = [err for err in errors if "ci.yml:4:" in err]
+                self.assertTrue(matching, f"expected ci.yml:4: in {errors}")
+                name = FORBIDDEN_LINEBREAK_NAMES[ord(bad_char)]
+                self.assertTrue(
+                    any(name in err for err in matching),
+                    f"expected {name!r} in {matching}",
+                )
+                self.assertTrue(
+                    all(bad_char not in err for err in matching),
+                    f"raw {bad_char!r} must not be echoed in {matching}",
+                )
+
+    def test_rejects_extra_documents_and_directives(self) -> None:
+        cases = [
+            ("second document", f"---\njobs:\n  a:\n    steps:\n      - uses: actions/checkout@{self.SHA_A}\n---\n"),
+            ("document end", f"jobs:\n  a:\n    steps:\n      - uses: actions/checkout@{self.SHA_A}\n...\n"),
+            ("yaml directive", f"%YAML 1.2\njobs:\n  a:\n    steps:\n      - uses: actions/checkout@{self.SHA_A}\n"),
+            ("content after dashes", f"--- extra\njobs:\n  a:\n    steps:\n      - uses: actions/checkout@{self.SHA_A}\n"),
+        ]
+        for label, body in cases:
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as tmp:
+                allowlist_path, wf = self._write_fixture(Path(tmp), body)
+                _, errors = verify_workflows(allowlist_path, wf)
+                self.assertTrue(errors, f"expected a refusal for {label}")
+
+        # A single leading `---` is still legal.
+        with tempfile.TemporaryDirectory() as tmp:
+            allowlist_path, wf = self._write_fixture(
+                Path(tmp),
+                f"---\njobs:\n  a:\n    steps:\n      - uses: actions/checkout@{self.SHA_A}\n",
+            )
+            _, errors = verify_workflows(allowlist_path, wf)
+            self.assertEqual(errors, [])
+
+    def test_rejects_explicit_key_and_value_lines(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            allowlist_path, wf = self._write_fixture(
+                Path(tmp),
+                "jobs:\n  a:\n    steps:\n"
+                f"      - uses: actions/checkout@{self.SHA_A}\n"
+                "      - ?\n"
+                "        foo: bar\n",
+            )
+            _, errors = verify_workflows(allowlist_path, wf)
+            self.assertTrue(any("ci.yml:5:" in err and "forbidden" in err for err in errors), errors)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            allowlist_path, wf = self._write_fixture(
+                Path(tmp),
+                "jobs:\n  a:\n    steps:\n"
+                f"      - uses: actions/checkout@{self.SHA_A}\n"
+                "      : bar\n",
+            )
+            _, errors = verify_workflows(allowlist_path, wf)
+            self.assertTrue(any("ci.yml:5:" in err and "forbidden" in err for err in errors), errors)
+
+    def test_rejects_node_properties_nested_sequences_and_case_variants(self) -> None:
+        prefix = "jobs:\n  a:\n    steps:\n" f"      - uses: actions/checkout@{self.SHA_A}\n"
+        cases = [
+            "- &k uses: untrusted/action@v1",
+            "- !!str uses: untrusted/action@v1",
+            "- *k : untrusted/action@v1",
+            "- - uses: untrusted/action@v1",
+            "- Uses: untrusted/action@v1",
+            "- USES: untrusted/action@v1",
+        ]
+        for case in cases:
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                allowlist_path, wf = self._write_fixture(Path(tmp), prefix + f"      {case}\n")
+                _, errors = verify_workflows(allowlist_path, wf)
+                self.assertTrue(
+                    any("ci.yml:5:" in err and "forbidden" in err for err in errors),
+                    f"expected a refusal for {case!r}: {errors}",
+                )
+
+    def test_rejects_flow_collections_hiding_uses(self) -> None:
+        prefix = "jobs:\n  a:\n    steps:\n" f"      - uses: actions/checkout@{self.SHA_A}\n"
+        cases = [
+            '- {"uses": untrusted/action@v1}',
+            "- {'uses': untrusted/action@v1}",
+            "- [ uses: untrusted/action@v1 ]",
+        ]
+        for case in cases:
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                allowlist_path, wf = self._write_fixture(Path(tmp), prefix + f"      {case}\n")
+                _, errors = verify_workflows(allowlist_path, wf)
+                self.assertTrue(
+                    any("ci.yml:5:" in err for err in errors), f"expected a refusal for {case!r}: {errors}"
+                )
+
+        # A flow mapping spanning multiple lines is still refused.
+        with tempfile.TemporaryDirectory() as tmp:
+            allowlist_path, wf = self._write_fixture(
+                Path(tmp), prefix + "      - {\n          uses: untrusted/action@v1\n        }\n"
+            )
+            _, errors = verify_workflows(allowlist_path, wf)
+            self.assertTrue(any("ci.yml:5:" in err for err in errors), errors)
+
+        # Single-line flow sequences of plain/quoted scalars stay legal.
+        with tempfile.TemporaryDirectory() as tmp:
+            allowlist_path, wf = self._write_fixture(
+                Path(tmp),
+                prefix + "        branches: [main]\n"
+                '        os: [ubuntu-latest, "windows-latest"]\n',
+            )
+            _, errors = verify_workflows(allowlist_path, wf)
+            self.assertEqual(errors, [])
+
+    def test_accepts_legal_syntax_control_fixture(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            allowlist_path, wf = self._write_fixture(
+                Path(tmp),
+                "---\n"
+                '"on": push\n'
+                "jobs:\n"
+                "  a:\n"
+                "    runs-on: ubuntu-latest\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                '        os: [ubuntu-latest, "windows-latest"]\n'
+                "    steps:\n"
+                f'      - uses: "actions/checkout@{self.SHA_A}"\n'
+                "      - name: shell\n"
+                "        run: |\n"
+                '          echo "uses: untrusted/action@v1"\n'
+                "          echo '{\"a\": 1}'\n"
+                "      - run: echo ${{ matrix.os }} && echo a*b\n",
+            )
+            count, errors = verify_workflows(allowlist_path, wf)
+            self.assertEqual(errors, [])
+            self.assertEqual(count, 1)
 
 
 def main() -> int:
