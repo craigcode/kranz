@@ -12,3 +12,10 @@ a5aeaafb6034f9585216f7fa5c159ed4346edabc:crates/engine/tests/scrub_test.rs:gcp-a
 a5aeaafb6034f9585216f7fa5c159ed4346edabc:crates/engine/tests/scrub_test.rs:stripe-access-token:176
 a5aeaafb6034f9585216f7fa5c159ed4346edabc:crates/engine/tests/scrub_test.rs:stripe-access-token:177
 a5aeaafb6034f9585216f7fa5c159ed4346edabc:crates/engine/tests/scrub_test.rs:generic-api-key:233
+
+# Mission m-c6c5b2 record files: a sentence of contract prose about YAML
+# mapping syntax matched the generic rule. No credential is present.
+# Operator-approved 2026-12-10.
+f113baaa2be2e257411d8e74894f73e7f63d13d0:.kranz/missions/m-c6c5b2/plan.json:generic-api-key:24
+f113baaa2be2e257411d8e74894f73e7f63d13d0:.kranz/missions/m-c6c5b2/plan.md:generic-api-key:42
+ba8f7c9776729b6bfae567038a3ff5757c0a9e3b:.kranz/missions/m-c6c5b2/report.md:generic-api-key:77

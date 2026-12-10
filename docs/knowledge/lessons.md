@@ -11,6 +11,8 @@ verified_against:
   - docs/knowledge/decisions/inviolable-invariants.md
 ---
 
+Rechecked 2026-12-10 (UTC) against `inviolable-invariants.md`'s recheck line for the tree-size walk change (pending child directories now held as names rather than open handles, bounding handles by tree depth, and `complete: false` extended to cover a directory that could not be opened or listed). No lesson entry here changed.
+
 Rechecked 2026-12-10 (UTC) against `inviolable-invariants.md`'s recheck line for the build-output-dirs hardening (backslash refusal, on-disk name-mismatch refusal, and a literal case-insensitive tracked-file count). No lesson entry here changed.
 
 Rechecked 2026-12-08 (UTC) against `inviolable-invariants.md`'s recheck line for the build-output reclaim step wired into `orchestrator.rs`'s milestone start and validation boundaries. No lesson entry here changed.

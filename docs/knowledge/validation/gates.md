@@ -82,6 +82,18 @@ verified_against:
   - docs/pack-contract.md
 ---
 
+Rechecked 2026-12-10 (UTC) against the tree-size walk change in
+`disk_footprint.rs`: the walk now holds pending child directories as names
+instead of open handles, so open directory handles are bounded by tree
+depth rather than by how many siblings a directory has, and it reports
+`complete: false` whenever any directory it found could not be opened or
+listed, or an existing root could not be opened — not only when the
+deadline or entry cap was hit. A missing root is still `{bytes: 0, complete:
+true}`, and a directory that vanishes mid-walk is skipped without marking
+the walk incomplete. No gate, gate order, or verdict changed — the
+footprint record and the build-output "removed" size simply render "at
+least ..." more honestly.
+
 Rechecked 2026-12-10 (UTC) against the build-output-dirs hardening in
 `build_output.rs`, `config.rs` and `git_ops.rs`: `buildOutputDirs` entry
 validation now also refuses a backslash, removal now refuses an entry whose

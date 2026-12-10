@@ -52,6 +52,16 @@ verified_against:
   - crates/engine/src/config.rs
 ---
 
+Rechecked 2026-12-10 (UTC) against the tree-size walk change in
+`disk_footprint.rs`: pending child directories are now held as names
+rather than open handles, bounding open directory handles by tree depth
+rather than width, and the walk now reports `complete: false` when any
+directory it found could not be opened or listed, or an existing root
+could not be opened, in addition to hitting the deadline or entry cap. A
+missing root is still `{bytes: 0, complete: true}`. Nothing this note
+states about milestone-boundary ordering or the reclaim step's call sites
+changed.
+
 Rechecked 2026-12-10 (UTC) against the build-output-dirs hardening in
 `build_output.rs`, `config.rs` and `git_ops.rs`: `remove_build_output` now
 also refuses an entry whose on-disk spelling differs from the entry, and

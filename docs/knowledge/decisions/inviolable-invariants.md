@@ -50,6 +50,15 @@ verified_against:
   - crates/engine/src/events.rs
 ---
 
+Rechecked 2026-12-10 (UTC) against the tree-size walk change in
+`disk_footprint.rs`: pending child directories are now held as names
+rather than open handles (open handles bounded by tree depth, not width),
+and `complete: false` is now also reported when a directory could not be
+opened or listed, or an existing root could not be opened. A missing root
+is still `{bytes: 0, complete: true}`, and a directory that vanishes
+mid-walk is skipped. No invariant changed: the no-follow property and the
+existing deadline and entry-count limits are unchanged.
+
 Rechecked 2026-12-10 (UTC) against the build-output-dirs hardening in
 `build_output.rs`, `config.rs` and `git_ops.rs`: `validate_build_output_dirs`
 now refuses a backslash in an entry (`/` is the only separator); removal
