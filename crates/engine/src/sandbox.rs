@@ -2714,6 +2714,242 @@ mod tests {
     #[cfg(target_os = "macos")]
     use std::sync::Mutex;
 
+    /// Markers a probed sh script prints so the caller can tell a visible
+    /// path from a hidden one in bwrap's stdout, instead of guessing from
+    /// the exit status alone.
+    #[cfg(unix)]
+    const PROBE_VISIBLE: &str = "KRANZ_PROBE_VISIBLE";
+    #[cfg(unix)]
+    const PROBE_HIDDEN: &str = "KRANZ_PROBE_HIDDEN";
+
+    /// Build a `/bin/sh -c` script that prints exactly one marker line so a
+    /// bubblewrap start-up failure (no marker) can be told apart from a
+    /// sandbox breach (the wrong marker). The leading newline guarantees the
+    /// marker lands on its own line even when `condition`'s own output (e.g.
+    /// `cat file`) lacks a trailing newline.
+    #[cfg(unix)]
+    fn probe_script(condition: &str) -> String {
+        format!(
+            "if {condition}; then printf '\\n%s\\n' {PROBE_VISIBLE}; else printf '\\n%s\\n' {PROBE_HIDDEN}; fi"
+        )
+    }
+
+    /// What a probed `sh -c` script reported about the path it checked.
+    #[cfg(unix)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum WrapProbe {
+        Visible,
+        Hidden,
+    }
+
+    /// Render a bwrap child's exit status and captured output verbatim, so a
+    /// probe failure message always carries enough evidence to diagnose it
+    /// without rerunning anything.
+    #[cfg(unix)]
+    fn describe_wrap_output(output: &std::process::Output) -> String {
+        format!(
+            "exit status: {}\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    }
+
+    /// Classify a probe's stdout: exactly one marker line (after trimming
+    /// each line) is a verdict; neither or both means bubblewrap itself
+    /// failed to start, which is not a verdict on the mask.
+    #[cfg(unix)]
+    fn classify_wrap_probe(output: &std::process::Output) -> Option<WrapProbe> {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let mut saw_visible = false;
+        let mut saw_hidden = false;
+        for line in stdout.lines() {
+            match line.trim() {
+                s if s == PROBE_VISIBLE => saw_visible = true,
+                s if s == PROBE_HIDDEN => saw_hidden = true,
+                _ => {}
+            }
+        }
+        match (saw_visible, saw_hidden) {
+            (true, false) => Some(WrapProbe::Visible),
+            (false, true) => Some(WrapProbe::Hidden),
+            _ => None,
+        }
+    }
+
+    /// Return a readable failure message for a wrap probe, or `None` if the
+    /// probe succeeded with the expected verdict. Every failure message
+    /// states whether the issue is a sandbox breach or a bubblewrap
+    /// start-up failure, and ends with the full captured output so CI
+    /// failures are diagnosable without a rerun.
+    #[cfg(unix)]
+    fn wrap_probe_failure(
+        context: &str,
+        expected: WrapProbe,
+        output: &std::process::Output,
+    ) -> Option<String> {
+        let description = describe_wrap_output(output);
+        let Some(actual) = classify_wrap_probe(output) else {
+            return Some(format!(
+                "{context}: bubblewrap start-up failed (the wrapped command printed no single probe marker); this is not a verdict on the mask\n{description}"
+            ));
+        };
+        if actual != expected {
+            return Some(match actual {
+                WrapProbe::Visible => {
+                    format!("{context}: was visible inside the wrap\n{description}")
+                }
+                WrapProbe::Hidden => {
+                    format!("{context}: was hidden inside the wrap\n{description}")
+                }
+            });
+        }
+        if !output.status.success() {
+            return Some(format!(
+                "{context}: probe printed the expected marker but bubblewrap exited unsuccessfully\n{description}"
+            ));
+        }
+        None
+    }
+
+    /// Run a probe command once, with no retry: a spawn failure (e.g. the
+    /// binary is missing) is a hard panic, not a skip.
+    #[cfg(unix)]
+    fn run_wrap_probe(program: &str, args: &[String]) -> std::process::Output {
+        std::process::Command::new(program)
+            .args(args)
+            .output()
+            .unwrap_or_else(|e| panic!("failed to spawn {program}: {e}"))
+    }
+
+    /// Assert a wrap probe matched the expected verdict, panicking with the
+    /// full diagnostic message from [`wrap_probe_failure`] on any mismatch.
+    #[cfg(unix)]
+    fn assert_wrap_probe(context: &str, expected: WrapProbe, output: &std::process::Output) {
+        if let Some(m) = wrap_probe_failure(context, expected, output) {
+            panic!("{m}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bwrap_probe_hidden_marker_with_success_passes() {
+        let output = std::process::Output {
+            status: std::os::unix::process::ExitStatusExt::from_raw(0),
+            stdout: format!("\n{PROBE_HIDDEN}\n").into_bytes(),
+            stderr: Vec::new(),
+        };
+        assert_eq!(wrap_probe_failure("ctx", WrapProbe::Hidden, &output), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bwrap_probe_visible_marker_reports_visible_with_full_output() {
+        let output = std::process::Output {
+            status: std::os::unix::process::ExitStatusExt::from_raw(0),
+            stdout: format!("\n{PROBE_VISIBLE}\n").into_bytes(),
+            stderr: b"some-stderr".to_vec(),
+        };
+        let m = wrap_probe_failure("my-context", WrapProbe::Hidden, &output)
+            .expect("expected a failure message");
+        assert!(m.contains("my-context"));
+        assert!(m.contains("was visible inside the wrap"));
+        assert!(m.contains("exit status"));
+        assert!(m.contains(PROBE_VISIBLE));
+        assert!(m.contains("some-stderr"));
+        assert!(!m.contains("start-up failed"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bwrap_probe_no_marker_reports_startup_failure_with_stderr() {
+        let output = std::process::Output {
+            status: std::os::unix::process::ExitStatusExt::from_raw(1 << 8),
+            stdout: Vec::new(),
+            stderr: b"bwrap: Unknown option --kranz-no-such-option".to_vec(),
+        };
+        let m = wrap_probe_failure("ctx", WrapProbe::Hidden, &output)
+            .expect("expected a failure message");
+        assert!(m.contains("bubblewrap start-up failed"));
+        assert!(m.contains("bwrap: Unknown option --kranz-no-such-option"));
+        assert!(!m.contains("visible inside the wrap"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bwrap_probe_both_markers_reports_startup_failure() {
+        let output = std::process::Output {
+            status: std::os::unix::process::ExitStatusExt::from_raw(0),
+            stdout: format!("\n{PROBE_VISIBLE}\n{PROBE_HIDDEN}\n").into_bytes(),
+            stderr: Vec::new(),
+        };
+        let m = wrap_probe_failure("ctx", WrapProbe::Hidden, &output)
+            .expect("expected a failure message");
+        assert!(m.contains("bubblewrap start-up failed"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bwrap_probe_expected_marker_with_failed_status_fails() {
+        let output = std::process::Output {
+            status: std::os::unix::process::ExitStatusExt::from_raw(1 << 8),
+            stdout: format!("\n{PROBE_HIDDEN}\n").into_bytes(),
+            stderr: Vec::new(),
+        };
+        let m = wrap_probe_failure("ctx", WrapProbe::Hidden, &output)
+            .expect("expected a failure message");
+        assert!(m.contains("exited unsuccessfully"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bwrap_probe_run_helper_captures_real_child_stderr() {
+        let output = run_wrap_probe(
+            "/bin/sh",
+            &["-c".to_string(), "echo boom-stderr >&2; exit 3".to_string()],
+        );
+        let m = wrap_probe_failure("ctx", WrapProbe::Hidden, &output)
+            .expect("expected a failure message");
+        assert!(m.contains("bubblewrap start-up failed"));
+        assert!(m.contains("boom-stderr"));
+        assert!(m.contains("exit status"));
+
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let path = file.path().display().to_string();
+        let visible_output = run_wrap_probe(
+            "/bin/sh",
+            &[
+                "-c".to_string(),
+                probe_script("test -e \"$1\""),
+                "kranz-probe".to_string(),
+                path,
+            ],
+        );
+        assert_eq!(
+            wrap_probe_failure("ctx", WrapProbe::Visible, &visible_output),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bwrap_probe_assert_helper_panics_on_mismatch_and_passes_on_match() {
+        let good = std::process::Output {
+            status: std::os::unix::process::ExitStatusExt::from_raw(0),
+            stdout: format!("\n{PROBE_HIDDEN}\n").into_bytes(),
+            stderr: Vec::new(),
+        };
+        assert_wrap_probe("ctx", WrapProbe::Hidden, &good);
+
+        let bad = std::process::Output {
+            status: std::os::unix::process::ExitStatusExt::from_raw(0),
+            stdout: format!("\n{PROBE_VISIBLE}\n").into_bytes(),
+            stderr: Vec::new(),
+        };
+        let result = std::panic::catch_unwind(|| assert_wrap_probe("ctx", WrapProbe::Hidden, &bad));
+        assert!(result.is_err());
+    }
+
     /// `extra_write: ["~/cache"]` must resolve against the platform home.
     /// Regression: this read `HOME` only, which a natively launched
     /// `kranz.exe` does not have (Git Bash injects one; cmd/PowerShell/
@@ -5192,8 +5428,6 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn sandbox_enforcement_linux_bwrap_hides_the_user_runtime_sockets() {
-        use std::process::Command;
-
         if !bwrap_can_apply() {
             return;
         }
@@ -5220,7 +5454,12 @@ mod tests {
             let args = bubblewrap_args(
                 &inputs,
                 Path::new("/bin/sh"),
-                &["-c".into(), format!("test ! -e {}", socket.display())],
+                &[
+                    "-c".into(),
+                    probe_script("test -e \"$1\""),
+                    "kranz-probe".into(),
+                    socket.display().to_string(),
+                ],
             )
             .unwrap();
             assert!(
@@ -5228,17 +5467,49 @@ mod tests {
                     .any(|w| w[0] == "--tmpfs" && Path::new(&w[1]) == runtime),
                 "{args:?}"
             );
-            let status = Command::new("bwrap")
-                .args(args)
-                .status()
-                .expect("failed to run bwrap");
-            assert!(
-                status.success(),
-                "{enforce:?}: the host socket must not be visible inside the wrap"
+            let output = run_wrap_probe("bwrap", &args);
+            assert_wrap_probe(
+                &format!("{enforce:?}: the host socket {}", socket.display()),
+                WrapProbe::Hidden,
+                &output,
             );
         }
         assert!(socket.exists(), "the host's own socket is untouched");
         let _ = std::fs::remove_file(&socket);
+    }
+
+    /// A bwrap invocation rejected before it ever sandboxes anything must be
+    /// reported as a start-up failure, not as "visible inside the wrap".
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn bwrap_probe_linux_broken_invocation_reports_startup_failure() {
+        if !bwrap_can_apply() {
+            return;
+        }
+        let session = tempfile::tempdir().unwrap();
+        let mission = tempfile::tempdir().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let mut args = bubblewrap_args(
+            &inputs(session.path(), mission.path(), tmp.path(), vec![]),
+            Path::new("/bin/sh"),
+            &[
+                "-c".into(),
+                probe_script("test -e \"$1\""),
+                "kranz-probe".into(),
+                "/".into(),
+            ],
+        )
+        .unwrap();
+        args.insert(0, "--kranz-no-such-option".into());
+
+        let output = run_wrap_probe("bwrap", &args);
+        let m = wrap_probe_failure("broken invocation", WrapProbe::Hidden, &output)
+            .expect("expected a failure message");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!stderr.is_empty());
+        assert!(m.contains(stderr.as_ref()));
+        assert!(m.contains("bubblewrap start-up failed"));
+        assert!(!m.contains("visible inside the wrap"));
     }
 
     #[cfg(target_os = "linux")]
