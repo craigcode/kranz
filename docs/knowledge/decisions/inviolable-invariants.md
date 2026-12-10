@@ -50,6 +50,8 @@ verified_against:
   - crates/engine/src/events.rs
 ---
 
+Rechecked 2026-12-10 (UTC) by an agent under the human-note rule in `CONVENTIONS.md`, against new comments and test-only additions in `crates/engine/src/sandbox.rs`: `bubblewrap_args` now carries a comment explaining why a read-write rebind of a writable root that is an ancestor of the operator's Cargo cache cannot leave that cache writable, backed by new tests (including a Linux live-bubblewrap test and a HOME/TMPDIR contract-home variant) that settle this by proof rather than code reading. No invariant changed.
+
 Rechecked 2026-12-10 (UTC) against the tree-size walk change in
 `disk_footprint.rs`: pending child directories are now held as names
 rather than open handles (open handles bounded by tree depth, not width),

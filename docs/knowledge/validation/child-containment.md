@@ -17,6 +17,8 @@ verified_against:
   - docs/acp-containment.md
 ---
 
+Rechecked 2026-12-10 (UTC) by an agent under the human-note rule in `CONVENTIONS.md`, against new comments and test-only additions in `crates/engine/src/sandbox.rs`: `bubblewrap_args` now carries a comment explaining why a read-write rebind of a writable root that is an ancestor of the operator's Cargo cache cannot leave that cache writable, backed by new tests (including a Linux live-bubblewrap test and a HOME/TMPDIR contract-home variant) that settle this by proof rather than code reading. Nothing this note states changed.
+
 Rechecked 2026-12-10 (UTC) by an agent under the human-note rule in `CONVENTIONS.md`, against a test-only change in `crates/engine/src/sandbox.rs`: the Linux bubblewrap tests now report whether a probe saw the path or bubblewrap failed to start. Everything above the test module is byte-identical, so nothing this note says changed.
 
 Rechecked 2026-12-06 (UTC) by an agent under the human-note rule in `CONVENTIONS.md`, against `AGENTS.md`'s rule 8 change: the delivery gate now also fails a mission whose net diff against `base_sha` is empty once mission records are excluded. Nothing in this note changed.
