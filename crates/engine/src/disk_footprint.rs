@@ -11,11 +11,15 @@
 use cap_fs_ext::DirExt as _;
 use cap_std::ambient_authority;
 use cap_std::fs::Dir;
+use std::ffi::OsString;
+use std::io;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-/// The result of a size walk. `complete == false` means the walk stopped at
-/// a limit before finishing, so `bytes` is a lower bound, not an exact size.
+/// The result of a size walk. `complete == false` means `bytes` is a lower
+/// bound: either the walk hit a deadline or entry-count limit, or it could
+/// not open or list some directory it found (or the root exists but could
+/// not be opened).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TreeSize {
     pub bytes: u64,
@@ -47,107 +51,261 @@ pub const CLEANUP_WALK_LIMITS: WalkLimits = WalkLimits {
 };
 
 /// Sum the apparent size of regular files under `path`, never following
-/// symlinks. Returns a lower bound with `complete == false` when the
-/// deadline or entry cap is hit before the walk finishes.
+/// symlinks. Returns a lower bound with `complete == false` when the walk
+/// hit the deadline or entry cap, or could not open or list some directory
+/// it found along the way (or the root exists but could not be opened). A
+/// missing root is `{ bytes: 0, complete: true }`: there is nothing to size,
+/// and nothing was cut short.
 pub fn measure_tree(path: &Path, limits: WalkLimits) -> TreeSize {
+    measure_tree_counting(path, limits).0
+}
+
+/// Same as [`measure_tree`], but also reports the maximum number of open
+/// directory handles held at once during the walk. Exists so tests can
+/// assert handles are bounded by tree depth, not width.
+fn measure_tree_counting(path: &Path, limits: WalkLimits) -> (TreeSize, usize) {
     let Ok(meta) = std::fs::symlink_metadata(path) else {
-        return TreeSize {
-            bytes: 0,
-            complete: true,
-        };
+        return (
+            TreeSize {
+                bytes: 0,
+                complete: true,
+            },
+            0,
+        );
     };
     if meta.is_file() {
-        return TreeSize {
-            bytes: meta.len(),
-            complete: true,
-        };
+        return (
+            TreeSize {
+                bytes: meta.len(),
+                complete: true,
+            },
+            0,
+        );
     }
     if !meta.is_dir() {
         // A symlink or special file at the root: counts as zero, same as any
         // symlink encountered during the walk.
-        return TreeSize {
-            bytes: 0,
-            complete: true,
-        };
+        return (
+            TreeSize {
+                bytes: 0,
+                complete: true,
+            },
+            0,
+        );
     }
-    walk_dir(path, limits)
+    count_walk_dir(path, limits)
 }
 
-fn walk_dir(path: &Path, limits: WalkLimits) -> TreeSize {
-    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
-        return TreeSize {
-            bytes: 0,
-            complete: true,
-        };
-    };
-    // Pin the parent and open the target leaf no-follow, then open every
-    // descendant relative to retained directory capabilities, so a symlink
-    // anywhere in the tree is never traversed or priced as its target.
-    let Ok(parent_dir) = Dir::open_ambient_dir(parent, ambient_authority()) else {
-        return TreeSize {
-            bytes: 0,
-            complete: true,
-        };
-    };
-    let Ok(root) = parent_dir.open_dir_nofollow(name) else {
-        return TreeSize {
-            bytes: 0,
-            complete: true,
-        };
-    };
+/// One pending frame in the walk: an open directory capability plus the
+/// names of its not-yet-visited child directories. A frame is pushed only
+/// once its directory has been fully read (and its `ReadDir` dropped), and
+/// popped (closing its handle) only once its pending list is empty, so the
+/// number of frames alive at once is bounded by the current depth, not by
+/// how many siblings any directory has.
+struct Frame {
+    dir: Dir,
+    pending: Vec<OsString>,
+}
 
-    let start = Instant::now();
-    let mut total = 0u64;
-    let mut visited = 0usize;
-    let mut stack = vec![root];
-    while let Some(d) = stack.pop() {
-        if start.elapsed() >= limits.deadline {
-            return TreeSize {
-                bytes: total,
-                complete: false,
-            };
+/// Mutable state threaded through a walk: the running byte total, the
+/// deadline/entry-cap bookkeeping, and whether anything has been skipped or
+/// cut short so far.
+struct WalkState {
+    start: Instant,
+    limits: WalkLimits,
+    total: u64,
+    visited: usize,
+    complete: bool,
+}
+
+impl WalkState {
+    /// Read `dir`'s entries to completion: sum regular file sizes into
+    /// `total` and collect child directory names to return, checking the
+    /// deadline per directory and every 1024 entries, and the entry cap on
+    /// every entry. Returns `None` when the walk must stop now (deadline or
+    /// entry cap), having already marked `complete = false`.
+    ///
+    /// `strict_open` governs whether a failed `dir.entries()` call marks the
+    /// walk incomplete even on `NotFound`: true for the root (which the
+    /// caller already confirmed exists), false for a child directory (which
+    /// may have legitimately vanished mid-walk).
+    fn read_entries(&mut self, dir: &Dir, strict_open: bool) -> Option<Vec<OsString>> {
+        if self.start.elapsed() >= self.limits.deadline {
+            self.complete = false;
+            return None;
         }
-        let Ok(entries) = d.entries() else {
-            // Unreadable subdirectory: skipped, not an incomplete walk.
-            continue;
-        };
-        for entry in entries.flatten() {
-            visited = visited.saturating_add(1);
-            if visited > limits.max_entries {
-                return TreeSize {
-                    bytes: total,
-                    complete: false,
-                };
+        let entries = match dir.entries() {
+            Ok(entries) => entries,
+            Err(err) => {
+                if strict_open || err.kind() != io::ErrorKind::NotFound {
+                    self.complete = false;
+                }
+                return Some(Vec::new());
             }
-            if visited.is_multiple_of(1024) && start.elapsed() >= limits.deadline {
-                return TreeSize {
-                    bytes: total,
-                    complete: false,
-                };
+        };
+        let mut subdirs = Vec::new();
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(_) => {
+                    self.complete = false;
+                    continue;
+                }
+            };
+            self.visited = self.visited.saturating_add(1);
+            if self.visited > self.limits.max_entries {
+                self.complete = false;
+                return None;
+            }
+            if self.visited.is_multiple_of(1024) && self.start.elapsed() >= self.limits.deadline {
+                self.complete = false;
+                return None;
             }
             let name = entry.file_name();
-            let Ok(file_type) = entry.file_type() else {
-                continue;
+            let file_type = match entry.file_type() {
+                Ok(file_type) => file_type,
+                Err(err) => {
+                    if err.kind() != io::ErrorKind::NotFound {
+                        self.complete = false;
+                    }
+                    continue;
+                }
             };
             if file_type.is_dir() {
-                if let Ok(child) = d.open_dir_nofollow(&name) {
-                    stack.push(child);
-                }
+                subdirs.push(name);
             } else if file_type.is_file() {
                 // Re-check the entry no-follow before using its size, so an
                 // entry swapped after `file_type` is skipped, not followed.
-                if let Ok(meta) = d.symlink_metadata(&name) {
-                    if meta.file_type().is_file() {
-                        total = total.saturating_add(meta.len());
+                match dir.symlink_metadata(&name) {
+                    Ok(meta) => {
+                        if meta.file_type().is_file() {
+                            self.total = self.total.saturating_add(meta.len());
+                        }
+                    }
+                    Err(err) => {
+                        if err.kind() != io::ErrorKind::NotFound {
+                            self.complete = false;
+                        }
                     }
                 }
             }
         }
+        Some(subdirs)
     }
-    TreeSize {
-        bytes: total,
+}
+
+fn count_walk_dir(path: &Path, limits: WalkLimits) -> (TreeSize, usize) {
+    let Some(name) = path.file_name() else {
+        return (
+            TreeSize {
+                bytes: 0,
+                complete: true,
+            },
+            0,
+        );
+    };
+    let Some(parent) = path.parent() else {
+        return (
+            TreeSize {
+                bytes: 0,
+                complete: false,
+            },
+            0,
+        );
+    };
+    // Pin the parent and open the target leaf no-follow, then open every
+    // descendant relative to retained directory capabilities, so a symlink
+    // anywhere in the tree is never traversed or priced as its target.
+    let parent_for_open = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    let parent_dir = match Dir::open_ambient_dir(parent_for_open, ambient_authority()) {
+        Ok(dir) => dir,
+        Err(err) => {
+            return (
+                TreeSize {
+                    bytes: 0,
+                    complete: err.kind() == io::ErrorKind::NotFound,
+                },
+                0,
+            );
+        }
+    };
+    let root = match parent_dir.open_dir_nofollow(name) {
+        Ok(dir) => dir,
+        Err(err) => {
+            return (
+                TreeSize {
+                    bytes: 0,
+                    complete: err.kind() == io::ErrorKind::NotFound,
+                },
+                0,
+            );
+        }
+    };
+
+    let mut state = WalkState {
+        start: Instant::now(),
+        limits,
+        total: 0,
+        visited: 0,
         complete: true,
+    };
+
+    let root_subdirs = match state.read_entries(&root, true) {
+        Some(subdirs) => subdirs,
+        None => {
+            return (
+                TreeSize {
+                    bytes: state.total,
+                    complete: false,
+                },
+                1,
+            );
+        }
+    };
+
+    let mut stack = vec![Frame {
+        dir: root,
+        pending: root_subdirs,
+    }];
+    let mut max_open = stack.len();
+
+    while let Some(frame) = stack.last_mut() {
+        let Some(name) = frame.pending.pop() else {
+            stack.pop();
+            continue;
+        };
+        let child = match frame.dir.open_dir_nofollow(&name) {
+            Ok(dir) => dir,
+            Err(err) => {
+                if err.kind() != io::ErrorKind::NotFound {
+                    state.complete = false;
+                }
+                continue;
+            }
+        };
+        match state.read_entries(&child, false) {
+            Some(grandchildren) => {
+                stack.push(Frame {
+                    dir: child,
+                    pending: grandchildren,
+                });
+                max_open = max_open.max(stack.len());
+            }
+            None => break,
+        }
     }
+
+    (
+        TreeSize {
+            bytes: state.total,
+            complete: state.complete,
+        },
+        max_open,
+    )
 }
 
 /// Default operator floor: 5 GiB of free space on the worktree's volume.
@@ -609,5 +767,201 @@ mod tests {
             )),
         )];
         assert!(!latest_block_is_disk_floor(&events, "ms-1"));
+    }
+
+    #[test]
+    fn disk_walk_wide_tree_holds_handles_by_depth() {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..300 {
+            let child = dir.path().join(format!("d{i}")).join("leaf");
+            std::fs::create_dir_all(&child).unwrap();
+            std::fs::write(child.join("f"), [0_u8; 10]).unwrap();
+        }
+
+        let (size, max_open) = measure_tree_counting(dir.path(), MILESTONE_WALK_LIMITS);
+        assert_eq!(
+            size,
+            TreeSize {
+                bytes: 3000,
+                complete: true,
+            }
+        );
+        assert!(max_open <= 3, "max_open was {max_open}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn disk_walk_wide_tree_is_sized_in_full_under_a_low_fd_limit() {
+        const ENV_VAR: &str = "KRANZ_DISK_WALK_FD_CHILD";
+
+        if let Some(tree_path) = std::env::var_os(ENV_VAR) {
+            // SAFETY: lower only the soft RLIMIT_NOFILE, keeping the hard
+            // limit, in a re-exec'd single-threaded child process so this
+            // never affects the shared, parallel test binary.
+            unsafe {
+                let mut limits = libc::rlimit {
+                    rlim_cur: 0,
+                    rlim_max: 0,
+                };
+                assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &mut limits), 0);
+                limits.rlim_cur = 64;
+                assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &limits), 0);
+            }
+
+            let size = measure_tree(Path::new(&tree_path), MILESTONE_WALK_LIMITS);
+            assert_eq!(
+                size,
+                TreeSize {
+                    bytes: 2000,
+                    complete: true,
+                }
+            );
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..200 {
+            let child = dir.path().join(format!("d{i}"));
+            std::fs::create_dir_all(&child).unwrap();
+            std::fs::write(child.join("f"), [0_u8; 10]).unwrap();
+        }
+
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .env(ENV_VAR, dir.path())
+            .args([
+                "disk_footprint::tests::disk_walk_wide_tree_is_sized_in_full_under_a_low_fd_limit",
+                "--exact",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .output()
+            .unwrap();
+        if !output.status.success() {
+            eprintln!("stdout:\n{}", String::from_utf8_lossy(&output.stdout));
+            eprintln!("stderr:\n{}", String::from_utf8_lossy(&output.stderr));
+        }
+        assert!(output.status.success());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn disk_walk_unreadable_subdirectory_is_incomplete() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!(
+                "skipping disk_walk_unreadable_subdirectory_is_incomplete: running as root, \
+                 which bypasses directory permissions"
+            );
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("readable"), [0_u8; 10]).unwrap();
+        let locked = dir.path().join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::write(locked.join("f"), [0_u8; 20]).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        struct RestorePerms(std::path::PathBuf);
+        impl Drop for RestorePerms {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+        let _restore = RestorePerms(locked.clone());
+
+        let size = measure_tree(dir.path(), MILESTONE_WALK_LIMITS);
+        assert_eq!(
+            size,
+            TreeSize {
+                bytes: 10,
+                complete: false,
+            }
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn disk_walk_unreadable_existing_root_is_incomplete() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!(
+                "skipping disk_walk_unreadable_existing_root_is_incomplete: running as root, \
+                 which bypasses directory permissions"
+            );
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        struct RestorePerms(std::path::PathBuf);
+        impl Drop for RestorePerms {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+        let _restore = RestorePerms(root.clone());
+
+        let size = measure_tree(&root, MILESTONE_WALK_LIMITS);
+        assert_eq!(
+            size,
+            TreeSize {
+                bytes: 0,
+                complete: false,
+            }
+        );
+    }
+
+    #[test]
+    fn disk_walk_missing_root_is_zero_and_complete() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("does-not-exist");
+        assert_eq!(
+            measure_tree(&missing, MILESTONE_WALK_LIMITS),
+            TreeSize {
+                bytes: 0,
+                complete: true,
+            }
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn disk_walk_symlink_to_large_directory_is_not_followed() {
+        use std::os::unix::fs::symlink;
+
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("large"), vec![0_u8; 1024 * 1024]).unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("a").join("b");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(nested.join("small"), [0_u8; 5]).unwrap();
+        symlink(outside.path(), nested.join("outside-link")).unwrap();
+
+        let size = measure_tree(dir.path(), MILESTONE_WALK_LIMITS);
+        assert_eq!(
+            size,
+            TreeSize {
+                bytes: 5,
+                complete: true,
+            }
+        );
+
+        let link = dir.path().join("root-link");
+        symlink(outside.path(), &link).unwrap();
+        let size = measure_tree(&link, MILESTONE_WALK_LIMITS);
+        assert_eq!(
+            size,
+            TreeSize {
+                bytes: 0,
+                complete: true,
+            }
+        );
     }
 }
