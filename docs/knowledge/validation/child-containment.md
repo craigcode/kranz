@@ -2,7 +2,7 @@
 title: Child containment (children are hostile by default)
 owner: human
 freshness: check-on-touch
-last_verified: 2026-12-06
+last_verified: 2026-12-10
 verified_against:
   - AGENTS.md
   - crates/engine/src/agent_env.rs
@@ -16,6 +16,8 @@ verified_against:
   - crates/engine/src/validator_snapshot.rs
   - docs/acp-containment.md
 ---
+
+Rechecked 2026-12-10 (UTC) by an agent under the human-note rule in `CONVENTIONS.md`, against a test-only change in `crates/engine/src/sandbox.rs`: the Linux bubblewrap tests now report whether a probe saw the path or bubblewrap failed to start. Everything above the test module is byte-identical, so nothing this note says changed.
 
 Rechecked 2026-12-06 (UTC) by an agent under the human-note rule in `CONVENTIONS.md`, against `AGENTS.md`'s rule 8 change: the delivery gate now also fails a mission whose net diff against `base_sha` is empty once mission records are excluded. Nothing in this note changed.
 
