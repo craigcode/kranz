@@ -64,14 +64,17 @@ pub fn measure_tree(path: &Path, limits: WalkLimits) -> TreeSize {
 /// directory handles held at once during the walk. Exists so tests can
 /// assert handles are bounded by tree depth, not width.
 fn measure_tree_counting(path: &Path, limits: WalkLimits) -> (TreeSize, usize) {
-    let Ok(meta) = std::fs::symlink_metadata(path) else {
-        return (
-            TreeSize {
-                bytes: 0,
-                complete: true,
-            },
-            0,
-        );
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) => {
+            return (
+                TreeSize {
+                    bytes: 0,
+                    complete: err.kind() == io::ErrorKind::NotFound,
+                },
+                0,
+            );
+        }
     };
     if meta.is_file() {
         return (
@@ -195,16 +198,10 @@ impl WalkState {
 }
 
 fn count_walk_dir(path: &Path, limits: WalkLimits) -> (TreeSize, usize) {
-    let Some(name) = path.file_name() else {
-        return (
-            TreeSize {
-                bytes: 0,
-                complete: true,
-            },
-            0,
-        );
-    };
-    let Some(parent) = path.parent() else {
+    let (Some(name), Some(parent)) = (path.file_name(), path.parent()) else {
+        // A path with no file name (e.g. `..`) or no parent (e.g. `/`) can't
+        // be opened relative to a retained parent capability; report it
+        // incomplete rather than walking nothing and calling that complete.
         return (
             TreeSize {
                 bytes: 0,
@@ -245,6 +242,10 @@ fn count_walk_dir(path: &Path, limits: WalkLimits) -> (TreeSize, usize) {
             );
         }
     };
+    // Handles alive at once are bounded by depth, not width: the parent
+    // capability is only needed to open the root, so drop it immediately
+    // rather than holding it for the whole walk.
+    drop(parent_dir);
 
     let mut state = WalkState {
         start: Instant::now(),
@@ -287,6 +288,10 @@ fn count_walk_dir(path: &Path, limits: WalkLimits) -> (TreeSize, usize) {
                 continue;
             }
         };
+        // `child` is open but not yet pushed onto `stack`, so it is an extra
+        // handle beyond the current frames: count it here or the seam
+        // undercounts the true peak.
+        max_open = max_open.max(stack.len() + 1);
         match state.read_entries(&child, false) {
             Some(grandchildren) => {
                 stack.push(Frame {
@@ -908,6 +913,56 @@ mod tests {
         let _restore = RestorePerms(root.clone());
 
         let size = measure_tree(&root, MILESTONE_WALK_LIMITS);
+        assert_eq!(
+            size,
+            TreeSize {
+                bytes: 0,
+                complete: false,
+            }
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn disk_walk_unsearchable_parent_root_is_incomplete() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!(
+                "skipping disk_walk_unsearchable_parent_root_is_incomplete: running as root, \
+                 which bypasses directory permissions"
+            );
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("p");
+        let root = p.join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("f"), [0_u8; 10]).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        struct RestorePerms(std::path::PathBuf);
+        impl Drop for RestorePerms {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+        let _restore = RestorePerms(p.clone());
+
+        let size = measure_tree(&root, MILESTONE_WALK_LIMITS);
+        assert_eq!(
+            size,
+            TreeSize {
+                bytes: 0,
+                complete: false,
+            }
+        );
+    }
+
+    #[test]
+    fn disk_walk_filesystem_root_is_incomplete_without_walking() {
+        let size = measure_tree(Path::new("/"), MILESTONE_WALK_LIMITS);
         assert_eq!(
             size,
             TreeSize {
