@@ -1,4 +1,6 @@
 ---
+state: done
+state-note: "Delivered in craigcode/kranz#291 on 2026-12-10 from the commits of mission m-7acb67 plus one knowledge-note recheck commit made by hand. The mission did not reach COMPLETE: one contract assertion fails in the contract environment on the base tree (ticket bwrap-cache-bind-order-under-home), and the operator approved the merge."
 title: Make the bubblewrap runtime socket test say why it failed
 priority: 3
 schedule: once
