@@ -47,6 +47,11 @@ pub enum RemovalOutcome {
     /// safe to remove could not be answered; nothing is removed, and the
     /// error's `to_string()` is carried here so the decision can record why.
     TrackedCheckFailed(String),
+    /// A path component (parent or final) exists on disk under a different
+    /// spelling than the configured entry (case, Unicode normalization, or
+    /// an 8.3 short name). Nothing is removed; the reason names the
+    /// mismatched component.
+    SkippedNameMismatch(String),
     /// The entry fails `buildOutputDirs` config validation.
     SkippedInvalid(String),
     /// An IO error occurred while removing.
@@ -105,6 +110,9 @@ fn remove_one(
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return RemovalOutcome::Absent,
         Err(err) => return RemovalOutcome::Failed(err.to_string()),
     };
+    if let Err(outcome) = check_exact_name(&current, final_name) {
+        return outcome;
+    }
     if final_meta.file_type().is_symlink() {
         return RemovalOutcome::SkippedSymlink;
     }
@@ -135,6 +143,7 @@ fn remove_one(
 fn step_into(current: &Dir, component: &str) -> std::result::Result<Option<Dir>, RemovalOutcome> {
     match current.symlink_metadata(component) {
         Ok(meta) => {
+            check_exact_name(current, component)?;
             if meta.file_type().is_symlink() {
                 return Err(RemovalOutcome::SkippedSymlink);
             }
@@ -150,6 +159,44 @@ fn step_into(current: &Dir, component: &str) -> std::result::Result<Option<Dir>,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(_) => Err(RemovalOutcome::SkippedSymlink),
     }
+}
+
+/// After `symlink_metadata` on `component` has already succeeded, refuse it
+/// unless it is spelled exactly that way on disk.
+fn check_exact_name(current: &Dir, component: &str) -> std::result::Result<(), RemovalOutcome> {
+    match exact_name_present(current, component) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(RemovalOutcome::SkippedNameMismatch(format!(
+            "entry component {component:?} is not spelled that way on disk"
+        ))),
+        Err(err) => Err(RemovalOutcome::Failed(err.to_string())),
+    }
+}
+
+/// Whether `dir` contains an entry whose name matches `name` exactly, byte
+/// for byte.
+///
+/// We refuse an entry whose on-disk spelling differs from the configured
+/// entry rather than comparing case-insensitively only when the filesystem
+/// happens to be case-insensitive. Case sensitivity is not a fixed property
+/// we could detect once: it varies per volume (APFS can be configured either
+/// way), and even per directory on some filesystems (NTFS supports
+/// per-directory case sensitivity; ext4 has per-directory casefold). An exact
+/// byte comparison needs none of that detection, and it also catches
+/// mismatches a case-insensitive comparison would miss entirely, such as
+/// differing Unicode normalization forms (APFS folds these) and Windows 8.3
+/// short names (e.g. `TARGET~1`). The tracked-file guard's case-insensitive
+/// literal count ([`git_tracked_file_count`]) separately covers the case
+/// where the git index disagrees with the disk in case only.
+fn exact_name_present(dir: &Dir, name: &str) -> std::io::Result<bool> {
+    let target = std::ffi::OsStr::new(name);
+    for entry in dir.entries()? {
+        let entry = entry?;
+        if entry.file_name() == target {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Count of git-tracked files under `rel_dir`, via [`crate::git_ops::GitRepo`].
@@ -179,6 +226,9 @@ pub fn render_removals(removals: &[BuildOutputRemoval]) -> String {
                 }
                 RemovalOutcome::TrackedCheckFailed(reason) => {
                     format!("skipped (tracked-file check failed: {reason})")
+                }
+                RemovalOutcome::SkippedNameMismatch(reason) => {
+                    format!("skipped (name mismatch: {reason})")
                 }
                 RemovalOutcome::SkippedInvalid(reason) => format!("skipped (invalid: {reason})"),
                 RemovalOutcome::Failed(reason) => format!("failed ({reason})"),
@@ -540,5 +590,108 @@ mod tests {
         }
         assert!(render_removals(&removals).contains("boom-guard"));
         assert!(worktree.join("target").join("x").exists());
+    }
+
+    /// Probes whether `dir` sits on a case-sensitive filesystem by creating
+    /// `caseprobe` and checking for `CASEPROBE`. Returns `true` when case
+    /// matters (i.e. the uppercase name is absent).
+    fn is_case_sensitive(dir: &Path) -> bool {
+        std::fs::write(dir.join("caseprobe"), b"x").unwrap();
+        !dir.join("CASEPROBE").exists()
+    }
+
+    #[test]
+    fn build_output_entry_case_variant_of_tracked_dir_is_not_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        if is_case_sensitive(root) {
+            println!(
+                "SKIP build_output_entry_case_variant: case-sensitive filesystem at {}",
+                root.display()
+            );
+            return;
+        }
+
+        init_test_repo(root);
+        std::fs::create_dir_all(root.join("src").join("sub")).unwrap();
+        std::fs::write(root.join("src").join("main.rs"), b"fn main() {}").unwrap();
+        std::fs::write(root.join("src").join("sub").join("y"), b"data").unwrap();
+        commit_all(root, "seed");
+
+        let repo = crate::git_ops::GitRepo::open(root).unwrap();
+        let dirs = vec!["SRC".to_string(), "SRC/sub".to_string()];
+        let removals = remove_build_output(root, &dirs, &|d| git_tracked_file_count(&repo, d));
+
+        assert!(
+            matches!(removals[0].outcome, RemovalOutcome::SkippedNameMismatch(_)),
+            "got {:?}",
+            removals[0].outcome
+        );
+        assert!(
+            matches!(removals[1].outcome, RemovalOutcome::SkippedNameMismatch(_)),
+            "got {:?}",
+            removals[1].outcome
+        );
+        assert!(root.join("src").join("main.rs").exists());
+        assert!(root.join("src").join("sub").join("y").exists());
+    }
+
+    #[test]
+    fn build_output_entry_case_variant_of_untracked_dir_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        if is_case_sensitive(root) {
+            println!(
+                "SKIP build_output_entry_case_variant: case-sensitive filesystem at {}",
+                root.display()
+            );
+            return;
+        }
+
+        std::fs::create_dir_all(root.join("target")).unwrap();
+        std::fs::write(root.join("target").join("x"), b"data").unwrap();
+        std::fs::create_dir_all(root.join("build").join("out")).unwrap();
+        std::fs::write(root.join("build").join("out").join("y"), b"data").unwrap();
+
+        let dirs = vec!["TARGET".to_string(), "BUILD/out".to_string()];
+        let removals = remove_build_output(root, &dirs, &never_tracked);
+
+        assert!(
+            matches!(removals[0].outcome, RemovalOutcome::SkippedNameMismatch(_)),
+            "got {:?}",
+            removals[0].outcome
+        );
+        assert!(
+            matches!(removals[1].outcome, RemovalOutcome::SkippedNameMismatch(_)),
+            "got {:?}",
+            removals[1].outcome
+        );
+        assert!(root.join("target").join("x").exists());
+        assert!(root.join("build").join("out").join("y").exists());
+    }
+
+    #[test]
+    fn build_output_entry_untracked_target_is_still_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_test_repo(root);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src").join("main.rs"), b"fn main() {}").unwrap();
+        std::fs::write(root.join(".gitignore"), b"target/\n").unwrap();
+        commit_all(root, "seed");
+        std::fs::create_dir_all(root.join("target").join("nested")).unwrap();
+        std::fs::write(root.join("target").join("nested").join("leaf"), b"data").unwrap();
+
+        let repo = crate::git_ops::GitRepo::open(root).unwrap();
+        let dirs = vec!["target".to_string()];
+        let removals = remove_build_output(root, &dirs, &|d| git_tracked_file_count(&repo, d));
+
+        assert!(
+            matches!(removals[0].outcome, RemovalOutcome::Removed { .. }),
+            "got {:?}",
+            removals[0].outcome
+        );
+        assert!(!root.join("target").exists());
+        assert!(root.join("src").join("main.rs").exists());
     }
 }

@@ -1072,6 +1072,7 @@ impl MissionEngine {
                     build_output::RemovalOutcome::SkippedNotDirectory => "skipped-not-directory",
                     build_output::RemovalOutcome::SkippedTracked { .. } => "skipped-tracked",
                     build_output::RemovalOutcome::TrackedCheckFailed(_) => "skipped-tracked",
+                    build_output::RemovalOutcome::SkippedNameMismatch(_) => "skipped-name-mismatch",
                     build_output::RemovalOutcome::SkippedInvalid(_) => "skipped-invalid",
                     build_output::RemovalOutcome::Failed(_) => "failed",
                 };
@@ -1098,6 +1099,12 @@ impl MissionEngine {
                             "trackedFiles".to_string(),
                             serde_json::Value::Number(0.into()),
                         );
+                        entry.insert(
+                            "reason".to_string(),
+                            serde_json::Value::String(reason.clone()),
+                        );
+                    }
+                    build_output::RemovalOutcome::SkippedNameMismatch(reason) => {
                         entry.insert(
                             "reason".to_string(),
                             serde_json::Value::String(reason.clone()),

@@ -108,6 +108,9 @@ space again and runs the floor check as before, unchanged.
   still need to commit. The tracked-file check counts the entry's exact path
   literally and case-insensitively; a check that fails to answer removes
   nothing and records the reason.
+- An entry is removed only when every path component matches the on-disk
+  name exactly, byte for byte — an entry spelled `SRC` for a directory named
+  `src` is skipped as `skipped-name-mismatch`, not removed.
 - Nothing outside the mission's own integration worktree is ever touched —
   not the primary checkout, not other missions' worktrees, not validator
   snapshots, not the cargo cache.

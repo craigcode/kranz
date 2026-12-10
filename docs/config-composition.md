@@ -362,7 +362,10 @@ neither can strip a safety floor, so they are not findings:
   outside the worktree is touched. The tracked-file check counts the entry's
   exact path literally (glob characters and a leading `:` have no special
   meaning) and case-insensitively; a check that fails to answer removes
-  nothing and records the reason in the decision. One `orchestrator.decision`
+  nothing and records the reason in the decision. An entry is removed only
+  when every path component matches the on-disk name exactly, byte for
+  byte — for example, `SRC` for a directory actually named `src` is skipped
+  as `skipped-name-mismatch`, and nothing is removed. One `orchestrator.decision`
   is recorded per reclaim attempt, naming each directory's outcome and bytes
   plus free space before and after, even when every entry was skipped. The
   cost: the next build in that worktree starts cold. Known limit: a milestone already
