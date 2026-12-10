@@ -5370,8 +5370,6 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn sandbox_enforcement_linux_bwrap_allows_inside_denies_outside() {
-        use std::process::Command;
-
         if !bwrap_can_apply() {
             return;
         }
@@ -5386,16 +5384,19 @@ mod tests {
         let inside_args = bubblewrap_args(
             &inputs,
             Path::new("/bin/sh"),
-            &["-c".into(), format!("echo hi > {}", inside_file.display())],
+            &[
+                "-c".into(),
+                probe_script("printf hi > \"$1\""),
+                "kranz-probe".into(),
+                inside_file.display().to_string(),
+            ],
         )
         .unwrap();
-        let inside_status = Command::new("bwrap")
-            .args(inside_args)
-            .status()
-            .expect("failed to run bwrap");
-        assert!(
-            inside_status.success(),
-            "expected write inside session_cwd to succeed"
+        let inside_output = run_wrap_probe("bwrap", &inside_args);
+        assert_wrap_probe(
+            "write inside session_cwd",
+            WrapProbe::Visible,
+            &inside_output,
         );
         assert!(inside_file.exists(), "expected inside file to be created");
 
@@ -5405,16 +5406,19 @@ mod tests {
         let outside_args = bubblewrap_args(
             &inputs,
             Path::new("/bin/sh"),
-            &["-c".into(), format!("echo hi > {}", outside_file.display())],
+            &[
+                "-c".into(),
+                probe_script("printf hi > \"$1\""),
+                "kranz-probe".into(),
+                outside_file.display().to_string(),
+            ],
         )
         .unwrap();
-        let outside_status = Command::new("bwrap")
-            .args(outside_args)
-            .status()
-            .expect("failed to run bwrap");
-        assert!(
-            !outside_status.success(),
-            "expected write outside allowlist to be denied"
+        let outside_output = run_wrap_probe("bwrap", &outside_args);
+        assert_wrap_probe(
+            "write outside allowlist",
+            WrapProbe::Hidden,
+            &outside_output,
         );
         assert!(
             !outside_file.exists(),
@@ -5703,8 +5707,6 @@ mod tests {
         ) {
             return;
         }
-        use std::process::Command;
-
         if !bwrap_can_apply() {
             return;
         }
@@ -5728,64 +5730,75 @@ mod tests {
             crate::agent_env::EnvTestGuard::engage(&[("HOME", home.path().to_str().unwrap())]);
         let inputs = inputs(repo.path(), &mission, tmp.path(), vec![home.path().into()]);
 
-        // The private directory has no authority entry at all.
-        let masked = Command::new("bwrap")
-            .args(
-                bubblewrap_args(
+        let probe_read =
+            |context: &str, expected: WrapProbe, path: &Path| -> std::process::Output {
+                let args = bubblewrap_args(
                     &inputs,
-                    Path::new("/bin/cat"),
-                    &[serve_token.display().to_string()],
+                    Path::new("/bin/sh"),
+                    &[
+                        "-c".into(),
+                        probe_script("cat \"$1\""),
+                        "kranz-probe".into(),
+                        path.display().to_string(),
+                    ],
                 )
-                .unwrap(),
-            )
-            .output()
-            .expect("failed to run bwrap");
-        assert!(
-            !masked.status.success(),
-            "reading the hidden authority path must fail: {}",
-            String::from_utf8_lossy(&masked.stderr)
-        );
+                .unwrap();
+                let output = run_wrap_probe("bwrap", &args);
+                assert_wrap_probe(context, expected, &output);
+                output
+            };
+
+        // The private directory has no authority entry at all.
+        let masked = probe_read("serve.token read", WrapProbe::Hidden, &serve_token);
         assert!(
             !String::from_utf8_lossy(&masked.stdout).contains("secret"),
             "serve.token content must be masked inside the sandbox"
         );
 
         let late = repo.path().join(".kranz/serve.read.token");
-        let args = bubblewrap_args(
+        let late_args = bubblewrap_args(
             &inputs,
-            Path::new("/bin/cat"),
-            &[late.display().to_string()],
+            Path::new("/bin/sh"),
+            &[
+                "-c".into(),
+                probe_script("cat \"$1\""),
+                "kranz-probe".into(),
+                late.display().to_string(),
+            ],
         )
         .unwrap();
         // Create the token after the mount policy has been resolved. The old
         // existence-filtered file mask would have exposed this value.
         std::fs::write(&late, "late-secret").unwrap();
-        let output = Command::new("bwrap").args(args).output().unwrap();
-        assert!(!output.status.success());
+        let output = run_wrap_probe("bwrap", &late_args);
+        assert_wrap_probe("serve.read.token late read", WrapProbe::Hidden, &output);
         assert!(!String::from_utf8_lossy(&output.stdout).contains("late-secret"));
 
         let host_view = format!("/proc/{}/root{}", std::process::id(), serve_token.display());
-        let output = Command::new("bwrap")
-            .args(bubblewrap_args(&inputs, Path::new("/bin/cat"), &[host_view]).unwrap())
-            .output()
-            .unwrap();
-        assert!(
-            !output.status.success(),
-            "host /proc roots must not bypass the namespace"
+        let output = probe_read(
+            "host /proc root read",
+            WrapProbe::Hidden,
+            Path::new(&host_view),
         );
         assert!(!String::from_utf8_lossy(&output.stdout).contains("secret"));
 
-        for (binary, path) in [("/bin/cat", &config_target), ("/bin/rm", &alias)] {
-            let output = Command::new("bwrap")
-                .args(
-                    bubblewrap_args(&inputs, Path::new(binary), &[path.display().to_string()])
-                        .unwrap(),
-                )
-                .output()
-                .unwrap();
-            assert!(
-                !output.status.success(),
-                "authority alias/target was exposed: {output:?}"
+        for (command, path) in [("cat", &config_target), ("rm", &alias)] {
+            let args = bubblewrap_args(
+                &inputs,
+                Path::new("/bin/sh"),
+                &[
+                    "-c".into(),
+                    probe_script(&format!("{command} \"$1\"")),
+                    "kranz-probe".into(),
+                    path.display().to_string(),
+                ],
+            )
+            .unwrap();
+            let output = run_wrap_probe("bwrap", &args);
+            assert_wrap_probe(
+                &format!("authority alias/target via {command} {}", path.display()),
+                WrapProbe::Hidden,
+                &output,
             );
         }
         assert!(
@@ -5793,18 +5806,8 @@ mod tests {
             "the operator's authority alias was replaced"
         );
 
-        let control = Command::new("bwrap")
-            .args(
-                bubblewrap_args(
-                    &inputs,
-                    Path::new("/bin/cat"),
-                    &[public.display().to_string()],
-                )
-                .unwrap(),
-            )
-            .output()
-            .expect("failed to run bwrap");
-        assert_eq!(String::from_utf8_lossy(&control.stdout), "public");
+        let control = probe_read("public.txt control read", WrapProbe::Visible, &public);
+        assert!(String::from_utf8_lossy(&control.stdout).contains("public"));
     }
 
     // -----------------------------------------------------------------------
@@ -6716,8 +6719,6 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn validator_containment_linux_bwrap_denies_real_checkout_and_keeps_snapshot() {
-        use std::process::Command;
-
         if !bwrap_can_apply() {
             return;
         }
@@ -6731,74 +6732,79 @@ mod tests {
             crate::agent_env::EnvTestGuard::engage(&[("HOME", dir.path().to_str().unwrap())]);
         let scratch = tempfile::tempdir().unwrap();
         let inputs = validator_containment_inputs(&root, &snapshot, &mission, scratch.path());
-        let run = |command: &str| {
-            Command::new("bwrap")
-                .args(
-                    bubblewrap_args(
-                        &inputs,
-                        Path::new("/bin/sh"),
-                        &["-c".to_string(), command.to_string()],
-                    )
-                    .unwrap(),
-                )
-                .output()
-                .expect("failed to run bwrap")
+        let run = |condition: &str, paths: &[&str]| -> std::process::Output {
+            let mut args = vec![
+                "-c".to_string(),
+                probe_script(condition),
+                "kranz-probe".to_string(),
+            ];
+            args.extend(paths.iter().map(|p| p.to_string()));
+            run_wrap_probe(
+                "bwrap",
+                &bubblewrap_args(&inputs, Path::new("/bin/sh"), &args).unwrap(),
+            )
         };
 
         // A source DIR is shadowed: reads underneath fail outright.
-        let shadowed = run(&format!(
-            "cat {}",
-            root.join("src").join("secret.rs").display()
-        ));
-        assert!(
-            !shadowed.status.success(),
-            "the tmpfs-shadowed source dir must not resolve: {}",
-            String::from_utf8_lossy(&shadowed.stderr)
-        );
+        let secret_path = root.join("src").join("secret.rs").display().to_string();
+        let shadowed = run("cat \"$1\"", &[&secret_path]);
+        assert_wrap_probe("shadowed source dir read", WrapProbe::Hidden, &shadowed);
+
         // A source FILE is /dev/null-masked: the open succeeds, the content
         // does not cross (the authority-mask idiom).
-        let masked = run(&format!("cat {}", root.join("tracked.rs").display()));
+        let tracked_path = root.join("tracked.rs").display().to_string();
+        let masked = run("cat \"$1\"", &[&tracked_path]);
         assert!(
             !String::from_utf8_lossy(&masked.stdout).contains("tracked"),
             "the masked source file must not yield its content"
         );
         // The authority material is masked too.
-        let authority_read = run(&format!(
-            "cat {}",
-            root.join(".kranz").join("serve.token").display()
-        ));
+        let authority_path = root
+            .join(".kranz")
+            .join("serve.token")
+            .display()
+            .to_string();
+        let authority_read = run("cat \"$1\"", &[&authority_path]);
         assert!(
             !String::from_utf8_lossy(&authority_read.stdout).contains("secret-token"),
             "the authority material must stay masked"
         );
         // The carve-outs and the snapshot read fine.
-        let git_head = run(&format!("cat {}", root.join(".git").join("HEAD").display()));
-        assert!(git_head.status.success());
-        let snap_read = run(&format!("cat {}", snapshot.join("tracked.rs").display()));
+        let git_head_path = root.join(".git").join("HEAD").display().to_string();
+        let git_head = run("cat \"$1\"", &[&git_head_path]);
+        assert_wrap_probe("checkout .git/HEAD read", WrapProbe::Visible, &git_head);
+        let snap_tracked_path = snapshot.join("tracked.rs").display().to_string();
+        let snap_read = run("cat \"$1\"", &[&snap_tracked_path]);
         assert!(
             String::from_utf8_lossy(&snap_read.stdout).contains("tracked"),
             "the snapshot's own copy reads fine"
         );
         // Writes outside the snapshot fail (the whole fs is ro-bound); the
         // snapshot and the git plumbing behave like the Seatbelt side.
-        for command in [
-            format!("echo x >> {}", root.join("tracked.rs").display()),
-            format!("echo x >> {}", mission.join("events.jsonl").display()),
-            format!("git -C {} branch -f side HEAD", snapshot.display()),
+        let snapshot_path = snapshot.display().to_string();
+        let events_path = mission.join("events.jsonl").display().to_string();
+        for (command, path) in [
+            ("echo x >> \"$1\"", tracked_path.as_str()),
+            ("echo x >> \"$1\"", events_path.as_str()),
+            ("git -C \"$1\" branch -f side HEAD", snapshot_path.as_str()),
         ] {
-            assert!(!run(&command).status.success(), "must be denied: {command}");
+            let output = run(command, &[path]);
+            assert_wrap_probe(
+                &format!("must be denied: {command}"),
+                WrapProbe::Hidden,
+                &output,
+            );
         }
-        assert!(
-            run(&format!("echo built > {}/target-out", snapshot.display()))
-                .status
-                .success()
+        let target_out_path = format!("{}/target-out", snapshot.display());
+        let write_output = run("echo built > \"$1\"", &[&target_out_path]);
+        assert_wrap_probe(
+            "snapshot target-out write",
+            WrapProbe::Visible,
+            &write_output,
         );
-        let git_log = run(&format!("git -C {} log --oneline", snapshot.display()));
-        assert!(
-            git_log.status.success(),
-            "read-only git must work in the snapshot: {}",
-            String::from_utf8_lossy(&git_log.stderr)
-        );
+
+        let git_log = run("git -C \"$1\" log --oneline", &[&snapshot_path]);
+        assert_wrap_probe("snapshot git log read", WrapProbe::Visible, &git_log);
     }
 
     #[test]
