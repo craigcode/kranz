@@ -1,0 +1,3 @@
+When a knowledge-recheck feature adds a "Rechecked <date> (UTC)" paragraph, require in its spec and contract that every source file the par…
+
+When a knowledge-recheck feature adds a "Rechecked <date> (UTC)" paragraph, require in its spec and contract that every source file the paragraph names also appears in that note's `verified_against` front matter, with no duplicates. `knowledge-refresh` reads only `verified_against` and never the prose, so a cited file that's missing from the list passes the a9 gate silently and loses drift detection. In this mission that cost a repair round on `mission-pipeline.md`, which had no `config.rs` entry and listed `git_ops.rs` twice.
