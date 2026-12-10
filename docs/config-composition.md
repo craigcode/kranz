@@ -338,9 +338,12 @@ neither can strip a safety floor, so they are not findings:
   engine may delete to reclaim disk space. Default empty, which turns the
   feature off entirely. Each entry is validated
   (`config::validate_build_output_dirs`): it must be relative, non-empty,
-  and contain no `.`, `..`, or empty path component; an invalid entry is
-  refused at config load, and the removal step independently re-validates
-  each entry before touching it. Operator-only — refused from the project
+  and contain no `.`, `..`, or empty path component; `/` is the only
+  accepted separator, so an entry containing a backslash (`\`) is refused —
+  an entry such as `build\out`, which validated before this check was
+  added, now fails config load and is refused as a runtime patch. An
+  invalid entry is refused at config load, and the removal step
+  independently re-validates each entry before touching it. Operator-only — refused from the project
   layer (a repository must not name its own directories for the engine to
   delete), but runtime-patchable by an operator on a running mission
   (`PatchClass::Runtime` in `crates/engine/src/config.rs`'s
@@ -356,10 +359,16 @@ neither can strip a safety floor, so they are not findings:
   measured (e.g. a non-Unix host without a probe), nothing is removed. A
   symlinked entry or a symlinked parent component is never followed or
   removed, a directory holding git-tracked files is skipped, and nothing
-  outside the worktree is touched. One `orchestrator.decision` is recorded
-  per reclaim attempt, naming each directory's outcome and bytes plus free
-  space before and after, even when every entry was skipped. The cost: the
-  next build in that worktree starts cold. Known limit: a milestone already
+  outside the worktree is touched. The tracked-file check counts the entry's
+  exact path literally (glob characters and a leading `:` have no special
+  meaning) and case-insensitively; a check that fails to answer removes
+  nothing and records the reason in the decision. An entry is removed only
+  when every path component matches the on-disk name exactly, byte for
+  byte — for example, `SRC` for a directory actually named `src` is skipped
+  as `skipped-name-mismatch`, and nothing is removed. One `orchestrator.decision`
+  is recorded per reclaim attempt, naming each directory's outcome and bytes
+  plus free space before and after, even when every entry was skipped. The
+  cost: the next build in that worktree starts cold. Known limit: a milestone already
   blocked on the disk floor is only re-measured on resume
   (`MissionEngine::handle_blocked`), not reclaimed — the next reclaim runs at the
   following boundary (the next milestone start or validation round), not on

@@ -2,9 +2,11 @@
 title: Mission gates and deterministic safety nets
 owner: agent
 freshness: check-on-touch
-last_verified: 2026-12-08
+last_verified: 2026-12-10
 verified_against:
   - crates/engine/src/build_output.rs
+  - crates/engine/src/config.rs
+  - crates/engine/src/git_ops.rs
   - crates/engine/src/disk_footprint.rs
   - crates/engine/src/contract_standard_gates.rs
   - crates/engine/src/report_render.rs
@@ -79,6 +81,14 @@ verified_against:
   - crates/engine/src/pack.rs
   - docs/pack-contract.md
 ---
+
+Rechecked 2026-12-10 (UTC) against the build-output-dirs hardening in
+`build_output.rs`, `config.rs` and `git_ops.rs`: `buildOutputDirs` entry
+validation now also refuses a backslash, removal now refuses an entry whose
+on-disk spelling differs from the entry, and the tracked-file count is now
+a literal, case-insensitive pathspec over the exact path rather than a bare
+`ls-files` argument. None of this changes a gate, gate order, or verdict —
+the reclaim step described below is still not itself a gate.
 
 Rechecked 2026-12-08 (UTC) against the build-output reclaim step
 (`orchestrator.rs`'s `reclaim_build_output`, which wires the pre-existing

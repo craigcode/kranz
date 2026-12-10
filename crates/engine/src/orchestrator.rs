@@ -1071,6 +1071,8 @@ impl MissionEngine {
                     build_output::RemovalOutcome::SkippedSymlink => "skipped-symlink",
                     build_output::RemovalOutcome::SkippedNotDirectory => "skipped-not-directory",
                     build_output::RemovalOutcome::SkippedTracked { .. } => "skipped-tracked",
+                    build_output::RemovalOutcome::TrackedCheckFailed(_) => "skipped-tracked",
+                    build_output::RemovalOutcome::SkippedNameMismatch(_) => "skipped-name-mismatch",
                     build_output::RemovalOutcome::SkippedInvalid(_) => "skipped-invalid",
                     build_output::RemovalOutcome::Failed(_) => "failed",
                 };
@@ -1090,6 +1092,22 @@ impl MissionEngine {
                         entry.insert(
                             "trackedFiles".to_string(),
                             serde_json::Value::Number((*tracked_files).into()),
+                        );
+                    }
+                    build_output::RemovalOutcome::TrackedCheckFailed(reason) => {
+                        entry.insert(
+                            "trackedFiles".to_string(),
+                            serde_json::Value::Number(0.into()),
+                        );
+                        entry.insert(
+                            "reason".to_string(),
+                            serde_json::Value::String(reason.clone()),
+                        );
+                    }
+                    build_output::RemovalOutcome::SkippedNameMismatch(reason) => {
+                        entry.insert(
+                            "reason".to_string(),
+                            serde_json::Value::String(reason.clone()),
                         );
                     }
                     build_output::RemovalOutcome::SkippedInvalid(reason) => {
@@ -12802,6 +12820,44 @@ pub(crate) mod tests {
         assert_eq!(removals[0]["outcome"], "skipped-tracked");
         assert_eq!(removals[1]["dir"], "missing");
         assert_eq!(removals[1]["outcome"], "absent");
+
+        engine.teardown_mission_worktree();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn build_output_entry_guard_failure_reason_in_decision_detail() {
+        let Some((_dir, root)) = lessons_test_repo() else {
+            return;
+        };
+        let mock = Arc::new(crate::backend_mock::MockBackend::with_scripts(vec![]));
+        let backend: Arc<dyn AgentBackend> = mock;
+        let cfg = build_output_test_config(vec!["-out"], WorkerIsolation::Worktree);
+        let mut engine = MissionEngine::create(backend, &root, "goal", cfg).unwrap();
+        push_ms_1(&mut engine);
+
+        let (wt_path, wt_repo) = engine.setup_mission_worktree().unwrap();
+        engine.active_tree = Some((wt_path.clone(), wt_repo));
+        let out = wt_path.join("-out");
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::write(out.join("x"), b"hello").unwrap();
+
+        engine.set_free_space_probe(|_: &Path| Some(GIB));
+
+        engine.validation_round(0).await.unwrap();
+
+        assert!(out.join("x").exists(), "guard failure must remove nothing");
+        let events = EventLog::read_events(&engine.paths.events_file()).expect("read events");
+        let (_, detail) = reclaimed_decision(&events, "ms-1", "validation")
+            .expect("decision must be emitted when the guard fails");
+        let removals = detail["removals"].as_array().unwrap();
+        assert_eq!(removals[0]["outcome"], "skipped-tracked");
+        assert_eq!(removals[0]["trackedFiles"], 0);
+        let reason = removals[0]["reason"]
+            .as_str()
+            .expect("reason must be a string");
+        assert!(!reason.is_empty());
+        assert!(reason.contains("flag-shaped"), "reason was {reason:?}");
 
         engine.teardown_mission_worktree();
     }
