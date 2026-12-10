@@ -85,3 +85,4 @@ Approved plans, newest last.
 - 2026-12-10 · [m-11fba3](m-11fba3/plan.md) — Make a configured buildOutputDirs entry be removed only when the exact directory the engine opens holds no git-tracked f… [truncated] · [report](m-11fba3/report.md)
 - 2026-12-10 · [m-c6c5b2](m-c6c5b2/plan.md) — Make scripts/check-actions-allowlist.py refuse, with a file:line error, every workflow `uses` reference it cannot read f… [truncated] · [report](m-c6c5b2/report.md)
 - 2026-12-10 · [m-48269b](m-48269b/plan.md) — Make the directory size walk in crates/engine/src/disk_footprint.rs report complete: true only when it read every direct… [truncated]
+- 2026-12-10 · [m-7acb67](m-7acb67/plan.md) — Make the bubblewrap tests in crates/engine/src/sandbox.rs fail with a readable message. Starting with sandbox_enforcemen… [truncated]

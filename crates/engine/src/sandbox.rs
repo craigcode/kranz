@@ -2714,6 +2714,242 @@ mod tests {
     #[cfg(target_os = "macos")]
     use std::sync::Mutex;
 
+    /// Markers a probed sh script prints so the caller can tell a visible
+    /// path from a hidden one in bwrap's stdout, instead of guessing from
+    /// the exit status alone.
+    #[cfg(unix)]
+    const PROBE_VISIBLE: &str = "KRANZ_PROBE_VISIBLE";
+    #[cfg(unix)]
+    const PROBE_HIDDEN: &str = "KRANZ_PROBE_HIDDEN";
+
+    /// Build a `/bin/sh -c` script that prints exactly one marker line so a
+    /// bubblewrap start-up failure (no marker) can be told apart from a
+    /// sandbox breach (the wrong marker). The leading newline guarantees the
+    /// marker lands on its own line even when `condition`'s own output (e.g.
+    /// `cat file`) lacks a trailing newline.
+    #[cfg(unix)]
+    fn probe_script(condition: &str) -> String {
+        format!(
+            "if {condition}; then printf '\\n%s\\n' {PROBE_VISIBLE}; else printf '\\n%s\\n' {PROBE_HIDDEN}; fi"
+        )
+    }
+
+    /// What a probed `sh -c` script reported about the path it checked.
+    #[cfg(unix)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum WrapProbe {
+        Visible,
+        Hidden,
+    }
+
+    /// Render a bwrap child's exit status and captured output verbatim, so a
+    /// probe failure message always carries enough evidence to diagnose it
+    /// without rerunning anything.
+    #[cfg(unix)]
+    fn describe_wrap_output(output: &std::process::Output) -> String {
+        format!(
+            "exit status: {}\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    }
+
+    /// Classify a probe's stdout: exactly one marker line (after trimming
+    /// each line) is a verdict; neither or both means bubblewrap itself
+    /// failed to start, which is not a verdict on the mask.
+    #[cfg(unix)]
+    fn classify_wrap_probe(output: &std::process::Output) -> Option<WrapProbe> {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let mut saw_visible = false;
+        let mut saw_hidden = false;
+        for line in stdout.lines() {
+            match line.trim() {
+                s if s == PROBE_VISIBLE => saw_visible = true,
+                s if s == PROBE_HIDDEN => saw_hidden = true,
+                _ => {}
+            }
+        }
+        match (saw_visible, saw_hidden) {
+            (true, false) => Some(WrapProbe::Visible),
+            (false, true) => Some(WrapProbe::Hidden),
+            _ => None,
+        }
+    }
+
+    /// Return a readable failure message for a wrap probe, or `None` if the
+    /// probe succeeded with the expected verdict. Every failure message
+    /// states whether the issue is a sandbox breach or a bubblewrap
+    /// start-up failure, and ends with the full captured output so CI
+    /// failures are diagnosable without a rerun.
+    #[cfg(unix)]
+    fn wrap_probe_failure(
+        context: &str,
+        expected: WrapProbe,
+        output: &std::process::Output,
+    ) -> Option<String> {
+        let description = describe_wrap_output(output);
+        let Some(actual) = classify_wrap_probe(output) else {
+            return Some(format!(
+                "{context}: bubblewrap start-up failed (the wrapped command printed no single probe marker); this is not a verdict on the mask\n{description}"
+            ));
+        };
+        if actual != expected {
+            return Some(match actual {
+                WrapProbe::Visible => {
+                    format!("{context}: was visible inside the wrap\n{description}")
+                }
+                WrapProbe::Hidden => {
+                    format!("{context}: was hidden inside the wrap\n{description}")
+                }
+            });
+        }
+        if !output.status.success() {
+            return Some(format!(
+                "{context}: probe printed the expected marker but bubblewrap exited unsuccessfully\n{description}"
+            ));
+        }
+        None
+    }
+
+    /// Run a probe command once, with no retry: a spawn failure (e.g. the
+    /// binary is missing) is a hard panic, not a skip.
+    #[cfg(unix)]
+    fn run_wrap_probe(program: &str, args: &[String]) -> std::process::Output {
+        std::process::Command::new(program)
+            .args(args)
+            .output()
+            .unwrap_or_else(|e| panic!("failed to spawn {program}: {e}"))
+    }
+
+    /// Assert a wrap probe matched the expected verdict, panicking with the
+    /// full diagnostic message from [`wrap_probe_failure`] on any mismatch.
+    #[cfg(unix)]
+    fn assert_wrap_probe(context: &str, expected: WrapProbe, output: &std::process::Output) {
+        if let Some(m) = wrap_probe_failure(context, expected, output) {
+            panic!("{m}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bwrap_probe_hidden_marker_with_success_passes() {
+        let output = std::process::Output {
+            status: std::os::unix::process::ExitStatusExt::from_raw(0),
+            stdout: format!("\n{PROBE_HIDDEN}\n").into_bytes(),
+            stderr: Vec::new(),
+        };
+        assert_eq!(wrap_probe_failure("ctx", WrapProbe::Hidden, &output), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bwrap_probe_visible_marker_reports_visible_with_full_output() {
+        let output = std::process::Output {
+            status: std::os::unix::process::ExitStatusExt::from_raw(0),
+            stdout: format!("\n{PROBE_VISIBLE}\n").into_bytes(),
+            stderr: b"some-stderr".to_vec(),
+        };
+        let m = wrap_probe_failure("my-context", WrapProbe::Hidden, &output)
+            .expect("expected a failure message");
+        assert!(m.contains("my-context"));
+        assert!(m.contains("was visible inside the wrap"));
+        assert!(m.contains("exit status"));
+        assert!(m.contains(PROBE_VISIBLE));
+        assert!(m.contains("some-stderr"));
+        assert!(!m.contains("start-up failed"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bwrap_probe_no_marker_reports_startup_failure_with_stderr() {
+        let output = std::process::Output {
+            status: std::os::unix::process::ExitStatusExt::from_raw(1 << 8),
+            stdout: Vec::new(),
+            stderr: b"bwrap: Unknown option --kranz-no-such-option".to_vec(),
+        };
+        let m = wrap_probe_failure("ctx", WrapProbe::Hidden, &output)
+            .expect("expected a failure message");
+        assert!(m.contains("bubblewrap start-up failed"));
+        assert!(m.contains("bwrap: Unknown option --kranz-no-such-option"));
+        assert!(!m.contains("visible inside the wrap"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bwrap_probe_both_markers_reports_startup_failure() {
+        let output = std::process::Output {
+            status: std::os::unix::process::ExitStatusExt::from_raw(0),
+            stdout: format!("\n{PROBE_VISIBLE}\n{PROBE_HIDDEN}\n").into_bytes(),
+            stderr: Vec::new(),
+        };
+        let m = wrap_probe_failure("ctx", WrapProbe::Hidden, &output)
+            .expect("expected a failure message");
+        assert!(m.contains("bubblewrap start-up failed"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bwrap_probe_expected_marker_with_failed_status_fails() {
+        let output = std::process::Output {
+            status: std::os::unix::process::ExitStatusExt::from_raw(1 << 8),
+            stdout: format!("\n{PROBE_HIDDEN}\n").into_bytes(),
+            stderr: Vec::new(),
+        };
+        let m = wrap_probe_failure("ctx", WrapProbe::Hidden, &output)
+            .expect("expected a failure message");
+        assert!(m.contains("exited unsuccessfully"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bwrap_probe_run_helper_captures_real_child_stderr() {
+        let output = run_wrap_probe(
+            "/bin/sh",
+            &["-c".to_string(), "echo boom-stderr >&2; exit 3".to_string()],
+        );
+        let m = wrap_probe_failure("ctx", WrapProbe::Hidden, &output)
+            .expect("expected a failure message");
+        assert!(m.contains("bubblewrap start-up failed"));
+        assert!(m.contains("boom-stderr"));
+        assert!(m.contains("exit status"));
+
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let path = file.path().display().to_string();
+        let visible_output = run_wrap_probe(
+            "/bin/sh",
+            &[
+                "-c".to_string(),
+                probe_script("test -e \"$1\""),
+                "kranz-probe".to_string(),
+                path,
+            ],
+        );
+        assert_eq!(
+            wrap_probe_failure("ctx", WrapProbe::Visible, &visible_output),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bwrap_probe_assert_helper_panics_on_mismatch_and_passes_on_match() {
+        let good = std::process::Output {
+            status: std::os::unix::process::ExitStatusExt::from_raw(0),
+            stdout: format!("\n{PROBE_HIDDEN}\n").into_bytes(),
+            stderr: Vec::new(),
+        };
+        assert_wrap_probe("ctx", WrapProbe::Hidden, &good);
+
+        let bad = std::process::Output {
+            status: std::os::unix::process::ExitStatusExt::from_raw(0),
+            stdout: format!("\n{PROBE_VISIBLE}\n").into_bytes(),
+            stderr: Vec::new(),
+        };
+        let result = std::panic::catch_unwind(|| assert_wrap_probe("ctx", WrapProbe::Hidden, &bad));
+        assert!(result.is_err());
+    }
+
     /// `extra_write: ["~/cache"]` must resolve against the platform home.
     /// Regression: this read `HOME` only, which a natively launched
     /// `kranz.exe` does not have (Git Bash injects one; cmd/PowerShell/
@@ -5134,8 +5370,6 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn sandbox_enforcement_linux_bwrap_allows_inside_denies_outside() {
-        use std::process::Command;
-
         if !bwrap_can_apply() {
             return;
         }
@@ -5150,16 +5384,19 @@ mod tests {
         let inside_args = bubblewrap_args(
             &inputs,
             Path::new("/bin/sh"),
-            &["-c".into(), format!("echo hi > {}", inside_file.display())],
+            &[
+                "-c".into(),
+                probe_script("printf hi > \"$1\""),
+                "kranz-probe".into(),
+                inside_file.display().to_string(),
+            ],
         )
         .unwrap();
-        let inside_status = Command::new("bwrap")
-            .args(inside_args)
-            .status()
-            .expect("failed to run bwrap");
-        assert!(
-            inside_status.success(),
-            "expected write inside session_cwd to succeed"
+        let inside_output = run_wrap_probe("bwrap", &inside_args);
+        assert_wrap_probe(
+            "write inside session_cwd",
+            WrapProbe::Visible,
+            &inside_output,
         );
         assert!(inside_file.exists(), "expected inside file to be created");
 
@@ -5169,16 +5406,19 @@ mod tests {
         let outside_args = bubblewrap_args(
             &inputs,
             Path::new("/bin/sh"),
-            &["-c".into(), format!("echo hi > {}", outside_file.display())],
+            &[
+                "-c".into(),
+                probe_script("printf hi > \"$1\""),
+                "kranz-probe".into(),
+                outside_file.display().to_string(),
+            ],
         )
         .unwrap();
-        let outside_status = Command::new("bwrap")
-            .args(outside_args)
-            .status()
-            .expect("failed to run bwrap");
-        assert!(
-            !outside_status.success(),
-            "expected write outside allowlist to be denied"
+        let outside_output = run_wrap_probe("bwrap", &outside_args);
+        assert_wrap_probe(
+            "write outside allowlist",
+            WrapProbe::Hidden,
+            &outside_output,
         );
         assert!(
             !outside_file.exists(),
@@ -5192,8 +5432,6 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn sandbox_enforcement_linux_bwrap_hides_the_user_runtime_sockets() {
-        use std::process::Command;
-
         if !bwrap_can_apply() {
             return;
         }
@@ -5220,7 +5458,12 @@ mod tests {
             let args = bubblewrap_args(
                 &inputs,
                 Path::new("/bin/sh"),
-                &["-c".into(), format!("test ! -e {}", socket.display())],
+                &[
+                    "-c".into(),
+                    probe_script("test -e \"$1\""),
+                    "kranz-probe".into(),
+                    socket.display().to_string(),
+                ],
             )
             .unwrap();
             assert!(
@@ -5228,17 +5471,49 @@ mod tests {
                     .any(|w| w[0] == "--tmpfs" && Path::new(&w[1]) == runtime),
                 "{args:?}"
             );
-            let status = Command::new("bwrap")
-                .args(args)
-                .status()
-                .expect("failed to run bwrap");
-            assert!(
-                status.success(),
-                "{enforce:?}: the host socket must not be visible inside the wrap"
+            let output = run_wrap_probe("bwrap", &args);
+            assert_wrap_probe(
+                &format!("{enforce:?}: the host socket {}", socket.display()),
+                WrapProbe::Hidden,
+                &output,
             );
         }
         assert!(socket.exists(), "the host's own socket is untouched");
         let _ = std::fs::remove_file(&socket);
+    }
+
+    /// A bwrap invocation rejected before it ever sandboxes anything must be
+    /// reported as a start-up failure, not as "visible inside the wrap".
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn bwrap_probe_linux_broken_invocation_reports_startup_failure() {
+        if !bwrap_can_apply() {
+            return;
+        }
+        let session = tempfile::tempdir().unwrap();
+        let mission = tempfile::tempdir().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let mut args = bubblewrap_args(
+            &inputs(session.path(), mission.path(), tmp.path(), vec![]),
+            Path::new("/bin/sh"),
+            &[
+                "-c".into(),
+                probe_script("test -e \"$1\""),
+                "kranz-probe".into(),
+                "/".into(),
+            ],
+        )
+        .unwrap();
+        args.insert(0, "--kranz-no-such-option".into());
+
+        let output = run_wrap_probe("bwrap", &args);
+        let m = wrap_probe_failure("broken invocation", WrapProbe::Hidden, &output)
+            .expect("expected a failure message");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!stderr.is_empty());
+        assert!(m.contains(stderr.as_ref()));
+        assert!(m.contains("bubblewrap start-up failed"));
+        assert!(!m.contains("visible inside the wrap"));
     }
 
     #[cfg(target_os = "linux")]
@@ -5432,8 +5707,6 @@ mod tests {
         ) {
             return;
         }
-        use std::process::Command;
-
         if !bwrap_can_apply() {
             return;
         }
@@ -5457,64 +5730,75 @@ mod tests {
             crate::agent_env::EnvTestGuard::engage(&[("HOME", home.path().to_str().unwrap())]);
         let inputs = inputs(repo.path(), &mission, tmp.path(), vec![home.path().into()]);
 
-        // The private directory has no authority entry at all.
-        let masked = Command::new("bwrap")
-            .args(
-                bubblewrap_args(
+        let probe_read =
+            |context: &str, expected: WrapProbe, path: &Path| -> std::process::Output {
+                let args = bubblewrap_args(
                     &inputs,
-                    Path::new("/bin/cat"),
-                    &[serve_token.display().to_string()],
+                    Path::new("/bin/sh"),
+                    &[
+                        "-c".into(),
+                        probe_script("cat \"$1\""),
+                        "kranz-probe".into(),
+                        path.display().to_string(),
+                    ],
                 )
-                .unwrap(),
-            )
-            .output()
-            .expect("failed to run bwrap");
-        assert!(
-            !masked.status.success(),
-            "reading the hidden authority path must fail: {}",
-            String::from_utf8_lossy(&masked.stderr)
-        );
+                .unwrap();
+                let output = run_wrap_probe("bwrap", &args);
+                assert_wrap_probe(context, expected, &output);
+                output
+            };
+
+        // The private directory has no authority entry at all.
+        let masked = probe_read("serve.token read", WrapProbe::Hidden, &serve_token);
         assert!(
             !String::from_utf8_lossy(&masked.stdout).contains("secret"),
             "serve.token content must be masked inside the sandbox"
         );
 
         let late = repo.path().join(".kranz/serve.read.token");
-        let args = bubblewrap_args(
+        let late_args = bubblewrap_args(
             &inputs,
-            Path::new("/bin/cat"),
-            &[late.display().to_string()],
+            Path::new("/bin/sh"),
+            &[
+                "-c".into(),
+                probe_script("cat \"$1\""),
+                "kranz-probe".into(),
+                late.display().to_string(),
+            ],
         )
         .unwrap();
         // Create the token after the mount policy has been resolved. The old
         // existence-filtered file mask would have exposed this value.
         std::fs::write(&late, "late-secret").unwrap();
-        let output = Command::new("bwrap").args(args).output().unwrap();
-        assert!(!output.status.success());
+        let output = run_wrap_probe("bwrap", &late_args);
+        assert_wrap_probe("serve.read.token late read", WrapProbe::Hidden, &output);
         assert!(!String::from_utf8_lossy(&output.stdout).contains("late-secret"));
 
         let host_view = format!("/proc/{}/root{}", std::process::id(), serve_token.display());
-        let output = Command::new("bwrap")
-            .args(bubblewrap_args(&inputs, Path::new("/bin/cat"), &[host_view]).unwrap())
-            .output()
-            .unwrap();
-        assert!(
-            !output.status.success(),
-            "host /proc roots must not bypass the namespace"
+        let output = probe_read(
+            "host /proc root read",
+            WrapProbe::Hidden,
+            Path::new(&host_view),
         );
         assert!(!String::from_utf8_lossy(&output.stdout).contains("secret"));
 
-        for (binary, path) in [("/bin/cat", &config_target), ("/bin/rm", &alias)] {
-            let output = Command::new("bwrap")
-                .args(
-                    bubblewrap_args(&inputs, Path::new(binary), &[path.display().to_string()])
-                        .unwrap(),
-                )
-                .output()
-                .unwrap();
-            assert!(
-                !output.status.success(),
-                "authority alias/target was exposed: {output:?}"
+        for (command, path) in [("cat", &config_target), ("rm", &alias)] {
+            let args = bubblewrap_args(
+                &inputs,
+                Path::new("/bin/sh"),
+                &[
+                    "-c".into(),
+                    probe_script(&format!("{command} \"$1\"")),
+                    "kranz-probe".into(),
+                    path.display().to_string(),
+                ],
+            )
+            .unwrap();
+            let output = run_wrap_probe("bwrap", &args);
+            assert_wrap_probe(
+                &format!("authority alias/target via {command} {}", path.display()),
+                WrapProbe::Hidden,
+                &output,
             );
         }
         assert!(
@@ -5522,18 +5806,8 @@ mod tests {
             "the operator's authority alias was replaced"
         );
 
-        let control = Command::new("bwrap")
-            .args(
-                bubblewrap_args(
-                    &inputs,
-                    Path::new("/bin/cat"),
-                    &[public.display().to_string()],
-                )
-                .unwrap(),
-            )
-            .output()
-            .expect("failed to run bwrap");
-        assert_eq!(String::from_utf8_lossy(&control.stdout), "public");
+        let control = probe_read("public.txt control read", WrapProbe::Visible, &public);
+        assert!(String::from_utf8_lossy(&control.stdout).contains("public"));
     }
 
     // -----------------------------------------------------------------------
@@ -6445,8 +6719,6 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn validator_containment_linux_bwrap_denies_real_checkout_and_keeps_snapshot() {
-        use std::process::Command;
-
         if !bwrap_can_apply() {
             return;
         }
@@ -6460,74 +6732,79 @@ mod tests {
             crate::agent_env::EnvTestGuard::engage(&[("HOME", dir.path().to_str().unwrap())]);
         let scratch = tempfile::tempdir().unwrap();
         let inputs = validator_containment_inputs(&root, &snapshot, &mission, scratch.path());
-        let run = |command: &str| {
-            Command::new("bwrap")
-                .args(
-                    bubblewrap_args(
-                        &inputs,
-                        Path::new("/bin/sh"),
-                        &["-c".to_string(), command.to_string()],
-                    )
-                    .unwrap(),
-                )
-                .output()
-                .expect("failed to run bwrap")
+        let run = |condition: &str, paths: &[&str]| -> std::process::Output {
+            let mut args = vec![
+                "-c".to_string(),
+                probe_script(condition),
+                "kranz-probe".to_string(),
+            ];
+            args.extend(paths.iter().map(|p| p.to_string()));
+            run_wrap_probe(
+                "bwrap",
+                &bubblewrap_args(&inputs, Path::new("/bin/sh"), &args).unwrap(),
+            )
         };
 
         // A source DIR is shadowed: reads underneath fail outright.
-        let shadowed = run(&format!(
-            "cat {}",
-            root.join("src").join("secret.rs").display()
-        ));
-        assert!(
-            !shadowed.status.success(),
-            "the tmpfs-shadowed source dir must not resolve: {}",
-            String::from_utf8_lossy(&shadowed.stderr)
-        );
+        let secret_path = root.join("src").join("secret.rs").display().to_string();
+        let shadowed = run("cat \"$1\"", &[&secret_path]);
+        assert_wrap_probe("shadowed source dir read", WrapProbe::Hidden, &shadowed);
+
         // A source FILE is /dev/null-masked: the open succeeds, the content
         // does not cross (the authority-mask idiom).
-        let masked = run(&format!("cat {}", root.join("tracked.rs").display()));
+        let tracked_path = root.join("tracked.rs").display().to_string();
+        let masked = run("cat \"$1\"", &[&tracked_path]);
         assert!(
             !String::from_utf8_lossy(&masked.stdout).contains("tracked"),
             "the masked source file must not yield its content"
         );
         // The authority material is masked too.
-        let authority_read = run(&format!(
-            "cat {}",
-            root.join(".kranz").join("serve.token").display()
-        ));
+        let authority_path = root
+            .join(".kranz")
+            .join("serve.token")
+            .display()
+            .to_string();
+        let authority_read = run("cat \"$1\"", &[&authority_path]);
         assert!(
             !String::from_utf8_lossy(&authority_read.stdout).contains("secret-token"),
             "the authority material must stay masked"
         );
         // The carve-outs and the snapshot read fine.
-        let git_head = run(&format!("cat {}", root.join(".git").join("HEAD").display()));
-        assert!(git_head.status.success());
-        let snap_read = run(&format!("cat {}", snapshot.join("tracked.rs").display()));
+        let git_head_path = root.join(".git").join("HEAD").display().to_string();
+        let git_head = run("cat \"$1\"", &[&git_head_path]);
+        assert_wrap_probe("checkout .git/HEAD read", WrapProbe::Visible, &git_head);
+        let snap_tracked_path = snapshot.join("tracked.rs").display().to_string();
+        let snap_read = run("cat \"$1\"", &[&snap_tracked_path]);
         assert!(
             String::from_utf8_lossy(&snap_read.stdout).contains("tracked"),
             "the snapshot's own copy reads fine"
         );
         // Writes outside the snapshot fail (the whole fs is ro-bound); the
         // snapshot and the git plumbing behave like the Seatbelt side.
-        for command in [
-            format!("echo x >> {}", root.join("tracked.rs").display()),
-            format!("echo x >> {}", mission.join("events.jsonl").display()),
-            format!("git -C {} branch -f side HEAD", snapshot.display()),
+        let snapshot_path = snapshot.display().to_string();
+        let events_path = mission.join("events.jsonl").display().to_string();
+        for (command, path) in [
+            ("echo x >> \"$1\"", tracked_path.as_str()),
+            ("echo x >> \"$1\"", events_path.as_str()),
+            ("git -C \"$1\" branch -f side HEAD", snapshot_path.as_str()),
         ] {
-            assert!(!run(&command).status.success(), "must be denied: {command}");
+            let output = run(command, &[path]);
+            assert_wrap_probe(
+                &format!("must be denied: {command}"),
+                WrapProbe::Hidden,
+                &output,
+            );
         }
-        assert!(
-            run(&format!("echo built > {}/target-out", snapshot.display()))
-                .status
-                .success()
+        let target_out_path = format!("{}/target-out", snapshot.display());
+        let write_output = run("echo built > \"$1\"", &[&target_out_path]);
+        assert_wrap_probe(
+            "snapshot target-out write",
+            WrapProbe::Visible,
+            &write_output,
         );
-        let git_log = run(&format!("git -C {} log --oneline", snapshot.display()));
-        assert!(
-            git_log.status.success(),
-            "read-only git must work in the snapshot: {}",
-            String::from_utf8_lossy(&git_log.stderr)
-        );
+
+        let git_log = run("git -C \"$1\" log --oneline", &[&snapshot_path]);
+        assert_wrap_probe("snapshot git log read", WrapProbe::Visible, &git_log);
     }
 
     #[test]
