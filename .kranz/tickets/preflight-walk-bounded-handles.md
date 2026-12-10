@@ -22,6 +22,8 @@ The stakes are lower than in the footprint walk. The result feeds the pre-run di
 - Keep the no-follow property: a symlink in the tree is never traversed or priced as its target.
 - Keep the current return type unless reuse changes it. If a skipped directory can be reported, the caller must still degrade to proceed and never refuse on a walk it could not finish.
 - `events.rs` and `types.rs` stay additive-only.
+- A scope assertion must exclude the mission's own record files under `.kranz/`. The base commit is the one before the plan commit, so a whole-tree comparison counts `plan.md`, `plan.json`, the report, the lessons and `missions/index.md` as stray.
+- Knowledge notes that list `disk_preflight.rs` or `disk_footprint.rs` in `verified_against` go stale with this change, and CI gates `knowledge-refresh`. The plan grants `docs/knowledge/**` and `CHANGELOG.md`, rechecks every note `knowledge-refresh` flags under the human-note rule in `CONVENTIONS.md`, asserts `knowledge-refresh` exits 0, and adds one Fixed line under Unreleased.
 
 ## Acceptance hints
 
