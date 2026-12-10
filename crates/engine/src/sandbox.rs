@@ -4127,6 +4127,92 @@ mod tests {
         assert_cache_write_deny_bwrap_stacks_ro_binds_over_real_cache(&args, &registry, &git_cache);
     }
 
+    /// Live bwrap analogue of `cache_ro_bind_survives_writable_ancestor_under_home_mask`:
+    /// a real bubblewrap spawn, not just the argv, must leave a Cargo cache
+    /// dir unwritable even though a writable root under the masked `HOME`
+    /// is one of its ancestors. Proves the writable ancestor really is
+    /// writable first (anti-vacuity), that the cache stays readable, and
+    /// that a write into either `registry/` or `git/` fails — leaving no
+    /// probe file behind on the host.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cache_ro_bind_linux_bwrap_denies_write_under_writable_ancestor() {
+        if crate::agent_env::isolated_global_home_test(
+            "sandbox::tests::cache_ro_bind_linux_bwrap_denies_write_under_writable_ancestor",
+        ) {
+            return;
+        }
+        if !bwrap_can_apply() {
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        let home_path = std::fs::canonicalize(home.path()).unwrap();
+        for case in [AncestorCase::Tmpdir, AncestorCase::Session] {
+            let layout = home_mask_cache_ancestor_layout(&home_path, case);
+            let _env = crate::agent_env::EnvTestGuard::engage(&[
+                ("HOME", home_path.to_str().unwrap()),
+                ("TMPDIR", layout.tmpdir_env.to_str().unwrap()),
+                ("CARGO_HOME", layout.cargo_home.to_str().unwrap()),
+            ]);
+
+            let run = |condition: &str, paths: &[&Path]| -> std::process::Output {
+                let mut args = vec![
+                    "-c".to_string(),
+                    probe_script(condition),
+                    "kranz-probe".to_string(),
+                ];
+                args.extend(paths.iter().map(|p| p.display().to_string()));
+                run_wrap_probe(
+                    "bwrap",
+                    &bubblewrap_args(&layout.inputs, Path::new("/bin/sh"), &args).unwrap(),
+                )
+            };
+
+            // (a) anti-vacuity: the ancestor really is writable inside the wrap.
+            let probe_w = layout.writable_ancestor.join("kranz-probe-w");
+            let ancestor_write = run("touch \"$1\"", &[&probe_w]);
+            assert_wrap_probe(
+                "writable ancestor accepts a write",
+                WrapProbe::Visible,
+                &ancestor_write,
+            );
+
+            // (b) the cache itself is readable.
+            let registry_readable = run("test -d \"$1\"", &[&layout.registry]);
+            assert_wrap_probe(
+                "cache registry/ is readable",
+                WrapProbe::Visible,
+                &registry_readable,
+            );
+
+            // (c) a write into the cache, under the writable ancestor, fails.
+            let registry_probe = layout.registry.join("kranz-probe-cache");
+            let registry_write = run("touch \"$1\" 2>/dev/null", &[&registry_probe]);
+            assert_wrap_probe(
+                "write into registry/ under writable ancestor",
+                WrapProbe::Hidden,
+                &registry_write,
+            );
+
+            let git_probe = layout.git_cache.join("kranz-probe-cache");
+            let git_write = run("touch \"$1\" 2>/dev/null", &[&git_probe]);
+            assert_wrap_probe(
+                "write into git/ under writable ancestor",
+                WrapProbe::Hidden,
+                &git_write,
+            );
+
+            assert!(
+                !registry_probe.exists(),
+                "no probe file must be left in registry/ on the host: {registry_probe:?}"
+            );
+            assert!(
+                !git_probe.exists(),
+                "no probe file must be left in git/ on the host: {git_probe:?}"
+            );
+        }
+    }
+
     #[test]
     fn sandbox_profile_keeps_sibling_temp_neighbors_unwritable() {
         // The worktree-mode layout the finding named: integration/feature
