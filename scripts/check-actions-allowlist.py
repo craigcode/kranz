@@ -42,6 +42,9 @@ ACTION_REF_RE = re.compile(
     r"^(?P<owner>[A-Za-z0-9_.-]+)/(?P<repo>[A-Za-z0-9_.-]+)(?P<subpath>(?:/[A-Za-z0-9_.-]+)*)@(?P<ref>.+)$"
 )
 SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
+# A block-scalar header value with nothing but the `|`/`>` indicator and
+# optional chomping/indentation digits, e.g. `|-`, `>+`, `|2+`.
+BLOCK_SCALAR_VALUE_RE = re.compile(r"^[|>][0-9+-]*$")
 
 
 def strip_yaml_comment(raw: str) -> str:
@@ -118,12 +121,23 @@ def load_allowlist(path: Path) -> tuple[bool, list[str]]:
     return github_owned, entries
 
 
+def _next_relevant_indent(lines: list[str], after_lineno: int) -> int | None:
+    """Indent of the next non-blank, non-comment-only line after `after_lineno` (1-based)."""
+    for other in lines[after_lineno:]:
+        s = other.strip()
+        if not s or s.startswith("#"):
+            continue
+        return len(other) - len(other.lstrip(" "))
+    return None
+
+
 def extract_workflow_uses(path: Path) -> tuple[list[tuple[int, str]], list[str]]:
     uses_entries: list[tuple[int, str]] = []
     errors: list[str] = []
     block_min_indent: int | None = None
 
-    for lineno, raw_line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+    lines = path.read_text(encoding="utf-8").splitlines()
+    for lineno, raw_line in enumerate(lines, start=1):
         stripped = raw_line.strip()
         if not stripped:
             continue
@@ -134,6 +148,65 @@ def extract_workflow_uses(path: Path) -> tuple[list[tuple[int, str]], list[str]]
             block_min_indent = None
 
         if stripped.startswith("#"):
+            continue
+
+        # A plain-spelled `uses:` key is handled in full here, before the
+        # generic block-scalar skip below: that regex's seq_key group also
+        # matches `- uses: |-`, which would otherwise swallow the line (and
+        # its indented content) as an ordinary skipped block scalar without
+        # ever recording or refusing it.
+        uses_match = USES_LINE_RE.match(raw_line)
+        if uses_match is not None:
+            key_col = len(uses_match.group("prefix"))
+            core = strip_yaml_comment(uses_match.group("rest")).strip()
+
+            if BLOCK_SCALAR_VALUE_RE.match(core):
+                errors.append(
+                    f"{path}:{lineno}: block-scalar `uses:` value is forbidden; "
+                    "write the reference as a plain or quoted single-line scalar"
+                )
+                block_min_indent = key_col
+                continue
+
+            if core[:1] in ("&", "*", "!"):
+                errors.append(
+                    f"{path}:{lineno}: anchored/aliased/tagged `uses:` value `{core}` "
+                    "is forbidden; write a plain or quoted single-line scalar"
+                )
+                continue
+
+            if core[:1] in ("{", "[", "@", "`", "%"):
+                errors.append(
+                    f"{path}:{lineno}: `uses:` value `{core}` is not a plain or quoted "
+                    "single-line scalar"
+                )
+                continue
+
+            if core[:1] in ("'", '"'):
+                quote = core[0]
+                if len(core) < 2 or core[-1] != quote:
+                    errors.append(
+                        f"{path}:{lineno}: quoted `uses:` value does not close on the "
+                        "same line (or has content after the closing quote other than "
+                        "a ` #` comment)"
+                    )
+                    continue
+                uses_entries.append((lineno, unquote_yaml_scalar(uses_match.group("rest"))))
+                continue
+
+            if core == "":
+                uses_entries.append((lineno, ""))
+                continue
+
+            next_indent = _next_relevant_indent(lines, lineno)
+            if next_indent is not None and next_indent > key_col:
+                errors.append(
+                    f"{path}:{lineno}: `uses:` value continues onto a following line; "
+                    "it must be a single-line scalar"
+                )
+                continue
+
+            uses_entries.append((lineno, core))
             continue
 
         block_match = BLOCK_SCALAR_RE.match(raw_line)
@@ -177,13 +250,6 @@ def extract_workflow_uses(path: Path) -> tuple[list[tuple[int, str]], list[str]]
             )
             continue
 
-        match = USES_LINE_RE.match(raw_line)
-        if match is None:
-            continue
-
-        value = unquote_yaml_scalar(match.group("rest"))
-        uses_entries.append((lineno, value))
-
     return uses_entries, errors
 
 
@@ -195,7 +261,10 @@ def check_action_ref(
     patterns_allowed: list[str],
 ) -> str | None:
     if not ref_value:
-        return f"{workflow}:{lineno}: empty `uses:` reference"
+        return (
+            f"{workflow}:{lineno}: empty `uses:` reference; the value must be on the "
+            "same line as the key"
+        )
     if ref_value.startswith("./") or ref_value.startswith("docker://"):
         return f"{workflow}:{lineno}: unpinned local/docker `uses:` reference `{ref_value}` is not allowed"
 
@@ -442,6 +511,76 @@ jobs:
             with self.assertRaises(ValueError) as ctx:
                 verify_workflows(allowlist_path, wf)
             self.assertIn("github_owned_allowed", str(ctx.exception))
+
+    def test_rejects_unreadable_single_line_uses_shapes(self) -> None:
+        # Each case places a valid reference alongside the evasion so the
+        # "zero references" backstop is never what fails the file.
+        prefix = "jobs:\n  a:\n    steps:\n" f"      - uses: actions/checkout@{self.SHA_A}\n"
+        cases = [
+            ("literal |", "      - uses: |\n          some-owner/some-action@main\n", 5),
+            ("literal |-", "      - uses: |-\n          some-owner/some-action@main\n", 5),
+            ("literal |2+", "      - uses: |2+\n          some-owner/some-action@main\n", 5),
+            ("folded >", "      - uses: >\n          some-owner/some-action@main\n", 5),
+            ("folded >-", "      - uses: >-\n          some-owner/some-action@main\n", 5),
+            (
+                "block scalar with trailing comment",
+                "      - uses: |- # comment\n          some-owner/some-action@main\n",
+                5,
+            ),
+            (
+                "block scalar uses not first key of step",
+                "      - name: x\n        uses: >\n          some-owner/some-action@main\n",
+                6,
+            ),
+            ("anchor", "      - uses: &anchor actions/checkout@v4\n", 5),
+            ("alias", "      - uses: *anchor\n", 5),
+            ("tag", "      - uses: !tag actions/checkout@v4\n", 5),
+            ("flow mapping value", "      - uses: {a: b}\n", 5),
+            ("flow sequence value", "      - uses: [a, b]\n", 5),
+            ("at-sign value", "      - uses: @weird\n", 5),
+            ("backtick value", "      - uses: `weird\n", 5),
+            ("percent value", "      - uses: %weird\n", 5),
+            ("unclosed double quote", '      - uses: "untrusted/action@v1\n', 5),
+            ("unclosed single quote", "      - uses: 'untrusted/action@v1\n", 5),
+            (
+                "content after closing quote",
+                '      - uses: "untrusted/action@v1" extra\n',
+                5,
+            ),
+            ("bare empty value", "      - uses:\n", 5),
+            ("empty value with comment", "      - uses: # comment\n", 5),
+            (
+                "empty value with intervening comment line",
+                "      - uses:\n        # comment\n          untrusted/action@v1\n",
+                5,
+            ),
+            (
+                "plain value continues onto next line",
+                "      - uses: untrusted\n          /action@v1\n",
+                5,
+            ),
+        ]
+        for label, body, expected_line in cases:
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as tmp:
+                allowlist_path, wf = self._write_fixture(Path(tmp), prefix + body)
+                _, errors = verify_workflows(allowlist_path, wf)
+                self.assertTrue(errors, f"expected a refusal for {label}: {errors}")
+                self.assertTrue(
+                    any(f"ci.yml:{expected_line}:" in err for err in errors),
+                    f"expected ci.yml:{expected_line}: in errors for {label}: {errors}",
+                )
+
+        # A sibling key at the same column as `uses:` is not a continuation.
+        with tempfile.TemporaryDirectory() as tmp:
+            allowlist_path, wf = self._write_fixture(
+                Path(tmp),
+                prefix.replace(
+                    f"      - uses: actions/checkout@{self.SHA_A}\n",
+                    f"      - uses: actions/checkout@{self.SHA_A}\n        with:\n          fetch-depth: 0\n",
+                ),
+            )
+            _, errors = verify_workflows(allowlist_path, wf)
+            self.assertEqual(errors, [])
 
     def test_wildcard_patterns_allowed_entries_are_refused(self) -> None:
         for bad_entry in (
