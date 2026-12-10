@@ -42,9 +42,11 @@ pub enum RemovalOutcome {
     /// The entry exists but is not a directory.
     SkippedNotDirectory,
     /// Git tracks files under it; removing could delete mission work.
-    /// `tracked_files: 0` means the tracked-file check itself failed, which
-    /// is treated as tracked (fail closed).
     SkippedTracked { tracked_files: usize },
+    /// The tracked-file check itself returned an error, so whether it is
+    /// safe to remove could not be answered; nothing is removed, and the
+    /// error's `to_string()` is carried here so the decision can record why.
+    TrackedCheckFailed(String),
     /// The entry fails `buildOutputDirs` config validation.
     SkippedInvalid(String),
     /// An IO error occurred while removing.
@@ -53,8 +55,10 @@ pub enum RemovalOutcome {
 
 /// Remove each entry of `dirs` under `worktree_root`, in order, reporting
 /// what happened to each. `is_tracked` returns the number of git-tracked
-/// files under a relative dir; an `Err` is treated as "tracked" (fail
-/// closed). An empty `dirs` touches nothing and returns an empty `Vec`.
+/// files under a relative dir; an `Err` means the check could not answer,
+/// so nothing is removed and the error is recorded as
+/// [`RemovalOutcome::TrackedCheckFailed`] (fail closed). An empty `dirs`
+/// touches nothing and returns an empty `Vec`.
 pub fn remove_build_output(
     worktree_root: &Path,
     dirs: &[String],
@@ -111,7 +115,7 @@ fn remove_one(
     match is_tracked(dir) {
         Ok(0) => {}
         Ok(tracked_files) => return RemovalOutcome::SkippedTracked { tracked_files },
-        Err(_) => return RemovalOutcome::SkippedTracked { tracked_files: 0 },
+        Err(err) => return RemovalOutcome::TrackedCheckFailed(err.to_string()),
     }
 
     let size = disk_footprint::measure_tree(&worktree_root.join(dir), MILESTONE_WALK_LIMITS);
@@ -170,11 +174,11 @@ pub fn render_removals(removals: &[BuildOutputRemoval]) -> String {
                 RemovalOutcome::Absent => "skipped (absent)".to_string(),
                 RemovalOutcome::SkippedSymlink => "skipped (symlink)".to_string(),
                 RemovalOutcome::SkippedNotDirectory => "skipped (not a directory)".to_string(),
-                RemovalOutcome::SkippedTracked { tracked_files: 0 } => {
-                    "skipped (tracked-file check failed)".to_string()
-                }
                 RemovalOutcome::SkippedTracked { tracked_files } => {
                     format!("skipped (tracked files: {tracked_files})")
+                }
+                RemovalOutcome::TrackedCheckFailed(reason) => {
+                    format!("skipped (tracked-file check failed: {reason})")
                 }
                 RemovalOutcome::SkippedInvalid(reason) => format!("skipped (invalid: {reason})"),
                 RemovalOutcome::Failed(reason) => format!("failed ({reason})"),
@@ -327,7 +331,7 @@ mod tests {
         });
         assert!(matches!(
             removals[0].outcome,
-            RemovalOutcome::SkippedTracked { .. }
+            RemovalOutcome::TrackedCheckFailed(_)
         ));
         assert!(worktree.join("target").join("x").exists());
     }
@@ -415,5 +419,126 @@ mod tests {
         let repo = crate::git_ops::GitRepo::open(root).unwrap();
         assert_eq!(git_tracked_file_count(&repo, "keep").unwrap(), 1);
         assert_eq!(git_tracked_file_count(&repo, "target").unwrap(), 0);
+    }
+
+    fn commit_all(root: &Path, message: &str) {
+        assert!(test_git(root, &["add", "-A"]).status.success());
+        let commit = Command::new("git")
+            .args(["-c", "commit.gpgsign=false", "commit", "-m", message])
+            .current_dir(root)
+            .output()
+            .expect("spawn git commit");
+        assert!(commit.status.success(), "git commit failed: {commit:?}");
+    }
+
+    #[test]
+    fn build_output_entry_tracked_count_ignores_case() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_test_repo(root);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src").join("main.rs"), b"fn main() {}").unwrap();
+        commit_all(root, "seed");
+
+        let repo = crate::git_ops::GitRepo::open(root).unwrap();
+        assert_eq!(git_tracked_file_count(&repo, "src").unwrap(), 1);
+        assert_eq!(git_tracked_file_count(&repo, "SRC").unwrap(), 1);
+    }
+
+    #[test]
+    fn build_output_entry_pathspec_magic_prefix_is_literal() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_test_repo(root);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src").join("main.rs"), b"fn main() {}").unwrap();
+        std::fs::create_dir_all(root.join("keep")).unwrap();
+        std::fs::write(root.join("keep").join("a.txt"), b"hello").unwrap();
+        commit_all(root, "seed");
+
+        let repo = crate::git_ops::GitRepo::open(root).unwrap();
+        assert_eq!(git_tracked_file_count(&repo, ":(exclude)zzz").unwrap(), 0);
+        assert_eq!(git_tracked_file_count(&repo, ":/").unwrap(), 0);
+    }
+
+    #[test]
+    fn build_output_entry_glob_matching_tracked_dir_removes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_test_repo(root);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src").join("main.rs"), b"fn main() {}").unwrap();
+        commit_all(root, "seed");
+
+        let repo = crate::git_ops::GitRepo::open(root).unwrap();
+        assert_eq!(git_tracked_file_count(&repo, "s[r]c").unwrap(), 0);
+        assert_eq!(git_tracked_file_count(&repo, "s[a-z]c").unwrap(), 0);
+
+        let dirs = vec!["s[r]c".to_string()];
+        let removals = remove_build_output(root, &dirs, &|d| git_tracked_file_count(&repo, d));
+        assert!(!matches!(
+            removals[0].outcome,
+            RemovalOutcome::Removed { .. }
+        ));
+        assert!(root.join("src").join("main.rs").exists());
+    }
+
+    #[test]
+    fn build_output_entry_tracked_dir_with_glob_name_is_counted_literally() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_test_repo(root);
+        std::fs::create_dir_all(root.join("b[1]")).unwrap();
+        std::fs::write(root.join("b[1]").join("f.txt"), b"hello").unwrap();
+        std::fs::create_dir_all(root.join("c1")).unwrap();
+        std::fs::write(root.join("c1").join("f.txt"), b"hello").unwrap();
+        commit_all(root, "seed");
+        std::fs::create_dir_all(root.join("c[1]")).unwrap();
+        std::fs::write(root.join("c[1]").join("x"), b"untracked").unwrap();
+
+        let repo = crate::git_ops::GitRepo::open(root).unwrap();
+        assert_eq!(git_tracked_file_count(&repo, "b[1]").unwrap(), 1);
+        assert_eq!(git_tracked_file_count(&repo, "c[1]").unwrap(), 0);
+
+        let dirs = vec!["b[1]".to_string(), "c[1]".to_string()];
+        let removals = remove_build_output(root, &dirs, &|d| git_tracked_file_count(&repo, d));
+
+        assert_eq!(
+            removals[0].outcome,
+            RemovalOutcome::SkippedTracked { tracked_files: 1 }
+        );
+        assert!(root.join("b[1]").join("f.txt").exists());
+
+        assert_eq!(
+            removals[1].outcome,
+            RemovalOutcome::Removed {
+                bytes: 9,
+                complete: true
+            }
+        );
+        assert!(!root.join("c[1]").exists());
+        assert!(root.join("c1").join("f.txt").exists());
+    }
+
+    #[test]
+    fn build_output_entry_guard_failure_reason_is_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let worktree = dir.path();
+        std::fs::create_dir_all(worktree.join("target")).unwrap();
+        std::fs::write(worktree.join("target").join("x"), b"data").unwrap();
+
+        let dirs = vec!["target".to_string()];
+        let removals = remove_build_output(worktree, &dirs, &|_| {
+            Err(crate::error::EngineError::Git("boom-guard".to_string()))
+        });
+
+        match &removals[0].outcome {
+            RemovalOutcome::TrackedCheckFailed(reason) => {
+                assert!(reason.contains("boom-guard"), "reason was {reason:?}");
+            }
+            other => panic!("expected TrackedCheckFailed, got {other:?}"),
+        }
+        assert!(render_removals(&removals).contains("boom-guard"));
+        assert!(worktree.join("target").join("x").exists());
     }
 }

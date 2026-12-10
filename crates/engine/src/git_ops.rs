@@ -2198,21 +2198,34 @@ impl GitRepo {
         }
     }
 
-    /// Count of tracked paths under `rel_dir`: `git ls-files -z -- <rel_dir>`,
-    /// NUL-separated so a path with embedded whitespace cannot merge two
-    /// entries into one. Used by build-output removal (`build_output`
-    /// module) to decide whether a directory the operator wants swept
-    /// actually holds no tracked files before removing it.
+    /// Count of tracked paths under `rel_dir`: `git ls-files -z --
+    /// :(literal,icase)<rel_dir>`, NUL-separated so a path with embedded
+    /// whitespace cannot merge two entries into one. Used by build-output
+    /// removal (`build_output` module) to decide whether a directory the
+    /// operator wants swept actually holds no tracked files before removing
+    /// it.
+    ///
+    /// `rel_dir` is wrapped in the `:(literal,icase)` pathspec magic rather
+    /// than passed bare: `literal` turns off glob matching (`*`, `?`, `[`)
+    /// and pathspec-magic parsing of a leading `:`, so the count covers
+    /// exactly the one path removal opens, never a pattern. `icase` is
+    /// deliberate: removal separately refuses an entry whose on-disk
+    /// spelling differs from the entry, but the index itself can disagree
+    /// in case with the disk (the index tracks `SRC/x` while the directory
+    /// is `src/`), and a case-insensitive count catches that. The cost is
+    /// that on a case-sensitive filesystem, a tracked sibling differing only
+    /// in case also blocks removal — fails closed, which is the intent.
     pub fn ls_files_tracked_count(&self, rel_dir: &str) -> Result<usize> {
         if rel_dir.starts_with('-') {
             return Err(EngineError::Git(format!(
                 "refusing ls-files with flag-shaped path {rel_dir:?}"
             )));
         }
-        let out = self.probe(&["ls-files", "-z", "--", rel_dir])?;
+        let pathspec = format!(":(literal,icase){rel_dir}");
+        let out = self.probe(&["ls-files", "-z", "--", &pathspec])?;
         if !out.status.success() {
             return Err(EngineError::Git(format!(
-                "git ls-files -z -- {rel_dir} failed ({}): {}",
+                "git ls-files -z -- {pathspec} failed ({}): {}",
                 out.status,
                 failure_detail(&out)
             )));
