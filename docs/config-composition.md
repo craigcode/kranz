@@ -359,10 +359,13 @@ neither can strip a safety floor, so they are not findings:
   measured (e.g. a non-Unix host without a probe), nothing is removed. A
   symlinked entry or a symlinked parent component is never followed or
   removed, a directory holding git-tracked files is skipped, and nothing
-  outside the worktree is touched. One `orchestrator.decision` is recorded
-  per reclaim attempt, naming each directory's outcome and bytes plus free
-  space before and after, even when every entry was skipped. The cost: the
-  next build in that worktree starts cold. Known limit: a milestone already
+  outside the worktree is touched. The tracked-file check counts the entry's
+  exact path literally (glob characters and a leading `:` have no special
+  meaning) and case-insensitively; a check that fails to answer removes
+  nothing and records the reason in the decision. One `orchestrator.decision`
+  is recorded per reclaim attempt, naming each directory's outcome and bytes
+  plus free space before and after, even when every entry was skipped. The
+  cost: the next build in that worktree starts cold. Known limit: a milestone already
   blocked on the disk floor is only re-measured on resume
   (`MissionEngine::handle_blocked`), not reclaimed — the next reclaim runs at the
   following boundary (the next milestone start or validation round), not on

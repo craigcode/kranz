@@ -105,7 +105,9 @@ space again and runs the floor check as before, unchanged.
   component of its parent path, is skipped.
 - A directory containing any git-tracked file is skipped and reported, so a
   misconfigured entry (e.g. `src`) cannot delete work a later worker might
-  still need to commit.
+  still need to commit. The tracked-file check counts the entry's exact path
+  literally and case-insensitively; a check that fails to answer removes
+  nothing and records the reason.
 - Nothing outside the mission's own integration worktree is ever touched —
   not the primary checkout, not other missions' worktrees, not validator
   snapshots, not the cargo cache.
