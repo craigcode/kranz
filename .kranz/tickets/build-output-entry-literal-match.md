@@ -1,4 +1,6 @@
 ---
+state: done
+state-note: "Delivered by mission m-11fba3 in craigcode/kranz#287 on 2026-12-10."
 title: Make the build output tracked-file guard and path split agree with what removal opens
 priority: 2
 schedule: once
