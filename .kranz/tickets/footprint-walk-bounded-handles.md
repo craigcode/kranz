@@ -1,4 +1,6 @@
 ---
+state: done
+state-note: "Delivered in craigcode/kranz#290 on 2026-12-10 from the commits of mission m-48269b. The mission did not reach COMPLETE: its final gate ran out of disk during the full workspace test run, and the operator approved merging on local gate results. The separate walk in disk_preflight.rs is ticket preflight-walk-bounded-handles."
 title: Bound open handles in the footprint walk and report a skipped directory as incomplete
 priority: 3
 schedule: once
