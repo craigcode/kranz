@@ -86,4 +86,4 @@ Approved plans, newest last.
 - 2026-12-10 · [m-c6c5b2](m-c6c5b2/plan.md) — Make scripts/check-actions-allowlist.py refuse, with a file:line error, every workflow `uses` reference it cannot read f… [truncated] · [report](m-c6c5b2/report.md)
 - 2026-12-10 · [m-48269b](m-48269b/plan.md) — Make the directory size walk in crates/engine/src/disk_footprint.rs report complete: true only when it read every direct… [truncated]
 - 2026-12-10 · [m-7acb67](m-7acb67/plan.md) — Make the bubblewrap tests in crates/engine/src/sandbox.rs fail with a readable message. Starting with sandbox_enforcemen… [truncated]
-- 2026-12-10 · [m-d3c45f](m-d3c45f/plan.md) — Make `sandbox::tests::cache_write_deny_bwrap_stacks_ro_binds_over_real_cache` pass wherever the suite runs, including th… [truncated]
+- 2026-12-10 · [m-d3c45f](m-d3c45f/plan.md) — Make `sandbox::tests::cache_write_deny_bwrap_stacks_ro_binds_over_real_cache` pass wherever the suite runs, including th… [truncated] · [report](m-d3c45f/report.md)
