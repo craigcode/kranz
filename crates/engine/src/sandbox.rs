@@ -3991,10 +3991,48 @@ mod tests {
         }
     }
 
+    /// Shared assertions for the real-cache-dir bwrap stacking behavior:
+    /// the registry gets an explicit stacked ro-bind, the absent git/ cache
+    /// is skipped (bwrap requires the destination to exist), and no
+    /// read-write bind of the registry or an ancestor of it follows the
+    /// registry's last read-only bind (ordering is settled by
+    /// `cache_bind_order_violation` — see the comment on `bubblewrap_args`
+    /// above `cache_ro_bind_survives_writable_ancestor_under_home_mask` for
+    /// why a plain "after the last rw bind" check is not the right shape).
+    fn assert_cache_write_deny_bwrap_stacks_ro_binds_over_real_cache(
+        args: &[String],
+        registry: &Path,
+        git_cache: &Path,
+    ) {
+        let joined = args.join(" ");
+        let registry_abs = absolutize(registry);
+        let expected = format!("--ro-bind {0} {0}", registry_abs.display());
+        assert!(
+            joined.contains(&expected),
+            "missing stacked ro-bind for the real registry cache: {args:?}"
+        );
+        assert!(
+            !joined.contains(&git_cache.display().to_string()),
+            "an absent cache dir must not be bound: {args:?}"
+        );
+        assert!(
+            cache_bind_order_violation(args, registry).is_none(),
+            "{}",
+            cache_bind_order_violation(args, registry).unwrap_or_default()
+        );
+    }
+
     /// The bwrap analogue: the real cache dirs present at spawn get explicit
-    /// ro-binds stacked AFTER the rw binds (later binds win — an rw
-    /// extraWrite covering an ancestor must not re-widen them), and absent
-    /// dirs are skipped (bwrap requires the destination to exist).
+    /// ro-binds stacked so that no read-write bind of the cache or an
+    /// ancestor of it follows the cache's last read-only bind (later binds
+    /// win — an rw extraWrite covering an ancestor must not re-widen them),
+    /// and absent dirs are skipped (bwrap requires the destination to
+    /// exist). See the comment on `bubblewrap_args` above
+    /// `cache_ro_bind_survives_writable_ancestor_under_home_mask` for why
+    /// this is checked with `cache_bind_order_violation` rather than a
+    /// literal "last rw bind" vs "first ro bind" comparison — a later
+    /// authority-mask rebind of a private root can legitimately follow the
+    /// step-2 cache ro-bind without leaving the cache writable.
     #[test]
     fn cache_write_deny_bwrap_stacks_ro_binds_over_real_cache() {
         let cargo = tempfile::tempdir().unwrap();
@@ -4014,34 +4052,79 @@ mod tests {
             &[],
         )
         .unwrap();
-        let joined = args.join(" ");
 
-        let registry = absolutize(&cargo.path().join("registry"));
-        let expected = format!("--ro-bind {0} {0}", registry.display());
-        assert!(
-            joined.contains(&expected),
-            "missing stacked ro-bind for the real registry cache: {args:?}"
-        );
+        let registry = cargo.path().join("registry");
         let git_cache = cargo.path().join("git");
+        assert_cache_write_deny_bwrap_stacks_ro_binds_over_real_cache(&args, &registry, &git_cache);
+    }
+
+    /// Reproduces the contract-environment failure named in the mission
+    /// (m-7acb67): when `HOME`/`TMPDIR` sit under the mission's
+    /// contract-home dir, the session/mission/scratch tempdirs created
+    /// AFTER `TMPDIR` is set land under `HOME` too, so `HOME` gets an
+    /// authority tmpfs mask and the private-root rebind loop re-binds those
+    /// roots rw — with a `--bind` landing after the first `--ro-bind` of
+    /// the registry. The OLD assertion (`cache_pos > last_rw` using
+    /// `rposition("--bind")`) would panic here, since that later `--bind`
+    /// is not an ancestor of the cache; `cache_bind_order_violation`
+    /// correctly reports no violation.
+    #[test]
+    fn cache_ro_bind_stacks_over_real_cache_with_contract_home_env() {
+        if crate::agent_env::isolated_global_home_test(
+            "sandbox::tests::cache_ro_bind_stacks_over_real_cache_with_contract_home_env",
+        ) {
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        let home_path = std::fs::canonicalize(home.path()).unwrap();
+        let tmp_env = home_path.join("tmp");
+        std::fs::create_dir_all(&tmp_env).unwrap();
+        let cargo_home = tempfile::tempdir_in(&tmp_env).unwrap();
+        std::fs::create_dir_all(cargo_home.path().join("registry")).unwrap();
+        // git/ deliberately absent → not bound (the is_dir filter).
+
+        let _guard = crate::agent_env::EnvTestGuard::engage(&[
+            ("HOME", home_path.to_str().unwrap()),
+            ("TMPDIR", tmp_env.to_str().unwrap()),
+            ("CARGO_HOME", cargo_home.path().to_str().unwrap()),
+        ]);
+
+        // Created AFTER TMPDIR is set, so these land under HOME/tmp — the
+        // contract environment's shape.
+        let session = tempfile::tempdir().unwrap();
+        let mission = tempfile::tempdir().unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+
+        let args = bubblewrap_args(
+            &inputs(session.path(), mission.path(), scratch.path(), vec![]),
+            Path::new("/usr/bin/claude"),
+            &[],
+        )
+        .unwrap();
+
+        let home_abs = absolutize(&home_path).display().to_string();
         assert!(
-            !joined.contains(&git_cache.display().to_string()),
-            "an absent cache dir must not be bound: {args:?}"
+            args.windows(2)
+                .any(|w| w[0] == "--tmpfs" && w[1] == home_abs),
+            "expected a --tmpfs mask over HOME: {args:?}"
         );
-        // Ordering is load-bearing: the cache ro-bind must land AFTER every
-        // rw `--bind`, or a wide writable root would re-cover it.
-        let last_rw = args
-            .iter()
-            .rposition(|arg| arg == "--bind")
-            .expect("the writable roots are rw-bound");
-        let registry_arg = registry.display().to_string();
-        let cache_pos = args
+
+        let registry = cargo_home.path().join("registry");
+        let git_cache = cargo_home.path().join("git");
+        let registry_abs = absolutize(&registry).display().to_string();
+        let first_registry_ro = args
             .windows(3)
-            .position(|w| w[0] == "--ro-bind" && w[1] == registry_arg && w[2] == registry_arg)
-            .expect("the cache ro-bind pair exists");
+            .position(|w| w[0] == "--ro-bind" && w[1] == registry_abs && w[2] == registry_abs)
+            .expect("the step-2 cache ro-bind of registry exists");
         assert!(
-            cache_pos > last_rw,
-            "the cache ro-bind must stack after the rw binds: {args:?}"
+            args.iter()
+                .skip(first_registry_ro)
+                .any(|arg| arg == "--bind"),
+            "expected a --bind to follow the first registry --ro-bind, matching the \
+             contract environment's shape: {args:?}"
         );
+
+        assert_cache_write_deny_bwrap_stacks_ro_binds_over_real_cache(&args, &registry, &git_cache);
     }
 
     #[test]
