@@ -100,7 +100,7 @@ space again and runs the floor check as before, unchanged.
 ## Safety rules
 
 - Entries in `buildOutputDirs` must be relative, with no `..`, `.`, empty,
-  or absolute parts.
+  or absolute parts, and no backslash — `/` is the only accepted separator.
 - Removal never follows symlinks: a symlinked entry, or a symlinked
   component of its parent path, is skipped.
 - A directory containing any git-tracked file is skipped and reported, so a

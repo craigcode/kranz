@@ -5,6 +5,8 @@ Notable user-visible changes are documented here. This project follows
 
 ## Unreleased
 
+- Changed: a `buildOutputDirs` entry containing a backslash is now refused at config load and as a runtime patch; use `/` as the separator.
+
 ## 0.6.0 - 2026-12-09
 
 Upgrade notes:

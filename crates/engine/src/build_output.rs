@@ -354,6 +354,24 @@ mod tests {
         assert!(outside.path().join("important").exists());
     }
 
+    #[test]
+    fn build_output_entry_backslash_is_skipped_invalid_by_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let worktree = dir.path();
+        std::fs::create_dir_all(worktree.join("a").join("b")).unwrap();
+        std::fs::write(worktree.join("a").join("b").join("file"), b"data").unwrap();
+
+        let dirs = vec!["a\\b".to_string()];
+        let removals = remove_build_output(worktree, &dirs, &never_tracked);
+
+        assert_eq!(removals.len(), 1);
+        assert!(matches!(
+            removals[0].outcome,
+            RemovalOutcome::SkippedInvalid(_)
+        ));
+        assert!(worktree.join("a").join("b").join("file").exists());
+    }
+
     fn test_git(root: &Path, args: &[&str]) -> Output {
         Command::new("git")
             .args(args)

@@ -338,9 +338,12 @@ neither can strip a safety floor, so they are not findings:
   engine may delete to reclaim disk space. Default empty, which turns the
   feature off entirely. Each entry is validated
   (`config::validate_build_output_dirs`): it must be relative, non-empty,
-  and contain no `.`, `..`, or empty path component; an invalid entry is
-  refused at config load, and the removal step independently re-validates
-  each entry before touching it. Operator-only — refused from the project
+  and contain no `.`, `..`, or empty path component; `/` is the only
+  accepted separator, so an entry containing a backslash (`\`) is refused —
+  an entry such as `build\out`, which validated before this check was
+  added, now fails config load and is refused as a runtime patch. An
+  invalid entry is refused at config load, and the removal step
+  independently re-validates each entry before touching it. Operator-only — refused from the project
   layer (a repository must not name its own directories for the engine to
   delete), but runtime-patchable by an operator on a running mission
   (`PatchClass::Runtime` in `crates/engine/src/config.rs`'s

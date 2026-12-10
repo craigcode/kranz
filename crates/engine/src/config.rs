@@ -1504,8 +1504,9 @@ pub fn validate(cfg: &MissionConfig) -> Result<()> {
 
 /// Refuse a `buildOutputDirs` entry that is empty, absolute, escapes the
 /// worktree via `..`, contains a bare `.` or empty component (e.g. `a//b`),
-/// or contains a NUL byte. Public so the build-output removal feature can
-/// reuse the same safety check it was validated with.
+/// contains a NUL byte, or contains a backslash (`/` is the only accepted
+/// separator). Public so the build-output removal feature can reuse the
+/// same safety check it was validated with.
 pub fn validate_build_output_dirs(dirs: &[String]) -> Result<()> {
     for dir in dirs {
         if dir.is_empty() {
@@ -1518,19 +1519,24 @@ pub fn validate_build_output_dirs(dirs: &[String]) -> Result<()> {
                 "buildOutputDirs entry {dir:?} must not contain a NUL byte"
             )));
         }
-        if dir.starts_with('/') || dir.starts_with('\\') {
+        if dir.contains('\\') {
+            return Err(EngineError::Config(format!(
+                "buildOutputDirs entry {dir:?} must not contain a backslash; use '/' as the only separator"
+            )));
+        }
+        if dir.starts_with('/') {
             return Err(EngineError::Config(format!(
                 "buildOutputDirs entry {dir:?} must be worktree-relative, not absolute"
             )));
         }
-        // Windows drive prefix, e.g. `C:\...` or `C:/...`.
+        // Windows drive prefix, e.g. `C:/...`.
         let bytes = dir.as_bytes();
         if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
             return Err(EngineError::Config(format!(
                 "buildOutputDirs entry {dir:?} must be worktree-relative, not absolute"
             )));
         }
-        for component in dir.split(['/', '\\']) {
+        for component in dir.split('/') {
             if component.is_empty() || component == "." || component == ".." {
                 return Err(EngineError::Config(format!(
                     "buildOutputDirs entry {dir:?} must be a clean worktree-relative path \
@@ -3255,6 +3261,28 @@ mod tests {
         }
         validate_build_output_dirs(&["target".to_string(), "build/out".to_string()])
             .expect("target and build/out must be accepted");
+    }
+
+    #[test]
+    fn build_output_entry_backslash_is_refused_by_validation() {
+        for bad in ["a\\b", "\\abs", "target\\", "build\\out"] {
+            let err = validate_build_output_dirs(&[bad.to_string()])
+                .expect_err(&format!("{bad:?} must be refused"));
+            let msg = err.to_string();
+            assert!(msg.contains("buildOutputDirs"), "{msg}");
+            assert!(msg.contains("backslash"), "{msg}");
+        }
+        let err = validate(&MissionConfig {
+            build_output_dirs: vec!["a\\b".to_string()],
+            ..MissionConfig::default()
+        })
+        .expect_err("a\\b must be refused by validate()");
+        let msg = err.to_string();
+        assert!(msg.contains("buildOutputDirs"), "{msg}");
+        assert!(msg.contains("backslash"), "{msg}");
+
+        validate_build_output_dirs(&["target".to_string(), "build/out".to_string()])
+            .expect("target and build/out must still be accepted");
     }
 
     #[test]
