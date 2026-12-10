@@ -40,7 +40,6 @@ verified_against:
   - crates/cli/src/exec.rs
   - crates/cli/src/main.rs
   - crates/engine/src/backend_claude.rs
-  - crates/engine/src/git_ops.rs
   - crates/engine/src/merge.rs
   - crates/engine/src/paths.rs
   - crates/engine/tests/reducer_test.rs
@@ -50,6 +49,7 @@ verified_against:
   - crates/engine/src/disk_footprint.rs
   - crates/engine/src/escalation_metrics.rs
   - crates/engine/src/build_output.rs
+  - crates/engine/src/config.rs
 ---
 
 Rechecked 2026-12-10 (UTC) against the build-output-dirs hardening in
