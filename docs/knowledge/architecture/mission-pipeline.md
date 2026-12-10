@@ -2,8 +2,9 @@
 title: Mission pipeline & event-sourced core
 owner: agent
 freshness: check-on-touch
-last_verified: 2026-12-08
+last_verified: 2026-12-10
 verified_against:
+  - crates/engine/src/git_ops.rs
   - crates/engine/src/contract_standard_gates.rs
   - crates/engine/src/command_output.rs
   - crates/engine/src/contract_timeout.rs
@@ -50,6 +51,14 @@ verified_against:
   - crates/engine/src/escalation_metrics.rs
   - crates/engine/src/build_output.rs
 ---
+
+Rechecked 2026-12-10 (UTC) against the build-output-dirs hardening in
+`build_output.rs`, `config.rs` and `git_ops.rs`: `remove_build_output` now
+also refuses an entry whose on-disk spelling differs from the entry, and
+`ls_files_tracked_count` wraps the path in a `:(literal,icase)` pathspec so
+the tracked-file check it drives covers exactly the one path, literally
+and case-insensitively. Nothing this note states about the milestone-
+boundary ordering or the reclaim step's call sites changed.
 
 Rechecked 2026-12-08 (UTC) against the build-output reclaim step
 (`orchestrator.rs`'s `reclaim_build_output` and

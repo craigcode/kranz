@@ -2,8 +2,10 @@
 title: Glossary
 owner: mixed
 freshness: check-on-touch
-last_verified: 2026-12-08
+last_verified: 2026-12-10
 verified_against:
+  - crates/engine/src/build_output.rs
+  - crates/engine/src/git_ops.rs
   - crates/engine/src/contract_standard_gates.rs
   - crates/engine/src/command_output.rs
   - crates/engine/src/contract_timeout.rs
@@ -28,6 +30,12 @@ verified_against:
   - crates/slack/src/format.rs
   - AGENTS.md
 ---
+
+Rechecked 2026-12-10 (UTC) against the build-output-dirs hardening in
+`build_output.rs`, `config.rs` and `git_ops.rs` (backslash refusal in
+validation, an on-disk name-mismatch refusal in removal, and a literal
+case-insensitive pathspec for the tracked-file count). No term defined here
+changed.
 
 Rechecked 2026-12-08 (UTC) against the build-output reclaim step
 (`orchestrator.rs`'s `reclaim_build_output`, which wires the pre-existing

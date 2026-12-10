@@ -2,9 +2,10 @@
 title: Inviolable invariants
 owner: agent
 freshness: check-on-touch
-last_verified: 2026-12-08
+last_verified: 2026-12-10
 verified_against:
   - crates/engine/src/build_output.rs
+  - crates/engine/src/config.rs
   - crates/engine/src/disk_footprint.rs
   - crates/engine/src/contract_standard_gates.rs
   - crates/engine/src/command_output.rs
@@ -48,6 +49,18 @@ verified_against:
   - crates/engine/src/reducer.rs
   - crates/engine/src/events.rs
 ---
+
+Rechecked 2026-12-10 (UTC) against the build-output-dirs hardening in
+`build_output.rs`, `config.rs` and `git_ops.rs`: `validate_build_output_dirs`
+now refuses a backslash in an entry (`/` is the only separator); removal
+refuses an entry whose on-disk spelling differs component-by-component from
+the configured entry (`SkippedNameMismatch`); and the tracked-file count
+(`GitRepo::ls_files_tracked_count`) wraps `rel_dir` in `:(literal,icase)` so
+it covers exactly the one path removal opens, literally and
+case-insensitively, never a glob. A tracked-file check that errors now
+removes nothing and records the error as its reason
+(`TrackedCheckFailed`) rather than being silently treated as tracked. The
+build-output bullets below are updated to match; no invariant moved.
 
 Rechecked 2026-12-08 (UTC) against the build-output reclaim step
 (`orchestrator.rs`'s `reclaim_build_output`, which wires the pre-existing
@@ -422,8 +435,11 @@ invariant changed, and every limit below holds:
 
 - Only entries the operator configured in `buildOutputDirs` are candidates;
   an empty list (the default) disables the feature entirely, and every
-  entry is re-validated (relative, no `.`, `..`, or empty component) before
-  removal.
+  entry is re-validated (relative, no `.`, `..`, empty component, or
+  backslash — `/` is the only accepted separator) before removal. Removal
+  also refuses an entry whose on-disk spelling (case, Unicode
+  normalization, or an 8.3 short name) differs from the configured entry,
+  component by component (`SkippedNameMismatch`).
 - Only inside the mission's own integration worktree in worktree isolation
   (`MissionEngine::active_tree_is_own_integration_worktree`) — never the primary
   checkout, another mission's worktree, a validator snapshot, or a shared
@@ -432,8 +448,11 @@ invariant changed, and every limit below holds:
 - Never a symlinked entry or a symlinked parent component, and never
   through a symlink: `remove_build_output` opens each path component
   no-follow and skips rather than follows.
-- Never a directory holding git-tracked files (`SkippedTracked`); a failed
-  tracked-file check is treated as tracked, fail closed.
+- Never a directory holding git-tracked files (`SkippedTracked`): the count
+  (`GitRepo::ls_files_tracked_count`) is literal and case-insensitive over
+  the exact path the engine opens, never a glob or pattern. A tracked-file
+  check that cannot answer removes nothing and is recorded with its
+  reason (`TrackedCheckFailed`), fail closed.
 - Only at milestone start or the top of a validation round
   (`begin_milestone`/`validation_round`), with no worker or validator
   session running at that boundary — called at `begin_milestone` (after
