@@ -1,0 +1,3 @@
+When a test spec relocates HOME, say that `global_kranz_dir()` is resolved once per process (OnceLock). The test should start with `isolate…
+
+When a test spec relocates HOME, say that `global_kranz_dir()` is resolved once per process (OnceLock). The test should start with `isolated_global_home_test(...)` and keep a single HOME for every case in that process, giving each case its own subdirectory, and never a fresh tempdir per case. Otherwise later cases resolve a deleted directory and the home mask silently lands on the wrong root.

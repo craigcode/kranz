@@ -2509,6 +2509,29 @@ pub fn bubblewrap_args(
     // is the session/gate's registry — only writes close. This
     // behavior is also enforced by the private Cargo-home namespace below,
     // which keeps later credential/cache creation out of the session.
+    //
+    // This stack is NOT the last word on these two dirs, and that is by
+    // design rather than by luck (settled by test, not just code reading —
+    // see `cache_ro_bind_survives_writable_ancestor_under_home_mask`):
+    // when `session_cwd`, `tmpdir`, or an `extraWrite` root is itself an
+    // ANCESTOR of the Cargo cache, nothing below can leave it rw.
+    // - `session_cwd`/`tmpdir`: the private-root rebind loop under each
+    //   authority mask (below) re-stacks every entry of `restored_denies` —
+    //   which includes these two cache dirs — as a `--ro-bind` immediately
+    //   after its `--bind` of the rebound root. Host-source binds replace
+    //   nested mounts, so that re-stack, not this one, is the last bind
+    //   touching the cache whenever a rebound private root is its ancestor.
+    // - `extraWrite`: those roots are never rebound rw after a mask — only
+    //   `session_cwd`/`tmpdir` are — so the only rw bind of an extraWrite
+    //   ancestor is the write_allowlist one at the very top of this
+    //   function, strictly BEFORE this cache ro-bind block.
+    // - Either way, `$CARGO_HOME` is always an authority mask root too
+    //   (its `credentials.toml` is read-denied — authority_read_deny_paths),
+    //   and masks are walked ancestor-first (BTreeSet path order), so even
+    //   an ancestor mask that re-exposes the cache dir as a visible
+    //   `--ro-bind-try` entry is itself superseded by the deeper
+    //   `$CARGO_HOME` mask's own `--ro-bind-try` of registry/git under its
+    //   `--remount-ro` — never by an rw bind.
     let cache_ro_binds: std::collections::BTreeSet<String> = cargo_cache_write_deny_paths()
         .iter()
         .filter(|path| path.is_dir())
@@ -2650,6 +2673,13 @@ pub fn bubblewrap_args(
                 // write denies this private root just covered, before deeper
                 // authority masks hide their secrets. Rebinding denied host
                 // directories after those masks would expose them again.
+                // This is also the other half of the cache ro-bind's own
+                // comment above (`cargo_cache_write_deny_paths`): when
+                // `private` is an ancestor of a Cargo cache dir, that cache
+                // dir is in `cache_ro_binds` and so lands here too — the
+                // `--ro-bind` a few lines down is the LAST bind touching it,
+                // keeping it read-only even though this block just rebound
+                // its ancestor rw.
                 let restored_denies: std::collections::BTreeSet<_> = cache_ro_binds
                     .iter()
                     .chain(&write_ro_binds)
@@ -3069,6 +3099,287 @@ mod tests {
             extra_write: extra,
             egress: Vec::new(),
             validator_read_deny_roots: Vec::new(),
+        }
+    }
+
+    /// Settles whether a bwrap argv leaves `cache` (or its canonical form)
+    /// writable: find the LAST read-only bind of either form, then look for
+    /// any read-write bind after it whose destination IS the cache or an
+    /// ancestor of it (component-wise, never a string prefix — a sibling
+    /// directory that merely shares a name prefix must not trip this).
+    /// Named so it is obviously not itself one of the `cache_ro_bind_*`
+    /// production helpers.
+    fn cache_bind_order_violation(args: &[String], cache: &Path) -> Option<String> {
+        const RO_FLAGS: &[&str] = &["--ro-bind", "--ro-bind-try"];
+        const RW_FLAGS: &[&str] = &["--bind", "--bind-try", "--dev-bind", "--dev-bind-try"];
+        let forms = [cache.to_path_buf(), absolutize(cache)];
+        let mut triples: Vec<(usize, &str, &str)> = Vec::new();
+        let mut i = 0;
+        while i < args.len() {
+            let flag = args[i].as_str();
+            if (RO_FLAGS.contains(&flag) || RW_FLAGS.contains(&flag)) && i + 2 < args.len() {
+                triples.push((i, flag, args[i + 2].as_str()));
+                i += 3;
+            } else {
+                i += 1;
+            }
+        }
+        let last_ro = triples
+            .iter()
+            .filter(|(_, flag, dest)| {
+                RO_FLAGS.contains(flag) && forms.iter().any(|f| f == Path::new(dest))
+            })
+            .map(|(idx, ..)| *idx)
+            .max();
+        let Some(last_ro) = last_ro else {
+            return Some(format!(
+                "no read-only bind of {}: {args:?}",
+                cache.display()
+            ));
+        };
+        for (idx, flag, dest) in &triples {
+            if *idx <= last_ro || !RW_FLAGS.contains(flag) {
+                continue;
+            }
+            let dest_path = Path::new(dest);
+            if forms.iter().any(|f| f.starts_with(dest_path)) {
+                return Some(format!(
+                    "read-write bind at index {idx} ({flag} _ {dest}) follows the \
+                     last read-only bind of {} at index {last_ro}: {args:?}",
+                    cache.display()
+                ));
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn cache_ro_bind_order_check_rejects_rw_ancestor_after_last_ro_bind() {
+        let registry = Path::new("/x/c/registry");
+
+        // (a) a bare rw bind of the ancestor after the only ro-bind.
+        let args = vec![
+            "--ro-bind".into(),
+            "/x/c/registry".into(),
+            "/x/c/registry".into(),
+            "--bind".into(),
+            "/x".into(),
+            "/x".into(),
+        ];
+        assert!(cache_bind_order_violation(&args, registry).is_some());
+
+        // (b) a later --ro-bind-try restores it after the rw ancestor bind.
+        let args = vec![
+            "--ro-bind".into(),
+            "/x/c/registry".into(),
+            "/x/c/registry".into(),
+            "--bind".into(),
+            "/x".into(),
+            "/x".into(),
+            "--ro-bind-try".into(),
+            "/x/c/registry".into(),
+            "/x/c/registry".into(),
+        ];
+        assert!(cache_bind_order_violation(&args, registry).is_none());
+
+        // (c) string-prefix siblings are not path ancestors.
+        let args = vec![
+            "--ro-bind".into(),
+            "/x/c/registry".into(),
+            "/x/c/registry".into(),
+            "--bind".into(),
+            "/x/c/registry-other".into(),
+            "/x/c/registry-other".into(),
+            "--bind".into(),
+            "/x/c/reg".into(),
+            "/x/c/reg".into(),
+        ];
+        assert!(cache_bind_order_violation(&args, registry).is_none());
+
+        // (d) no read-only bind of the cache at all.
+        let args = vec!["--bind".into(), "/x".into(), "/x".into()];
+        assert!(cache_bind_order_violation(&args, registry).is_some());
+
+        // (e) a self rw bind after the last ro bind.
+        let args = vec![
+            "--ro-bind".into(),
+            "/x/c/registry".into(),
+            "/x/c/registry".into(),
+            "--bind".into(),
+            "/x/c/registry".into(),
+            "/x/c/registry".into(),
+        ];
+        assert!(cache_bind_order_violation(&args, registry).is_some());
+
+        // (f) a --dev-bind ancestor after the last ro bind.
+        let args = vec![
+            "--ro-bind".into(),
+            "/x/c/registry".into(),
+            "/x/c/registry".into(),
+            "--dev-bind".into(),
+            "/x".into(),
+            "/x".into(),
+        ];
+        assert!(cache_bind_order_violation(&args, registry).is_some());
+    }
+
+    /// Which private root in [`home_mask_cache_ancestor_layout`] is made an
+    /// ancestor of the Cargo cache under the masked `HOME`.
+    #[allow(dead_code)]
+    enum AncestorCase {
+        Tmpdir,
+        Session,
+        ExtraWrite,
+    }
+
+    struct AncestorLayout {
+        inputs: SandboxInputs,
+        writable_ancestor: PathBuf,
+        cargo_home: PathBuf,
+        registry: PathBuf,
+        git_cache: PathBuf,
+        tmpdir_env: PathBuf,
+    }
+
+    /// Builds a layout under `home` where a writable root (`session_cwd`,
+    /// `tmpdir`, or an `extraWrite` entry, depending on `case`) is an
+    /// ANCESTOR of an existing Cargo cache directory, with the cache's
+    /// `CARGO_HOME` itself nested under `home`'s authority mask. Compiled on
+    /// every platform so a later Linux live-bwrap test can reuse it too.
+    ///
+    /// `home` MUST be the SAME path across every case run in one process:
+    /// `global_kranz_dir()` caches its resolved `HOME`-derived directory in a
+    /// process-wide `OnceLock` on first use, so relocating `home` between
+    /// cases (fresh tempdir per case) leaves later cases resolving a NOW
+    /// DELETED directory from an earlier case's dropped `TempDir` — the mask
+    /// root then falls back to an unrelated existing ancestor. Giving every
+    /// case its own subdirectory under one durable `home` keeps the cached
+    /// resolution valid for all of them.
+    #[allow(dead_code)]
+    fn home_mask_cache_ancestor_layout(home: &Path, case: AncestorCase) -> AncestorLayout {
+        let case_root = home.join(match case {
+            AncestorCase::Tmpdir => "case-tmpdir",
+            AncestorCase::Session => "case-session",
+            AncestorCase::ExtraWrite => "case-extra-write",
+        });
+        let writable_ancestor = case_root.join("writable-root");
+        let cargo_home = writable_ancestor.join("cargo");
+        std::fs::create_dir_all(cargo_home.join("registry")).unwrap();
+        std::fs::create_dir_all(cargo_home.join("git")).unwrap();
+        let mission_dir = case_root
+            .join("repo")
+            .join(".kranz")
+            .join("missions")
+            .join("m-cache");
+        std::fs::create_dir_all(&mission_dir).unwrap();
+        let tmpdir_env = case_root.join("tmp");
+        std::fs::create_dir_all(&tmpdir_env).unwrap();
+        let other_session = case_root.join("session");
+        let other_scratch = case_root.join("scratch");
+        std::fs::create_dir_all(&other_session).unwrap();
+        std::fs::create_dir_all(&other_scratch).unwrap();
+
+        let (session_cwd, tmpdir, extra) = match case {
+            AncestorCase::Tmpdir => (other_session.clone(), writable_ancestor.clone(), vec![]),
+            AncestorCase::Session => (writable_ancestor.clone(), other_scratch.clone(), vec![]),
+            AncestorCase::ExtraWrite => (
+                other_session.clone(),
+                other_scratch.clone(),
+                vec![writable_ancestor.clone()],
+            ),
+        };
+
+        AncestorLayout {
+            inputs: inputs(&session_cwd, &mission_dir, &tmpdir, extra),
+            writable_ancestor,
+            registry: cargo_home.join("registry"),
+            git_cache: cargo_home.join("git"),
+            cargo_home,
+            tmpdir_env,
+        }
+    }
+
+    /// OPEN QUESTION settled (see `child-containment.md`): a writable root
+    /// under the masked `HOME` that is an ancestor of an existing Cargo
+    /// cache dir must not leave that cache writable. Covers all three
+    /// private-root shapes the planner's spec names, each in an isolated
+    /// global-home process (`global_kranz_dir()` is cached per process, so a
+    /// relocated `HOME` only takes effect in a fresh one).
+    #[test]
+    fn cache_ro_bind_survives_writable_ancestor_under_home_mask() {
+        // The global home follows `USERPROFILE` on Windows, so relocating
+        // `HOME` puts no mask over this fixture there. Bubblewrap is
+        // Linux-only; the argv shape is checked on the Unix hosts.
+        if cfg!(windows) {
+            return;
+        }
+        if crate::agent_env::isolated_global_home_test(
+            "sandbox::tests::cache_ro_bind_survives_writable_ancestor_under_home_mask",
+        ) {
+            return;
+        }
+        // ONE home for every case in this process (see the doc comment on
+        // `home_mask_cache_ancestor_layout` for why).
+        let home = tempfile::tempdir().unwrap();
+        let home_path = std::fs::canonicalize(home.path()).unwrap();
+        for case in [
+            AncestorCase::Tmpdir,
+            AncestorCase::Session,
+            AncestorCase::ExtraWrite,
+        ] {
+            let layout = home_mask_cache_ancestor_layout(&home_path, case);
+            let _env = crate::agent_env::EnvTestGuard::engage(&[
+                ("HOME", home_path.to_str().unwrap()),
+                ("TMPDIR", layout.tmpdir_env.to_str().unwrap()),
+                ("CARGO_HOME", layout.cargo_home.to_str().unwrap()),
+            ]);
+
+            let args = bubblewrap_args(&layout.inputs, Path::new("/usr/bin/claude"), &[]).unwrap();
+
+            let home_abs = absolutize(&home_path).display().to_string();
+            assert!(
+                args.windows(2)
+                    .any(|w| w[0] == "--tmpfs" && w[1] == home_abs),
+                "expected a --tmpfs mask over HOME: {args:?}"
+            );
+
+            let registry = layout.registry.clone();
+            let git_cache = layout.git_cache.clone();
+            let registry_abs = absolutize(&registry).display().to_string();
+            let ancestor_abs = absolutize(&layout.writable_ancestor).display().to_string();
+            let first_cache_ro = args
+                .windows(3)
+                .position(|w| w[0] == "--ro-bind" && w[1] == registry_abs && w[2] == registry_abs)
+                .expect("the step-2 cache ro-bind of registry exists");
+            // `rposition`, not `position`: the writable ancestor is the
+            // session_cwd/tmpdir write_allowlist entry too, bound rw once
+            // at step 1 (before the cache ro-binds). The rebind this
+            // precondition cares about is the LATER one, inside the mask
+            // walk's private-root loop.
+            let ancestor_rw = args
+                .windows(3)
+                .rposition(|w| w[0] == "--bind" && w[1] == ancestor_abs && w[2] == ancestor_abs)
+                .unwrap_or_else(|| {
+                    panic!("expected a rw rebind of the writable ancestor: {args:?}")
+                });
+            if layout.inputs.extra_write.is_empty() {
+                // tmpdir/session_cwd: the writable ancestor is a private root
+                // rebound inside the mask walk, after the step-2 cache
+                // ro-bind — the precondition the open question is about.
+                assert!(
+                    ancestor_rw > first_cache_ro,
+                    "the ancestor rebind must follow the step-2 cache ro-bind: {args:?}"
+                );
+            }
+
+            for cache in [&registry, &git_cache] {
+                if let Some(violation) = cache_bind_order_violation(&args, cache) {
+                    panic!(
+                        "a writable ancestor under the HOME mask left {} writable: {violation}",
+                        cache.display()
+                    );
+                }
+            }
         }
     }
 
@@ -3686,10 +3997,48 @@ mod tests {
         }
     }
 
+    /// Shared assertions for the real-cache-dir bwrap stacking behavior:
+    /// the registry gets an explicit stacked ro-bind, the absent git/ cache
+    /// is skipped (bwrap requires the destination to exist), and no
+    /// read-write bind of the registry or an ancestor of it follows the
+    /// registry's last read-only bind (ordering is settled by
+    /// `cache_bind_order_violation` — see the comment on `bubblewrap_args`
+    /// above `cache_ro_bind_survives_writable_ancestor_under_home_mask` for
+    /// why a plain "after the last rw bind" check is not the right shape).
+    fn assert_cache_write_deny_bwrap_stacks_ro_binds_over_real_cache(
+        args: &[String],
+        registry: &Path,
+        git_cache: &Path,
+    ) {
+        let joined = args.join(" ");
+        let registry_abs = absolutize(registry);
+        let expected = format!("--ro-bind {0} {0}", registry_abs.display());
+        assert!(
+            joined.contains(&expected),
+            "missing stacked ro-bind for the real registry cache: {args:?}"
+        );
+        assert!(
+            !joined.contains(&git_cache.display().to_string()),
+            "an absent cache dir must not be bound: {args:?}"
+        );
+        assert!(
+            cache_bind_order_violation(args, registry).is_none(),
+            "{}",
+            cache_bind_order_violation(args, registry).unwrap_or_default()
+        );
+    }
+
     /// The bwrap analogue: the real cache dirs present at spawn get explicit
-    /// ro-binds stacked AFTER the rw binds (later binds win — an rw
-    /// extraWrite covering an ancestor must not re-widen them), and absent
-    /// dirs are skipped (bwrap requires the destination to exist).
+    /// ro-binds stacked so that no read-write bind of the cache or an
+    /// ancestor of it follows the cache's last read-only bind (later binds
+    /// win — an rw extraWrite covering an ancestor must not re-widen them),
+    /// and absent dirs are skipped (bwrap requires the destination to
+    /// exist). See the comment on `bubblewrap_args` above
+    /// `cache_ro_bind_survives_writable_ancestor_under_home_mask` for why
+    /// this is checked with `cache_bind_order_violation` rather than a
+    /// literal "last rw bind" vs "first ro bind" comparison — a later
+    /// authority-mask rebind of a private root can legitimately follow the
+    /// step-2 cache ro-bind without leaving the cache writable.
     #[test]
     fn cache_write_deny_bwrap_stacks_ro_binds_over_real_cache() {
         let cargo = tempfile::tempdir().unwrap();
@@ -3709,34 +4058,171 @@ mod tests {
             &[],
         )
         .unwrap();
-        let joined = args.join(" ");
 
-        let registry = absolutize(&cargo.path().join("registry"));
-        let expected = format!("--ro-bind {0} {0}", registry.display());
-        assert!(
-            joined.contains(&expected),
-            "missing stacked ro-bind for the real registry cache: {args:?}"
-        );
+        let registry = cargo.path().join("registry");
         let git_cache = cargo.path().join("git");
+        assert_cache_write_deny_bwrap_stacks_ro_binds_over_real_cache(&args, &registry, &git_cache);
+    }
+
+    /// Reproduces the contract-environment failure named in the mission
+    /// (m-7acb67): when `HOME`/`TMPDIR` sit under the mission's
+    /// contract-home dir, the session/mission/scratch tempdirs created
+    /// AFTER `TMPDIR` is set land under `HOME` too, so `HOME` gets an
+    /// authority tmpfs mask and the private-root rebind loop re-binds those
+    /// roots rw — with a `--bind` landing after the first `--ro-bind` of
+    /// the registry. The OLD assertion (`cache_pos > last_rw` using
+    /// `rposition("--bind")`) would panic here, since that later `--bind`
+    /// is not an ancestor of the cache; `cache_bind_order_violation`
+    /// correctly reports no violation.
+    #[test]
+    fn cache_ro_bind_stacks_over_real_cache_with_contract_home_env() {
+        // The global home follows `USERPROFILE` on Windows, so relocating
+        // `HOME` puts no mask over this fixture there. Bubblewrap is
+        // Linux-only; the argv shape is checked on the Unix hosts.
+        if cfg!(windows) {
+            return;
+        }
+        if crate::agent_env::isolated_global_home_test(
+            "sandbox::tests::cache_ro_bind_stacks_over_real_cache_with_contract_home_env",
+        ) {
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        let home_path = std::fs::canonicalize(home.path()).unwrap();
+        let tmp_env = home_path.join("tmp");
+        std::fs::create_dir_all(&tmp_env).unwrap();
+        let cargo_home = tempfile::tempdir_in(&tmp_env).unwrap();
+        std::fs::create_dir_all(cargo_home.path().join("registry")).unwrap();
+        // git/ deliberately absent → not bound (the is_dir filter).
+
+        let _guard = crate::agent_env::EnvTestGuard::engage(&[
+            ("HOME", home_path.to_str().unwrap()),
+            ("TMPDIR", tmp_env.to_str().unwrap()),
+            ("CARGO_HOME", cargo_home.path().to_str().unwrap()),
+        ]);
+
+        // Created AFTER TMPDIR is set, so these land under HOME/tmp — the
+        // contract environment's shape.
+        let session = tempfile::tempdir().unwrap();
+        let mission = tempfile::tempdir().unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+
+        let args = bubblewrap_args(
+            &inputs(session.path(), mission.path(), scratch.path(), vec![]),
+            Path::new("/usr/bin/claude"),
+            &[],
+        )
+        .unwrap();
+
+        let home_abs = absolutize(&home_path).display().to_string();
         assert!(
-            !joined.contains(&git_cache.display().to_string()),
-            "an absent cache dir must not be bound: {args:?}"
+            args.windows(2)
+                .any(|w| w[0] == "--tmpfs" && w[1] == home_abs),
+            "expected a --tmpfs mask over HOME: {args:?}"
         );
-        // Ordering is load-bearing: the cache ro-bind must land AFTER every
-        // rw `--bind`, or a wide writable root would re-cover it.
-        let last_rw = args
-            .iter()
-            .rposition(|arg| arg == "--bind")
-            .expect("the writable roots are rw-bound");
-        let registry_arg = registry.display().to_string();
-        let cache_pos = args
+
+        let registry = cargo_home.path().join("registry");
+        let git_cache = cargo_home.path().join("git");
+        let registry_abs = absolutize(&registry).display().to_string();
+        let first_registry_ro = args
             .windows(3)
-            .position(|w| w[0] == "--ro-bind" && w[1] == registry_arg && w[2] == registry_arg)
-            .expect("the cache ro-bind pair exists");
+            .position(|w| w[0] == "--ro-bind" && w[1] == registry_abs && w[2] == registry_abs)
+            .expect("the step-2 cache ro-bind of registry exists");
         assert!(
-            cache_pos > last_rw,
-            "the cache ro-bind must stack after the rw binds: {args:?}"
+            args.iter()
+                .skip(first_registry_ro)
+                .any(|arg| arg == "--bind"),
+            "expected a --bind to follow the first registry --ro-bind, matching the \
+             contract environment's shape: {args:?}"
         );
+
+        assert_cache_write_deny_bwrap_stacks_ro_binds_over_real_cache(&args, &registry, &git_cache);
+    }
+
+    /// Live bwrap analogue of `cache_ro_bind_survives_writable_ancestor_under_home_mask`:
+    /// a real bubblewrap spawn, not just the argv, must leave a Cargo cache
+    /// dir unwritable even though a writable root under the masked `HOME`
+    /// is one of its ancestors. Proves the writable ancestor really is
+    /// writable first (anti-vacuity), that the cache stays readable, and
+    /// that a write into either `registry/` or `git/` fails — leaving no
+    /// probe file behind on the host.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cache_ro_bind_linux_bwrap_denies_write_under_writable_ancestor() {
+        if crate::agent_env::isolated_global_home_test(
+            "sandbox::tests::cache_ro_bind_linux_bwrap_denies_write_under_writable_ancestor",
+        ) {
+            return;
+        }
+        if !bwrap_can_apply() {
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        let home_path = std::fs::canonicalize(home.path()).unwrap();
+        for case in [AncestorCase::Tmpdir, AncestorCase::Session] {
+            let layout = home_mask_cache_ancestor_layout(&home_path, case);
+            let _env = crate::agent_env::EnvTestGuard::engage(&[
+                ("HOME", home_path.to_str().unwrap()),
+                ("TMPDIR", layout.tmpdir_env.to_str().unwrap()),
+                ("CARGO_HOME", layout.cargo_home.to_str().unwrap()),
+            ]);
+
+            let run = |condition: &str, paths: &[&Path]| -> std::process::Output {
+                let mut args = vec![
+                    "-c".to_string(),
+                    probe_script(condition),
+                    "kranz-probe".to_string(),
+                ];
+                args.extend(paths.iter().map(|p| p.display().to_string()));
+                run_wrap_probe(
+                    "bwrap",
+                    &bubblewrap_args(&layout.inputs, Path::new("/bin/sh"), &args).unwrap(),
+                )
+            };
+
+            // (a) anti-vacuity: the ancestor really is writable inside the wrap.
+            let probe_w = layout.writable_ancestor.join("kranz-probe-w");
+            let ancestor_write = run("touch \"$1\"", &[&probe_w]);
+            assert_wrap_probe(
+                "writable ancestor accepts a write",
+                WrapProbe::Visible,
+                &ancestor_write,
+            );
+
+            // (b) the cache itself is readable.
+            let registry_readable = run("test -d \"$1\"", &[&layout.registry]);
+            assert_wrap_probe(
+                "cache registry/ is readable",
+                WrapProbe::Visible,
+                &registry_readable,
+            );
+
+            // (c) a write into the cache, under the writable ancestor, fails.
+            let registry_probe = layout.registry.join("kranz-probe-cache");
+            let registry_write = run("touch \"$1\" 2>/dev/null", &[&registry_probe]);
+            assert_wrap_probe(
+                "write into registry/ under writable ancestor",
+                WrapProbe::Hidden,
+                &registry_write,
+            );
+
+            let git_probe = layout.git_cache.join("kranz-probe-cache");
+            let git_write = run("touch \"$1\" 2>/dev/null", &[&git_probe]);
+            assert_wrap_probe(
+                "write into git/ under writable ancestor",
+                WrapProbe::Hidden,
+                &git_write,
+            );
+
+            assert!(
+                !registry_probe.exists(),
+                "no probe file must be left in registry/ on the host: {registry_probe:?}"
+            );
+            assert!(
+                !git_probe.exists(),
+                "no probe file must be left in git/ on the host: {git_probe:?}"
+            );
+        }
     }
 
     #[test]
