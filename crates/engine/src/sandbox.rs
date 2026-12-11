@@ -3307,6 +3307,12 @@ mod tests {
     /// relocated `HOME` only takes effect in a fresh one).
     #[test]
     fn cache_ro_bind_survives_writable_ancestor_under_home_mask() {
+        // The global home follows `USERPROFILE` on Windows, so relocating
+        // `HOME` puts no mask over this fixture there. Bubblewrap is
+        // Linux-only; the argv shape is checked on the Unix hosts.
+        if cfg!(windows) {
+            return;
+        }
         if crate::agent_env::isolated_global_home_test(
             "sandbox::tests::cache_ro_bind_survives_writable_ancestor_under_home_mask",
         ) {
@@ -4070,6 +4076,12 @@ mod tests {
     /// correctly reports no violation.
     #[test]
     fn cache_ro_bind_stacks_over_real_cache_with_contract_home_env() {
+        // The global home follows `USERPROFILE` on Windows, so relocating
+        // `HOME` puts no mask over this fixture there. Bubblewrap is
+        // Linux-only; the argv shape is checked on the Unix hosts.
+        if cfg!(windows) {
+            return;
+        }
         if crate::agent_env::isolated_global_home_test(
             "sandbox::tests::cache_ro_bind_stacks_over_real_cache_with_contract_home_env",
         ) {
