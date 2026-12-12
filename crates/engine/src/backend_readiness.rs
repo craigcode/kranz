@@ -840,22 +840,19 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(code, 0, "{dumped}");
+        assert_eq!(code, 0);
         for secret in ["KRANZ_SECRET_TEST", "GH_TOKEN"] {
-            assert!(
-                !dumped.contains(secret),
-                "{secret} reached the login probe:\n{dumped}"
-            );
+            assert!(!dumped.contains(secret), "{secret} reached the login probe");
         }
         // The one credential the CLI may authenticate with DOES cross, or a
         // key-authenticated operator would be reported unauthenticated.
         assert!(
             dumped.contains(&format!("ANTHROPIC_API_KEY={}", "sk-ant-allowed")),
-            "the backend's own auth var must reach its login probe:\n{dumped}"
+            "the backend's own auth var must reach its login probe"
         );
         // And HOME stays real: `claude auth status` reads the operator's own
         // config to answer the question it is asked.
-        assert!(dumped.contains("HOME="), "{dumped}");
+        assert!(dumped.contains("HOME="));
     }
 
     /// A backend with no auth-var convention carries none — the probe env is
@@ -880,7 +877,7 @@ mod tests {
         )
         .unwrap();
 
-        assert!(!dumped.contains("ANTHROPIC_API_KEY"), "{dumped}");
+        assert!(!dumped.contains("ANTHROPIC_API_KEY"));
     }
 
     #[test]

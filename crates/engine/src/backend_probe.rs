@@ -253,15 +253,12 @@ mod tests {
         ] {
             assert!(
                 !dumped.contains(secret),
-                "{secret} reached the version probe:\n{dumped}"
+                "{secret} reached the version probe"
             );
         }
         // PATH still crosses: a probe that cannot resolve its own
         // interpreter proves nothing about the binary it is probing.
-        assert!(
-            dumped.contains("PATH="),
-            "the probe env needs PATH:\n{dumped}"
-        );
+        assert!(dumped.contains("PATH="), "the probe env needs PATH");
     }
 
     #[test]

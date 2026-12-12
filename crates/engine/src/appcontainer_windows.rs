@@ -4884,6 +4884,10 @@ mod tests {
         for index in 0..unsafe { (*acl).AceCount } {
             let mut ace = null_mut();
             unsafe { GetAce(acl, u32::from(index), &mut ace) }.unwrap();
+            // Only ordinary allow and deny entries share this SID layout.
+            if unsafe { (*ace.cast::<ACE_HEADER>()).AceType } > 1 {
+                continue;
+            }
             let entry = unsafe { &*ace.cast::<ACCESS_ALLOWED_ACE>() };
             let sid = PSID((&entry.SidStart as *const u32).cast_mut().cast());
             if unsafe { EqualSid(sid, PSID(system.as_mut_ptr().cast())) }.is_ok() {
