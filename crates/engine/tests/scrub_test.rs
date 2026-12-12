@@ -333,6 +333,7 @@ config = {\"backend\":\"codex\",\"model\":\"gpt-5-codex\",\"sandbox\":{\"enforce
 
 #[test]
 fn ingest_scanner_leaves_committed_mission_reports_unchanged() {
+    kranz_engine::test_dirs::remove_git_config_at_exit();
     let started = Instant::now();
     let repo = workspace_root();
     // Read the committed blobs directly. Runtime trees can contain large
