@@ -188,11 +188,21 @@ struct SealedLedgerLine {
 
 /// Scrub sensitive headers, cookies, DSNs, and secret tokens from raw payload
 /// bytes before persistence under `.kranz/signals/raw/<sha256>`.
+/// Omit anything other than a single bounded JSON object or array.
 pub fn scrub_raw_signal_payload(raw: &[u8]) -> Vec<u8> {
-    let Ok(mut payload) = serde_json::from_slice(raw) else {
-        // Malformed data has no trustworthy field boundaries.
-        return br#"{"omitted":"invalid JSON"}"#.to_vec();
+    const OMITTED: &[u8] = br#"{"omitted":"invalid JSON"}"#;
+    if raw.len() > MAX_RAW_SIGNAL_BYTES {
+        return OMITTED.to_vec();
+    }
+    // Parse only inert JSON with the default recursion limit. A second
+    // document or a bare scalar has no trustworthy signal field boundaries.
+    let mut input = serde_json::Deserializer::from_slice(raw);
+    let Ok(mut payload) = serde_json::Value::deserialize(&mut input) else {
+        return OMITTED.to_vec();
     };
+    if input.end().is_err() || !(payload.is_object() || payload.is_array()) {
+        return OMITTED.to_vec();
+    }
     scrub_sensitive_fields(&mut payload);
     // Preserve the general scrubber's token and contextual assignment checks.
     crate::scrub::scrub(&payload.to_string()).into_bytes()
@@ -831,6 +841,25 @@ mod tests {
         assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
         drop(held);
         acquire(&dir).unwrap();
+    }
+
+    #[test]
+    fn signal_scrubber_requires_one_bounded_document() {
+        let omitted = br#"{"omitted":"invalid JSON"}"#;
+        let mut at_limit = br#"[{"ok":true}]"#.to_vec();
+        at_limit.resize(MAX_RAW_SIGNAL_BYTES, b' ');
+        assert_eq!(scrub_raw_signal_payload(&at_limit), br#"[{"ok":true}]"#);
+        at_limit.push(b' ');
+        assert_eq!(scrub_raw_signal_payload(&at_limit), omitted);
+        let deep = format!("{}0{}", "[".repeat(256), "]".repeat(256));
+        for raw in [
+            deep.as_bytes(),
+            br#"{"ok":true} {"extra":"private"}"#,
+            br#""private""#,
+            b"{\"text\":\"\xff\"}",
+        ] {
+            assert_eq!(scrub_raw_signal_payload(raw), omitted);
+        }
     }
 
     #[test]
