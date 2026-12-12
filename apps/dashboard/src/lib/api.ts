@@ -228,8 +228,8 @@ export const api = {
     return getJson(`/api/missions/${encodeURIComponent(id)}/state`, opts);
   },
 
-  standards(id: string): Promise<MissionStandardsView> {
-    return getJson(`/api/missions/${encodeURIComponent(id)}/standards`);
+  standards(id: string, opts?: GetJsonOptions): Promise<MissionStandardsView> {
+    return getJson(`/api/missions/${encodeURIComponent(id)}/standards`, opts);
   },
 
   approveStandardsWaiver(
@@ -238,11 +238,13 @@ export const api = {
       ruleId: string;
       revision: number;
       findingSubject: string;
+      candidateId: string;
       reason: string;
       expiresAt: string;
     },
+    scope?: RequestScope,
   ): Promise<StandardsWaiverResult> {
-    return postJson(`/api/missions/${encodeURIComponent(id)}/standards/waiver`, body);
+    return postJson(`/api/missions/${encodeURIComponent(id)}/standards/waiver`, body, scope);
   },
 
   workspace(id: string): Promise<WorkspaceSummary> {
@@ -397,10 +399,10 @@ export const api = {
 
   // --- mission lifecycle (server-hosted engine; M2.5) ----------------------
 
-  createMission(goal: string, config?: Record<string, unknown>): Promise<{ id: string }> {
+  createMission(goal: string, config?: Record<string, unknown>, scope?: RequestScope): Promise<{ id: string }> {
     const body: { goal: string; config?: Record<string, unknown> } = { goal };
     if (config !== undefined) body.config = config;
-    return postJson('/api/missions', body);
+    return postJson('/api/missions', body, scope);
   },
 
   planningTurn(id: string, text: string): Promise<{ reply: string }> {

@@ -17,6 +17,11 @@ verified_against:
   - docs/acp-containment.md
 ---
 
+Rechecked 2026-12-12 (UTC) under the human-note rule. Gate profiles
+exclude existing macOS terminals, Compose limits container privileges and
+protects mission metadata, and a failed container cleanup stops the batch.
+The child containment requirements and gate signal policy here are unchanged.
+
 Rechecked 2026-12-12 (UTC) by an agent under the human-note rule in
 `CONVENTIONS.md`. In `sandbox.rs`, mandatory validator read restrictions
 now fail closed on enumeration errors, and Seatbelt limits `fs+net` TCP

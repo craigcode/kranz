@@ -372,17 +372,19 @@ fn slice_3_4_5_7_8_end_to_end_sentry_signal_triage_proposal_consent_and_metrics(
         &mut replay,
     )
     .unwrap();
-    match repeat_res {
+    let repeat_id = match repeat_res {
         IngestResult::Proposed(prop) => {
             assert!(!prop.created);
             assert_eq!(prop.ticket_slug, slug);
             assert_eq!(prop.dedupe_count, 2);
+            prop.signal_id
         }
         other => panic!("expected deduplicated Proposed, got {other:?}"),
-    }
+    };
 
     // Verify proposal frontmatter and that unconsented proposals are blocked from execution.
     let ticket = Ticket::load(&Ticket::md_path(repo_root, &slug)).unwrap();
+    assert_ne!(ticket.signal.as_deref(), Some(repeat_id.as_str()));
     assert!(ticket.is_unconsented_signal_proposal());
     assert!(ticket.ensure_signal_consented().is_err());
     assert_eq!(ticket.traced_from_mission, None);
@@ -401,15 +403,17 @@ fn slice_3_4_5_7_8_end_to_end_sentry_signal_triage_proposal_consent_and_metrics(
     assert_eq!(metrics_before.false_greens.false_greens, 0);
     assert!(metrics_before.false_greens.traced_defects.is_empty());
 
-    // Operator consents and confirms `m-a1b2c3` as `traced-from-mission`.
+    // The repeated delivery id returned to the operator must resolve to
+    // the original proposal, including the id used during admission.
     let consent = consent_signal_proposal(
         repo_root,
-        &slug,
+        &repeat_id,
         "operator:alice",
         Some("m-a1b2c3"),
         Some("m-draft1"),
     )
     .unwrap();
+    assert_eq!(Some(&consent.signal_id), ticket.signal.as_ref());
     assert_eq!(
         consent.confirmed_traced_mission.as_deref(),
         Some("m-a1b2c3")
@@ -417,6 +421,7 @@ fn slice_3_4_5_7_8_end_to_end_sentry_signal_triage_proposal_consent_and_metrics(
     let refreshed = Ticket::load(&Ticket::md_path(repo_root, &slug)).unwrap();
     assert!(!refreshed.is_unconsented_signal_proposal());
     refreshed.ensure_signal_consented().unwrap();
+    refreshed.ensure_recorded_signal_consent(repo_root).unwrap();
     assert_eq!(refreshed.traced_from_mission.as_deref(), Some("m-a1b2c3"));
 
     // Now the confirmed candidate appears in false-green escalation metrics!
@@ -434,6 +439,69 @@ fn slice_3_4_5_7_8_end_to_end_sentry_signal_triage_proposal_consent_and_metrics(
         .signal_consent_latency
         .expect("signal consent latency present");
     assert_eq!(latency.total_decided, 1);
+}
+
+#[test]
+fn concurrent_sentry_deliveries_share_replay_checks_and_one_proposal() {
+    let tmp = init_test_repo();
+    let root = tmp.path();
+    let cfg = SignalsConfig {
+        project_map: BTreeMap::from([(
+            "sample".into(),
+            root.file_name().unwrap().to_string_lossy().into_owned(),
+        )]),
+        ..Default::default()
+    };
+    let dummy_key = "dummy-sentry-placeholder";
+    let source = SentrySignalSource::new(SentryConfig {
+        secret: Some(dummy_key.to_string()),
+        ..Default::default()
+    });
+    let now = Utc::now();
+    let replay = ReplayCache::default();
+    let start = std::sync::Barrier::new(5);
+    let results = std::thread::scope(|scope| {
+        let tasks: Vec<_> = [0, 0, 1, 2, 3].into_iter().map(|marker| {
+            let (cfg, source, start) = (&cfg, &source, &start);
+            let mut cache = replay.clone();
+            scope.spawn(move || {
+                let body = serde_json::to_vec(&serde_json::json!({
+                    "action": "created", "marker": marker,
+                    "data": {"issue": {"id": "1", "shortId": "SAMPLE-1", "level": "error", "project": {"slug":"sample"}}}
+                })).unwrap();
+                let headers = BTreeMap::from([
+                    ("sentry-hook-signature".into(), SentrySignalSource::sign_body(dummy_key, &body)),
+                    ("sentry-hook-timestamp".into(), now.timestamp().to_string()),
+                ]);
+                start.wait();
+                ingest_verified_signal(root, source, &headers, &body, cfg, now, &mut cache).unwrap()
+            })
+        }).collect();
+        tasks
+            .into_iter()
+            .map(|task| task.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    let mut counts = Vec::new();
+    let mut created = 0;
+    for result in results {
+        match result {
+            IngestResult::Proposed(proposal) => {
+                counts.push(proposal.dedupe_count);
+                created += usize::from(proposal.created);
+            }
+            IngestResult::Dropped {
+                reason: DropReason::ReplayedDelivery,
+            } => {}
+            other => panic!("unexpected intake outcome: {other:?}"),
+        }
+    }
+    counts.sort_unstable();
+    assert_eq!(counts, [1, 2, 3, 4]);
+    assert_eq!(created, 1);
+    let tickets = Ticket::list(root);
+    assert_eq!(tickets.len(), 1);
+    assert!(tickets[0].context.contains("Occurrences: 4"));
 }
 
 #[test]

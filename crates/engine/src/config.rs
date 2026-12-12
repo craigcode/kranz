@@ -401,7 +401,7 @@ const CONFIG_TRUST_RULES: &[ConfigTrustRule] = &[
     ),
     ConfigTrustRule::operator_only(
         "allowBelowDefaultWorkerModel",
-        PatchClass::Runtime,
+        PatchClass::Consent,
         "it lifts the worker model floor the operator set",
     ),
     ConfigTrustRule {
@@ -460,14 +460,36 @@ const CONFIG_TRUST_RULES: &[ConfigTrustRule] = &[
         PatchClass::Never,
         "it is the operator's own escape hatch from the local-backend loopback rule",
     ),
-    // `hooks` is deliberately ABSENT from this list. The github webhook
-    // secret is per-repository by design (`hooks::load_hooks` reads the
-    // project layer, and a test pins that), it lives in a file kranz's own
-    // materialized gitignore keeps untracked, and an attacker who sets it
-    // gains nothing: it is the HMAC key the server checks INBOUND webhooks
-    // against, not a program, an outbound endpoint, or a containment
-    // escape. Its exposure problem is the `config show` one, closed by
-    // redaction there.
+    ConfigTrustRule::operator_only(
+        "hooks.autoQueue",
+        PatchClass::Never,
+        "it controls which GitHub requests can initiate or approve work",
+    ),
+    ConfigTrustRule::operator_only(
+        "hooks.secret",
+        PatchClass::Never,
+        "it controls which GitHub requests can initiate or approve work",
+    ),
+    ConfigTrustRule::operator_only(
+        "hooks.fixLabel",
+        PatchClass::Never,
+        "it controls which GitHub requests can initiate or approve work",
+    ),
+    ConfigTrustRule::operator_only(
+        "hooks.queueLabel",
+        PatchClass::Never,
+        "it controls which GitHub requests can initiate or approve work",
+    ),
+    ConfigTrustRule::operator_only(
+        "hooks.allowUsers",
+        PatchClass::Never,
+        "it controls which GitHub requests can initiate or approve work",
+    ),
+    ConfigTrustRule::operator_only(
+        "hooksByRepository",
+        PatchClass::Never,
+        "it controls which GitHub requests can initiate or approve work",
+    ),
     ConfigTrustRule::operator_only(
         "slack",
         PatchClass::Never,
@@ -489,8 +511,8 @@ const CONFIG_TRUST_RULES: &[ConfigTrustRule] = &[
         PatchClass::Never,
         "it names a remote workspace URL and the env var holding its token",
     ),
-    // `signals.sentry.secret` is deliberately ABSENT from this list, for the
-    // same reason `hooks.secret` is: it is the per-repository HMAC key
+    // `signals.sentry.secret` is deliberately ABSENT from this list. It is the
+    // per-repository HMAC key
     // Sentry's inbound webhook signature is checked against, not an
     // outbound endpoint or a containment escape.
     ConfigTrustRule::operator_only(
@@ -567,19 +589,18 @@ const CONFIG_TRUST_RULES: &[ConfigTrustRule] = &[
     ),
     ConfigTrustRule::operator_only(
         "diskFloorBytes",
-        PatchClass::Runtime,
+        PatchClass::Consent,
         "it sets the free-space floor below which the engine blocks a mission; a repository \
          may not set it, but the operator may change it on a running mission",
     ),
     ConfigTrustRule::operator_only(
         "buildOutputDirs",
-        PatchClass::Runtime,
-        "it names worktree directories the engine will delete; a repository may not set it, \
-         but the operator may change it on a running mission",
+        PatchClass::Never,
+        "it names worktree directories the engine will delete and requires an operator file",
     ),
     ConfigTrustRule::operator_only(
         "buildOutputMarginBytes",
-        PatchClass::Runtime,
+        PatchClass::Consent,
         "it tunes when the engine removes build output relative to the disk floor; a \
          repository may not set it, but the operator may change it on a running mission",
     ),
@@ -1000,7 +1021,14 @@ fn walk_runtime_patch(
     let dotted = trail.join(".");
     let normalized = normalize_key_path(&dotted);
 
-    let (class, reason) = classify_patch_key(&normalized);
+    let (class, reason) = if dotted == "orchestrator.backend" && patch.as_str() != Some("claude") {
+        (
+            PatchClass::Consent,
+            "the orchestrator backend controls the mission",
+        )
+    } else {
+        classify_patch_key(&normalized)
+    };
     match class {
         PatchClass::SandboxFloor => {
             if enforce_rank(Some(patch)) >= enforce_rank(base) {
@@ -3184,9 +3212,9 @@ mod tests {
         let merged = apply_validated_patch_from(
             &MissionConfig::default(),
             &serde_json::json!({ "diskFloorBytes": 0 }),
-            PatchSource::Inbox,
+            PatchSource::Operator,
         )
-        .expect("diskFloorBytes must be runtime-patchable from the control inbox");
+        .expect("authenticated operators can tune the disk floor");
         assert_eq!(merged.disk_floor_bytes, Some(0));
     }
 
@@ -3240,15 +3268,28 @@ mod tests {
     }
 
     #[test]
-    fn build_output_config_keys_are_runtime_patchable_by_the_operator() {
-        let merged = apply_validated_patch_from(
-            &MissionConfig::default(),
-            &serde_json::json!({ "buildOutputDirs": ["target"], "buildOutputMarginBytes": 123 }),
-            PatchSource::Inbox,
-        )
-        .expect("buildOutputDirs/buildOutputMarginBytes must be runtime-patchable");
-        assert_eq!(merged.build_output_dirs, vec!["target".to_string()]);
-        assert_eq!(merged.build_output_margin_bytes, Some(123));
+    fn cleanup_paths_require_an_operator_file_and_sensitive_changes_require_consent() {
+        let cfg = MissionConfig::default();
+        for source in [PatchSource::Operator, PatchSource::Inbox] {
+            assert!(apply_validated_patch_from(
+                &cfg,
+                &serde_json::json!({"buildOutputDirs":["target"]}),
+                source
+            )
+            .is_err());
+        }
+        for patch in [
+            serde_json::json!({"diskFloorBytes":0}),
+            serde_json::json!({"buildOutputMarginBytes":123}),
+            serde_json::json!({"allowBelowDefaultWorkerModel":true}),
+            serde_json::json!({"orchestrator":{"backend":"codex"}}),
+        ] {
+            assert!(
+                apply_validated_patch_from(&cfg, &patch, PatchSource::Inbox).is_err(),
+                "{patch}"
+            );
+            apply_validated_patch_from(&cfg, &patch, PatchSource::Operator).unwrap();
+        }
     }
 
     #[test]

@@ -6,6 +6,7 @@
 
 import { useState } from 'react';
 import { api } from '../lib/api';
+import { useRouteAction } from '../lib/useRouteAction';
 import { BACKEND_OPTIONS, EFFORT_OPTIONS, MODEL_PLACEHOLDERS } from '../lib/format';
 import { missionHash, repoHash } from '../lib/routes';
 import type { AgentBackend } from '../lib/types';
@@ -54,6 +55,7 @@ export function NewMission() {
   const [goal, setGoal] = useState('');
   const [overrides, setOverrides] = useState(EMPTY_OVERRIDES);
   const [allowBelowDefaultWorkerModel, setAllowBelowDefaultWorkerModel] = useState(false);
+  const startCreation = useRouteAction();
   const [creating, setCreating] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -64,16 +66,21 @@ export function NewMission() {
   const create = async () => {
     const trimmed = goal.trim();
     if (trimmed === '' || creating) return;
+    const creation = startCreation();
+    if (!creation) return;
     setCreating(true);
     setError(null);
     try {
       const { id } = await api.createMission(
         trimmed,
         buildConfigPatch(overrides, allowBelowDefaultWorkerModel),
+        creation.scope,
       );
-      window.location.hash = missionHash(id);
+      if (creation.current()) window.location.hash = missionHash(id);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      if (creation.current()) setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      creation.finish();
       setCreating(false);
     }
   };

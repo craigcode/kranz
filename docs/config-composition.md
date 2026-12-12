@@ -325,15 +325,11 @@ neither can strip a safety floor, so they are not findings:
 - **`diskFloorBytes`**: the free-space floor, in bytes, on the integration
   worktree's volume. When no config file sets it, `config::load` applies
   `disk_footprint::DEFAULT_DISK_FLOOR_BYTES` (5 GiB); `0` disables the
-  check. A config built in code without the key has no floor. Refused from the project layer (a repository could otherwise
-  switch off its own disk safeguard), but runtime-patchable by an operator
-  on a running mission (`PatchClass::Runtime` in
-  `crates/engine/src/config.rs`'s `CONFIG_TRUST_RULES`) through
-  `POST /api/missions/<id>/control` with body
-  `{"kind":"config-change","patch":{"diskFloorBytes":<bytes>}}`. Editing the
-  config file only shapes future missions, not one already running. Checked
-  at milestone boundaries (`crates/engine/src/disk_footprint.rs`); falling
-  below the floor blocks the milestone with `BlockCause::Disk`.
+  check. A config built in code without the key has no floor. Only the
+  operator can set this value before mission creation. The project and the
+  control inbox cannot change it. At a milestone boundary, free space below
+  the floor blocks the milestone with `BlockCause::Disk`. Free space and
+  resume with `kranz run --mission <id>`.
 - **`buildOutputDirs`**: worktree-relative directories (e.g. `target`) the
   engine may delete to reclaim disk space. Default empty, which turns the
   feature off entirely. Each entry is validated
@@ -345,11 +341,8 @@ neither can strip a safety floor, so they are not findings:
   invalid entry is refused at config load, and the removal step
   independently re-validates each entry before touching it. Operator-only — refused from the project
   layer (a repository must not name its own directories for the engine to
-  delete), but runtime-patchable by an operator on a running mission
-  (`PatchClass::Runtime` in `crates/engine/src/config.rs`'s
-  `CONFIG_TRUST_RULES`) through `POST /api/missions/<id>/control` with body
-  `{"kind":"config-change","patch":{"buildOutputDirs":["target"]}}`, or set
-  in `~/.kranz/config.json` for future missions. At milestone start and at
+  delete). Set the list in `~/.kranz/config.json` before mission creation.
+  Runtime changes are refused. At milestone start and at
   the top of each validation round, when this list is non-empty and the
   active tree is this mission's own integration worktree (never the primary
   checkout), the engine probes free space on that worktree's volume and,
@@ -378,10 +371,37 @@ neither can strip a safety floor, so they are not findings:
   when measured free space is below `diskFloorBytes + buildOutputMarginBytes`
   (so with a `0` floor, below the margin alone). When unset,
   `disk_footprint::DEFAULT_BUILD_OUTPUT_MARGIN_BYTES` (15 GiB) applies.
-  Operator-only with the same refusal/patch shape as `buildOutputDirs` —
-  refused from the project layer, runtime-patchable through
-  `POST /api/missions/<id>/control` with body
-  `{"kind":"config-change","patch":{"buildOutputMarginBytes":<bytes>}}`.
+  Like `diskFloorBytes` this requires operator consent. Changes through a
+  project file or a control-inbox command are refused.
+
+### Runtime consent and webhooks
+
+The engine applies the same restrictions when it drains the inbox as
+when REST or Slack previews a request. The inbox cannot lower the worker
+model floor with `allowBelowDefaultWorkerModel` or set `orchestrator.backend`
+to anything except `claude`. Set protected preferences in the operator
+file before starting a mission.
+
+GitHub hook credentials, allowed users, trigger labels and automatic queue
+approval belong in `~/.kranz/config.json`. Move those keys out of project
+files. A repository can still lower its CI draft limit. To keep keys
+separate, use canonical absolute paths in the operator file.
+
+```json
+{
+  "hooksByRepository": {
+    "/srv/projects/example": {
+      "secret": "<replace with the GitHub webhook secret>",
+      "allowUsers": ["project-reviewer"],
+      "autoQueue": false
+    }
+  }
+}
+```
+
+Repository entries override the global `hooks` defaults. For a multi-repo
+server, omit a global secret to keep unmatched repositories closed.
+Blank labels or secrets fail validation.
 
 ## Findings and dispositions
 

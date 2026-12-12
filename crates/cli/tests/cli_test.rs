@@ -1239,6 +1239,33 @@ fn corpus_export_all_aggregates_and_skips_unreadable_missions() {
 }
 
 #[test]
+fn both_exports_refuse_rolled_back_validation_and_skip_only_that_mission_in_all() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+    write_corpus_mission(repo, "m-current");
+    write_corpus_mission(repo, "m-old");
+    // The prefix alone still contains a passing validation and can be
+    // folded. Only the independent snapshot remembers the missing tail.
+    let paths = kranz_engine::paths::MissionPaths::new(repo, "m-old");
+    let mut state = commands::load_state(repo, "m-old").unwrap();
+    state.last_seq += 1;
+    kranz_engine::reducer::write_snapshot(&state, &paths.state_file()).unwrap();
+    for result in [
+        commands::cmd_export_traces(repo, "m-old"),
+        commands::cmd_export_corpus(repo, "m-old"),
+    ] {
+        let error = result.unwrap_err();
+        assert!(format!("{error:#}").contains("the last snapshot"));
+    }
+    let traces = commands::cmd_export_traces(repo, "m-current").unwrap();
+    let corpus = commands::cmd_export_corpus(repo, "m-current").unwrap();
+    assert_eq!(traces.lines().count(), 1);
+    assert_eq!(corpus.lines().count(), 3);
+    assert_eq!(commands::cmd_export_traces_all(repo), traces);
+    assert_eq!(commands::cmd_export_corpus_all(repo), corpus);
+}
+
+#[test]
 fn status_icons_cover_terminal_states() {
     // Blocked milestone ✖, failed feature ✗, skipped feature ⊘.
     let tmp = tempfile::tempdir().unwrap();

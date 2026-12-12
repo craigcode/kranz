@@ -121,10 +121,19 @@ pub fn create_or_update_proposal(
         if !md_path.exists() {
             break;
         }
+        // Serialize the occurrence edit with consent and draft reservation.
+        // Re-read after locking so it cannot put an old marker back.
+        let _guard = Ticket::lock_status(repo_root, &chosen_slug)?;
         let existing = Ticket::load(&md_path)?;
         let state = Ticket::read_state(repo_root, &chosen_slug);
-        let same_signal_identity = existing.context.contains(&expected_fp_line)
-            && existing.context.contains(&expected_src_line);
+        let same_signal_identity = existing
+            .context
+            .lines()
+            .any(|line| line == expected_fp_line)
+            && existing
+                .context
+                .lines()
+                .any(|line| line == expected_src_line);
         if same_signal_identity
             && existing.is_unconsented_signal_proposal()
             && state == TicketState::New
@@ -312,7 +321,16 @@ pub fn consent_signal_proposal(
         ));
     }
 
-    let ticket = resolve_signal_ticket(repo_root, slug_or_signal_id)?;
+    let selected = resolve_signal_ticket(repo_root, slug_or_signal_id)?;
+    let _guard = Ticket::lock_status(repo_root, &selected.slug)?;
+    let ticket = Ticket::load(&Ticket::md_path(repo_root, &selected.slug))?;
+    if ticket.signal != selected.signal
+        || (ticket.signal.is_none() && ticket.signal_proposal.is_none())
+    {
+        return Err(EngineError::InvalidState(
+            "signal proposal changed during consent".into(),
+        ));
+    }
     let signal_id = ticket
         .signal
         .clone()
@@ -379,6 +397,50 @@ fn resolve_signal_ticket(repo_root: &Path, slug_or_signal_id: &str) -> Result<Ti
             )));
         }
     }
+    // Each delivery gets its own id. A deduplicated delivery points at a
+    // ticket that retained its original id. Resolve the alias only through
+    // signed proposals and never transfer consent to a reused ticket slug.
+    let entries = SignalLedger::read_entries(repo_root)?;
+    let mut matched = None;
+    for entry in &entries {
+        if let SignalRecordKind::Proposed {
+            signal_id,
+            ticket_slug,
+            fingerprint,
+            ..
+        } = &entry.record
+        {
+            if signal_id != slug_or_signal_id {
+                continue;
+            }
+            if matched.is_some_and(|prior| prior != (ticket_slug, fingerprint)) {
+                return Err(EngineError::InvalidState(format!(
+                    "signal '{slug_or_signal_id}' has multiple proposals; specify the ticket slug"
+                )));
+            }
+            matched = Some((ticket_slug, fingerprint));
+        }
+    }
+    if let Some((slug, fingerprint)) = matched {
+        Ticket::ensure_valid_slug(slug)?;
+        let ticket = Ticket::load(&Ticket::md_path(repo_root, slug))?;
+        let original = entries.iter().find_map(|entry| match &entry.record {
+            SignalRecordKind::Proposed {
+                signal_id,
+                ticket_slug,
+                fingerprint: fp,
+                ..
+            } if ticket_slug == slug && fp == fingerprint => Some(signal_id),
+            _ => None,
+        });
+        if ticket.signal.as_ref() != original {
+            return Err(EngineError::InvalidState(format!(
+                "ticket '{slug}' no longer matches signal '{slug_or_signal_id}'"
+            )));
+        }
+        return Ok(ticket);
+    }
+    // Legacy signal tickets may predate the first Proposed record.
     for t in Ticket::list(repo_root) {
         if t.signal.as_deref() == Some(slug_or_signal_id) {
             return Ok(t);
@@ -471,6 +533,10 @@ pub fn ingest_verified_signal_for_repo<S: SignalSource>(
         });
     }
 
+    // Keep occurrence calculation and proposal publication together. This
+    // lock is independent of the short in-memory replay check and is only
+    // taken for authenticated, normalized, correctly routed deliveries.
+    let _intake = SignalLedger::lock_intake(repo_root)?;
     let (received_entry, _raw_sha) = SignalLedger::record_received(
         repo_root,
         source.source_id(),

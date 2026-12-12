@@ -1939,6 +1939,64 @@ fn a_reviewed_mission_must_be_the_one_the_ticket_records() {
 }
 
 #[test]
+fn queue_and_redraft_have_only_one_winner() {
+    for reviewed in [false, true] {
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        let path = Ticket::scaffold(root, "race", "Race", Some("Goal"), None).unwrap();
+        let ticket = Ticket::load(&path).unwrap();
+        Ticket::record_mission(root, "race", "m-current").unwrap();
+        Ticket::write_state(root, "race", TicketState::Review, None).unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        let (approval, reservation) = std::thread::scope(|scope| {
+            let approve = scope.spawn(|| {
+                barrier.wait();
+                if reviewed {
+                    deps::approve_reviewed_ticket(root, "race", Some("m-current"), false)
+                } else {
+                    deps::approve_ticket(root, "race", None, false)
+                }
+            });
+            barrier.wait();
+            let reservation = ticket.reserve_draft(root, "m-new");
+            (approve.join().unwrap(), reservation)
+        });
+        assert_ne!(approval.is_ok(), reservation.is_ok());
+        if let Ok(approved) = approval {
+            assert_eq!(approved.mission_id, "m-current");
+            assert_eq!(Ticket::read_state(root, "race"), TicketState::Queued);
+            assert_eq!(
+                Ticket::mission_for(root, "race").as_deref(),
+                Some("m-current")
+            );
+            assert_eq!(queue::list(root).len(), 1);
+            assert!(queue::contains(root, "m-current"));
+        } else {
+            assert_eq!(Ticket::read_state(root, "race"), TicketState::Drafting);
+            assert_eq!(Ticket::mission_for(root, "race").as_deref(), Some("m-new"));
+            assert!(queue::list(root).is_empty());
+        }
+        drop(reservation);
+    }
+}
+
+#[test]
+fn queue_write_failure_restores_review_and_prior_link() {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    Ticket::scaffold(root, "retry", "Retry", None, None).unwrap();
+    Ticket::record_mission(root, "retry", "m-current").unwrap();
+    Ticket::write_state(root, "retry", TicketState::Review, Some("prior".into())).unwrap();
+    let before = fs::read(Ticket::tickets_dir(root).join("retry.status")).unwrap();
+    fs::write(queue::queue_dir(root), "not a directory").unwrap();
+    assert!(deps::approve_ticket(root, "retry", None, false).is_err());
+    assert_eq!(
+        fs::read(Ticket::tickets_dir(root).join("retry.status")).unwrap(),
+        before
+    );
+}
+
+#[test]
 fn defer_until_queue_force_overrides() {
     let repo = tempfile::tempdir().unwrap();
     let root = repo.path();

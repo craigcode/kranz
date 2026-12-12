@@ -11,7 +11,6 @@
 
 use crate::error::Result;
 use crate::orchestrator::{MissionEngine, PlanRequest};
-use crate::queue::{self, QueueEntry};
 use crate::ticket::{ReservedDraft, Ticket, TicketState};
 use crate::types::Plan;
 use std::path::Path;
@@ -295,20 +294,20 @@ fn approve(
     seed_reply: Option<String>,
 ) -> Result<DraftDrive> {
     let approved_plan = plan.clone();
+    ticket.record_signal_origin(repo, engine)?;
     engine.approve_plan(plan)?;
     let mission_branch = engine.state().mission.mission_branch.clone();
 
     if then_enqueue {
-        queue::enqueue(
-            repo,
-            QueueEntry {
-                mission_id: mission_id.to_string(),
-                ticket_slug: Some(slug.to_string()),
-                priority: ticket.priority,
-                seq: 0, // assigned by enqueue
-            },
-        )?;
-        Ticket::write_state(repo, slug, TicketState::Queued, None)?;
+        let _guard = Ticket::lock_status(repo, slug)?;
+        if Ticket::read_state(repo, slug) != TicketState::Drafting
+            || Ticket::mission_for(repo, slug).as_deref() != Some(mission_id)
+        {
+            return Err(crate::error::EngineError::InvalidState(format!(
+                "ticket '{slug}' no longer belongs to draft {mission_id}"
+            )));
+        }
+        Ticket::enqueue_locked(repo, slug, mission_id.to_string(), ticket.priority)?;
         Ok(DraftDrive {
             outcome: DraftOutcome::Enqueued {
                 mission_id: mission_id.to_string(),

@@ -4,16 +4,17 @@
 // selected. Every ticket is a row; every mission with no originating ticket
 // ("kranz new") is also a row, so nothing in progress is hidden.
 
-import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import { useKranzStore } from '../lib/store';
 import { RunQueueButton } from './RunQueueButton';
 import { api } from '../lib/api';
+import { useRouteAction } from '../lib/useRouteAction';
 import { renderMarkdown } from '../lib/markdown';
 import { visible } from '../lib/presentation';
 import { buildRows, type Row } from '../lib/pipelineRows';
 import { pipelineStage, primaryAction, parseEstimateFromPlanMd } from '../lib/pipelineStage';
 import { LENSES, filterLensRows, landedCount, type Lens } from '../lib/lensFilter';
-import { missionHash, repoHash, repoIdFromHash, ticketHash } from '../lib/routes';
+import { missionHash, repoHash, ticketHash } from '../lib/routes';
 import { OutcomesPanel } from './OutcomesPanel';
 import { FlightSurgeonPanel } from './FlightSurgeonPanel';
 import { SignalsPanel } from './SignalsPanel';
@@ -222,9 +223,7 @@ function DeleteMissionControl({ missionId }: { missionId: string }) {
  *  seeded with the finished mission's report as context, then routes to the
  *  new ticket's row. */
 function IterateControl({ missionId, className }: { missionId: string; className: string }) {
-  const repoId = useKranzStore((s) => s.repoId);
-  const pending = useRef<AbortController | null>(null);
-  useLayoutEffect(() => () => pending.current?.abort(), [repoId, missionId]);
+  const startCreation = useRouteAction(missionId);
   const [open, setOpen] = useState(false);
   const [direction, setDirection] = useState('');
   const [submitting, setSubmitting] = useState(false);
@@ -232,14 +231,10 @@ function IterateControl({ missionId, className }: { missionId: string; className
 
   const submit = async () => {
     const trimmed = direction.trim();
-    const route = window.location.hash;
-    if (trimmed === '' || repoIdFromHash(route) !== repoId || pending.current) return;
-    const controller = new AbortController();
-    pending.current = controller;
-    const scope = { repoId, signal: controller.signal };
-    const cancel = () => controller.abort();
-    const current = () => !scope.signal.aborted && route === window.location.hash;
-    window.addEventListener('hashchange', cancel);
+    if (!trimmed) return;
+    const creation = startCreation();
+    if (!creation) return;
+    const { scope, current } = creation;
     setSubmitting(true);
     setError(null);
     try {
@@ -262,8 +257,7 @@ function IterateControl({ missionId, className }: { missionId: string; className
     } catch (err) {
       if (current()) setError(err instanceof Error ? err.message : String(err));
     } finally {
-      window.removeEventListener('hashchange', cancel);
-      pending.current = null;
+      creation.finish();
       setSubmitting(false);
     }
   };

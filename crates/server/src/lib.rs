@@ -350,13 +350,13 @@ fn router_with_serve_options(
         .route("/api/read-token", get(read_token).with_state(exchange_gate));
 
     // The unscoped compatibility alias shares capacity with its scoped repo.
-    let mut repo_reads = std::collections::HashMap::new();
+    let mut repo_work = std::collections::HashMap::new();
     for context in multi_host.contexts() {
         let prefix = format!("/api/repos/{}", context.id());
         match context.host().cloned() {
             Some(host) => {
-                let reads = read_work::ReadWork::default();
-                repo_reads.insert(context.id().to_string(), reads.clone());
+                let work = read_work::RepoWork::default();
+                repo_work.insert(context.id().to_string(), work.clone());
                 repos = repos.nest(
                     &prefix,
                     repo_context_router(
@@ -364,7 +364,7 @@ fn router_with_serve_options(
                         host,
                         bind_addr,
                         bind_is_loopback,
-                        reads,
+                        work,
                         gate.clone(),
                     ),
                 );
@@ -387,7 +387,7 @@ fn router_with_serve_options(
     if let Some(context) = multi_host.compatibility_context() {
         match context.host().cloned() {
             Some(host) => {
-                let reads = repo_reads
+                let work = repo_work
                     .entry(context.id().to_string())
                     .or_default()
                     .clone();
@@ -398,7 +398,7 @@ fn router_with_serve_options(
                         host,
                         bind_addr,
                         bind_is_loopback,
-                        reads,
+                        work,
                         gate.clone(),
                     ),
                 );
@@ -544,7 +544,7 @@ fn repo_context_router(
     host: Arc<MissionHost>,
     bind_addr: Option<SocketAddr>,
     bind_is_loopback: bool,
-    reads: read_work::ReadWork,
+    work: read_work::RepoWork,
     gate: TokenGate,
 ) -> Router {
     let state = Arc::new(ServerState {
@@ -555,7 +555,9 @@ fn repo_context_router(
     });
     repo_api_routes(gate)
         .layer(axum::Extension(context))
-        .layer(axum::Extension(reads))
+        .layer(axum::Extension(work.reads))
+        .layer(axum::Extension(work.writes))
+        .layer(axum::Extension(work.live))
         .with_state(state)
 }
 

@@ -114,17 +114,19 @@ license notices. `kranz licenses` prints the bundled project, Rust dependency,
 and dashboard notices.
 
 **Windows host preparation.** Validators and contract commands run inside an
-AppContainer sandbox, which needs a one-time host step. From an elevated
-PowerShell:
+AppContainer sandbox, which needs host preparation after each reboot. Verify
+the release or build the reviewed source in a regular shell first. In an
+elevated PowerShell, use the full path to your trusted executable.
 
 ```powershell
-kranz sandbox-prepare --target C:\
+& 'C:\Program Files\Kranz\kranz.exe' sandbox-prepare --target C:\
 ```
 
 It adds two read-only metadata entries to the drive root and to the parent of
 your user profile, and resets the null device's permissions. Run it again
 after each reboot, because Windows resets the null device at boot. `kranz
 ready` and `kranz exec` report missing preparation before a mission starts.
+For a source build, see the [Windows preparation wrapper](docs/scoping/m7-windows-containment.md#preparing-a-windows-host-from-source).
 
 **From source.** To build the current public repository:
 

@@ -64,7 +64,13 @@ case "${1:-} ${2:-}" in
         ;;
     "bd show")
         SHOW_ID=${3:-}
-        if [ "$SHOW_ID" = "rig-1" ]; then
+        if [ "$SHOW_ID" = "uncertain" ]; then
+            if [ ! -e "$STATUS_FILE.unknown" ]; then
+                : > "$STATUS_FILE.unknown"
+                exit 1
+            fi
+            printf '%s\n' '{"status":"in_progress"}'
+        elif [ "$SHOW_ID" = "rig-1" ]; then
             STATUS=$(cat "$STATUS_FILE")
             jq -n --arg status "$STATUS" '{id:"rig-1",title:"Gas City bead: victim",description:"exercise native dispatch",acceptance_criteria:"mission completes",labels:["kranz"],status:$status,external_ref:"",updated_at:"2020-01-01T00:00:00Z",comments:[]}'
         else
@@ -393,6 +399,60 @@ GC_CITY="$CITY" KRANZ_NATIVE_QUEUE=0 KRANZ_SPOOL="$SPOOL" \
     fail deferred "swept terminal entry" "receipt remains"
 echo "WORKER-DEFERRED: PASS (terminal receipt reconciled)"
 
+# An unknown recovery lookup must leave its receipt quarantined even if
+# the next lookup would succeed. A healthy neighbor can still be drained.
+LEGACY_BIN="$SANDBOX/legacy-bin"
+mkdir "$LEGACY_BIN"
+cp "$BIN_DIR/kranz-city-worker" "$LEGACY_BIN/"
+cat > "$LEGACY_BIN/kranz-run-bead" <<'RUN_STUB'
+#!/bin/sh
+printf '%s\n' "$2" >> "$STATUS_FILE.calls"
+if [ "${FAIL_DEFER:-}" = "" ]; then
+    printf '%s\n' closed > "$STATUS_FILE"
+fi
+RUN_STUB
+cat > "$LEGACY_BIN/mv" <<'MV_STUB'
+#!/bin/sh
+if [ "$1" = "$KRANZ_SPOOL/b.json" ] && [ "${FAIL_DEFER:-}" = 1 ]; then
+    exit 1
+fi
+exec /bin/mv "$@"
+MV_STUB
+chmod +x "$LEGACY_BIN/kranz-run-bead" "$LEGACY_BIN/mv"
+rollback_worker() {
+    GC_CITY="$CITY" KRANZ_NATIVE_QUEUE=0 KRANZ_SPOOL="$SPOOL" PATH="$LEGACY_BIN:$PATH" \
+        "$LEGACY_BIN/kranz-city-worker" --once
+}
+printf '%s\n' '{"id":"uncertain","rigDir":"test"}' > "$SPOOL/a.json"
+: > "$SPOOL/a.inflight"
+printf '%s\n' '{"id":"rig-1","rigDir":"test"}' > "$SPOOL/b.json"
+printf '%s\n' in_progress > "$STATUS_FILE"
+rollback_worker
+[ -f "$SPOOL/a.inflight" ] && [ -f "$SPOOL/a.json" ] && [ -f "$STATUS_FILE.unknown" ] &&
+    [ ! -e "$SPOOL/b.json" ] && [ "$(cat "$STATUS_FILE.calls")" = "rig-1" ] ||
+    fail recovery "only the healthy neighbor drained" "$(cat "$STATUS_FILE.calls")"
+echo "WORKER-RECOVERY: PASS (unknown receipt skipped, neighbor drained)"
+
+# Failed receipt renames must remain quarantined across restart, even
+# when the brief already moved and City still reports in_progress.
+printf '%s\n' '{"id":"rig-1","rigDir":"test"}' > "$SPOOL/b.json"
+: > "$SPOOL/b.md"
+: > "$STATUS_FILE.calls"
+printf '%s\n' in_progress > "$STATUS_FILE"
+CODE=0
+FAIL_DEFER=1 rollback_worker || CODE=$?
+[ "$CODE" -eq 75 ] && [ -f "$SPOOL/b.md.deferred" ] && [ -f "$SPOOL/b.json" ] &&
+    [ -f "$SPOOL/b.inflight" ] && [ -f "$SPOOL/b.deferred" ] ||
+    fail defer-rename "temporary error and preserved markers" "$CODE"
+rollback_worker
+[ -f "$SPOOL/b.json" ] && [ "$(cat "$STATUS_FILE.calls")" = "rig-1" ] ||
+    fail defer-restart "one run and preserved receipt" "$(cat "$STATUS_FILE.calls")"
+printf '%s\n' closed > "$STATUS_FILE"
+rollback_worker
+[ ! -e "$SPOOL/b.json" ] && [ ! -e "$SPOOL/b.md.deferred" ] && [ ! -e "$SPOOL/b.inflight" ] ||
+    fail defer-recovery "swept partial deferral" "receipt remains"
+echo "WORKER-RENAME: PASS (partial deferral survives a restart without replay)"
+
 # Signal real idle workers with bounded waits. Starting them through an
 # asynchronous shell list would cause SIGINT to be inherited as ignored.
 cat > "$STUB_BIN/sleep" <<'SLEEP_STUB'
@@ -403,6 +463,7 @@ SLEEP_STUB
 chmod +x "$STUB_BIN/sleep"
 GC_CITY="$CITY" KRANZ_RIG_DIR="$RIG_DIR" KRANZ_SPOOL="$SPOOL" \
     python3 - "$BIN_DIR/kranz-city-worker" <<'PY'
+import fcntl
 import os
 import signal
 import subprocess
@@ -413,6 +474,23 @@ from pathlib import Path
 spool = Path(os.environ["KRANZ_SPOOL"])
 idle = spool / ".idle"
 native_lock = Path(os.environ["GC_CITY"]) / ".gc/.kranz-worker-lock"
+# Hold the acquisition guard at the exact point a second stale-lock
+# contender would otherwise inspect and remove the first one's holder.
+stale = spool / ".worker-lock"
+stale.mkdir()
+holder = stale / "holder"
+holder.write_text("999999999 dead-holder\n")
+env = dict(os.environ, KRANZ_NATIVE_QUEUE="0", IDLE_MARKER=str(idle))
+with (spool / ".worker-lock.acquire").open("a") as guard:
+    fcntl.flock(guard, fcntl.LOCK_EX)
+    subprocess.run([sys.argv[1], "--once"], env=env, check=True, timeout=5)
+    if not holder.exists():
+        raise RuntimeError("second contender entered stale-lock recovery")
+subprocess.run([sys.argv[1], "--once"], env=env, check=True, timeout=5)
+if stale.exists():
+    raise RuntimeError("stale lock was not reclaimed after guard release")
+print("WORKER-CONTENTION: PASS (stale takeover serialized)")
+
 for native, sig, replaced in [(0, signal.SIGINT, False), (1, signal.SIGTERM, False), (1, signal.SIGTERM, True)]:
     lock = native_lock if native else spool / ".worker-lock"
     env = dict(os.environ, KRANZ_NATIVE_QUEUE=str(native), IDLE_MARKER=str(idle))

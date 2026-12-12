@@ -837,9 +837,9 @@ pub struct ContainerSpec {
     /// non-empty egress list. `None` for every other posture. The runner sets
     /// this only after the relay and authenticated host proxy are ready.
     pub network: Option<String>,
-    /// Daemon-owned worker container name paired with `network`. Naming lets
-    /// boundary teardown force-remove the worker after a killed runtime
-    /// client or timeout; `None` for postures without the per-run boundary.
+    /// Worker container name paired with `network`. The pair supplies the
+    /// per-boundary label used for verified teardown after a client timeout.
+    /// `None` for postures without the per-run boundary.
     pub name: Option<String>,
 }
 
@@ -980,7 +980,7 @@ pub(crate) fn validate_sandbox_container_inputs(
 /// relay's 64 (a `cargo build -j` or an `npm ci` legitimately forks wide)
 /// but finite: without it a fork bomb inside the container takes the HOST
 /// down, since the container shares the host's pid resources.
-const CONTAINER_PIDS_LIMIT: &str = "512";
+pub(crate) const CONTAINER_PIDS_LIMIT: u32 = 512;
 
 /// `run --rm -i --read-only` plus the hardening the egress relay already
 /// gets — the shared prologue: the writable set is exactly the declared
@@ -1238,7 +1238,7 @@ fn try_push_authority_masks(
 
     // These paths remain readable but immutable. Never stack a host bind
     // over a private authority view, which would restore hidden content.
-    let _ = crate::sandbox::ensure_writable_git_metadata_subdirs(inputs);
+    crate::sandbox::ensure_writable_git_metadata_subdirs(inputs).map_err(|e| e.to_string())?;
     let writes = crate::sandbox::authority_write_denies(inputs);
     let git = crate::sandbox::git_metadata_write_denies(inputs);
     for path in writes
@@ -1394,13 +1394,12 @@ fn try_push_toolchain_caches(
     ] {
         let host = if let Some(isolated) = &validated_isolated {
             Some(isolated.join(default_subdir))
+        } else if var == "CARGO_HOME" {
+            crate::agent_env::contract_cargo_cache_source()
         } else {
             std::env::var_os(var)
                 .map(std::path::PathBuf::from)
-                .or_else(|| {
-                    std::env::var_os("HOME")
-                        .map(|h| std::path::PathBuf::from(h).join(default_subdir))
-                })
+                .or_else(|| crate::agent_env::operator_home().map(|h| h.join(default_subdir)))
         };
         if let Some(host) = host {
             if global
@@ -1521,7 +1520,12 @@ pub(crate) fn try_container_run_args(
     try_push_toolchain_caches(&mut out, ToolchainMount::Session)?;
     try_push_authority_masks(&mut out, inputs)?;
     if inputs.enforce == crate::types::SandboxEnforce::FsNet && !inputs.egress.is_empty() {
-        if let (Some(network), Some(_)) = (&spec.network, proxy_url) {
+        let boundary = spec.network.as_ref().and_then(|network| {
+            crate::container_egress::worker_boundary_label(network, spec.name.as_deref())
+                .map(|label| (network, label))
+        });
+        if let (Some((network, label)), Some(_)) = (boundary, proxy_url) {
+            out.extend(["--label".to_string(), label]);
             out.push("--network".to_string());
             out.push(network.clone());
             push_network(&mut out, inputs, proxy_url);
@@ -2178,8 +2182,9 @@ mod tests {
         let mut inputs = inputs(SandboxEnforce::FsNet);
         inputs.egress = vec!["crates.io:443".to_string()];
         let mut spec = spec();
-        spec.network = Some("kranz-egress-test".to_string());
-        spec.name = Some("kranz-egress-worker-test".to_string());
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        spec.network = Some(format!("kranz-egress-{id}"));
+        spec.name = Some(format!("kranz-egress-worker-{id}"));
         let args = container_run_args(
             &inputs,
             &spec,
@@ -2190,14 +2195,28 @@ mod tests {
 
         assert!(
             args.windows(2)
-                .any(|w| w[0] == "--network" && w[1] == "kranz-egress-test"),
+                .any(|w| w[0] == "--network" && w[1] == format!("kranz-egress-{id}")),
             "proxy-routed fs+net must use the per-run internal network: {args:?}"
         );
         assert!(
             args.windows(2)
-                .any(|w| w[0] == "--name" && w[1] == "kranz-egress-worker-test"),
+                .any(|w| w[0] == "--name" && w[1] == format!("kranz-egress-worker-{id}")),
             "the daemon-owned worker must be named for timeout teardown: {args:?}"
         );
+        assert!(args
+            .windows(2)
+            .any(|w| w[0] == "--label" && w[1] == format!("com.kranz.boundary-id={id}")));
+        spec.name = Some("kranz-egress-worker-mismatched".into());
+        let mismatch = container_run_args(
+            &inputs,
+            &spec,
+            Path::new("claude"),
+            &[],
+            Some("http://kranz-egress:3128"),
+        );
+        assert!(mismatch
+            .windows(2)
+            .any(|w| w[0] == "--network" && w[1] == "none"));
         for var in ["HTTPS_PROXY", "HTTP_PROXY"] {
             assert!(
                 args.windows(2)
@@ -2491,7 +2510,7 @@ mod tests {
             .any(|w| w[0] == "--security-opt" && w[1] == "no-new-privileges"));
         assert!(args
             .windows(2)
-            .any(|w| w[0] == "--pids-limit" && w[1] == CONTAINER_PIDS_LIMIT));
+            .any(|w| w[0] == "--pids-limit" && w[1] == CONTAINER_PIDS_LIMIT.to_string()));
         #[cfg(unix)]
         {
             // The owner of the rw session mount, so container writes land as
@@ -2547,6 +2566,29 @@ mod tests {
             out.windows(2)
                 .any(|w| w[0] == "-e" && w[1] == format!("CARGO_HOME={root}")),
             "session mode must forward the cache-only CARGO_HOME: {out:?}"
+        );
+    }
+
+    #[test]
+    fn container_gate_rejects_unprotectable_git_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut plan = inputs(SandboxEnforce::Fs);
+        plan.session_cwd = dir.path().join("session");
+        plan.mission_dir = dir.path().join("mission");
+        plan.tmpdir = dir.path().join("scratch");
+        plan.extra_write.clear();
+        let git = plan.session_cwd.join(".git");
+        for path in [&git, &plan.mission_dir, &plan.tmpdir] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        std::fs::write(git.join("config"), "[core]\nrepositoryformatversion = 0\n").unwrap();
+        std::fs::write(git.join("hooks"), "not a directory").unwrap();
+        let error =
+            try_container_gate_run_args(&plan, &spec(), "true", &Default::default(), "test")
+                .unwrap_err();
+        assert!(
+            error.contains("cannot protect Git metadata directory"),
+            "{error}"
         );
     }
 

@@ -66,6 +66,7 @@ thread, CLI) — the escalation mail says where.
 2. Copy `orders/kranz-dispatch.toml` into your city's `orders/`, set
    `KRANZ_NATIVE_QUEUE=1` for the order and supervised worker, optionally pin
    `KRANZ_RIG_DIR`, and put the pack's `bin/` plus `kranz` and `jq` on PATH.
+   Worker startup also requires `flock` or `python3` for exclusive lock recovery.
 3. Create work: `gc bd create "<goal>" --context "..." --acceptance "..."
    --label kranz`; the `bead.created` event fires `kranz-dispatch`
    instantly. A re-readied bead (reopened then refined) and a dead claim in

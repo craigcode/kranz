@@ -342,6 +342,13 @@ impl SignalLedger {
         Ok((signals_dir, raw_dir))
     }
 
+    /// Serialize the verified intake sequence across threads and hosts serving
+    /// this checkout. Individual ledger operations still take their own lock.
+    pub(super) fn lock_intake(repo_root: &Path) -> Result<std::fs::File> {
+        let (signals_dir, _) = Self::open_signals_dirs(repo_root, true)?;
+        crate::paths::acquire_runtime_lock(&signals_dir, "intake.lock", LOCK_WAIT)
+    }
+
     /// Record a verified raw signal payload and append a `Received` ledger
     /// entry atomically under `.kranz/signals/ledger.lock`.
     pub fn record_received(
@@ -703,7 +710,9 @@ impl SignalLedger {
             }
             if sealed.m.is_none()
                 && (floor.is_some_and(|f| sealed.entry.seq >= f)
-                    || matches!(sealed.entry.record, SignalRecordKind::Consented { .. }))
+                    // Both receipts and the delivery-to-ticket mappings
+                    // consulted at consent time require signed provenance.
+                    || matches!(sealed.entry.record, SignalRecordKind::Consented { .. } | SignalRecordKind::Proposed { .. }))
             {
                 return Err(EngineError::LogCorruption(format!(
                     "signal ledger missing MAC at seq {} (seal floor {:?})",

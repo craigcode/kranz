@@ -2073,33 +2073,26 @@ fn render_status_body(state: &MissionState) -> String {
 /// approve→queue path.
 pub(crate) fn approve_mission(repo_root: &Path, mission_id: &str) -> Result<()> {
     use kranz_engine::queue::{self, QueueEntry};
-    use kranz_engine::ticket::{Ticket, TicketState};
+    use kranz_engine::ticket::Ticket;
 
     // Reverse-lookup the ticket that recorded this mission at draft time so
     // `/kranz approve m-…` advances the same pipeline state as `/kranz queue
     // <slug>` (Queued → Running → Done via drain).
-    let ticket_slug = Ticket::slug_for_mission(repo_root, mission_id);
-    let priority = ticket_slug
-        .as_deref()
-        .and_then(|slug| {
-            let path = Ticket::tickets_dir(repo_root).join(format!("{slug}.md"));
-            Ticket::load(&path).ok().map(|t| t.priority)
-        })
-        .unwrap_or(2);
+    if let Some(slug) = Ticket::slug_for_mission(repo_root, mission_id) {
+        // Recheck the link under the draft lock. A re-draft can replace it
+        // after the reverse lookup, even while this Slack card is visible.
+        kranz_engine::deps::approve_reviewed_ticket(repo_root, &slug, Some(mission_id), false)?;
+        tracing::info!(mission = %mission_id, ticket = %slug, "approved+queued from Slack");
+        return Ok(());
+    }
     let entry = QueueEntry {
         mission_id: mission_id.to_string(),
-        ticket_slug: ticket_slug.clone(),
-        priority,
+        ticket_slug: None,
+        priority: 2,
         seq: 0, // assigned by enqueue
     };
     queue::enqueue(repo_root, entry).context("enqueue approved mission")?;
-    if let Some(slug) = &ticket_slug {
-        // Only Review → Queued; don't stomp Running/Done on a re-queue no-op.
-        if Ticket::read_state(repo_root, slug) == TicketState::Review {
-            Ticket::write_state(repo_root, slug, TicketState::Queued, None)?;
-        }
-    }
-    tracing::info!(mission = %mission_id, ticket = ?ticket_slug, "approved+queued from Slack");
+    tracing::info!(mission = %mission_id, "approved+queued from Slack");
     Ok(())
 }
 
@@ -2131,7 +2124,11 @@ fn config_change(
     let patch = crate::inbound::config_patch_with_backend(role, backend, model, effort)
         .ok_or_else(|| anyhow::anyhow!("unknown role `{role}`"))?;
     let state = read_mission_state(&paths)?;
-    kranz_engine::config::apply_validated_patch(&state.config, &patch)?;
+    kranz_engine::config::apply_validated_patch_from(
+        &state.config,
+        &patch,
+        kranz_engine::config::PatchSource::Inbox,
+    )?;
     kranz_engine::control::enqueue(&paths, &ControlCommand::ConfigChange { patch })
         .context("enqueue config change")?;
     tracing::info!(mission = %mission_id, role, backend, model, "config change enqueued from Slack");
@@ -3905,6 +3902,21 @@ mod tests {
         assert_eq!(q.len(), 1);
         assert_eq!(q[0].mission_id, "m-approve");
         assert_eq!(q[0].ticket_slug.as_deref(), Some("dogfood"));
+    }
+
+    #[test]
+    fn slack_mission_approval_cannot_queue_a_draft_in_progress() {
+        use kranz_engine::ticket::{Ticket, TicketState};
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let path = Ticket::scaffold(root, "sample", "Sample", None, None).unwrap();
+        let _draft = Ticket::load(&path)
+            .unwrap()
+            .reserve_draft(root, "m-pending")
+            .unwrap();
+        assert!(approve_mission(root, "m-pending").is_err());
+        assert_eq!(Ticket::read_state(root, "sample"), TicketState::Drafting);
+        assert!(!kranz_engine::queue::contains(root, "m-pending"));
     }
 
     #[test]

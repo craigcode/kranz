@@ -210,7 +210,8 @@ same command reapplies Microsoft's documented `\Device\Null` security
 descriptor once per boot; Windows resets it at restart, and without both
 package ACEs ordinary redirected tools fail during startup with access denied.
 The script invokes the public
-`kranz sandbox-prepare --target <drive-root>` command; that compiled path
+`kranz sandbox-prepare --target <drive-root>` command using a prebuilt
+executable whose SHA-256 matches the supplied digest. That compiled path
 follows Microsoft's `GetNamedSecurityInfoW` →
 `SetEntriesInAclW` → `SetNamedSecurityInfoW` sequence and verifies the resulting
 tuples instead of using the managed `Set-Acl` path. The
@@ -282,3 +283,32 @@ filtering. Preparation rejects writable roots that overlap authority material,
 mission metadata, or shared Cargo caches. A hard engine crash may leave an
 inert ACE for a unique deleted profile SID; normal exits, errors, and aborts
 restore the captured descriptors.
+
+## Preparing a Windows host from source
+
+Use a reviewed checkout. Build once in a **non-elevated** PowerShell from the
+checkout root and record the printed SHA-256.
+
+```powershell
+cargo build --locked --package kranz --bin kranz
+if ($LASTEXITCODE -ne 0) { throw 'kranz build failed' }
+(Get-FileHash -LiteralPath .\target\debug\kranz.exe -Algorithm SHA256).Hash
+```
+
+Keep the reviewed wrapper and binary in trusted directories. Use an elevated
+PowerShell only for preparation. Substitute the absolute local path and the
+digest recorded above. Include the drives used by the checkout, temporary
+files and tools.
+
+```powershell
+& 'C:\trusted\scripts\prepare-windows-appcontainer.ps1' -KranzPath 'C:\trusted\kranz.exe' -ExpectedSha256 '<recorded SHA-256>' -Target 'C:\', 'D:\'
+```
+
+Without `-KranzPath`, the wrapper uses only an existing
+`target\debug\kranz.exe` relative to the checkout. The wrapper refuses a
+missing executable, missing or mismatched digest, and non-root targets.
+The digest checks that the binary still matches your reviewed build. It
+cannot establish the trustworthiness of the source or the wrapper itself.
+The disposable Windows CI runner also builds and records the digest in a
+separate step before calling the wrapper. These steps share the runner's
+account and permissions.

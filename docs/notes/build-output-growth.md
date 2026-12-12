@@ -86,7 +86,8 @@ Two new operator-only config keys:
   not set it.
 - `buildOutputMarginBytes` — default 15 GiB.
 
-Both are patchable on a running mission through the config-change control.
+Choose both settings in the operator file before creating a mission. The
+control inbox cannot change the deletion list, disk floor or margin.
 
 **Trigger and boundaries.** At milestone start and at the top of each
 validation round, before the existing floor check: if the active repo is the

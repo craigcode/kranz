@@ -42,7 +42,7 @@ describe('NewMission', () => {
           reasoningEffort: 'high',
         },
         allowBelowDefaultWorkerModel: true,
-      });
+      }, { repoId: null, signal: expect.any(AbortSignal) });
     });
     expect(window.location.hash).toBe('#/m/m-backend');
   });

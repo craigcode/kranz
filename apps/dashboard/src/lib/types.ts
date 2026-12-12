@@ -312,6 +312,9 @@ export interface StandardsCoverage {
 }
 
 export interface StandardsWaiverCandidate {
+  candidateId: string;
+  diffDigest: string;
+  affectedPaths: string[];
   rule: PinnedRule;
   findingSubject: string;
   findingEvidence: string;

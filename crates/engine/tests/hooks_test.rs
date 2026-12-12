@@ -333,7 +333,7 @@ fn ghook_parse_trigger_rejects_unallowlisted_event_kinds() {
 
 #[test]
 fn ghook_comment_excerpt_is_bounded_and_scrubbed() {
-    let token = "ghp_abcdefghij1234567890ABCD";
+    let token = ["ghp", "abcdefghij1234567890ABCD"].join("_");
     let long = format!("kranz:fix\n{token}\n{}", "x".repeat(5000));
     let payload = issue_comment_payload(&long, true);
     let trigger = hooks::parse_trigger("issue_comment", &payload, &cfg_with_secret()).unwrap();
@@ -344,7 +344,7 @@ fn ghook_comment_excerpt_is_bounded_and_scrubbed() {
         trigger.excerpt.chars().count()
     );
     assert!(
-        !trigger.excerpt.contains(token),
+        !trigger.excerpt.contains(&token),
         "the GitHub token shape must be scrubbed out"
     );
     assert!(trigger.excerpt.contains("[REDACTED]"));
@@ -413,21 +413,28 @@ fn ghook_load_hooks_defaults_when_unconfigured() {
 }
 
 #[test]
-fn ghook_load_hooks_reads_project_layer_and_custom_labels() {
+fn ghook_project_cannot_choose_identity_or_consent() {
     isolate_home();
     let tmp = TempDir::new().unwrap();
     let kranz = tmp.path().join(".kranz");
     std::fs::create_dir_all(&kranz).unwrap();
-    std::fs::write(
-        kranz.join("config.json"),
-        r#"{ "hooks": { "secret": "s3cr3t", "fixLabel": "bot:fix" } }"#,
-    )
-    .unwrap();
-    let cfg = hooks::load_hooks(tmp.path()).unwrap();
-    assert_eq!(cfg.secret.as_deref(), Some("s3cr3t"));
-    assert_eq!(cfg.fix_label, "bot:fix");
-    // Untouched keys keep their defaults (additive layering).
-    assert_eq!(cfg.queue_label, hooks::DEFAULT_QUEUE_LABEL);
+    for key in [
+        "secret",
+        "allowUsers",
+        "queueLabel",
+        "fixLabel",
+        "autoQueue",
+    ] {
+        std::fs::write(
+            kranz.join("config.json"),
+            json!({"hooks":{ key: null }}).to_string(),
+        )
+        .unwrap();
+        assert!(hooks::load_hooks(tmp.path())
+            .unwrap_err()
+            .to_string()
+            .contains(key));
+    }
 }
 
 /// Audit M1: `hooks.autoQueue` is operator-only. A repository file that sets
@@ -440,7 +447,7 @@ fn ghook_load_hooks_refuses_auto_queue_from_the_project_layer() {
     std::fs::create_dir_all(&kranz).unwrap();
     std::fs::write(
         kranz.join("config.json"),
-        r#"{ "hooks": { "secret": "s3cr3t", "autoQueue": true } }"#,
+        r#"{ "hooks": { "autoQueue": true } }"#,
     )
     .unwrap();
     let err = hooks::load_hooks(tmp.path()).unwrap_err().to_string();
@@ -448,7 +455,7 @@ fn ghook_load_hooks_refuses_auto_queue_from_the_project_layer() {
 
     std::fs::write(
         kranz.join("config.json"),
-        r#"{ "hooks": { "secret": "s3cr3t" } }"#,
+        r#"{ "hooks": { "ciDraftsPerHour": 0 } }"#,
     )
     .unwrap();
     // The other tests in this binary assert only defaults for keys this
@@ -458,13 +465,39 @@ fn ghook_load_hooks_refuses_auto_queue_from_the_project_layer() {
     // Replaced by rename: other tests in this binary read the same file and
     // must never see it half-written.
     let staged = global.with_extension("json.staged");
-    std::fs::write(&staged, r#"{ "hooks": { "autoQueue": true } }"#).unwrap();
+    let dummy_key = cfg_with_secret().secret.unwrap();
+    let repo = tmp.path().canonicalize().unwrap();
+    let operator_config = json!({
+        "hooks": {"autoQueue": true},
+        "hooksByRepository": {
+            (repo.to_str().unwrap()): {"secret": dummy_key, "fixLabel": "bot:fix"}
+        }
+    });
+    std::fs::write(&staged, operator_config.to_string()).unwrap();
     std::fs::rename(&staged, &global).unwrap();
     let cfg = hooks::load_hooks(tmp.path());
     let _ = std::fs::remove_file(&global);
     let cfg = cfg.unwrap();
     assert!(cfg.auto_queue);
-    assert_eq!(cfg.secret.as_deref(), Some("s3cr3t"));
+    assert_eq!(cfg.secret.as_deref(), Some(dummy_key.as_str()));
+    assert_eq!(cfg.fix_label, "bot:fix");
+    assert_eq!(cfg.ci_drafts_per_hour, 0);
+}
+
+#[test]
+fn ghook_blank_labels_do_not_authorize_comments() {
+    for (fix_label, queue_label) in [("", "queue"), ("fix", " "), ("fix", "")] {
+        let cfg = HooksConfig {
+            fix_label: fix_label.into(),
+            queue_label: queue_label.into(),
+            allow_users: vec!["reviewer".into()],
+            auto_queue: true,
+            ..Default::default()
+        };
+        let payload = json!({"action":"created", "issue":{"number":2,"pull_request":{}},
+            "comment":{"id":12,"body":"fix queue", "user":{"login":"reviewer"}}});
+        assert!(hooks::parse_trigger("issue_comment", &payload, &cfg).is_none());
+    }
 }
 
 #[test]

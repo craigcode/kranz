@@ -250,6 +250,8 @@ pub(crate) struct StandardsWaiverCandidate {
     finding_subject: String,
     finding_evidence: String,
     run_id: String,
+    #[serde(flatten)]
+    binding: kranz_engine::standards_waiver::WaiverBinding,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -264,6 +266,7 @@ pub(crate) struct MissionStandardsView {
 }
 
 fn fold_standards_view(
+    repo_root: &std::path::Path,
     id: &str,
     events: &[Event],
 ) -> kranz_engine::error::Result<MissionStandardsView> {
@@ -272,6 +275,9 @@ fn fold_standards_view(
     let coverage = kranz_engine::standards_coverage::standards_coverage(id, events);
     let mut waiver_candidates = Vec::new();
     if let (Some(pin), Some(coverage)) = (manifest.as_ref(), coverage.as_ref()) {
+        // Only consult Git when a failed, waivable rule needs a preview.
+        // Reuse one pair of immutable commit IDs across the entire response.
+        let review = std::cell::OnceCell::new();
         for row in coverage.rules.iter().filter(|row| {
             row.disposition == kranz_engine::standards_coverage::RuleDisposition::Failed
         }) {
@@ -282,7 +288,7 @@ fn fold_standards_view(
             else {
                 continue;
             };
-            if let Some((finding_subject, finding_evidence, run_id)) = events
+            if let Some((seq, finding, run_id)) = events
                 .iter()
                 .filter(|event| event.mission_id == id)
                 .rev()
@@ -295,20 +301,26 @@ fn fold_standards_view(
                             && citation.digest == pin.digest
                     }) =>
                     {
-                        Some((
-                            finding.subject.clone(),
-                            finding.evidence.clone(),
-                            run_id.clone(),
-                        ))
+                        Some((event.seq, finding, run_id))
                     }
                     _ => None,
                 })
             {
+                use kranz_engine::standards_waiver::{finding_fingerprint, WaiverReview};
+                let Ok(review) = review.get_or_init(|| {
+                    WaiverReview::capture(repo_root, &state.mission, pin, coverage.approval_seq)
+                }) else {
+                    // The log still carries coverage when an old mission's
+                    // branch is gone. Never offer an unbound approval.
+                    break;
+                };
+                let fingerprint = finding_fingerprint(run_id, finding);
                 waiver_candidates.push(StandardsWaiverCandidate {
                     rule: rule.clone(),
-                    finding_subject,
-                    finding_evidence,
-                    run_id,
+                    finding_subject: finding.subject.clone(),
+                    finding_evidence: finding.evidence.clone(),
+                    run_id: run_id.clone(),
+                    binding: review.binding(rule, seq, &fingerprint)?,
                 });
             }
         }
@@ -334,7 +346,7 @@ pub(crate) async fn mission_standards(
                 return Err(unknown_mission(&id));
             }
             let events = read_events_checked(&paths)?;
-            Ok(Json(fold_standards_view(&id, &events)?))
+            Ok(Json(fold_standards_view(&server.repo_root, &id, &events)?))
         })
         .await
 }
@@ -342,6 +354,7 @@ pub(crate) async fn mission_standards(
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct StandardsWaiverBody {
+    candidate_id: Option<String>,
     rule_id: String,
     #[serde(default)]
     revision: Option<u64>,
@@ -355,6 +368,7 @@ pub(crate) struct StandardsWaiverBody {
 /// refuses while the mission engine holds the append lock; the UI keeps the
 /// evidence visible and tells the operator to pause/stop before retrying.
 pub(crate) async fn post_standards_waiver(
+    Extension(writes): Extension<crate::read_work::WriteWork>,
     State(server): State<Arc<ServerState>>,
     UrlPath(id): UrlPath<String>,
     Json(body): Json<StandardsWaiverBody>,
@@ -370,19 +384,26 @@ pub(crate) async fn post_standards_waiver(
         reason: body.reason,
         expires_at,
     };
-    let outcome = kranz_engine::standards_waiver::approve_standards_waiver(
-        &server.repo_root,
-        &id,
-        &request,
-        "rest",
-        kranz_engine::event_log::LockForce::No,
-    )
-    .map_err(|error| match error {
-        kranz_engine::error::EngineError::LockHeld(_) => ApiError::conflict(format!(
-            "waiver refused: mission '{id}' is still running; pause or stop it before approving this exception"
-        )),
-        other => ApiError::unprocessable(format!("waiver refused: {other}")),
+    let candidate_id = body.candidate_id.ok_or_else(|| {
+        ApiError::conflict("refresh and review the current waiver candidate before approval")
     })?;
+    if request.reason.trim().is_empty() || request.expires_at <= chrono::Utc::now() {
+        return Err(ApiError::unprocessable(
+            "a waiver requires a reason and a future expiry",
+        ));
+    }
+    let outcome = writes.run(move || {
+        kranz_engine::standards_waiver::approve_reviewed_standards_waiver(
+            &server.repo_root, &id, &request, &candidate_id,
+        )
+        .map_err(|error| match error {
+            kranz_engine::error::EngineError::LockHeld(_) => ApiError::conflict(format!(
+                "waiver refused: mission '{id}' is still running; pause or stop it before approving this exception"
+            )),
+            kranz_engine::error::EngineError::InvalidState(detail) => ApiError::conflict(detail),
+            other => ApiError::unprocessable(format!("waiver refused: {other}")),
+        })
+    }).await?;
     Ok(Json(json!({
         "recorded": true,
         "seq": outcome.event.seq,
@@ -883,18 +904,24 @@ pub(crate) async fn mission_pr_handoff(
 /// `POST /api/missions/:id/pr-handoff/create` — run `gh pr create` only when
 /// the handoff is `readyToCreate` (remote branch already present). Never pushes.
 pub(crate) async fn mission_pr_create(
+    Extension(writes): Extension<crate::read_work::WriteWork>,
     State(server): State<Arc<ServerState>>,
     UrlPath(id): UrlPath<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let paths = mission_paths(&server, &id)?;
-    if !paths.events_file().is_file() {
-        return Err(unknown_mission(&id));
-    }
-    let handoff = kranz_engine::pr_handoff::assess_mission(&server.repo_root, &id)
-        .map_err(|e| ApiError::internal(e.to_string()))?;
-    let url = kranz_engine::pr_handoff::create_pull_request(&server.repo_root, &handoff)
-        .map_err(|e| ApiError::conflict(e.to_string()))?;
-    Ok(Json(json!({ "url": url })))
+    writes
+        .handoffs
+        .run(move || {
+            let paths = mission_paths(&server, &id)?;
+            if !paths.events_file().is_file() {
+                return Err(unknown_mission(&id));
+            }
+            let handoff = kranz_engine::pr_handoff::assess_mission(&server.repo_root, &id)
+                .map_err(|e| ApiError::internal(e.to_string()))?;
+            let url = kranz_engine::pr_handoff::create_pull_request(&server.repo_root, &handoff)
+                .map_err(|e| ApiError::conflict(e.to_string()))?;
+            Ok(Json(json!({ "url": url })))
+        })
+        .await
 }
 
 /// `GET /api/missions/:id/readiness` — backend readiness probe (same enum as
@@ -933,33 +960,38 @@ pub(crate) async fn mission_readiness(
 /// write is the projection file — no event, no state mutation, no grant
 /// path exists here.
 pub(crate) async fn post_hook_status(
+    Extension(writes): Extension<crate::read_work::WriteWork>,
     State(server): State<Arc<ServerState>>,
     Json(body): Json<kranz_engine::hook_status::SignalPost>,
 ) -> Result<impl IntoResponse, ApiError> {
-    use kranz_engine::hook_status::RecordRejection;
-    match kranz_engine::hook_status::record_signal(
-        &server.repo_root,
-        &body.mission_id,
-        &body.run_id,
-        &body.token,
-        body.signal,
-        body.detail.as_deref(),
-        chrono::Utc::now(),
-    ) {
-        Ok(_) => Ok((StatusCode::ACCEPTED, Json(json!({ "recorded": true })))),
-        Err(RecordRejection::UnsafeId) | Err(RecordRejection::UnknownRun) => Err(
-            ApiError::not_found(format!("unknown hook-status run '{}'", body.run_id)),
-        ),
-        Err(RecordRejection::TokenMismatch) => Err(ApiError::unauthorized(
-            "hook-status token does not match this run's registration",
-        )),
-        Err(RecordRejection::Stale) => Err(ApiError::unauthorized(
-            "hook-status registration is stale (past its acceptance TTL)",
-        )),
-        Err(RecordRejection::RegistrationUnreadable) => Err(ApiError::internal(
-            "hook-status projection entry could not be read or written",
-        )),
-    }
+    writes
+        .run(move || {
+            use kranz_engine::hook_status::RecordRejection;
+            match kranz_engine::hook_status::record_signal(
+                &server.repo_root,
+                &body.mission_id,
+                &body.run_id,
+                &body.token,
+                body.signal,
+                body.detail.as_deref(),
+                chrono::Utc::now(),
+            ) {
+                Ok(_) => Ok((StatusCode::ACCEPTED, Json(json!({ "recorded": true })))),
+                Err(RecordRejection::UnsafeId) | Err(RecordRejection::UnknownRun) => Err(
+                    ApiError::not_found(format!("unknown hook-status run '{}'", body.run_id)),
+                ),
+                Err(RecordRejection::TokenMismatch) => Err(ApiError::unauthorized(
+                    "hook-status token does not match this run's registration",
+                )),
+                Err(RecordRejection::Stale) => Err(ApiError::unauthorized(
+                    "hook-status registration is stale (past its acceptance TTL)",
+                )),
+                Err(RecordRejection::RegistrationUnreadable) => Err(ApiError::internal(
+                    "hook-status projection entry could not be read or written",
+                )),
+            }
+        })
+        .await
 }
 
 /// `GET /api/missions/:id/hook-status` — the ephemeral hook-signal
@@ -1022,37 +1054,46 @@ pub(crate) async fn run_transcript(
 /// 400 on a body that is not a valid command; 409 when the mission is
 /// terminal (mirrors [`control::resolve_active_mission`]).
 pub(crate) async fn post_control(
+    Extension(writes): Extension<crate::read_work::WriteWork>,
     State(server): State<Arc<ServerState>>,
     UrlPath(id): UrlPath<String>,
     body: Bytes,
 ) -> Result<impl IntoResponse, ApiError> {
-    let paths = mission_paths(&server, &id)?;
-    if !paths.mission_dir().is_dir() {
-        return Err(unknown_mission(&id));
-    }
-    if paths.events_file().is_file() {
-        if let Some(status) =
-            terminal_status_from_tail(&paths).map_err(|e| ApiError::internal(e.to_string()))?
-        {
-            return Err(ApiError::conflict(format!(
+    writes
+        .run(move || {
+            let paths = mission_paths(&server, &id)?;
+            if !paths.mission_dir().is_dir() {
+                return Err(unknown_mission(&id));
+            }
+            if paths.events_file().is_file() {
+                if let Some(status) = terminal_status_from_tail(&paths)
+                    .map_err(|e| ApiError::internal(e.to_string()))?
+                {
+                    return Err(ApiError::conflict(format!(
                 "mission '{id}' is {status:?}; control commands apply only to active missions"
             )));
-        }
-    }
-    let command: ControlCommand = serde_json::from_slice(&body)
-        .map_err(|e| ApiError::bad_request(format!("invalid ControlCommand body: {e}")))?;
-    if matches!(command, ControlCommand::ResolvePermission { .. }) {
-        return Err(ApiError::bad_request(
-            "use the permission/answer route; permission actor is assigned by the server",
-        ));
-    }
-    if let ControlCommand::ConfigChange { patch } = &command {
-        let events = read_events_checked(&paths)?;
-        let state = reducer::fold(&events)?;
-        config::apply_validated_patch(&state.config, patch)?;
-    }
-    control::enqueue(&paths, &command)?;
-    Ok((StatusCode::ACCEPTED, Json(json!({ "queued": true }))))
+                }
+            }
+            let command: ControlCommand = serde_json::from_slice(&body)
+                .map_err(|e| ApiError::bad_request(format!("invalid ControlCommand body: {e}")))?;
+            if matches!(command, ControlCommand::ResolvePermission { .. }) {
+                return Err(ApiError::bad_request(
+                    "use the permission/answer route; permission actor is assigned by the server",
+                ));
+            }
+            if let ControlCommand::ConfigChange { patch } = &command {
+                let events = read_events_checked(&paths)?;
+                let state = reducer::fold(&events)?;
+                config::apply_validated_patch_from(
+                    &state.config,
+                    patch,
+                    config::PatchSource::Inbox,
+                )?;
+            }
+            control::enqueue(&paths, &command)?;
+            Ok((StatusCode::ACCEPTED, Json(json!({ "queued": true }))))
+        })
+        .await
 }
 
 /// O(tail) terminal probe for the control route — the hottest write path
@@ -1083,24 +1124,29 @@ pub(crate) struct ReviseBody {
 
 /// `POST /api/missions/:id/revise` — enqueue a mid-mission revision request.
 pub(crate) async fn post_revise(
+    Extension(writes): Extension<crate::read_work::WriteWork>,
     State(server): State<Arc<ServerState>>,
     UrlPath(id): UrlPath<String>,
     Json(body): Json<ReviseBody>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let instructions = body.instructions.trim();
-    if instructions.is_empty() {
-        return Err(ApiError::bad_request(
-            "revision instructions must not be empty",
-        ));
-    }
-    let paths = require_revisable_mission(&server, &id)?;
-    control::enqueue(
-        &paths,
-        &ControlCommand::RequestRevision {
-            instructions: instructions.to_string(),
-        },
-    )?;
-    Ok((StatusCode::ACCEPTED, Json(json!({ "queued": true }))))
+    writes
+        .run(move || {
+            let instructions = body.instructions.trim();
+            if instructions.is_empty() {
+                return Err(ApiError::bad_request(
+                    "revision instructions must not be empty",
+                ));
+            }
+            let (paths, _) = require_revisable_mission(&server, &id)?;
+            control::enqueue(
+                &paths,
+                &ControlCommand::RequestRevision {
+                    instructions: instructions.to_string(),
+                },
+            )?;
+            Ok((StatusCode::ACCEPTED, Json(json!({ "queued": true }))))
+        })
+        .await
 }
 
 #[derive(Debug, Deserialize)]
@@ -1111,34 +1157,44 @@ pub(crate) struct RevisionDecisionBody {
 
 /// `POST /api/missions/:id/revision/approve` — approve a pending revision.
 pub(crate) async fn post_revision_approve(
+    Extension(writes): Extension<crate::read_work::WriteWork>,
     State(server): State<Arc<ServerState>>,
     UrlPath(id): UrlPath<String>,
     Json(body): Json<RevisionDecisionBody>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let paths = require_pending_revision(&server, &id, body.revision)?;
-    control::enqueue(
-        &paths,
-        &ControlCommand::ApproveRevision {
-            revision: body.revision,
-        },
-    )?;
-    Ok((StatusCode::ACCEPTED, Json(json!({ "queued": true }))))
+    writes
+        .run(move || {
+            let paths = require_pending_revision(&server, &id, body.revision)?;
+            control::enqueue(
+                &paths,
+                &ControlCommand::ApproveRevision {
+                    revision: body.revision,
+                },
+            )?;
+            Ok((StatusCode::ACCEPTED, Json(json!({ "queued": true }))))
+        })
+        .await
 }
 
 /// `POST /api/missions/:id/revision/reject` — reject a pending revision.
 pub(crate) async fn post_revision_reject(
+    Extension(writes): Extension<crate::read_work::WriteWork>,
     State(server): State<Arc<ServerState>>,
     UrlPath(id): UrlPath<String>,
     Json(body): Json<RevisionDecisionBody>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let paths = require_pending_revision(&server, &id, body.revision)?;
-    control::enqueue(
-        &paths,
-        &ControlCommand::RejectRevision {
-            revision: body.revision,
-        },
-    )?;
-    Ok((StatusCode::ACCEPTED, Json(json!({ "queued": true }))))
+    writes
+        .run(move || {
+            let paths = require_pending_revision(&server, &id, body.revision)?;
+            control::enqueue(
+                &paths,
+                &ControlCommand::RejectRevision {
+                    revision: body.revision,
+                },
+            )?;
+            Ok((StatusCode::ACCEPTED, Json(json!({ "queued": true }))))
+        })
+        .await
 }
 
 #[derive(Debug, Deserialize)]
@@ -1150,32 +1206,36 @@ pub(crate) struct PermissionAnswerBody {
 }
 
 pub(crate) async fn post_permission_answer(
+    Extension(writes): Extension<crate::read_work::WriteWork>,
     State(server): State<Arc<ServerState>>,
     UrlPath(id): UrlPath<String>,
     Json(body): Json<PermissionAnswerBody>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let paths = require_revisable_mission(&server, &id)?;
-    let state = fold_log(&paths).map_err(ApiError::internal)?;
-    let record = state
-        .permissions
-        .get(&body.request_id)
-        .ok_or_else(|| ApiError::conflict("unknown live permission"))?;
-    record
-        .validate_answer(&body.binding_digest, body.allow, chrono::Utc::now())
-        .map_err(|e| ApiError::conflict(e.to_string()))?;
-    control::enqueue(
-        &paths,
-        &ControlCommand::ResolvePermission {
-            resolution: kranz_engine::live_permission::Resolution {
-                request_id: body.request_id,
-                binding_digest: body.binding_digest,
-                allow: body.allow,
-                actor: kranz_engine::live_permission::Actor::LocalMutationCapability,
-                reason: "operator answered through the authenticated local API".into(),
-            },
-        },
-    )?;
-    Ok((StatusCode::ACCEPTED, Json(json!({ "queued": true }))))
+    writes
+        .run(move || {
+            let (paths, state) = require_revisable_mission(&server, &id)?;
+            let record = state
+                .permissions
+                .get(&body.request_id)
+                .ok_or_else(|| ApiError::conflict("unknown live permission"))?;
+            record
+                .validate_answer(&body.binding_digest, body.allow, chrono::Utc::now())
+                .map_err(|e| ApiError::conflict(e.to_string()))?;
+            control::enqueue(
+                &paths,
+                &ControlCommand::ResolvePermission {
+                    resolution: kranz_engine::live_permission::Resolution {
+                        request_id: body.request_id,
+                        binding_digest: body.binding_digest,
+                        allow: body.allow,
+                        actor: kranz_engine::live_permission::Actor::LocalMutationCapability,
+                        reason: "operator answered through the authenticated local API".into(),
+                    },
+                },
+            )?;
+            Ok((StatusCode::ACCEPTED, Json(json!({ "queued": true }))))
+        })
+        .await
 }
 
 #[derive(Debug, Deserialize)]
@@ -1206,39 +1266,51 @@ fn default_grant_deny_reason() -> String {
 
 /// `POST /api/missions/:id/grant/approve` — approve the parked grant request.
 pub(crate) async fn post_grant_approve(
+    Extension(writes): Extension<crate::read_work::WriteWork>,
     State(server): State<Arc<ServerState>>,
     UrlPath(id): UrlPath<String>,
     Json(body): Json<GrantApproveBody>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let paths = require_pending_grant(&server, &id, &body.command, body.kind, body.request_seq)?;
-    control::enqueue(
-        &paths,
-        &ControlCommand::ApproveGrant {
-            command: body.command,
-            grant_kind: body.kind,
-            request_seq: body.request_seq,
-        },
-    )?;
-    Ok((StatusCode::ACCEPTED, Json(json!({ "queued": true }))))
+    writes
+        .run(move || {
+            let paths =
+                require_pending_grant(&server, &id, &body.command, body.kind, body.request_seq)?;
+            control::enqueue(
+                &paths,
+                &ControlCommand::ApproveGrant {
+                    command: body.command,
+                    grant_kind: body.kind,
+                    request_seq: body.request_seq,
+                },
+            )?;
+            Ok((StatusCode::ACCEPTED, Json(json!({ "queued": true }))))
+        })
+        .await
 }
 
 /// `POST /api/missions/:id/grant/deny` — deny the parked grant request.
 pub(crate) async fn post_grant_deny(
+    Extension(writes): Extension<crate::read_work::WriteWork>,
     State(server): State<Arc<ServerState>>,
     UrlPath(id): UrlPath<String>,
     Json(body): Json<GrantDenyBody>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let paths = require_pending_grant(&server, &id, &body.command, body.kind, body.request_seq)?;
-    control::enqueue(
-        &paths,
-        &ControlCommand::DenyGrant {
-            command: body.command,
-            reason: body.reason,
-            grant_kind: body.kind,
-            request_seq: body.request_seq,
-        },
-    )?;
-    Ok((StatusCode::ACCEPTED, Json(json!({ "queued": true }))))
+    writes
+        .run(move || {
+            let paths =
+                require_pending_grant(&server, &id, &body.command, body.kind, body.request_seq)?;
+            control::enqueue(
+                &paths,
+                &ControlCommand::DenyGrant {
+                    command: body.command,
+                    reason: body.reason,
+                    grant_kind: body.kind,
+                    request_seq: body.request_seq,
+                },
+            )?;
+            Ok((StatusCode::ACCEPTED, Json(json!({ "queued": true }))))
+        })
+        .await
 }
 
 #[derive(Debug, Deserialize)]
@@ -1260,21 +1332,31 @@ pub(crate) struct QuestionAnswerBody {
 /// new server). The engine lands it as `question.answered`, which the reducer
 /// routes onto the mission's user-message consult.
 pub(crate) async fn post_question_answer(
+    Extension(writes): Extension<crate::read_work::WriteWork>,
     State(server): State<Arc<ServerState>>,
     UrlPath(id): UrlPath<String>,
     Json(body): Json<QuestionAnswerBody>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let paths =
-        require_pending_question(&server, &id, &body.question_id, body.option, &body.answer)?;
-    control::enqueue(
-        &paths,
-        &ControlCommand::AnswerQuestion {
-            question_id: body.question_id,
-            answer: body.answer,
-            option: body.option,
-        },
-    )?;
-    Ok((StatusCode::ACCEPTED, Json(json!({ "queued": true }))))
+    writes
+        .run(move || {
+            let paths = require_pending_question(
+                &server,
+                &id,
+                &body.question_id,
+                body.option,
+                &body.answer,
+            )?;
+            control::enqueue(
+                &paths,
+                &ControlCommand::AnswerQuestion {
+                    question_id: body.question_id,
+                    answer: body.answer,
+                    option: body.option,
+                },
+            )?;
+            Ok((StatusCode::ACCEPTED, Json(json!({ "queued": true }))))
+        })
+        .await
 }
 
 // ---------------------------------------------------------------------------
@@ -1314,7 +1396,10 @@ fn fold_log(paths: &MissionPaths) -> Result<MissionState, String> {
     reducer::fold(&events).map_err(|e| e.to_string())
 }
 
-fn require_revisable_mission(server: &ServerState, id: &str) -> Result<MissionPaths, ApiError> {
+fn require_revisable_mission(
+    server: &ServerState,
+    id: &str,
+) -> Result<(MissionPaths, MissionState), ApiError> {
     let paths = mission_paths(server, id)?;
     if !paths.events_file().is_file() {
         return Err(unknown_mission(id));
@@ -1331,7 +1416,7 @@ fn require_revisable_mission(server: &ServerState, id: &str) -> Result<MissionPa
             state.mission.status
         )));
     }
-    Ok(paths)
+    Ok((paths, state))
 }
 
 fn require_pending_revision(
@@ -1339,8 +1424,7 @@ fn require_pending_revision(
     id: &str,
     revision: u32,
 ) -> Result<MissionPaths, ApiError> {
-    let paths = require_revisable_mission(server, id)?;
-    let state = fold_log(&paths).map_err(ApiError::internal)?;
+    let (paths, state) = require_revisable_mission(server, id)?;
     match state.pending_revision {
         Some(pending) if pending.revision == revision => Ok(paths),
         Some(pending) => Err(ApiError::conflict(format!(
@@ -1368,8 +1452,7 @@ fn require_pending_grant(
     kind: Option<GrantKind>,
     request_seq: Option<u64>,
 ) -> Result<MissionPaths, ApiError> {
-    let paths = require_revisable_mission(server, id)?;
-    let state = fold_log(&paths).map_err(ApiError::internal)?;
+    let (paths, state) = require_revisable_mission(server, id)?;
     match state.pending_grant_request {
         Some(pending) if pending.command == command => {
             if let Some(seen_kind) = kind {
@@ -1413,8 +1496,7 @@ fn require_pending_question(
     option: Option<u32>,
     answer: &str,
 ) -> Result<MissionPaths, ApiError> {
-    let paths = require_revisable_mission(server, id)?;
-    let state = fold_log(&paths).map_err(ApiError::internal)?;
+    let (paths, state) = require_revisable_mission(server, id)?;
     let Some(pending) = state
         .pending_questions
         .iter()
@@ -1620,6 +1702,28 @@ mod tests {
     #[tokio::test]
     async fn flight_rules_dashboard_standards_view_is_typed_and_hides_nonwaivable_actions() {
         let tmp = TempDir::new().unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(tmp.path())
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?} failed: {out:?}");
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        git(&["init", "-q", "-b", "kranz/mission-x"]);
+        git(&[
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "--no-gpg-sign",
+            "--allow-empty",
+            "-qm",
+            "base",
+        ]);
+        let base_sha = git(&["rev-parse", "HEAD"]);
         let digest = "ab".repeat(32);
         let rule = |id: &str, waivable: bool| PinnedRule {
             id: id.to_string(),
@@ -1689,7 +1793,7 @@ mod tests {
                 created("governed change"),
                 EventKind::PlanApproved {
                     plan,
-                    base_sha: Some("deadbeef".to_string()),
+                    base_sha: Some(base_sha),
                 },
                 EventKind::ValidationFinding {
                     milestone_id: "ms-1".to_string(),
@@ -1703,8 +1807,13 @@ mod tests {
                 },
             ],
         );
-        let app = crate::router(tmp.path().to_path_buf(), None);
+        let app = crate::router_with_token(
+            tmp.path().to_path_buf(),
+            None,
+            crate::MutationAuthority::new("test-auth").unwrap(),
+        );
         let response = app
+            .clone()
             .oneshot(get("/api/missions/m-1/standards"))
             .await
             .unwrap();
@@ -1718,6 +1827,59 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("exact evidence"));
+
+        // Same run, subject, revision and pin. Only the evidence changed.
+        let old = &body["waiverCandidates"][0];
+        assert!(old["candidateId"].is_string());
+        let mut replacement = finding(&rules[0]);
+        replacement.evidence = "replacement evidence".into();
+        seed_mission(
+            tmp.path(),
+            "m-1",
+            vec![EventKind::ValidationFinding {
+                milestone_id: "ms-1".into(),
+                run_id: kranz_engine::reducer::ENGINE_RUN_ID.into(),
+                finding: replacement,
+            }],
+        );
+        let post = |candidate_id: &Value| {
+            let mut req = post_json(
+                "/api/missions/m-1/standards/waiver",
+                &serde_json::json!({
+                    "candidateId": candidate_id,
+                    "ruleId": "ZZ-WAIVE-001",
+                    "revision": 2,
+                    "findingSubject": old["findingSubject"],
+                    "reason": "reviewed exception",
+                    "expiresAt": "2099-01-01T00:00:00Z",
+                })
+                .to_string(),
+            );
+            req.headers_mut()
+                .insert("x-kranz-token", "test-auth".parse().unwrap());
+            req
+        };
+        let file = MissionPaths::new(tmp.path(), "m-1").events_file();
+        let before = std::fs::read(&file).unwrap();
+        for candidate_id in [&Value::Null, &old["candidateId"]] {
+            let response = app.clone().oneshot(post(candidate_id)).await.unwrap();
+            assert_eq!(response.status(), StatusCode::CONFLICT);
+            assert_eq!(std::fs::read(&file).unwrap(), before);
+        }
+        let response = app
+            .clone()
+            .oneshot(get("/api/missions/m-1/standards"))
+            .await
+            .unwrap();
+        let refreshed = body_json(response).await;
+        let current = &refreshed["waiverCandidates"][0]["candidateId"];
+        assert_ne!(current, &old["candidateId"]);
+        let response = app.oneshot(post(current)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            body_json(response).await["findingEvidence"],
+            "replacement evidence"
+        );
     }
 
     /// The lane end to end over HTTP: a registered run's signal POST lands

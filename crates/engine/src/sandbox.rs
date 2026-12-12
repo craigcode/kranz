@@ -860,16 +860,11 @@ pub(crate) fn mission_write_denies(inputs: &SandboxInputs) -> MissionWriteDenies
     denies
 }
 
-/// The operator's real Cargo home: ambient `CARGO_HOME` when set, else
-/// `~/.cargo` when HOME is set — the same resolution
-/// `crate::agent_env::toolchain_var_value("CARGO_HOME", ".cargo")` applies
-/// when it builds the isolated contract home. The two MUST stay in
-/// lockstep: whatever the isolated home can LINK is what the profile must
-/// be able to DENY writes to (see [`cargo_cache_write_deny_paths`]).
+/// Deny the same source that seeds the isolated contract home, including
+/// when HOME was redirected. Protect the default path before it exists too.
 fn operator_cargo_home() -> Option<PathBuf> {
-    std::env::var_os("CARGO_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cargo")))
+    crate::agent_env::contract_cargo_cache_source()
+        .or_else(|| crate::agent_env::operator_home().map(|home| home.join(".cargo")))
 }
 
 /// The operator's REAL shared Cargo cache directories —
@@ -3458,6 +3453,25 @@ mod tests {
             !profile.contains(&mission_rule),
             "profile must not allow writes to the whole mission dir:\n{profile}"
         );
+    }
+
+    #[test]
+    fn cargo_denies_follow_operator_home_when_home_is_redirected() {
+        let scratch = tempfile::tempdir().unwrap();
+        let _env = crate::agent_env::EnvTestGuard::engage_unsetting(
+            &[("HOME", scratch.path().to_str().unwrap())],
+            &["CARGO_HOME"],
+        );
+        let expected = crate::agent_env::operator_home().unwrap().join(".cargo");
+        assert_eq!(operator_cargo_home().as_ref(), Some(&expected));
+        assert!(cargo_cache_write_deny_paths().contains(&expected.join("registry")));
+        let profile = generate_profile(&inputs(
+            scratch.path(),
+            &scratch.path().join("mission"),
+            scratch.path(),
+            vec![],
+        ));
+        assert!(profile.contains(&escape_sbpl_literal(&expected.join("credentials.toml"))));
     }
 
     #[test]

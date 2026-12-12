@@ -83,6 +83,11 @@ verified_against:
   - docs/pack-contract.md
 ---
 
+Rechecked 2026-12-12 (UTC). A due terminal assertion needs a verdict
+from the current round. An earlier pass cannot cover skipped or failed
+setup. The script deadline includes setup. An unconfirmed cleanup
+preserves the command result and stops subsequent commands.
+
 Rechecked 2026-12-12 (UTC) against the final and external gate paths,
 contract output capture, container cleanup and Git history scanning.
 The sections below distinguish local repair feedback from the checks

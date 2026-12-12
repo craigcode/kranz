@@ -56,7 +56,7 @@ describe('NewTicket', () => {
         title: 'Fix the login bug',
         goal: 'Users cannot log in',
         context: 'Started after last deploy',
-      });
+      }, { repoId: null, signal: expect.any(AbortSignal) });
     });
   });
 

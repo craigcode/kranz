@@ -81,7 +81,18 @@ impl DockerEvaluator {
 
     /// Freeze a reviewed local daemon selection; later Docker context changes
     /// must not retarget a credential-bearing worker or its cleanup commands.
-    pub(crate) fn pin_local_endpoint(&mut self, endpoint: &str) {
+    pub(crate) fn pin_local_endpoint(&mut self, endpoint: &str) -> Result<(), String> {
+        // The endpoint may come from a recovery ledger. Validate before
+        // changing any client settings or invoking a runtime on its behalf.
+        let valid = endpoint.strip_prefix("unix:///").is_some_and(|path| {
+            path.split('/').all(|part| !matches!(part, "" | "." | ".."))
+                && !path
+                    .chars()
+                    .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '?' | '#' | '%'))
+        });
+        if !valid {
+            return Err("invalid local Docker socket endpoint".into());
+        }
         for key in [
             "DOCKER_CONTEXT",
             "DOCKER_CONFIG",
@@ -96,12 +107,13 @@ impl DockerEvaluator {
         self.env.retain(|key, _| !key.starts_with("DOCKER_TLS"));
         self.env.insert("DOCKER_HOST".into(), endpoint.into());
         self.pinned_endpoint = Some(endpoint.to_string());
+        Ok(())
     }
 
     // Freeze the selected daemon before create. A local socket is pinned
     // directly. For a remote context preserve the named context's TLS/SSH
     // material and never follow a later change of the default context.
-    async fn freeze_context(&mut self) -> Result<(), String> {
+    pub(crate) async fn freeze_context(&mut self) -> Result<(), String> {
         let explicit = self
             .env
             .get("DOCKER_HOST")
@@ -131,8 +143,8 @@ impl DockerEvaluator {
                 .ok_or(error)?
                 .to_owned()
         };
-        if endpoint.starts_with("unix:///") {
-            self.pin_local_endpoint(&endpoint);
+        if endpoint.starts_with("unix:") {
+            self.pin_local_endpoint(&endpoint)?;
         }
         Ok(())
     }
@@ -282,6 +294,7 @@ impl DockerEvaluator {
             id: None,
             armed: false,
             creation_finished: false,
+            cleanup_error: None,
         };
         let execution = async {
             prepare(&root, &mount_nonce, registration, evidence)?;
@@ -546,6 +559,7 @@ pub(crate) struct ContainerGuard {
     id: Option<String>,
     armed: bool,
     creation_finished: bool,
+    cleanup_error: Option<std::sync::Arc<std::sync::OnceLock<String>>>,
 }
 impl ContainerGuard {
     /// Native agent clients can disappear independently of their daemon
@@ -557,7 +571,7 @@ impl ContainerGuard {
         spec: &crate::sandbox_container::ContainerSpec,
         args: Vec<String>,
     ) -> Result<(Self, tokio::process::Command), String> {
-        let (guard, args) = Self::prepare_owned(inputs, spec, args, None).await?;
+        let (guard, args) = Self::prepare_owned(inputs, spec, args, None, None).await?;
         let command = guard.client.attached_command(&args);
         Ok((guard, command))
     }
@@ -571,6 +585,7 @@ impl ContainerGuard {
         spec: &crate::sandbox_container::ContainerSpec,
         mut args: Vec<String>,
         payload: Option<&HashMap<String, String>>,
+        cleanup_error: Option<std::sync::Arc<std::sync::OnceLock<String>>>,
     ) -> Result<(Self, Vec<String>), String> {
         let program = crate::acp_container::trusted_control_program(inputs, spec.runtime.binary())
             .map_err(|e| e.to_string())?;
@@ -605,6 +620,7 @@ impl ContainerGuard {
             id: None,
             armed: true,
             creation_finished: false,
+            cleanup_error,
         };
         let mut create_client = guard.client.clone();
         if let Some(payload) = payload {
@@ -641,15 +657,24 @@ impl ContainerGuard {
     }
 
     pub(crate) async fn remove(&mut self) -> Result<(), String> {
-        remove_owned_gate_container(
+        if let Err(error) = remove_owned_gate_container(
             &self.client,
             &self.owner,
             self.id.as_deref(),
             self.creation_finished,
         )
-        .await?;
+        .await
+        {
+            self.record_cleanup_error(&error);
+            return Err(error);
+        }
         self.armed = false;
         Ok(())
+    }
+    fn record_cleanup_error(&self, error: &str) {
+        if let Some(status) = &self.cleanup_error {
+            let _ = status.set(format!("gate container cleanup unconfirmed: {error}"));
+        }
     }
 }
 impl Drop for ContainerGuard {
@@ -677,7 +702,7 @@ impl Drop for ContainerGuard {
                         owner = %owner,
                         "evaluator cleanup runtime unavailable; needs operator recovery"
                     );
-                    return;
+                    return false;
                 };
                 runtime.block_on(async {
                     if let Err(error) = remove_owned_gate_container(
@@ -694,13 +719,18 @@ impl Drop for ContainerGuard {
                             %error,
                             "evaluator cleanup needs operator recovery"
                         );
+                        return false;
                     }
-                });
+                    true
+                })
             }) {
             Ok(handle) => {
-                let _ = handle.join();
+                if !handle.join().unwrap_or(false) {
+                    self.record_cleanup_error("cancelled gate needs operator recovery");
+                }
             }
             Err(error) => {
+                self.record_cleanup_error("cleanup thread failed");
                 tracing::error!(
                     container = %self.name,
                     owner = %self.owner,
@@ -952,7 +982,25 @@ mod endpoint_tests {
             ]),
             pinned_endpoint: None,
         };
-        client.pin_local_endpoint("unix:///operator/.colima/default/docker.sock");
+        let original = client.env.clone();
+        for invalid in [
+            "ssh://remote",
+            "tcp://remote:2375",
+            "unix://relative",
+            "unix:///",
+            "unix:////socket",
+            "unix:///tmp/../socket",
+            "unix:///tmp/a b",
+            "unix:///tmp/sock\n",
+            "unix:///tmp/%2e%2e/sock",
+        ] {
+            assert!(client.pin_local_endpoint(invalid).is_err(), "{invalid}");
+            assert_eq!(client.env, original);
+            assert!(client.pinned_endpoint().is_none());
+        }
+        client
+            .pin_local_endpoint("unix:///operator/.colima/default/docker.sock")
+            .unwrap();
         assert_eq!(
             client.pinned_endpoint(),
             Some("unix:///operator/.colima/default/docker.sock")
@@ -1117,6 +1165,7 @@ mod endpoint_tests {
             id: Some(id.clone()),
             armed: true,
             creation_finished: true,
+            cleanup_error: None,
         };
         drop(guard);
         // Because Drop joins the cleanup thread, `removed_marker` must already

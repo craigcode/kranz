@@ -9,10 +9,9 @@ use crate::error::Result;
 use crate::paths::MissionPaths;
 use crate::types::{BackendKind, MissionConfig, Role, SandboxEnforce};
 use serde::{Deserialize, Serialize};
-use std::io::Read;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// Probe outcome enum (ticket acceptance surface).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -327,11 +326,11 @@ fn probe_role(role: Role, cfg: &MissionConfig) -> RoleReadiness {
                 next_action: "none".into(),
             },
         },
-        Err(e) => RoleReadiness {
+        Err(_) => RoleReadiness {
             role: role_key.into(),
             backend: backend.clone(),
             status: ReadinessStatus::Missing,
-            detail: e.to_string(),
+            detail: "backend executable unavailable or version check failed".into(),
             next_action: format!("install the {backend} CLI on PATH and re-queue"),
         },
     }
@@ -438,29 +437,26 @@ fn probe_cli_login(binary: &Path, kind: BackendKind) -> AuthProbe {
         Ok((code, out)) => {
             let lower = out.to_ascii_lowercase();
             if kind == BackendKind::Kimi && lower.contains("no providers configured") {
-                return AuthProbe::Unauthenticated(out);
+                return AuthProbe::Unauthenticated("no providers configured".into());
             }
             // An authenticated cursor account with zero entitled models fails
             // every session deterministically (probe item 5); park with the
             // real cause named rather than letting a mission discover it.
             if kind == BackendKind::Cursor && lower.contains("no models available") {
-                return AuthProbe::Unauthenticated(format!(
-                    "cursor account has no entitled models ({out}); provision at least one \
-                     model for the account (docs/scoping/cursor-cli-backend.md item 5)"
-                ));
+                return AuthProbe::Unauthenticated("cursor account has no entitled models".into());
             }
             if lower.contains("not logged")
                 || lower.contains("not authenticated")
                 || lower.contains("unauthenticated")
                 || (lower.contains("please run") && lower.contains("login"))
             {
-                return AuthProbe::Unauthenticated(out);
+                return AuthProbe::Unauthenticated("CLI is not logged in".into());
             }
             if (lower.contains("rate") && lower.contains("limit"))
                 || lower.contains("429")
                 || (lower.contains("quota") && lower.contains("exceed"))
             {
-                return AuthProbe::RateLimited(out);
+                return AuthProbe::RateLimited("provider rate limit or quota reached".into());
             }
             if code == 0 {
                 AuthProbe::Ok
@@ -469,12 +465,12 @@ fn probe_cli_login(binary: &Path, kind: BackendKind) -> AuthProbe {
                 || lower.contains("invalid command")
                 || lower.contains("no such command")
             {
-                AuthProbe::Unknown(format!("auth status unsupported: {out}"))
+                AuthProbe::Unknown("auth status unsupported".into())
             } else {
-                AuthProbe::Unknown(format!("exit {code}: {out}"))
+                AuthProbe::Unknown(format!("exit {code}"))
             }
         }
-        Err(e) => AuthProbe::Unknown(e),
+        Err(_) => AuthProbe::Unknown("login probe failed or timed out".into()),
     }
 }
 
@@ -525,46 +521,12 @@ fn run_bounded(
         .stderr(Stdio::piped())
         .env_clear()
         .envs(crate::agent_env::probe_child_env(&extra));
-    let mut child = command.spawn().map_err(|e| format!("spawn failed: {e}"))?;
-    let stdout_handle = child.stdout.take().map(|out| {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = out.take(64 * 1024).read_to_end(&mut buf);
-            String::from_utf8_lossy(&buf).into_owned()
-        })
-    });
-    let stderr_handle = child.stderr.take().map(|err| {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = err.take(64 * 1024).read_to_end(&mut buf);
-            String::from_utf8_lossy(&buf).into_owned()
-        })
-    });
-    let start = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                let stdout = stdout_handle
-                    .and_then(|h| h.join().ok())
-                    .unwrap_or_default();
-                let stderr = stderr_handle
-                    .and_then(|h| h.join().ok())
-                    .unwrap_or_default();
-                let combined = format!("{stdout}{stderr}").trim().to_string();
-                return Ok((status.code().unwrap_or(-1), combined));
-            }
-            Ok(None) if start.elapsed() >= timeout => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("timed out after {}s", timeout.as_secs()));
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
-            Err(e) => {
-                let _ = child.kill();
-                return Err(format!("wait failed: {e}"));
-            }
-        }
-    }
+    let (status, stdout, stderr) =
+        crate::backend_probe::run_bounded(command, timeout, "login probe")?;
+    Ok((
+        status.code().unwrap_or(-1),
+        format!("{stdout}\n{stderr}").trim().to_string(),
+    ))
 }
 
 fn worst_status(statuses: impl Iterator<Item = ReadinessStatus>) -> ReadinessStatus {
@@ -948,5 +910,32 @@ mod tests {
         assert_eq!(role.status, ReadinessStatus::Unknown);
         assert!(role.detail.contains("authentication not probed"));
         assert!(!role.next_action.contains("acpCommand"));
+    }
+    #[cfg(unix)]
+    #[test]
+    fn login_probe_keeps_provider_output_out_of_public_details() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let stub = dir.path().join("provider");
+        for text in [
+            "not logged in",
+            "rate limited",
+            "unknown command",
+            "other error",
+        ] {
+            std::fs::write(
+                &stub,
+                format!("#!/bin/sh\necho '{text} PRIVATE_MARKER' >&2\nexit 1\n"),
+            )
+            .unwrap();
+            std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let detail = match probe_cli_login(&stub, BackendKind::Claude) {
+                AuthProbe::Unauthenticated(d)
+                | AuthProbe::RateLimited(d)
+                | AuthProbe::Unknown(d) => d,
+                AuthProbe::Ok => panic!("unexpected successful login"),
+            };
+            assert!(!detail.contains("PRIVATE_MARKER"));
+        }
     }
 }

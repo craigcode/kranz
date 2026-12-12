@@ -558,18 +558,15 @@ fn is_resolved_ip_allowed_for_entries(
     ip: std::net::IpAddr,
     matching_entries: &[&AllowEntry],
 ) -> bool {
-    let canonical_ip = match ip {
-        std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-            Some(v4) => std::net::IpAddr::V4(v4),
-            None => std::net::IpAddr::V6(v6),
-        },
-        std::net::IpAddr::V4(v4) => std::net::IpAddr::V4(v4),
-    };
+    let canonical_ip = ip.to_canonical();
     // An explicit non-wildcard IP literal in the allowlist authorizes that IP.
-    if matching_entries
-        .iter()
-        .any(|entry| !entry.wildcard && entry.host.parse::<std::net::IpAddr>() == Ok(canonical_ip))
-    {
+    if matching_entries.iter().any(|entry| {
+        !entry.wildcard
+            && entry
+                .host
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|literal| literal.to_canonical() == canonical_ip)
+    }) {
         return true;
     }
     if canonical_ip.is_loopback() {
@@ -577,11 +574,28 @@ fn is_resolved_ip_allowed_for_entries(
             .iter()
             .any(|entry| !entry.wildcard && entry.host == "localhost");
     }
-    let is_link_local = match canonical_ip {
-        std::net::IpAddr::V4(v4) => v4.is_link_local(),
-        std::net::IpAddr::V6(v6) => (v6.segments()[0] & 0xffc0) == 0xfe80,
-    };
-    !(canonical_ip.is_unspecified() || is_link_local)
+    // Hostname approval must not turn into permission to reach private,
+    // shared, transition, documentation or otherwise reserved addresses.
+    match canonical_ip {
+        std::net::IpAddr::V4(v4) => {
+            let [a, b, c, _] = v4.octets();
+            !(v4.is_private()
+                || v4.is_link_local()
+                || v4.is_documentation()
+                || a == 0
+                || a >= 224
+                || (a == 100 && (64..=127).contains(&b))
+                || (a == 192 && ((b == 0 && c == 0) || (b == 88 && c == 99)))
+                || (a == 198 && (18..=19).contains(&b)))
+        }
+        std::net::IpAddr::V6(v6) => {
+            let [a, b, ..] = v6.segments();
+            (0x2000..=0x3fff).contains(&a)
+                && !(a == 0x2001 && (b <= 0x01ff || b == 0x0db8))
+                && a != 0x2002
+                && !(a == 0x3fff && b <= 0x0fff)
+        }
+    }
 }
 
 fn proxy_authorization(head: &str) -> Option<&str> {
@@ -1321,6 +1335,48 @@ mod tests {
             !spec.env.contains_key(HTTPS_PROXY_ENV),
             "a failed start must not leave proxy env behind"
         );
+    }
+
+    #[test]
+    fn hostname_approval_is_limited_to_public_resolutions() {
+        let domain = AllowEntry::parse("api.example.com:443").unwrap();
+        for addr in [
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.1.1",
+            "100.64.0.1",
+            "100.127.255.254",
+            "0.1.2.3",
+            "224.0.0.1",
+            "255.255.255.255",
+            "192.0.2.3",
+            "198.18.0.1",
+            "::ffff:10.0.0.1",
+            "::10.0.0.1",
+            "64:ff9b::a00:1",
+            "fc00::1",
+            "fd00::1",
+            "fec0::1",
+            "ff02::1",
+            "2001:db8::1",
+            "2002:a00:1::1",
+        ] {
+            assert!(
+                !is_resolved_ip_allowed_for_entries(addr.parse().unwrap(), &[&domain]),
+                "{addr}"
+            );
+        }
+        for addr in ["8.8.8.8", "::ffff:8.8.8.8", "2606:4700:4700::1111"] {
+            assert!(
+                is_resolved_ip_allowed_for_entries(addr.parse().unwrap(), &[&domain]),
+                "{addr}"
+            );
+        }
+        let private = AllowEntry::parse("10.0.0.1:443").unwrap();
+        assert!(is_resolved_ip_allowed_for_entries(
+            "::ffff:10.0.0.1".parse().unwrap(),
+            &[&private]
+        ));
     }
 
     #[test]

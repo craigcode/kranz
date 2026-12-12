@@ -238,19 +238,21 @@ jobs:
             test "$status" -eq 0
             grep -qE 'test result: ok\. [1-9]' "$log"
           done
-      # AppContainer tools probe each local drive root and open NUL during
-      # startup. The disposable runner is elevated once here to install
-      # Microsoft's exact drive-root metadata ACEs and null-device descriptor;
-      # the ordinary Kranz launcher verifies both prerequisites read-only.
-      - name: Prepare Windows AppContainer host
+      - name: Check Windows preparation with missing, mismatched and trusted binaries
         if: matrix.os == 'windows-latest'
         shell: pwsh
-        # A cold Windows runner spends ~5 minutes compiling sandbox-prepare;
-        # applying the drive-root capability ACL then exceeded the remaining
-        # 10 minutes on run 32506686902. Budget the host mutation itself, not
-        # just the warm-cache case.
-        timeout-minutes: 30
+        run: ./scripts/test-prepare-windows-appcontainer.ps1
+      # Build separately. No compiler, toolchain lookup or checkout build
+      # configuration runs inside the host-preparation wrapper.
+      - name: Build and identify Windows host preparation binary
+        id: prepare_binary
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
         run: |
+          cargo build --locked --package kranz --bin kranz
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $exe = Join-Path $env:GITHUB_WORKSPACE 'target\debug\kranz.exe'
+          $hash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
           $targets = @(
             [System.IO.Path]::GetPathRoot($env:SystemRoot)
             [System.IO.Path]::GetPathRoot($env:GITHUB_WORKSPACE)
@@ -258,7 +260,21 @@ jobs:
             [System.IO.Path]::GetPathRoot((Get-Command node).Source)
             [System.IO.Path]::GetPathRoot((Get-Command cargo).Source)
           ) | Sort-Object -Unique
-          ./scripts/prepare-windows-appcontainer.ps1 -Target $targets
+          "sha256=$hash" >> $env:GITHUB_OUTPUT
+          "roots=$($targets -join ',')" >> $env:GITHUB_OUTPUT
+      # AppContainer tools probe each local drive root and open NUL during
+      # startup. Only this step requests machine-wide changes. The ordinary
+      # launcher verifies both prerequisites read-only.
+      - name: Prepare Windows AppContainer host
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        timeout-minutes: 30
+        env:
+          PREPARE_SHA256: ${{ steps.prepare_binary.outputs.sha256 }}
+          PREPARE_ROOTS: ${{ steps.prepare_binary.outputs.roots }}
+        run: |
+          $exe = Join-Path $env:GITHUB_WORKSPACE 'target\debug\kranz.exe'
+          ./scripts/prepare-windows-appcontainer.ps1 -KranzPath $exe -ExpectedSha256 $env:PREPARE_SHA256 -Target ($env:PREPARE_ROOTS -split ',')
       # M7 Windows containment phases 4-5: exercise the exact production
       # helper/ACL lease through the built kranz binary, prove ordinary Node
       # and Rust gates plus retained overhead samples through one production

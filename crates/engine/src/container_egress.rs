@@ -43,6 +43,21 @@ const RESOURCE_LABEL: &str = "com.kranz.egress-boundary";
 const OWNER_PID_LABEL: &str = "com.kranz.owner-pid";
 const OWNER_TOKEN_LABEL: &str = "com.kranz.owner-token";
 const BOUNDARY_ID_LABEL: &str = "com.kranz.boundary-id";
+fn valid_hex_id(id: &str, len: usize) -> bool {
+    id.len() == len
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+/// Both the native and ACP workers use the boundary's network and name.
+/// A name is not an ownership receipt for teardown.
+pub(crate) fn worker_boundary_label(network: &str, name: Option<&str>) -> Option<String> {
+    let id = network.strip_prefix("kranz-egress-")?;
+    (valid_hex_id(id, 32) && name?.strip_prefix("kranz-egress-worker-")? == id)
+        .then(|| format!("{BOUNDARY_ID_LABEL}={id}"))
+}
+
 const CREDENTIAL_DIR_LABEL: &str = "com.kranz.credential-dir";
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
@@ -267,7 +282,7 @@ impl ContainerEgressBoundary {
                 (RESOURCE_LABEL, "true".to_string()),
                 (OWNER_PID_LABEL, owner_pid),
                 (OWNER_TOKEN_LABEL, owner_identity),
-                (BOUNDARY_ID_LABEL, id),
+                (BOUNDARY_ID_LABEL, id.clone()),
                 (
                     CREDENTIAL_DIR_LABEL,
                     boundary.inner.credential_dir.display().to_string(),
@@ -294,6 +309,25 @@ impl ContainerEgressBoundary {
                 &create_volume,
                 "create private relay credential volume",
             )?;
+
+            // Docker can report success for an already existing named
+            // volume. Verify its ownership before copying any secret.
+            let volume = docker_checked(
+                &boundary.inner.client,
+                &[
+                    "volume".into(),
+                    "inspect".into(),
+                    "--format".into(),
+                    format!("{{{{index .Labels \"{BOUNDARY_ID_LABEL}\"}}}}"),
+                    boundary.inner.credential_volume.clone(),
+                ],
+                "verify credential volume ownership",
+            )?;
+            if std::str::from_utf8(&volume.stdout).map(str::trim).ok() != Some(id.as_str()) {
+                return Err(EngineError::Backend(
+                    "container egress credential volume ownership unconfirmed".into(),
+                ));
+            }
 
             create_secure_credential_dir(&boundary.inner.credential_dir)?;
             write_private(
@@ -336,14 +370,14 @@ impl ContainerEgressBoundary {
                 "-c".to_string(),
                 "true".to_string(),
             ]);
-            docker_checked(
+            let loader_id = created_container_id(docker_checked(
                 &boundary.inner.client,
                 &create_loader,
                 "create stopped credential loader",
-            )?;
+            )?)?;
             let credential_source =
                 format!("{}/.", canonical_display(&boundary.inner.credential_dir)?);
-            let credential_target = format!("{}:/opt/kranz", boundary.inner.loader);
+            let credential_target = format!("{loader_id}:/opt/kranz");
             docker_checked(
                 &boundary.inner.client,
                 &["cp".to_string(), credential_source, credential_target],
@@ -351,7 +385,7 @@ impl ContainerEgressBoundary {
             )?;
             docker_checked(
                 &boundary.inner.client,
-                &["rm".to_string(), boundary.inner.loader.clone()],
+                &["rm".to_string(), loader_id],
                 "remove stopped credential loader before worker spawn",
             )?;
             crate::sandbox_container::remove_owned_tree_nofollow(&boundary.inner.credential_dir)
@@ -402,24 +436,24 @@ impl ContainerEgressBoundary {
                 boundary.proxy_port().to_string(),
                 "/opt/kranz/authority".to_string(),
             ]);
-            docker_checked(
+            let relay_id = created_container_id(docker_checked(
                 &boundary.inner.client,
                 &create_relay,
                 "create trusted egress relay",
-            )?;
+            )?)?;
             if let Err(error) = docker_checked(
                 &boundary.inner.client,
                 &[
                     "network".to_string(),
                     "connect".to_string(),
                     "bridge".to_string(),
-                    boundary.inner.relay.clone(),
+                    relay_id.clone(),
                 ],
                 "attach trusted egress relay to the external bridge",
             ) {
                 let logs = docker_output(
                     &boundary.inner.client,
-                    &["logs".to_string(), boundary.inner.relay.clone()],
+                    &["logs".to_string(), relay_id.clone()],
                 )
                 .map(|output| output_text(&output))
                 .unwrap_or_else(|log_error| format!("logs unavailable: {log_error}"));
@@ -427,10 +461,10 @@ impl ContainerEgressBoundary {
             }
             docker_checked(
                 &boundary.inner.client,
-                &["start".to_string(), boundary.inner.relay.clone()],
+                &["start".to_string(), relay_id.clone()],
                 "start trusted egress relay",
             )?;
-            boundary.wait_ready()?;
+            boundary.wait_ready(&relay_id)?;
 
             let sandbox = spec.sandbox.as_mut().expect("validated sandbox");
             let container = sandbox
@@ -471,12 +505,12 @@ impl ContainerEgressBoundary {
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    fn wait_ready(&self) -> Result<()> {
+    fn wait_ready(&self, relay_id: &str) -> Result<()> {
         let start = Instant::now();
         while start.elapsed() < READY_TIMEOUT {
             let output = docker_output(
                 &self.inner.client,
-                &["logs".to_string(), self.inner.relay.clone()],
+                &["logs".to_string(), relay_id.to_string()],
             )?;
             if output.code == Some(0)
                 && String::from_utf8_lossy(&output.stdout)
@@ -491,7 +525,7 @@ impl ContainerEgressBoundary {
                     "inspect".to_string(),
                     "--format".to_string(),
                     "{{.State.Running}}".to_string(),
-                    self.inner.relay.clone(),
+                    relay_id.to_string(),
                 ],
             )?;
             if state.code != Some(0) || String::from_utf8_lossy(&state.stdout).trim() != "true" {
@@ -518,50 +552,14 @@ impl ContainerEgressBoundary {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
             let mut failures = Vec::new();
-            if let Err(error) = docker_remove_if_present(
-                &self.inner.client,
-                &[
-                    "rm".to_string(),
-                    "-f".to_string(),
-                    self.inner.worker.clone(),
-                ],
-            ) {
-                failures.push(error.to_string());
-            }
-            if let Err(error) = docker_remove_if_present(
-                &self.inner.client,
-                &["rm".to_string(), "-f".to_string(), self.inner.relay.clone()],
-            ) {
-                failures.push(error.to_string());
-            }
-            if let Err(error) = docker_remove_if_present(
-                &self.inner.client,
-                &[
-                    "rm".to_string(),
-                    "-f".to_string(),
-                    self.inner.loader.clone(),
-                ],
-            ) {
-                failures.push(error.to_string());
-            }
-            if let Err(error) = docker_remove_if_present(
-                &self.inner.client,
-                &[
-                    "volume".to_string(),
-                    "rm".to_string(),
-                    self.inner.credential_volume.clone(),
-                ],
-            ) {
-                failures.push(error.to_string());
-            }
-            if let Err(error) = docker_remove_if_present(
-                &self.inner.client,
-                &[
-                    "network".to_string(),
-                    "rm".to_string(),
-                    self.inner.network.clone(),
-                ],
-            ) {
+            let id = self
+                .inner
+                .network
+                .strip_prefix("kranz-egress-")
+                .unwrap_or_default();
+            if let Err(error) =
+                remove_owned_resources(id, |args| docker_output(&self.inner.client, args))
+            {
                 failures.push(error.to_string());
             }
             if let Err(error) =
@@ -762,25 +760,95 @@ fn docker_checked(
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn docker_remove_if_present(
-    client: &crate::gate_evaluation::subprocess::DockerEvaluator,
-    args: &[String],
+fn created_container_id(output: ControlOutput) -> Result<String> {
+    let id = std::str::from_utf8(&output.stdout)
+        .unwrap_or_default()
+        .trim();
+    if !valid_hex_id(id, 64) {
+        return Err(EngineError::Backend(
+            "invalid container creation receipt".into(),
+        ));
+    }
+    Ok(id.to_owned())
+}
+
+/// Resolve the boundary's private label, verify the expected resource names
+/// and use immutable full IDs wherever Docker exposes them. A same-name
+/// replacement without the label never becomes a removal target. Keep the
+/// network (the recovery ledger) until containers and volume are gone.
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
+fn remove_owned_resources(
+    id: &str,
+    mut docker: impl FnMut(&[String]) -> Result<ControlOutput>,
 ) -> Result<()> {
-    let output = docker_output(client, args)?;
-    if output.code == Some(0) {
-        return Ok(());
+    let invalid =
+        || EngineError::Backend("container egress ownership or cleanup unconfirmed".into());
+    if !valid_hex_id(id, 32) {
+        return Err(invalid());
     }
-    let message = output_text(&output);
-    let lower = message.to_ascii_lowercase();
-    if lower.contains("no such") || lower.contains("not found") {
-        Ok(())
-    } else {
-        Err(EngineError::Backend(format!(
-            "{} {}: {message}",
-            client.program().display(),
-            args.join(" ")
-        )))
+    for kind in ["container", "volume", "network"] {
+        let mut list = vec![
+            kind.to_owned(),
+            "ls".into(),
+            "--filter".into(),
+            format!("label={BOUNDARY_ID_LABEL}={id}"),
+            "--format".into(),
+        ];
+        match kind {
+            "container" => list.extend([
+                "{{.ID}}|{{.Names}}".into(),
+                "--all".into(),
+                "--no-trunc".into(),
+            ]),
+            "network" => list.extend(["{{.ID}}|{{.Name}}".into(), "--no-trunc".into()]),
+            _ => list.push("{{.Name}}".into()),
+        }
+        let inventory = docker(&list)?;
+        if inventory.code != Some(0) {
+            return Err(invalid());
+        }
+        let rows = std::str::from_utf8(&inventory.stdout).map_err(|_| invalid())?;
+        if rows.trim().is_empty() {
+            continue;
+        }
+        let mut targets = Vec::new();
+        for row in rows.lines() {
+            let (target, name) = if kind == "volume" {
+                (row, row)
+            } else {
+                let (target, name) = row.split_once('|').ok_or_else(invalid)?;
+                if !valid_hex_id(target, 64) {
+                    return Err(invalid());
+                }
+                (target, name)
+            };
+            let owned = match kind {
+                "container" => ["worker", "relay", "loader"]
+                    .iter()
+                    .any(|role| name == format!("kranz-egress-{role}-{id}")),
+                "network" => name == format!("kranz-egress-{id}"),
+                _ => name == format!("kranz-egress-secret-{id}"),
+            };
+            if !owned {
+                return Err(invalid());
+            }
+            targets.push(target.to_owned());
+        }
+        let mut remove = if kind == "container" {
+            vec!["rm".into(), "--force".into()]
+        } else {
+            vec![kind.to_owned(), "rm".into()]
+        };
+        remove.extend(targets);
+        // A concurrent reaper or auto-removal may win. Only a successful
+        // empty inventory confirms absence, regardless of the removal code.
+        docker(&remove)?;
+        let remaining = docker(&list)?;
+        if remaining.code != Some(0) || !remaining.stdout.iter().all(u8::is_ascii_whitespace) {
+            return Err(invalid());
+        }
     }
+    Ok(())
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -901,53 +969,14 @@ fn recover_stale_boundaries(
         if live {
             continue;
         }
-        if !id.is_empty() {
-            docker_remove_if_present(
-                client,
-                &[
-                    "rm".to_string(),
-                    "-f".to_string(),
-                    format!("kranz-egress-worker-{id}"),
-                ],
-            )?;
-            docker_remove_if_present(
-                client,
-                &[
-                    "rm".to_string(),
-                    "-f".to_string(),
-                    format!("kranz-egress-relay-{id}"),
-                ],
-            )?;
-            docker_remove_if_present(
-                client,
-                &[
-                    "rm".to_string(),
-                    "-f".to_string(),
-                    format!("kranz-egress-loader-{id}"),
-                ],
-            )?;
-        }
-        docker_remove_if_present(
-            client,
-            &["network".to_string(), "rm".to_string(), network.to_string()],
-        )?;
-        if !id.is_empty() {
-            docker_remove_if_present(
-                client,
-                &[
-                    "volume".to_string(),
-                    "rm".to_string(),
-                    format!("kranz-egress-secret-{id}"),
-                ],
-            )?;
-        }
-        remove_recovered_credential_dir(credential_dir)?;
+        remove_owned_resources(id, |args| docker_output(client, args))?;
+        remove_recovered_credential_dir(credential_dir, id)?;
     }
     Ok(())
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn remove_recovered_credential_dir(raw: &str) -> Result<()> {
+fn remove_recovered_credential_dir(raw: &str, id: &str) -> Result<()> {
     if raw.is_empty() {
         return Ok(());
     }
@@ -961,7 +990,7 @@ fn remove_recovered_credential_dir(raw: &str) -> Result<()> {
         .parent()
         .and_then(|parent| parent.canonicalize().ok())
         .unwrap_or_default();
-    if parent != root || !file_name.starts_with("kranz-container-egress-") {
+    if parent != root || file_name != format!("kranz-container-egress-{id}") {
         return Err(EngineError::Backend(format!(
             "refusing to remove malformed recovered credential path {raw:?}"
         )));
@@ -1010,6 +1039,72 @@ mod tests {
             stdout: stdout.to_vec(),
             stderr: Vec::new(),
         }
+    }
+
+    #[test]
+    fn boundary_cleanup_only_targets_confirmed_resource_ids() {
+        let id = "a".repeat(32);
+        let worker = "b".repeat(64);
+        let network = "c".repeat(64);
+        let mut removed = Vec::new();
+        remove_owned_resources(&id, |args| {
+            if args[1] != "ls" {
+                removed.push(args.to_vec());
+                return Ok(successful_output(b""));
+            }
+            assert!(args.contains(&format!("label={BOUNDARY_ID_LABEL}={id}")));
+            let row = match (args[0].as_str(), removed.len()) {
+                ("container", 0) => format!("{worker}|kranz-egress-worker-{id}\n"),
+                ("volume", 1) => format!("kranz-egress-secret-{id}\n"),
+                ("network", 2) => format!("{network}|kranz-egress-{id}\n"),
+                _ => String::new(),
+            };
+            Ok(successful_output(row.as_bytes()))
+        })
+        .unwrap();
+        assert_eq!(removed.len(), 3);
+        assert_eq!(removed[0], ["rm", "--force", &worker]);
+        assert_eq!(
+            removed[1],
+            ["volume", "rm", &format!("kranz-egress-secret-{id}")]
+        );
+        assert_eq!(removed[2], ["network", "rm", &network]);
+    }
+
+    #[test]
+    fn boundary_cleanup_refuses_unknown_or_unconfirmed_resources() {
+        let id = "a".repeat(32);
+        for row in [
+            format!("short|kranz-egress-worker-{id}"),
+            format!("{}|unrelated", "a".repeat(64)),
+        ] {
+            assert!(remove_owned_resources(&id, |args| {
+                assert_eq!(args[1], "ls", "a malformed receipt must never reach rm");
+                Ok(successful_output(row.as_bytes()))
+            })
+            .is_err());
+        }
+        let mut attempts = 0;
+        let retained = format!("{}|kranz-egress-relay-{id}", "b".repeat(64));
+        assert!(remove_owned_resources(&id, |args| {
+            if args[0] == "rm" {
+                attempts += 1;
+                Ok(successful_output(b""))
+            } else {
+                Ok(successful_output(retained.as_bytes()))
+            }
+        })
+        .is_err());
+        assert_eq!(attempts, 1);
+
+        // A same-name replacement lacks our private label. It never
+        // appears in the filtered inventory, so there is nothing to remove.
+        remove_owned_resources(&id, |args| {
+            assert_eq!(args[1], "ls");
+            assert!(args.contains(&format!("label={BOUNDARY_ID_LABEL}={id}")));
+            Ok(successful_output(b""))
+        })
+        .unwrap();
     }
 
     #[test]
@@ -1572,6 +1667,8 @@ mod tests {
                 "--rm".to_string(),
                 "--name".to_string(),
                 dropped_worker.clone(),
+                "--label".to_string(),
+                worker_boundary_label(&dropped_network, Some(&dropped_worker)).unwrap(),
                 "--network".to_string(),
                 dropped_network.clone(),
                 crate::sandbox_container::DEFAULT_IMAGE.to_string(),
@@ -1741,6 +1838,8 @@ mod tests {
         let path_val = format!("{}:{orig_path}", bin.path().display());
         let _env = crate::agent_env::EnvTestGuard::engage(&[
             ("PATH", &path_val),
+            ("DOCKER_CONTEXT", ""),
+            ("DOCKER_HOST", "unix:///fixture.sock"),
             ("ANTHROPIC_API_KEY", "sk-ambient-secret-must-not-leak"),
             ("AWS_SECRET_ACCESS_KEY", "aws-ambient-secret-must-not-leak"),
         ]);

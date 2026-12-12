@@ -35,6 +35,34 @@ use std::path::{Path, PathBuf};
 /// Default priority when frontmatter omits it (1 high … 3 low).
 const DEFAULT_PRIORITY: u8 = 2;
 
+// Record the required receipt in the authenticated mission history. A later
+// draft can replace the ticket sidecar, but cannot detach this requirement.
+const SIGNAL_ORIGIN: &str = "signal proposal consent required for this mission";
+
+#[derive(Serialize, Deserialize)]
+struct SignalOrigin {
+    signal: String,
+    ticket: String,
+}
+
+impl SignalOrigin {
+    fn verify(&self, repo: &Path) -> Result<()> {
+        let entries = crate::signals::ledger::SignalLedger::read_entries(repo)?;
+        if entries.iter().any(|entry| {
+            entry
+                .record
+                .consent_actor(&self.signal, &self.ticket)
+                .is_some()
+        }) {
+            return Ok(());
+        }
+        Err(EngineError::InvalidState(format!(
+            "ticket '{}' has no verified consent receipt for signal '{}'",
+            self.ticket, self.signal
+        )))
+    }
+}
+
 /// Heading [`Ticket::mission_goal`] appends before the task class (empty
 /// when the ticket declares none), and [`parse_task_class_from_goal`] looks
 /// for on the way back out.
@@ -822,26 +850,81 @@ impl Ticket {
         }
     }
 
+    fn signal_origin(&self) -> Option<SignalOrigin> {
+        (self.signal.is_some() || self.signal_proposal.is_some()).then(|| SignalOrigin {
+            signal: self
+                .signal
+                .clone()
+                .unwrap_or_else(|| format!("sig-{}", self.slug)),
+            ticket: self.slug.clone(),
+        })
+    }
+
+    pub(crate) fn record_signal_origin(
+        &self,
+        repo: &Path,
+        engine: &mut crate::orchestrator::MissionEngine,
+    ) -> Result<()> {
+        if let Some(origin) = self.signal_origin() {
+            self.ensure_signal_consented()?;
+            origin.verify(repo)?;
+            engine.record_decision(SIGNAL_ORIGIN, Some(serde_json::to_string(&origin)?))?;
+        }
+        Ok(())
+    }
+
+    /// Direct starts, including resumes, do not pass through the queue drain.
+    /// Check every ticket link, including a legacy queue entry without a
+    /// sidecar. Ledger verification can read all retained raw payloads.
+    pub async fn ensure_mission_signal_consent(repo_root: &Path, mission_id: &str) -> Result<()> {
+        let repo = repo_root.to_owned();
+        let id = mission_id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            use crate::events::EventKind;
+            if !crate::paths::MissionPaths::is_safe_id(&id) {
+                return Err(EngineError::InvalidState("unsafe mission id".into()));
+            }
+            let paths = crate::paths::MissionPaths::new(&repo, &id);
+            // Each binding adds a requirement. No decision, even one with
+            // matching text, can supply consent or cancel another binding.
+            for event in crate::event_log::read_events_checked(&paths)? {
+                if let EventKind::OrchestratorDecision {
+                    summary,
+                    detail,
+                    consumed_user_messages: Some(0),
+                } = event.kind
+                {
+                    if summary == SIGNAL_ORIGIN {
+                        let origin: SignalOrigin =
+                            serde_json::from_str(detail.as_deref().unwrap_or_default())?;
+                        origin.verify(&repo)?;
+                    }
+                }
+            }
+            let mut slugs = Self::linked_slugs(&repo, &id)?;
+            slugs.extend(
+                crate::queue::list(&repo)
+                    .into_iter()
+                    .filter(|entry| entry.mission_id == id)
+                    .filter_map(|entry| entry.ticket_slug),
+            );
+            slugs.sort();
+            slugs.dedup();
+            for slug in slugs {
+                Self::check_linked_consent(&repo, &slug)?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|error| EngineError::Other(format!("checking signal consent failed: {error}")))?
+    }
+
     /// Check admission against the verified ledger. The frontmatter is a
     /// projection and cannot authorize a draft or run on its own.
     pub fn ensure_recorded_signal_consent(&self, repo_root: &Path) -> Result<()> {
         self.ensure_signal_consented()?;
-        if self.signal.is_none() && self.signal_proposal.is_none() {
-            return Ok(());
-        }
-        let signal = self
-            .signal
-            .clone()
-            .unwrap_or_else(|| format!("sig-{}", self.slug));
-        let entries = crate::signals::ledger::SignalLedger::read_entries(repo_root)?;
-        if !entries
-            .iter()
-            .any(|entry| entry.record.consent_actor(&signal, &self.slug).is_some())
-        {
-            return Err(EngineError::InvalidState(format!(
-                "ticket '{}' has no verified consent receipt for signal '{}'",
-                self.slug, signal
-            )));
+        if let Some(origin) = self.signal_origin() {
+            origin.verify(repo_root)?;
         }
         Ok(())
     }
@@ -937,7 +1020,7 @@ impl Ticket {
 
     /// Lock a stable sibling inode because each status update replaces the
     /// sidecar. The leading dot excludes the lock from ticket slug scans.
-    fn lock_status(repo_root: &Path, slug: &str) -> Result<std::fs::File> {
+    pub(crate) fn lock_status(repo_root: &Path, slug: &str) -> Result<std::fs::File> {
         Self::ensure_valid_slug(slug)?;
         let repo = cap_std::fs::Dir::open_ambient_dir(repo_root, cap_std::ambient_authority())?;
         let kranz =
@@ -1110,6 +1193,42 @@ impl Ticket {
         Ok(())
     }
 
+    /// Caller holds the same status lock as draft reservation, from the
+    /// eligibility and mission checks through publication. Bind even a
+    /// legacy ticket to its selected mission before a drainer can claim it.
+    pub(crate) fn enqueue_locked(
+        repo: &Path,
+        slug: &str,
+        mission_id: String,
+        priority: u8,
+    ) -> Result<crate::queue::QueueEntry> {
+        let previous = Self::read_status_file(repo, slug).ok_or_else(|| {
+            EngineError::InvalidState(format!("ticket '{slug}' lost its draft status"))
+        })?;
+        Self::write_status_file(
+            repo,
+            slug,
+            &StatusFile {
+                state: TicketState::Queued,
+                note: None,
+                mission_id: Some(mission_id.clone()),
+            },
+        )?;
+        let entry = crate::queue::QueueEntry {
+            mission_id,
+            ticket_slug: Some(slug.to_string()),
+            priority,
+            seq: 0,
+        };
+        match crate::queue::enqueue(repo, entry) {
+            Ok(entry) => Ok(entry),
+            Err(error) => {
+                Self::write_status_file(repo, slug, &previous)?;
+                Err(error)
+            }
+        }
+    }
+
     /// Write the pipeline state (plus an optional note) as JSON. Nothing
     /// time-based is recorded, so the file is a pure function of its inputs.
     pub fn write_state(
@@ -1232,40 +1351,43 @@ impl Ticket {
     /// tickets ever record the same mission id — an unexpected state, so a
     /// duplicate link is also logged.
     pub fn slug_for_mission(repo_root: &Path, mission_id: &str) -> Option<String> {
+        let mut slugs = Self::linked_slugs(repo_root, mission_id).ok()?;
+        slugs.sort();
+        let first = slugs.first()?;
+        for duplicate in &slugs[1..] {
+            tracing::warn!(
+                mission_id,
+                resolved = %first,
+                duplicate = %duplicate,
+                "multiple tickets link one mission; using the first by sorted slug"
+            );
+        }
+        Some(first.clone())
+    }
+
+    fn linked_slugs(repo_root: &Path, mission_id: &str) -> Result<Vec<String>> {
         if mission_id.is_empty() {
-            return None;
+            return Ok(Vec::new());
         }
         let dir = Self::tickets_dir(repo_root);
-        let rd = std::fs::read_dir(&dir).ok()?;
-        let mut slugs: Vec<String> = rd
-            .flatten()
-            .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("status"))
-            .filter_map(|e| {
-                e.path()
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .filter(|s| Self::valid_slug(s))
-                    .map(str::to_string)
-            })
-            .collect();
-        slugs.sort();
-        let mut found: Option<String> = None;
-        for slug in slugs {
-            if Self::mission_for(repo_root, &slug).as_deref() == Some(mission_id) {
-                match &found {
-                    None => found = Some(slug),
-                    Some(first) => {
-                        tracing::warn!(
-                            mission_id,
-                            resolved = %first,
-                            duplicate = %slug,
-                            "multiple tickets link one mission; using the first by sorted slug"
-                        );
-                    }
-                }
+        let rd = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e.into()),
+        };
+        let mut slugs = Vec::new();
+        for entry in rd {
+            let name = entry?.file_name();
+            let Some(slug) = name.to_str().and_then(|name| name.strip_suffix(".status")) else {
+                continue;
+            };
+            if Self::valid_slug(slug)
+                && Self::mission_for(repo_root, slug).as_deref() == Some(mission_id)
+            {
+                slugs.push(slug.to_string());
             }
         }
-        found
+        Ok(slugs)
     }
 
     /// Append the orchestrator's verbatim clarifying questions to the ticket

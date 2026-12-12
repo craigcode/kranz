@@ -20,7 +20,8 @@ use kranz_engine::config;
 use kranz_engine::control;
 use kranz_engine::corpus_export;
 use kranz_engine::cost;
-use kranz_engine::event_log::{EventLog, LockForce};
+use kranz_engine::event_log::{read_events_checked, LockForce};
+use kranz_engine::events::Event;
 use kranz_engine::lesson_checks;
 use kranz_engine::mission_catalog;
 use kranz_engine::orchestrator::{MissionEngine, PlanRequest};
@@ -964,11 +965,19 @@ fn require_mission(repo: &Path, mission_id: &str) -> Result<MissionPaths> {
 /// truncation is refused rather than reported as current state.
 pub fn load_state(repo: &Path, mission_id: &str) -> Result<MissionState> {
     let paths = require_mission(repo, mission_id)?;
-    let events = kranz_engine::event_log::read_events_checked(&paths)
+    let events = read_events_checked(&paths)
         .with_context(|| format!("reading the event log of mission '{mission_id}'"))?;
     let state = reducer::fold(&events)
         .with_context(|| format!("folding the event log of mission '{mission_id}'"))?;
     Ok(state)
+}
+
+/// Both dataset formats and both selection modes must verify the mission
+/// directory and the rollback witnesses before trusting a validation pass.
+fn read_export_events(paths: &MissionPaths) -> Result<Vec<Event>> {
+    paths.require_no_follow()?;
+    read_events_checked(paths)
+        .with_context(|| format!("reading the event log of mission '{}'", paths.mission_id))
 }
 
 /// Read + fold a mission's event log, then derive the validation-PASSED
@@ -977,8 +986,7 @@ pub fn load_state(repo: &Path, mission_id: &str) -> Result<MissionState> {
 /// invocations over an unchanged log are byte-identical.
 pub fn cmd_export_traces(repo: &Path, mission_id: &str) -> Result<String> {
     let paths = require_mission(repo, mission_id)?;
-    let events = EventLog::read_events(&paths.events_file())
-        .with_context(|| format!("reading the event log of mission '{mission_id}'"))?;
+    let events = read_export_events(&paths)?;
     let state = reducer::fold(&events)
         .with_context(|| format!("folding the event log of mission '{mission_id}'"))?;
     let pairs = trace_export::export_validated_traces(&state, &events);
@@ -993,7 +1001,7 @@ pub fn cmd_export_traces_all(repo: &Path) -> String {
     let mut pairs = Vec::new();
     for mission_id in MissionPaths::list_missions(repo) {
         let paths = MissionPaths::new(repo, &mission_id);
-        let Ok(events) = EventLog::read_events(&paths.events_file()) else {
+        let Ok(events) = read_export_events(&paths) else {
             continue;
         };
         let Ok(state) = reducer::fold(&events) else {
@@ -1012,9 +1020,7 @@ pub fn cmd_export_traces_all(repo: &Path) -> String {
 /// (the corpus anchors the provenance replay's artefact resolution there).
 pub fn cmd_export_corpus(repo: &Path, mission_id: &str) -> Result<String> {
     let paths = require_mission(repo, mission_id)?;
-    paths.require_no_follow()?;
-    let events = EventLog::read_events(&paths.events_file())
-        .with_context(|| format!("reading the event log of mission '{mission_id}'"))?;
+    let events = read_export_events(&paths)?;
     let records = corpus_export::export_corpus(&paths.mission_dir(), mission_id, &events)
         .with_context(|| format!("deriving the training corpus of mission '{mission_id}'"))?;
     Ok(corpus_export::to_jsonl(&records))
@@ -1029,10 +1035,7 @@ pub fn cmd_export_corpus_all(repo: &Path) -> String {
     let mut records = Vec::new();
     for mission_id in MissionPaths::list_missions(repo) {
         let paths = MissionPaths::new(repo, &mission_id);
-        if paths.require_no_follow().is_err() {
-            continue;
-        }
-        let Ok(events) = EventLog::read_events(&paths.events_file()) else {
+        let Ok(events) = read_export_events(&paths) else {
             continue;
         };
         let Ok(mission_records) =

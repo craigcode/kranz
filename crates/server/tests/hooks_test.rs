@@ -122,13 +122,11 @@ fn init_repo() -> (TempDir, PathBuf) {
 fn init_hook_repo(secret: Option<&str>) -> (TempDir, PathBuf) {
     let (dir, root) = init_repo();
     if let Some(secret) = secret {
-        let kranz = root.join(".kranz");
-        std::fs::create_dir_all(&kranz).unwrap();
-        std::fs::write(
-            kranz.join("config.json"),
-            json!({ "hooks": { "secret": secret, "allowUsers": ["reviewer"] } }).to_string(),
-        )
-        .unwrap();
+        std::fs::create_dir_all(root.join(".kranz")).unwrap();
+        update_operator_hooks(|value| {
+            value["hooksByRepository"][root.to_str().unwrap()] =
+                json!({"secret":secret,"allowUsers":["reviewer"]});
+        });
     }
     (dir, root)
 }
@@ -245,18 +243,22 @@ fn mission_status(repo: &Path, mission_id: &str) -> MissionStatus {
 static AUTO_QUEUE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn set_operator_auto_queue(enabled: bool) {
-    let global = kranz_engine::paths::global_config().expect("isolated home resolves");
+    update_operator_hooks(|value| value["hooks"]["autoQueue"] = json!(enabled));
+}
+
+fn update_operator_hooks(edit: impl FnOnce(&mut Value)) {
+    static WRITER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = WRITER.lock().unwrap();
+    let global = kranz_engine::paths::global_config().unwrap();
     std::fs::create_dir_all(global.parent().unwrap()).unwrap();
-    // Other tests in this binary read the same file concurrently. Replace it
-    // by rename so none of them ever sees a half-written document (a
-    // truncated read is a config error, which turned an unrelated 403 into a
-    // 400).
-    let staged = global.with_extension(format!("json.{}.tmp", std::process::id()));
-    std::fs::write(
-        &staged,
-        json!({ "hooks": { "autoQueue": enabled } }).to_string(),
-    )
-    .unwrap();
+    let mut value: Value = if global.exists() {
+        serde_json::from_slice(&std::fs::read(&global).unwrap()).unwrap()
+    } else {
+        json!({})
+    };
+    edit(&mut value);
+    let staged = global.with_extension("json.tmp");
+    std::fs::write(&staged, value.to_string()).unwrap();
     std::fs::rename(&staged, &global).unwrap();
 }
 

@@ -116,6 +116,7 @@ impl MissionEngine {
                     detail: Some(crate::scrub::scrub_and_truncate(&output, 8192)),
                     consumed_user_messages: Some(0),
                 })?;
+                sandbox.check_cleanup()?;
                 snapshot
                     .verify_candidate(self.active_repo(), &self.state.mission.id)
                     .map_err(driver::invalid)?;

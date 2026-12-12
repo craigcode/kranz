@@ -57,6 +57,12 @@ verified_against:
   - crates/engine/src/config.rs
 ---
 
+Rechecked 2026-12-12 (UTC). Signal drafts record the required signal
+and ticket in the mission history before plan approval. Hosted starts and
+the engine check the verified receipt, including on resume. Approval and
+re-drafting use the same ticket lock. A standards waiver is specific to
+the finding and scoped diff that the operator reviewed.
+
 Rechecked 2026-12-12 (UTC) against ticket reservation and signal consent,
 the locked resume path, final checkout verification and publication. The
 pipeline below follows the validated commit from the gate to the handoff.

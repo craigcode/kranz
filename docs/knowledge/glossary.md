@@ -33,6 +33,10 @@ verified_against:
   - AGENTS.md
 ---
 
+Rechecked 2026-12-12 (UTC). The operator file selects build output
+directories and sets GitHub webhook authority. Control-inbox commands
+cannot change disk limits or waive the worker model floor.
+
 Rechecked 2026-12-12 (UTC) against `event_log.rs`, `git_ops.rs` and
 finalization. The glossary now distinguishes the validated tip from the
 approval-time base and describes rollback checks on event reads.

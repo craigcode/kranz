@@ -1882,6 +1882,7 @@ async fn acp_recovery_ledger_pins_recorded_endpoint_and_rejects_malformed_endpoi
         format!(
             r#"#!/bin/sh
 if [ "${{DOCKER_HOST:-}}" != "{expected_ep}" ]; then
+    touch "$0.rejected"
     echo "unpinned DOCKER_HOST=${{DOCKER_HOST:-}}" >&2
     exit 91
 fi
@@ -1988,10 +1989,30 @@ esac
         }),
     );
 
+    let mut invalid_dirs = Vec::new();
+    for (suffix, ep) in [
+        ("4", "ssh://remote"),
+        ("5", "tcp://remote:2375"),
+        ("6", "unix:///tmp/../socket"),
+    ] {
+        let mut record: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(pinned_dir.join("container.json")).unwrap())
+                .unwrap();
+        let owner = suffix.repeat(32);
+        record["owner"] = serde_json::json!(owner);
+        record["endpoint"] = serde_json::json!(ep);
+        invalid_dirs.push((owner, write_ledger(suffix, record)));
+    }
     let report = recover_dead_owner_ledgers(&scratch, &docker).await.unwrap();
-    assert_eq!(report.inspected, 3);
+    assert_eq!(report.inspected, 6);
     assert_eq!(report.removed, vec![pinned_owner]);
-    assert_eq!(report.unconfirmed.len(), 2);
+    assert_eq!(report.unconfirmed.len(), 5);
+    assert!(!root.path().join("fake-docker.rejected").exists());
+    for (owner, dir) in invalid_dirs {
+        assert!(report.unconfirmed.contains(&owner));
+        assert!(dir.exists());
+        crate::sandbox_container::remove_owned_tree_nofollow(&dir).unwrap();
+    }
     assert!(report.unconfirmed.contains(&empty_ep_owner));
     assert!(report.unconfirmed.contains(&badtype_ep_owner));
     assert!(

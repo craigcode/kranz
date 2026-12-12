@@ -311,9 +311,8 @@ fn create_pull_request_with(
             "create_pull_request requires ReadyToCreate handoff (remote branch present)".into(),
         ));
     };
-    // `gh` runs git in this repository. Repository-scope config that names a
-    // program or redirects the remote is refused first, exactly as it is
-    // before a push.
+    // Re-check the transport policy and the reviewed origin before handing
+    // the explicit repository and branch names to the external client.
     let repo = GitRepo::open(repo_root)?;
     repo.refuse_network_on_armed_local_config()?;
     let current = repo
@@ -327,14 +326,24 @@ fn create_pull_request_with(
     }
 
     // Title/body via flags — never shell-interpolated. No `git` argv here.
-    let mut command = Command::new(gh);
+    // Keep gh and its Git children outside repository configuration. The
+    // empty working directory plus discovery ceiling also cover a TMPDIR
+    // nested under a checkout.
+    let scratch = tempfile::tempdir()?;
+    let cwd = scratch.path().canonicalize()?;
+    let mut command = Command::new(gh.canonicalize()?);
     command
-        .current_dir(repo_root)
+        .current_dir(&cwd)
         .args([
             "pr", "create", "--repo", repository, "--base", base, "--head", branch, "--title",
             title, "--body", body,
         ])
         .env_clear()
+        .env(
+            "GIT_CEILING_DIRECTORIES",
+            cwd.parent()
+                .ok_or_else(|| EngineError::Config("missing scratch parent".into()))?,
+        )
         .env("GH_PROMPT_DISABLED", "1")
         .env("GH_NO_UPDATE_NOTIFIER", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -346,7 +355,8 @@ fn create_pull_request_with(
             command.env(name, value);
         }
     }
-    let (status, stdout, _) = run_bounded(command, timeout)?;
+    let (status, stdout, _) = crate::backend_probe::run_bounded(command, timeout, "gh pr create")
+        .map_err(EngineError::Backend)?;
     if !status.success() {
         return Err(EngineError::Backend(format!(
             "gh pr create failed ({status})"
@@ -359,63 +369,6 @@ fn create_pull_request_with(
         ));
     }
     Ok(url)
-}
-
-/// Run `command` to completion or kill it at `timeout`. Output is drained on
-/// threads so a chatty child cannot block on a full pipe while this waits.
-fn run_bounded(
-    mut command: Command,
-    timeout: std::time::Duration,
-) -> Result<(std::process::ExitStatus, String, String)> {
-    use std::io::Read;
-    let mut child = command
-        .spawn()
-        .map_err(|e| EngineError::Backend(format!("failed to spawn gh: {e}")))?;
-    let drain = |pipe: Option<Box<dyn Read + Send>>| {
-        std::thread::spawn(move || {
-            let mut text = String::new();
-            if let Some(mut pipe) = pipe {
-                let _ = pipe.read_to_string(&mut text);
-            }
-            text
-        })
-    };
-    let stdout = drain(
-        child
-            .stdout
-            .take()
-            .map(|p| Box::new(p) as Box<dyn Read + Send>),
-    );
-    let stderr = drain(
-        child
-            .stderr
-            .take()
-            .map(|p| Box::new(p) as Box<dyn Read + Send>),
-    );
-    let deadline = std::time::Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if std::time::Instant::now() >= deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(EngineError::Backend(format!(
-                    "gh pr create timed out after {}s and was stopped",
-                    timeout.as_secs()
-                )));
-            }
-            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
-            Err(e) => {
-                let _ = child.kill();
-                return Err(EngineError::Backend(format!("failed waiting for gh: {e}")));
-            }
-        }
-    };
-    Ok((
-        status,
-        stdout.join().unwrap_or_default(),
-        stderr.join().unwrap_or_default(),
-    ))
 }
 
 // Pin gh to the repository we probed. Its default may be an upstream
@@ -889,7 +842,7 @@ mod tests {
         let gh = stub_gh(
             dir.path(),
             &format!(
-                "test \"$3\" = --repo && test \"$4\" = github.com/o/r || exit 1\nenv > '{}'\necho https://github.com/o/r/pull/1",
+                "test \"$3\" = --repo && test \"$4\" = github.com/o/r || exit 1\nif git rev-parse --git-dir >/dev/null 2>&1; then exit 2; fi\nenv > '{}'\necho https://github.com/o/r/pull/1",
                 seen.display()
             ),
         );

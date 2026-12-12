@@ -39,7 +39,7 @@
 //! on what a waiver covers.
 
 use crate::error::EngineError;
-use crate::event_log::{EventLog, LockForce};
+use crate::event_log::{read_events_checked, EventLog, LockForce};
 use crate::events::{Event, EventKind};
 use crate::paths::MissionPaths;
 use crate::reducer;
@@ -283,15 +283,7 @@ pub fn active_waiver_for_finding(
         return Ok(None);
     };
     let changed = repo.changed_paths(base_ref, head_ref)?;
-    let paths = affected_paths_with_context(rule, &changed, &pin.context_paths);
-    let diff = if rule.when_paths.is_empty() {
-        repo.diff_full(base_ref, head_ref)?
-    } else if paths.is_empty() {
-        String::new()
-    } else {
-        repo.diff_range_paths(base_ref, head_ref, &paths)?
-    };
-    let diff_digest = sha256_hex(diff.as_bytes());
+    let (paths, diff_digest) = scoped_diff(repo, &changed, pin, rule, base_ref, head_ref)?;
     let fingerprint = finding_fingerprint(crate::reducer::ENGINE_RUN_ID, finding);
     Ok(events
         .iter()
@@ -344,6 +336,111 @@ pub struct WaiverOutcome {
     pub finding_fingerprint: String,
 }
 
+/// The gate, preview and writer must agree on the scope of a waiver.
+fn scoped_diff(
+    repo: &crate::git_ops::GitRepo,
+    changed: &[String],
+    pin: &StandardsPin,
+    rule: &PinnedRule,
+    base_ref: &str,
+    head_ref: &str,
+) -> crate::error::Result<(Vec<String>, String)> {
+    let paths = affected_paths_with_context(rule, changed, &pin.context_paths);
+    let diff = if rule.when_paths.is_empty() {
+        repo.diff_full(base_ref, head_ref)?
+    } else if paths.is_empty() {
+        String::new()
+    } else {
+        repo.diff_range_paths(base_ref, head_ref, &paths)?
+    };
+    let diff_digest = sha256_hex(diff.as_bytes());
+    Ok((paths, diff_digest))
+}
+
+/// One immutable pair of commits for all the candidates in a review.
+/// Unrelated changes outside a scoped rule do not invalidate its review.
+pub struct WaiverReview<'a> {
+    git: crate::git_ops::GitRepo,
+    mission_id: &'a str,
+    pin: &'a StandardsPin,
+    approval_seq: u64,
+    base: &'a str,
+    tip: String,
+    changed: Vec<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WaiverBinding {
+    pub candidate_id: String,
+    pub diff_digest: String,
+    pub affected_paths: Vec<String>,
+}
+
+impl<'a> WaiverReview<'a> {
+    pub fn capture(
+        repo_root: &Path,
+        mission: &'a crate::types::Mission,
+        pin: &'a StandardsPin,
+        approval_seq: u64,
+    ) -> crate::error::Result<Self> {
+        let base = mission.base_sha.as_deref().ok_or_else(|| {
+            EngineError::InvalidState(format!(
+                "mission '{}' has no pinned base sha — the diff a waiver binds is undefined",
+                mission.id
+            ))
+        })?;
+        let git = crate::git_ops::GitRepo::open(repo_root)?;
+        let tip = git.branch_tip(&mission.mission_branch)?;
+        let changed = git.changed_paths(base, &tip)?;
+        Ok(Self {
+            git,
+            mission_id: &mission.id,
+            pin,
+            approval_seq,
+            base,
+            tip,
+            changed,
+        })
+    }
+
+    pub fn binding(
+        &self,
+        rule: &PinnedRule,
+        finding_seq: u64,
+        fingerprint: &str,
+    ) -> crate::error::Result<WaiverBinding> {
+        let (affected_paths, diff_digest) = scoped_diff(
+            &self.git,
+            &self.changed,
+            self.pin,
+            rule,
+            self.base,
+            &self.tip,
+        )?;
+        // Bind the exact finding occurrence, even if a subsequent run emits
+        // byte-identical text. JSON tuple boundaries make the hash unambiguous.
+        let bytes = serde_json::to_vec(&(
+            "kranz.waiver-review.v1",
+            self.mission_id,
+            self.base,
+            self.approval_seq,
+            &self.pin.digest,
+            &rule.id,
+            rule.revision,
+            finding_seq,
+            fingerprint,
+            &affected_paths,
+            &diff_digest,
+        ))?;
+        Ok(WaiverBinding {
+            candidate_id: sha256_hex(&bytes),
+            diff_digest,
+            affected_paths,
+        })
+    }
+}
+
 /// Record one human standards waiver (KRZ-344, D-I). Reads the mission's
 /// log and git state, refuses every invalid shape naming the reason, and —
 /// only then — appends `standards.waiver.approved`. The pin, the finding,
@@ -365,14 +462,49 @@ pub struct WaiverOutcome {
 ///
 /// Locking mirrors [`crate::mission_catalog::abandon_mission`]: a live
 /// engine holds the mission lock, so a waiver against a RUNNING mission is
-/// refused with `LockHeld` — pause or stop the engine first. CLI and REST
-/// surfaces share this same record path and authority checks.
+/// refused with `LockHeld` — pause or stop the engine first. The REST
+/// surface must use [`approve_reviewed_standards_waiver`] to bind consent
+/// to the preview that the operator saw.
 pub fn approve_standards_waiver(
     repo_root: &Path,
     mission_id: &str,
     request: &WaiverRequest,
     surface: &str,
     force: LockForce,
+) -> crate::error::Result<WaiverOutcome> {
+    if surface == "rest" {
+        return Err(EngineError::InvalidState(
+            "REST approval requires a reviewed waiver candidate".into(),
+        ));
+    }
+    approve_waiver(repo_root, mission_id, request, surface, force, None)
+}
+
+/// REST decisions must echo the exact preview. Recompute it only after
+/// acquiring the same writer lock that protects the eventual append.
+pub fn approve_reviewed_standards_waiver(
+    repo_root: &Path,
+    mission_id: &str,
+    request: &WaiverRequest,
+    candidate_id: &str,
+) -> crate::error::Result<WaiverOutcome> {
+    approve_waiver(
+        repo_root,
+        mission_id,
+        request,
+        "rest",
+        LockForce::No,
+        Some(candidate_id),
+    )
+}
+
+fn approve_waiver(
+    repo_root: &Path,
+    mission_id: &str,
+    request: &WaiverRequest,
+    surface: &str,
+    force: LockForce,
+    expected_candidate: Option<&str>,
 ) -> crate::error::Result<WaiverOutcome> {
     if !MissionPaths::is_safe_id(mission_id) {
         return Err(EngineError::InvalidState(format!(
@@ -384,7 +516,7 @@ pub fn approve_standards_waiver(
     // the single-writer lock. Re-read and re-fold after acquisition: two
     // simultaneous human surfaces must not both validate against the same
     // stale pre-lock log and append duplicate or superseded authority.
-    let initial_events = EventLog::read_events(&paths.events_file())?;
+    let initial_events = read_events_checked(&paths)?;
     let initial_state = reducer::fold(&initial_events)?;
     let mut log = EventLog::acquire(
         &paths,
@@ -392,7 +524,7 @@ pub fn approve_standards_waiver(
         Duration::from_millis(initial_state.config.event_stream_throttle_ms),
         force,
     )?;
-    let events = EventLog::read_events(&paths.events_file())?;
+    let events = read_events_checked(&paths)?;
     let state = reducer::fold(&events)?;
 
     // The pin joins EXACTLY as the coverage fold resolves it: the latest
@@ -449,7 +581,7 @@ pub fn approve_standards_waiver(
     // The target finding: the latest recorded failure citing this rule at
     // the pinned revision AND digest — the coverage fold's full citation
     // join key, so the waived evidence is exactly the joined evidence.
-    let (_, finding, run_id) = events
+    let (finding_seq, finding, run_id) = events
         .iter()
         .filter(|event| event.mission_id == mission_id)
         .filter_map(|event| match &event.kind {
@@ -463,10 +595,11 @@ pub fn approve_standards_waiver(
                 citation.id == rule.id
                     && citation.revision == rule.revision
                     && citation.digest == pin.digest
-            }) && request
-                .finding_subject
-                .as_ref()
-                .is_none_or(|subject| &finding.subject == subject)
+            }) && (expected_candidate.is_some()
+                || request
+                    .finding_subject
+                    .as_ref()
+                    .is_none_or(|subject| &finding.subject == subject))
         })
         .ok_or_else(|| {
             EngineError::InvalidState(format!(
@@ -506,35 +639,32 @@ pub fn approve_standards_waiver(
         )));
     }
 
-    // The diff binding: the mission diff (pinned base .. mission branch),
-    // scoped to the rule's affected paths. An unscoped rule binds the
-    // whole diff; a scoped rule binds only what its when-paths cover, so
-    // unrelated paths receive no authority.
-    let base_sha = state.mission.base_sha.clone().ok_or_else(|| {
-        EngineError::InvalidState(format!(
-            "mission '{mission_id}' has no pinned base sha — the diff a waiver binds is \
-             undefined"
-        ))
-    })?;
-    let git = crate::git_ops::GitRepo::open(repo_root)?;
-    let branch = &state.mission.mission_branch;
-    let changed = git.changed_paths(&base_sha, branch).map_err(|e| {
-        EngineError::Git(format!(
-            "cannot diff the pinned base {base_sha} against mission branch `{branch}`: {e}"
-        ))
-    })?;
-    let affected = affected_paths_with_context(rule, &changed, &pin.context_paths);
-    let diff_text = if rule.when_paths.is_empty() {
-        git.diff_full(&base_sha, branch)?
-    } else if affected.is_empty() {
-        // A scoped rule with no changed path under its when-paths binds
-        // the EMPTY scoped diff — any later change inside the scope
-        // invalidates the waiver.
-        String::new()
-    } else {
-        git.diff_range_paths(&base_sha, branch, &affected)?
-    };
-    let diff_digest = sha256_hex(diff_text.as_bytes());
+    let review = WaiverReview::capture(repo_root, &state.mission, &pin, approval_seq)?;
+    let binding = review.binding(rule, finding_seq, &fingerprint)?;
+    if let Some(expected) = expected_candidate {
+        let still_failed = crate::standards_coverage::standards_coverage(mission_id, &events)
+            .is_some_and(|coverage| {
+                coverage.rules.iter().any(|row| {
+                    row.id == rule.id
+                        && row.revision == rule.revision
+                        && row.disposition == crate::standards_coverage::RuleDisposition::Failed
+                })
+            });
+        if expected != binding.candidate_id
+            || !still_failed
+            || request
+                .finding_subject
+                .as_ref()
+                .is_some_and(|subject| subject != &finding.subject)
+            || review.git.branch_tip(&state.mission.mission_branch)? != review.tip
+        {
+            return Err(EngineError::InvalidState(
+                "waiver evidence changed; refresh and review the current finding".into(),
+            ));
+        }
+    }
+    let affected = binding.affected_paths;
+    let diff_digest = binding.diff_digest;
 
     let (event, audits) = log.append_with_redaction_audits(EventKind::StandardsWaiverApproved {
         rule_id: rule.id.clone(),
@@ -949,6 +1079,52 @@ mod tests {
             reason: "accepted risk: matches the documented exception".to_string(),
             expires_at: Utc::now() + chrono::Duration::hours(1),
         }
+    }
+
+    #[test]
+    fn waiver_review_rejects_changed_scoped_diff_before_appending() {
+        let Some((_tmp, root, base_sha)) = mission_repo() else {
+            return;
+        };
+        let paths = seed_record_mission(&root, &base_sha);
+        let events = read_events_checked(&paths).unwrap();
+        let state = reducer::fold(&events).unwrap();
+        let pin = state.mission.standards_manifest.as_ref().unwrap();
+        let EventKind::ValidationFinding {
+            run_id, finding, ..
+        } = &events[2].kind
+        else {
+            panic!("expected the waivable finding")
+        };
+        let review = WaiverReview::capture(&root, &state.mission, pin, events[1].seq).unwrap();
+        let candidate = review
+            .binding(
+                &pin.rules[0],
+                events[2].seq,
+                &finding_fingerprint(run_id, finding),
+            )
+            .unwrap();
+        let before = std::fs::read(paths.events_file()).unwrap();
+        let unbound =
+            approve_standards_waiver(&root, "m-1", &record_request(), "rest", LockForce::No)
+                .unwrap_err();
+        assert!(unbound.to_string().contains("reviewed waiver candidate"));
+        std::fs::write(root.join("crates/engine/src/x.rs"), "v3\n").unwrap();
+        assert!(std::process::Command::new("git")
+            .current_dir(&root)
+            .args(["commit", "-qam", "changed"])
+            .status()
+            .unwrap()
+            .success());
+        let error = approve_reviewed_standards_waiver(
+            &root,
+            "m-1",
+            &record_request(),
+            &candidate.candidate_id,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("evidence changed"));
+        assert_eq!(std::fs::read(paths.events_file()).unwrap(), before);
     }
 
     /// The record → fold loop: a valid request appends the fully-bound

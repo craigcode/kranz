@@ -46,16 +46,10 @@ fn sensitive_keys_and_children_preserve_project_operator_and_inbox_policies() {
         ("dangerouslyAllowAll".to_owned(), true, false),
         ("allowValidatorCommands".to_owned(), true, false),
         ("validatorAllowUncontainedDegrade".to_owned(), true, false),
-        // Existing exception: project files cannot relax this floor, while
-        // either runtime source may tune it. Consolidation must not widen it.
-        ("allowBelowDefaultWorkerModel".to_owned(), true, true),
-        // Same exception for the disk-floor safeguard: the project layer
-        // must not relax it, but an operator may tune it at runtime.
-        ("diskFloorBytes".to_owned(), true, true),
-        // Same exception for build-output removal tuning: the project
-        // layer must not set it, but an operator may tune it at runtime.
-        ("buildOutputDirs".to_owned(), true, true),
-        ("buildOutputMarginBytes".to_owned(), true, true),
+        ("allowBelowDefaultWorkerModel".to_owned(), true, false),
+        ("diskFloorBytes".to_owned(), true, false),
+        ("buildOutputDirs".to_owned(), false, false),
+        ("buildOutputMarginBytes".to_owned(), true, false),
     ];
     for key in [
         "workerIsolation",
@@ -65,6 +59,12 @@ fn sensitive_keys_and_children_preserve_project_operator_and_inbox_policies() {
         "localBackendAllowedHosts",
         "slack",
         "hookStatus",
+        "hooks.secret",
+        "hooks.autoQueue",
+        "hooks.queueLabel",
+        "hooks.fixLabel",
+        "hooks.allowUsers",
+        "hooksByRepository",
         "workspace.remote",
     ] {
         cases.push((key.to_owned(), false, false));
@@ -594,23 +594,6 @@ fn sentry_global_only_still_carries_the_per_repo_secret() {
     );
     config::load_layers_with_roles(&[(project, Layer::Project)])
         .expect("signals.sentry.secret is a designed project-layer key");
-}
-
-/// `hooks.secret` is deliberately NOT operator-only: the github webhook HMAC
-/// key is per-repository by design (`hooks::load_hooks` reads the project
-/// layer), it is the key inbound webhooks are checked AGAINST, and the file
-/// it lives in is untracked by kranz's own materialized gitignore. Its
-/// exposure problem is `kranz config show`, closed by redaction there.
-#[test]
-fn project_layer_still_carries_the_per_repo_webhook_secret() {
-    let dir = tempfile::tempdir().unwrap();
-    let project = layer(
-        &dir,
-        "hooks.json",
-        json!({ "hooks": { "secret": "s3cr3t", "fixLabel": "bot:fix" } }),
-    );
-    config::load_layers_with_roles(&[(project, Layer::Project)])
-        .expect("the per-repo webhook secret is a designed project-layer key");
 }
 
 #[test]

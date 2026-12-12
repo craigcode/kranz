@@ -349,7 +349,9 @@ pub(crate) async fn probe(inputs: &SandboxInputs, policy: Policy) -> Result<Admi
     .into_iter()
     .filter_map(|key| env.get(key).map(|v| (key.to_owned(), v.clone())))
     .collect();
-    client.pin_local_endpoint(&format!("unix://{}", socket_path.display()));
+    client
+        .pin_local_endpoint(&format!("unix://{}", socket_path.display()))
+        .map_err(|_| refusal("invalid v2 local Docker socket endpoint"))?;
     let version = output(&colima, &["version"], &control_env).await?;
     let colima_status = parse(&output(&colima, &["status", "--json"], &control_env).await?)?;
     if colima_status.get("docker_socket").and_then(Value::as_str) != Some(&endpoint) {

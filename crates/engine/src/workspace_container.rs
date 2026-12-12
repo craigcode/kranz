@@ -412,7 +412,56 @@ fn check_fixed_port_collisions(contract: &WorkspaceContract) -> Result<()> {
 /// form this is unambiguous for every host path shape, Windows drive
 /// letters included.
 fn bind_mount(source: &str, target: &str) -> serde_json::Value {
-    json!({ "type": "bind", "source": source, "target": target })
+    json!({ "type": "bind", "source": source, "target": target, "bind": {"create_host_path":false} })
+}
+
+fn restrict_service(def: &mut serde_json::Value, user: &str) {
+    def["user"] = json!(user);
+    def["cap_drop"] = json!(["ALL"]);
+    def["security_opt"] = json!(["no-new-privileges:true"]);
+    def["pids_limit"] = json!(sandbox_container::CONTAINER_PIDS_LIMIT);
+    def["read_only"] = json!(true);
+    def["tmpfs"] = json!(["/tmp:rw,nosuid,nodev,mode=1777"]);
+    // Override any proxies Docker would otherwise inject from client config.
+    for key in [
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "FTP_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+    ] {
+        def["environment"][key] = json!("");
+        def["environment"][key.to_ascii_lowercase()] = json!("");
+    }
+}
+
+// These destinations overlay the broad writable bind. Never let Compose
+// create a missing bind source or follow a repository-controlled symlink.
+fn authority_mounts(root: &Path, volumes: &mut Vec<serde_json::Value>) -> Result<()> {
+    for name in [".kranz", ".git"] {
+        let path = root.join(name);
+        let metadata = match path.symlink_metadata() {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        if name == ".kranz" && metadata.is_dir() {
+            volumes.push(
+                json!({"type":"tmpfs", "target":path,"read_only":true,"tmpfs":{"size":1048576}}),
+            );
+        } else if name == ".git" && (metadata.is_dir() || metadata.is_file()) {
+            volumes.push(
+                json!({"type":"bind","source":path,"target":path,"read_only":true,
+                "bind":{"create_host_path":false}}),
+            );
+        } else {
+            return Err(EngineError::Config(format!(
+                "unsafe workspace authority path {}",
+                path.display()
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Render the compose document (as JSON — valid YAML 1.2, so `compose -f`
@@ -426,12 +475,47 @@ pub(crate) fn render_compose_file(
     contract: &WorkspaceContract,
     worktree: &Path,
     env: &HashMap<String, String>,
-) -> serde_json::Value {
-    let worktree_abs = crate::sandbox::absolutize(worktree).display().to_string();
-    let mut volumes = vec![bind_mount(&worktree_abs, &worktree_abs)];
+) -> Result<serde_json::Value> {
+    let root = worktree.canonicalize()?;
+    let worktree_abs = root
+        .to_str()
+        .ok_or_else(|| EngineError::Config("workspace path must be UTF-8".into()))?;
+    let owner = crate::container_egress::mount_owner(&root)
+        .filter(|id| !id.starts_with("0:") && !id.ends_with(":0"))
+        .unwrap_or_else(|| "65534:65534".into());
+    let mut volumes = vec![bind_mount(worktree_abs, worktree_abs)];
     for mount in &contract.mounts {
-        volumes.push(bind_mount(mount, mount));
+        let requested = Path::new(mount);
+        let path = requested.canonicalize()?;
+        if !path.is_dir()
+            || !requested.is_absolute()
+            || requested
+                .components()
+                .any(|c| c.as_os_str() == ".kranz" || c.as_os_str() == ".git")
+        {
+            return Err(EngineError::Config(
+                "workspace mounts require existing absolute directories outside metadata".into(),
+            ));
+        }
+        if root.starts_with(&path)
+            || path.starts_with(root.join(".git"))
+            || path.starts_with(root.join(".kranz"))
+            || path
+                .components()
+                .any(|c| c.as_os_str() == ".kranz" || c.as_os_str() == ".git")
+            || crate::paths::global_config()
+                .is_some_and(|file| crate::sandbox::absolutize(&file).starts_with(&path))
+        {
+            return Err(EngineError::Config(
+                "workspace mount overlaps protected paths".into(),
+            ));
+        }
+        let source = path
+            .to_str()
+            .ok_or_else(|| EngineError::Config("workspace mount path must be UTF-8".into()))?;
+        volumes.push(bind_mount(source, mount));
     }
+    authority_mounts(&root, &mut volumes)?;
     let mut workspace = json!({
         "image": sandbox_container::DEFAULT_IMAGE,
         "command": ["sleep", "infinity"],
@@ -442,6 +526,7 @@ pub(crate) fn render_compose_file(
         workspace["environment"] = json!(env);
     }
 
+    restrict_service(&mut workspace, &owner);
     let mut services = serde_json::Map::new();
     services.insert(WORKSPACE_SERVICE.to_string(), workspace);
     for service in &contract.services {
@@ -451,10 +536,11 @@ pub(crate) fn render_compose_file(
         });
         let ports = match &service.port.policy {
             // Host port 0 = OS-assigned; read back after the service is up.
-            PortPolicy::Dynamic => vec![format!("0:{DYNAMIC_CONTAINER_PORT}")],
+            PortPolicy::Dynamic => vec![format!("127.0.0.1:0:{DYNAMIC_CONTAINER_PORT}")],
             // Must bind exactly N on both sides (collision refused earlier).
-            PortPolicy::Fixed(port) => vec![format!("{port}:{port}")],
+            PortPolicy::Fixed(port) => vec![format!("127.0.0.1:{port}:{port}")],
         };
+        restrict_service(&mut def, &owner);
         def["ports"] = json!(ports);
         if let Some(health_check) = &service.health_check {
             def["healthcheck"] = json!({
@@ -478,7 +564,7 @@ pub(crate) fn render_compose_file(
         },
     });
     escape_compose_interpolation(&mut doc);
-    doc
+    Ok(doc)
 }
 
 /// Compose interpolates `$VAR` / `${VAR}` in every string value, including
@@ -650,7 +736,7 @@ impl WorkspaceProvider for LocalContainerProvider {
         let workspace_dir = spec.runtime_dir.join(WORKSPACE_DIR);
         std::fs::create_dir_all(&workspace_dir)?;
         let compose_file = workspace_dir.join(COMPOSE_FILE_NAME);
-        let doc = render_compose_file(&project, contract, &spec.repo_root, &env);
+        let doc = render_compose_file(&project, contract, &spec.repo_root, &env)?;
         std::fs::write(&compose_file, serde_json::to_vec_pretty(&doc)?)?;
 
         let up = self
@@ -1147,10 +1233,26 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn compose_refuses_redirected_metadata() {
+        for name in [".git", ".kranz"] {
+            let dir = tempfile::tempdir().unwrap();
+            std::os::unix::fs::symlink("elsewhere", dir.path().join(name)).unwrap();
+            assert!(render_compose_file(
+                "refuse",
+                &minimal_contract(),
+                dir.path(),
+                &HashMap::new()
+            )
+            .is_err());
+        }
+    }
+
     #[test]
     fn render_compose_file_maps_contract_to_services_ports_and_volumes() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let contract = contract(
+        let mut contract = contract(
             br#"{
                 "schemaVersion": 1,
                 "bootstrap": ["cargo fetch"],
@@ -1172,8 +1274,13 @@ mod tests {
                 "previews": [{ "name": "app", "urlTemplate": "http://localhost:{port}/" }]
             }"#,
         );
+        let cache = tempfile::tempdir().unwrap();
+        let cache_path = cache.path().canonicalize().unwrap().display().to_string();
+        contract.mounts = vec![cache_path.clone()];
         let env = crate::runner::contract_env(Some("deadbeefcafe"));
-        let doc = render_compose_file("kranz-ws-m-render1", &contract, dir.path(), &env);
+        std::fs::create_dir(dir.path().join(".kranz")).unwrap();
+        std::fs::write(dir.path().join(".git"), "gitdir: external").unwrap();
+        let doc = render_compose_file("kranz-ws-m-render1", &contract, dir.path(), &env).unwrap();
 
         assert_eq!(doc["name"], "kranz-ws-m-render1");
 
@@ -1192,16 +1299,35 @@ mod tests {
             "worktree bind mount: {volumes:?}"
         );
         assert!(
-            volumes.contains(&bind_mount("/var/cache/cargo", "/var/cache/cargo")),
+            volumes.contains(&bind_mount(&cache_path, &cache_path)),
             "declared mounts[] become volumes: {volumes:?}"
         );
 
+        for service in doc["services"].as_object().unwrap().values() {
+            assert!(!service["user"].as_str().unwrap().starts_with("0:"));
+            assert_eq!(service["cap_drop"], json!(["ALL"]));
+            assert_eq!(service["security_opt"], json!(["no-new-privileges:true"]));
+            assert_eq!(
+                service["pids_limit"],
+                sandbox_container::CONTAINER_PIDS_LIMIT
+            );
+            assert_eq!(service["read_only"], true);
+            assert_eq!(service["environment"]["HTTP_PROXY"], "");
+        }
+        for (name, kind) in [(".git", "bind"), (".kranz", "tmpfs")] {
+            assert!(volumes.iter().any(|v| v["type"] == kind
+                && v["target"] == json!(Path::new(&abs).join(name))
+                && v["read_only"] == true));
+        }
         // Ports: dynamic → host 0 (OS-assigned); fixed → N:N.
         assert_eq!(
             doc["services"]["api"]["ports"],
-            json!([format!("0:{DYNAMIC_CONTAINER_PORT}")])
+            json!([format!("127.0.0.1:0:{DYNAMIC_CONTAINER_PORT}")])
         );
-        assert_eq!(doc["services"]["db"]["ports"], json!(["5432:5432"]));
+        assert_eq!(
+            doc["services"]["db"]["ports"],
+            json!(["127.0.0.1:5432:5432"])
+        );
 
         // The health check renders as a compose healthcheck; a service
         // without one gets none.
@@ -1348,7 +1474,7 @@ mod tests {
         );
         let mut env = HashMap::new();
         env.insert("LITERAL".to_string(), "a$b".to_string());
-        let doc = render_compose_file("kranz-ws-m-esc", &contract, dir.path(), &env);
+        let doc = render_compose_file("kranz-ws-m-esc", &contract, dir.path(), &env).unwrap();
         let text = serde_json::to_string(&doc).unwrap();
         assert!(
             !text.replace("$$", "").contains('$'),

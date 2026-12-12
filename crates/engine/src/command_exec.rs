@@ -549,6 +549,8 @@ pub(crate) enum GateSandbox {
     Container {
         inputs: Box<crate::sandbox::SandboxInputs>,
         spec: crate::sandbox_container::ContainerSpec,
+        // Shared with Drop cleanup, including cancellation during create.
+        cleanup_error: std::sync::Arc<std::sync::OnceLock<String>>,
     },
 }
 
@@ -630,6 +632,17 @@ impl GateSandbox {
         if let GateSandbox::AppContainer { context, .. } = self {
             return context.cleanup();
         }
+        self.check_cleanup()
+    }
+
+    /// Stop the batch before another command can share this guest's mounts.
+    /// The caller emits the failed command's evidence first.
+    pub(crate) fn check_cleanup(&self) -> crate::error::Result<()> {
+        if let Self::Container { cleanup_error, .. } = self {
+            if let Some(error) = cleanup_error.get() {
+                return Err(crate::error::EngineError::Backend(error.clone()));
+            }
+        }
         Ok(())
     }
 
@@ -649,6 +662,7 @@ impl GateSandbox {
         command: &str,
         env: &HashMap<String, String>,
     ) -> crate::error::Result<WrappedCommand> {
+        self.check_cleanup()?;
         match self {
             GateSandbox::Disabled => {
                 #[cfg(windows)]
@@ -733,7 +747,7 @@ impl GateSandbox {
                     ))
                 }
             }
-            GateSandbox::Container { inputs, spec } => {
+            GateSandbox::Container { inputs, spec, .. } => {
                 // Named per command (never per resolve): parallel gate
                 // commands from one resolution must not collide on the name,
                 // and the teardown below targets exactly this container.
@@ -900,7 +914,7 @@ pub(crate) struct GateSandboxResolution {
 ///   were never sandbox-gated for same-uid targets and keep working under
 ///   `deny default` with no allowance at all (probed); only `/bin/ps`
 ///   itself is unreachable.
-fn gate_profile_extras() -> String {
+fn gate_profile_extras(dev: Option<&std::path::Path>) -> std::io::Result<String> {
     // The pty device surface, probed 2026-08-06 under sandbox-exec (the
     // wrapped-suite failure: the three pty-driving tests died "out of pty
     // devices" inside the gate wrap). macOS pty allocation needs THREE
@@ -939,15 +953,29 @@ fn gate_profile_extras() -> String {
     // executes once `kranz` returns: arbitrary execution as the operator,
     // outside the sandbox.
     //
-    // The device-class allow stays (openpty needs it, and the profile cannot
-    // know which slave the harness will be handed), and the operator's own
-    // controlling terminal is DENIED by name after it —
-    // `crate::sandbox::operator_tty_paths` resolves the engine's fds 0/1/2.
-    // SBPL denies beat allows regardless of clause order, so the deny wins
-    // over the regex above; emitting it last is documentary. Nothing extra
-    // is emitted when the engine has no controlling terminal (a daemon, CI,
-    // `kranz serve`) — there is then no operator tty to protect, and every
-    // pty the harness allocates for itself stays reachable either way.
+    // Other tabs and panes also match that allow, even when a daemon
+    // has no tty on its own fds. Snapshot every existing matching node.
+    // New PTYs allocated by the harness still match the class allow.
+    let mut ttys = crate::sandbox::operator_tty_paths();
+    if let Some(dev) = dev {
+        for entry in std::fs::read_dir(dev)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(suffix) = name.as_encoded_bytes().strip_prefix(b"tty") else {
+                continue;
+            };
+            if matches!(suffix.first(), Some(b'p'..=b't'))
+                && suffix.len() > 1
+                && suffix[1..]
+                    .iter()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            {
+                ttys.push(entry.path());
+            }
+        }
+        ttys.sort();
+        ttys.dedup();
+    }
     let mut extras = String::from(
         "\n(allow file-write* (literal \"/dev/null\") (literal \"/dev/ptmx\"))\n\
          (allow file-read* (literal \"/dev/ptmx\"))\n\
@@ -955,10 +983,8 @@ fn gate_profile_extras() -> String {
          (allow file-ioctl (literal \"/dev/ptmx\") (regex #\"^/dev/tty[p-t][0-9a-f]+$\"))\n\
          (allow signal (target same-sandbox))\n",
     );
-    extras.push_str(&crate::sandbox::tty_deny_block(
-        &crate::sandbox::operator_tty_paths(),
-    ));
-    extras
+    extras.push_str(&crate::sandbox::tty_deny_block(&ttys));
+    Ok(extras)
 }
 
 /// Refresh the xcrun shims' tool-resolution cache OUTSIDE the sandbox, once
@@ -1186,6 +1212,7 @@ fn resolve_gate_sandbox_target(
         }
         return Ok(GateSandboxResolution {
             sandbox: GateSandbox::Container {
+                cleanup_error: Default::default(),
                 inputs: Box::new(gate_sandbox_inputs(
                     sandbox_cfg,
                     gate_cwd,
@@ -1245,7 +1272,8 @@ fn resolve_gate_sandbox_target(
                     // [`gate_profile_extras`]) — appended, never edited in,
                     // so the session generator stays untouched.
                     let mut profile = crate::sandbox::generate_profile(&inputs);
-                    profile.push_str(&gate_profile_extras());
+                    let dev = cfg!(target_os = "macos").then_some(std::path::Path::new("/dev"));
+                    profile.push_str(&gate_profile_extras(dev)?);
                     let profile_path = crate::sandbox::write_profile_file(profile_dir, &profile)?;
                     Ok(GateSandboxResolution {
                         sandbox: GateSandbox::Seatbelt {
@@ -1337,7 +1365,12 @@ impl GateLease {
         env: &mut HashMap<String, String>,
         sandbox: &GateSandbox,
     ) -> Result<Self, String> {
-        let GateSandbox::Container { inputs, spec } = sandbox else {
+        let GateSandbox::Container {
+            inputs,
+            spec,
+            cleanup_error,
+        } = sandbox
+        else {
             return Ok(Self::default());
         };
         #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -1350,6 +1383,7 @@ impl GateLease {
                     &spec,
                     std::mem::take(&mut wrapped.args),
                     Some(env),
+                    Some(cleanup_error.clone()),
                 ),
             )
             .await?;
@@ -1363,7 +1397,13 @@ impl GateLease {
         }
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
-            let _ = (wrapped.container_name.as_ref(), env, inputs, spec);
+            let _ = (
+                wrapped.container_name.as_ref(),
+                env,
+                inputs,
+                spec,
+                cleanup_error,
+            );
             Err("container gate supervision is unavailable on this host".into())
         }
     }
@@ -1408,9 +1448,9 @@ async fn run_wrapped_gate(
         artefact,
     )
     .await;
-    if let Err(error) = lease.finish().await {
-        return BoundedOutcome::Failed(format!("gate container cleanup unconfirmed: {error}"));
-    }
+    // Cleanup failure poisons the posture. Keep the original execution
+    // result (including timeout, signal and captured streams) for audit.
+    let _ = lease.finish().await;
     // Setup spends part of the budget. Report the configured limit even
     // when the command itself received a fractional second less.
     match outcome {
@@ -1465,9 +1505,16 @@ pub(crate) async fn run_shell_command_sandboxed_with_code(
             )
         }
     };
-    run_wrapped_gate(cwd, wrapped, env, sandbox, timeout, false)
+    let (code, output) = run_wrapped_gate(cwd, wrapped, env, sandbox, timeout, false)
         .await
-        .into_code_output()
+        .into_code_output();
+    match sandbox.check_cleanup() {
+        Ok(()) => (code, output),
+        Err(error) => (
+            None,
+            tail_chars(&format!("{output}\n{error}"), COMMAND_OUTPUT_TAIL),
+        ),
+    }
 }
 
 /// Synchronous bounded runner for an already-resolved gate posture and its
@@ -1686,7 +1733,7 @@ pub(crate) async fn run_contract_command_timed(
             ),
         };
     let (code, output) = outcome.into_code_output();
-    ContractCommandRun {
+    let mut run = ContractCommandRun {
         code,
         output,
         timed_out,
@@ -1698,7 +1745,25 @@ pub(crate) async fn run_contract_command_timed(
         stderr_long_tail,
         capture,
         duration: started.elapsed(),
+    };
+    if let Err(error) = sandbox.check_cleanup() {
+        // A successful exit cannot pass without confirmed cleanup. Keep
+        // nonzero codes and timeout/signal classifications intact.
+        run.code = run.code.filter(|code| *code != 0);
+        let note = format!("\n{error}");
+        run.output = tail_chars(&(run.output + &note), COMMAND_OUTPUT_TAIL);
+        run.stderr_tail = tail_chars(&(run.stderr_tail + &note), COMMAND_OUTPUT_TAIL);
+        run.stderr_long_tail.push_str(&note);
+        let mut excess = run
+            .stderr_long_tail
+            .len()
+            .saturating_sub(ARTEFACT_TAIL_BYTES);
+        while !run.stderr_long_tail.is_char_boundary(excess) {
+            excess += 1;
+        }
+        run.stderr_long_tail.drain(..excess);
     }
+    run
 }
 
 /// Synchronous bridge for contract-lane gate execution from approval-time
@@ -4346,7 +4411,7 @@ esac
     /// gates never see one), and the scoped surface is the pty pair alone.
     #[test]
     fn gate_profile_extras_scopes_file_ioctl_to_pty_devices() {
-        let extras = gate_profile_extras();
+        let extras = gate_profile_extras(None).unwrap();
         assert!(
             extras.contains(
                 "(allow file-ioctl (literal \"/dev/ptmx\") (regex #\"^/dev/tty[p-t][0-9a-f]+$\"))"
@@ -4367,6 +4432,29 @@ esac
         );
     }
 
+    #[test]
+    fn gate_profile_denies_existing_pty_slaves_beyond_engine_fds() {
+        let dev = tempfile::tempdir().unwrap();
+        for name in [
+            "ttys003", "ttypa", "ttyt9", "ttys", "ttyUSB0", "ttyu5", "ptmx",
+        ] {
+            std::fs::write(dev.path().join(name), "").unwrap();
+        }
+        let profile = gate_profile_extras(Some(dev.path())).unwrap();
+        let deny = profile
+            .split_once("(deny file-read* file-write* file-ioctl")
+            .unwrap()
+            .1;
+        for name in ["ttys003", "ttypa", "ttyt9"] {
+            assert!(deny.contains(&crate::sandbox::escape_sbpl_literal(&dev.path().join(name))));
+        }
+        for name in ["ttys", "ttyUSB0", "ttyu5", "ptmx"] {
+            let literal = crate::sandbox::escape_sbpl_literal(&dev.path().join(name));
+            assert!(!deny.contains(&format!("(literal \"{literal}\")")));
+        }
+        assert!(gate_profile_extras(Some(&dev.path().join("absent"))).is_err());
+    }
+
     /// H7 (2026-09-01 adversarial audit): the scoped regex above still
     /// matched the OPERATOR's own terminal — on macOS the pty slave pool IS
     /// the terminal pool, and `/dev/ttys003` is matched by
@@ -4376,7 +4464,7 @@ esac
     /// denied by name after it, and SBPL denies beat allows.
     #[test]
     fn gate_profile_extras_deny_the_operators_own_terminal() {
-        let extras = gate_profile_extras();
+        let extras = gate_profile_extras(None).unwrap();
         let ttys = crate::sandbox::operator_tty_paths();
         if ttys.is_empty() {
             // No controlling terminal (CI, `kranz serve`, a detached test
@@ -4484,7 +4572,7 @@ esac
         )
         .unwrap();
         assert!(resolution.note.is_none());
-        let GateSandbox::Container { inputs, spec } = &resolution.sandbox else {
+        let GateSandbox::Container { inputs, spec, .. } = &resolution.sandbox else {
             panic!("container + runtime must resolve to GateSandbox::Container on linux");
         };
         assert_eq!(inputs.session_cwd, repo.path());
@@ -4938,6 +5026,7 @@ create)
     echo "$id" ;;
 container)
     case "$*" in *"label=$(cat label)"*) ;; *) exit 9 ;; esac
+    if test -e slow; then mv slow delayed; sleep 10; fi
     if test -e owned; then cat owned; fi ;;
 start)
     test "$4" = "$id"
@@ -4945,6 +5034,7 @@ start)
     if test -e mismatch; then
         echo bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb > owned
     fi
+    if test -e success; then exit 0; fi
     if test -e disconnect; then exit 125; fi
     sleep 30 ;;
 rm)
@@ -4970,7 +5060,8 @@ esac
             ("DOCKER_CONTEXT", "fixture"),
             ("GH_TOKEN", "host-secret"),
         ]);
-        let sandbox = GateSandbox::Container {
+        let make_sandbox = || GateSandbox::Container {
+            cleanup_error: Default::default(),
             inputs: Box::new(crate::sandbox::SandboxInputs {
                 enforce: crate::types::SandboxEnforce::Fs,
                 session_cwd: scratch.clone(),
@@ -4987,6 +5078,7 @@ esac
                 name: None,
             },
         };
+        let sandbox = make_sandbox();
         let env = HashMap::from([
             ("HOME".to_string(), scratch.display().to_string()),
             (
@@ -5069,16 +5161,86 @@ esac
         lease.finish().await.unwrap();
         assert!(!owned.exists());
 
+        std::fs::remove_file(fixture.path().join("started")).unwrap();
+        std::fs::write(fixture.path().join("slow"), "").unwrap();
+        let interactive = crate::types::Assertion {
+            id: "slow".into(),
+            statement: "setup counts against the session deadline".into(),
+            check: crate::types::AssertionCheck::PtyScript,
+            command: None,
+            milestone: None,
+            negative_control: None,
+            timeout_secs: None,
+            pty_script: Some(crate::types::PtyScript {
+                command: "true".into(),
+                timeout_secs: Some(2),
+                steps: vec![],
+            }),
+        };
+        let tty = crate::pty_harness::run_pty_assertions(
+            &[interactive],
+            &scratch,
+            &env,
+            &sandbox,
+            &scratch.join("runs"),
+        )
+        .await;
+        assert!(tty.artifacts.is_empty());
+        assert!(tty.skipped[0]
+            .note
+            .contains("timed out during container setup"));
+        assert!(fixture.path().join("delayed").exists());
+        assert!(!fixture.path().join("started").exists());
+        assert!(!owned.exists());
+        sandbox.check_cleanup().unwrap();
+
         std::fs::remove_file(fixture.path().join("rm.args")).unwrap();
         std::fs::write(fixture.path().join("mismatch"), "").unwrap();
         let failure = run().await;
-        assert_eq!(failure.code, None);
+        assert_eq!(failure.code, Some(125));
         assert!(failure.output.contains("cleanup unconfirmed"));
+        assert!(failure.stderr_long_tail.contains("cleanup unconfirmed"));
+        let result = crate::command_result::from_run(
+            "fixture",
+            crate::command_result::CommandStage::FinalGate,
+            &failure,
+        );
+        assert!(result.stderr_tail.contains("cleanup unconfirmed"));
+        assert!(sandbox.check_cleanup().is_err());
+        std::fs::remove_file(fixture.path().join("create.args")).unwrap();
+        assert!(run().await.could_not_start.is_some());
+        assert!(
+            !fixture.path().join("create.args").exists(),
+            "a failed cleanup stops the batch"
+        );
         assert!(owned.exists());
         assert!(
             !fixture.path().join("rm.args").exists(),
             "do not attempt removal of a different ID"
         );
+
+        // Even a zero exit must fail with structured evidence when the
+        // daemon cannot confirm removal. A new posture starts healthy.
+        std::fs::write(fixture.path().join("success"), "").unwrap();
+        let fresh = make_sandbox();
+        let zero = run_contract_command_timed(
+            &scratch,
+            "true",
+            Duration::from_secs(10),
+            &env,
+            &fresh,
+            &shell,
+        )
+        .await;
+        let result = crate::command_result::from_run(
+            "fixture",
+            crate::command_result::CommandStage::FinalGate,
+            &zero,
+        );
+        assert!(!result.passed);
+        assert!(result.stderr_tail.contains("cleanup unconfirmed"));
+        assert!(result.failure_digest.is_some());
+        assert!(fresh.check_cleanup().is_err());
     }
 
     /// The ticket's core test gate: a contract command run under
@@ -5838,6 +6000,7 @@ esac
         // mission container is `--network none`, so cargo must run
         // offline-by-cache there too.
         let container_fs_net = GateSandbox::Container {
+            cleanup_error: Default::default(),
             inputs: Box::new(crate::sandbox::SandboxInputs {
                 enforce: crate::types::SandboxEnforce::FsNet,
                 session_cwd: std::path::PathBuf::from("/nonexistent"),
@@ -5884,6 +6047,7 @@ esac
             validator_read_deny_roots: Vec::new(),
         };
         let mut container = GateSandbox::Container {
+            cleanup_error: Default::default(),
             inputs: Box::new(inputs),
             spec: crate::sandbox_container::ContainerSpec {
                 runtime: crate::sandbox_container::ContainerRuntime::Docker,

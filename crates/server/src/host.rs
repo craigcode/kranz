@@ -700,6 +700,9 @@ impl MissionHost {
     /// (blocked earlier, server restarted, or CLI-created), resume it from
     /// the event log and run that.
     pub async fn start(&self, id: &str) -> Result<(), ApiError> {
+        // Report refusal to REST and Slack before consuming a hosted engine
+        // or replying that the background run started. The engine rechecks.
+        Ticket::ensure_mission_signal_consent(&self.repo_root, id).await?;
         // Try to consume a hosted planning-phase engine.
         let taken: Option<Box<MissionEngine>> = {
             let mut map = self.missions.lock().expect("missions registry lock");

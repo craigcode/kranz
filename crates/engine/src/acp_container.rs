@@ -1010,7 +1010,10 @@ pub async fn recover_dead_owner_ledgers(
             None | Some(serde_json::Value::Null) => client.clone(),
             Some(serde_json::Value::String(ep)) if !ep.trim().is_empty() => {
                 let mut pinned = client.clone();
-                pinned.pin_local_endpoint(ep);
+                if pinned.pin_local_endpoint(ep).is_err() {
+                    report.unconfirmed.push(owner.to_owned());
+                    continue;
+                }
                 pinned
             }
             Some(_) => {

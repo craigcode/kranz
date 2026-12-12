@@ -1,8 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { StandardsPanel } from './StandardsPanel';
 import { useKranzStore } from '../lib/store';
-import type { MissionStandardsView } from '../lib/types';
+import type { MissionStandardsView, MissionState } from '../lib/types';
 
 vi.mock('../lib/api', async () => {
   const actual = await vi.importActual<typeof import('../lib/api')>('../lib/api');
@@ -15,7 +15,7 @@ vi.mock('../lib/api', async () => {
   };
 });
 
-import { api } from '../lib/api';
+import { api, ApiError } from '../lib/api';
 
 const INITIAL_STORE_STATE = useKranzStore.getState();
 
@@ -82,6 +82,9 @@ function view(): MissionStandardsView {
     waiverCandidates: [
       {
         rule,
+        candidateId: 'ef'.repeat(32),
+        affectedPaths: ['src/auth/login.ts'],
+        diffDigest: 'de'.repeat(32),
         findingSubject: `flight-rule:${rule.id}`,
         findingEvidence: 'negative-path test failed at assertion 4',
         runId: '__engine__',
@@ -114,10 +117,73 @@ describe('StandardsPanel', () => {
     expect(screen.getByLabelText('Expires')).toBeTruthy();
   });
 
+  it('discards a selected waiver and its reason when the same subject gets new evidence', async () => {
+    render(<StandardsPanel />);
+    fireEvent.click(await screen.findByRole('button', { name: /Review exact waiver/ }));
+    fireEvent.change(screen.getByLabelText('Reason'), { target: { value: 'only the first failure' } });
+    const next = view();
+    Object.assign(next.waiverCandidates![0], {
+      candidateId: '01'.repeat(32), findingEvidence: 'replacement run', runId: 'r-new',
+    });
+    vi.mocked(api.standards).mockResolvedValue(next);
+    await act(async () => {
+      useKranzStore.setState({ state: { lastSeq: 15 } as MissionState });
+    });
+    expect(screen.queryByRole('button', { name: /Approve this exact/ })).toBeNull();
+    expect(screen.getByText(/waiver evidence changed/)).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: /Review exact waiver/ }));
+    expect(screen.getByText(/replacement run/)).toBeTruthy();
+    expect((screen.getByLabelText('Reason') as HTMLTextAreaElement).value).toBe('');
+    expect(api.approveStandardsWaiver).not.toHaveBeenCalled();
+  });
+
+  it('echoes the reviewed identity and closes the form on a stale response', async () => {
+    vi.mocked(api.approveStandardsWaiver).mockRejectedValue(new ApiError(409, 'review again'));
+    render(<StandardsPanel />);
+    fireEvent.click(await screen.findByRole('button', { name: /Review exact waiver/ }));
+    fireEvent.change(screen.getByLabelText('Reason'), { target: { value: 'reviewed' } });
+    fireEvent.click(screen.getByRole('button', { name: /Approve this exact/ }));
+    expect(await screen.findByText(/review again/)).toBeTruthy();
+    expect(api.approveStandardsWaiver).toHaveBeenCalledWith('m-1', expect.objectContaining({
+      candidateId: 'ef'.repeat(32), reason: 'reviewed',
+    }), { repoId: null, signal: expect.any(AbortSignal) });
+    expect(screen.queryByLabelText('Reason')).toBeNull();
+    expect(api.standards).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps each candidate draft separate and cancels its pending approval on navigation', async () => {
+    const multiple = view();
+    const original = multiple.waiverCandidates![0];
+    multiple.waiverCandidates!.push({
+      ...original,
+      candidateId: 'ab'.repeat(32),
+      rule: { ...original.rule, id: 'ENG-SEC-008' },
+    });
+    vi.mocked(api.standards).mockResolvedValue(multiple);
+    vi.mocked(api.approveStandardsWaiver).mockImplementation(() => new Promise(() => {}));
+    const panel = render(<StandardsPanel />);
+    fireEvent.click(await screen.findByRole('button', { name: /Review exact waiver for ENG-SEC-007/ }));
+    fireEvent.change(screen.getByLabelText('Reason'), { target: { value: 'first only' } });
+    fireEvent.change(screen.getByLabelText('Expires'), { target: { value: '2099-02-01T10:00' } });
+    fireEvent.click(screen.getByRole('button', { name: /Review exact waiver for ENG-SEC-008/ }));
+    expect((screen.getByLabelText('Reason') as HTMLTextAreaElement).value).toBe('');
+    expect((screen.getByLabelText('Expires') as HTMLInputElement).value).not.toBe('2099-02-01T10:00');
+    fireEvent.change(screen.getByLabelText('Reason'), { target: { value: 'second only' } });
+    fireEvent.click(screen.getByRole('button', { name: /Approve this exact/ }));
+    const [id, request, scope] = vi.mocked(api.approveStandardsWaiver).mock.calls[0];
+    expect(id).toBe('m-1');
+    expect(request.candidateId).toBe('ab'.repeat(32));
+    expect(scope?.signal?.aborted).toBe(false);
+    panel.unmount();
+    expect(scope?.signal?.aborted).toBe(true);
+  });
+
   it('renders nothing for an old mission with no standards', async () => {
     vi.mocked(api.standards).mockResolvedValue({});
     const { container } = render(<StandardsPanel />);
-    await vi.waitFor(() => expect(api.standards).toHaveBeenCalledWith('m-1'));
+    await vi.waitFor(() => expect(api.standards).toHaveBeenCalledWith('m-1', {
+      tokenGate: false, signal: expect.any(AbortSignal),
+    }));
     expect(container.textContent).toBe('');
   });
 
@@ -139,7 +205,9 @@ describe('StandardsPanel', () => {
     useKranzStore.setState({ missionId: 'm-2' });
     vi.mocked(api.standards).mockResolvedValue(view());
     rerender(<StandardsPanel />);
-    await vi.waitFor(() => expect(api.standards).toHaveBeenCalledWith('m-2'));
+    await vi.waitFor(() => expect(api.standards).toHaveBeenCalledWith('m-2', {
+      tokenGate: false, signal: expect.any(AbortSignal),
+    }));
     await screen.findByText('failed: 1');
 
     expect(screen.queryByLabelText('Reason')).toBeNull();

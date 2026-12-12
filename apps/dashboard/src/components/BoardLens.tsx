@@ -234,7 +234,7 @@ function BoardSession({ demo }: { demo: boolean }) {
   // Whenever new running missions appear in the store, fetch their state if due
   useEffect(() => {
     if (demo) return;
-    fetchRunningStates(false);
+    fetchRunningStates(false, { tokenGate: false });
   }, [demo, runningIds, fetchRunningStates]);
 
   // Polling timers + visibilitychange handler (slice 3 D-B)

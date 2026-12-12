@@ -12,6 +12,7 @@
 //! full re-fold on error — cheap, and stays consistent with the log.
 
 use crate::error::ApiError;
+use crate::read_work::ReadWork;
 use crate::rest::mission_paths;
 use crate::ServerState;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -19,15 +20,17 @@ use axum::extract::{Path as UrlPath, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Extension;
-use kranz_engine::event_log::{read_events_after_checked, read_events_checked};
+use kranz_engine::event_log::read_events_checked;
 use kranz_engine::events::{Event, EventKind};
 use kranz_engine::paths::MissionPaths;
 use kranz_engine::reducer;
 use kranz_engine::types::MissionState;
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
+use std::time::Instant;
+use tokio::sync::Semaphore;
 
 /// Largest `?since=` gap replayed as `event` frames; a larger gap (or `since`
 /// ahead of head) gets a fresh snapshot instead.
@@ -36,10 +39,76 @@ const MAX_REPLAY_GAP: u64 = 5000;
 /// Live-tail poll interval over events.jsonl.
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
 
+const MAX_SESSIONS: usize = 32;
+const MAX_CLIENT_BYTES: usize = 4096;
+
+type CheckedTail = tokio::sync::Mutex<Option<(Instant, Arc<Vec<Event>>)>>;
+
+#[derive(Clone)]
+pub(crate) struct LiveWork {
+    slots: Arc<Semaphore>,
+    reads: ReadWork,
+    tails: Arc<Mutex<HashMap<std::path::PathBuf, Weak<CheckedTail>>>>,
+}
+
+impl Default for LiveWork {
+    fn default() -> Self {
+        Self::with_reads(ReadWork::new(4))
+    }
+}
+
+impl LiveWork {
+    pub(crate) fn with_reads(reads: ReadWork) -> Self {
+        Self {
+            slots: Arc::new(Semaphore::new(MAX_SESSIONS)),
+            reads,
+            tails: Default::default(),
+        }
+    }
+
+    fn subscribe(&self, paths: &MissionPaths) -> Arc<CheckedTail> {
+        let mut tails = self.tails.lock().unwrap_or_else(|err| err.into_inner());
+        tails.retain(|_, tail| tail.strong_count() > 0);
+        let slot = tails.entry(paths.events_file()).or_default();
+        if let Some(tail) = slot.upgrade() {
+            return tail;
+        }
+        let tail = Arc::new(CheckedTail::new(None));
+        *slot = Arc::downgrade(&tail);
+        tail
+    }
+}
+
+// Every refresh checks the authenticated prefix and rollback witnesses.
+// Share one result for a poll period. New connections start with a fresh
+// verification, including when another subscriber has a recent snapshot.
+async fn checked_tail(
+    reads: &ReadWork,
+    paths: &MissionPaths,
+    tail: &CheckedTail,
+    initial: bool,
+) -> Result<Arc<Vec<Event>>, ApiError> {
+    let mut current = tail.lock().await;
+    if !initial {
+        if let Some((at, events)) = current.as_ref() {
+            if at.elapsed() < POLL_INTERVAL {
+                return Ok(events.clone());
+            }
+        }
+    }
+    let paths = paths.clone();
+    *current = None;
+    let events = reads
+        .run(move || Ok(Arc::new(read_events_checked(&paths)?)))
+        .await?;
+    *current = Some((Instant::now(), events.clone()));
+    Ok(events)
+}
+
 /// `GET /api/missions/:id/ws?since=<seq>`
 pub(crate) async fn ws_handler(
     development: Option<Extension<crate::DevelopmentOrigins>>,
-    Extension(read_work): Extension<crate::read_work::ReadWork>,
+    Extension(live): Extension<LiveWork>,
     State(server): State<Arc<ServerState>>,
     UrlPath(id): UrlPath<String>,
     Query(params): Query<HashMap<String, String>>,
@@ -70,7 +139,11 @@ pub(crate) async fn ws_handler(
             }
         },
     };
-    let paths = match read_work
+    let Ok(permit) = live.slots.clone().try_acquire_owned() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let paths = match live
+        .reads
         .run(move || {
             let paths = mission_paths(&server, &id)?;
             if !paths.events_file().is_file() {
@@ -83,26 +156,30 @@ pub(crate) async fn ws_handler(
         Ok(paths) => paths,
         Err(error) => return error.into_response(),
     };
-    ws.on_upgrade(move |socket| session(socket, paths, since, read_work))
+    ws.max_message_size(MAX_CLIENT_BYTES)
+        .max_frame_size(MAX_CLIENT_BYTES)
+        .on_upgrade(move |socket| async move {
+            let _permit = permit;
+            let tail = live.subscribe(&paths);
+            session(socket, paths, since, live.reads, tail).await
+        })
 }
 
 async fn session(
     mut socket: WebSocket,
     paths: MissionPaths,
     since: Option<u64>,
-    read_work: crate::read_work::ReadWork,
+    read_work: ReadWork,
+    tail: Arc<CheckedTail>,
 ) {
     // Initial fold. On a corrupt/unreadable (or rolled-back) log: close
     // cleanly, never panic.
-    let initial_paths = paths.clone();
-    let Ok((events, mut state)) = read_work
-        .run(move || {
-            let events = read_events_checked(&initial_paths)?;
-            let state = reducer::fold(&events)?;
-            Ok((events, state))
-        })
-        .await
-    else {
+    let Ok(events) = checked_tail(&read_work, &paths, &tail, true).await else {
+        close(&mut socket).await;
+        return;
+    };
+    let snapshot = events.clone();
+    let Ok(mut state) = read_work.run(move || Ok(reducer::fold(&snapshot)?)).await else {
         close(&mut socket).await;
         return;
     };
@@ -127,6 +204,7 @@ async fn session(
         }
     }
 
+    drop(events);
     let mut last_seq = head;
     let mut ticker = tokio::time::interval(POLL_INTERVAL);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -134,10 +212,7 @@ async fn session(
     loop {
         tokio::select! {
             _ = ticker.tick() => {
-                let read_paths = paths.clone();
-                let new_events = match read_work.run(move || {
-                    Ok(read_events_after_checked(&read_paths, last_seq)?)
-                }).await {
+                let history = match checked_tail(&read_work, &paths, &tail, false).await {
                     Ok(events) => events,
                     // A busy reader pool is temporary. Keep the validated state
                     // and retry next tick without advancing the sequence.
@@ -148,7 +223,12 @@ async fn session(
                         return;
                     }
                 };
-                for event in &new_events {
+                if history.last().map_or(0, |e| e.seq) < last_seq {
+                    close(&mut socket).await;
+                    return;
+                }
+                let start = history.partition_point(|event| event.seq <= last_seq);
+                for event in &history[start..] {
                     if send_json(&mut socket, &event_frame(event)).await.is_err() {
                         return;
                     }
@@ -198,6 +278,9 @@ fn event_frame(event: &Event) -> Value {
 }
 
 fn is_ping(text: &str) -> bool {
+    if text.len() > 128 {
+        return false;
+    }
     serde_json::from_str::<Value>(text)
         .ok()
         .and_then(|v| v.get("type").map(|t| t == "ping"))
@@ -219,4 +302,47 @@ async fn send_json(socket: &mut WebSocket, value: &Value) -> Result<(), axum::Er
 /// Close cleanly: best-effort Close frame, then drop the socket.
 async fn close(socket: &mut WebSocket) {
     let _ = socket.send(Message::Close(None)).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_limit_is_shared_and_ping_is_small() {
+        let live = LiveWork::default();
+        let permits = live
+            .slots
+            .clone()
+            .try_acquire_many_owned(MAX_SESSIONS as u32)
+            .unwrap();
+        assert!(live.clone().slots.try_acquire_owned().is_err());
+        drop(permits);
+        assert!(live.slots.try_acquire_owned().is_ok());
+        assert!(is_ping(r#"{"type":"ping"}"#));
+        assert!(!is_ping(&(" ".repeat(128) + r#"{"type":"ping"}"#)));
+    }
+
+    #[tokio::test]
+    async fn concurrent_subscribers_share_only_the_current_checked_history() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = MissionPaths::new(tmp.path(), "m-live");
+        std::fs::create_dir_all(paths.mission_dir()).unwrap();
+        std::fs::write(paths.events_file(), "").unwrap();
+        let live = LiveWork::default();
+        let one = live.subscribe(&paths);
+        let two = live.subscribe(&paths);
+        assert!(Arc::ptr_eq(&one, &two));
+        let a = checked_tail(&live.reads, &paths, &one, false)
+            .await
+            .unwrap();
+        let b = checked_tail(&live.reads, &paths, &two, false)
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&a, &b));
+        std::fs::write(paths.events_file(), "invalid\ninvalid\n").unwrap();
+        assert!(checked_tail(&live.reads, &paths, &one, true).await.is_err());
+        drop((one, two));
+        assert!(live.subscribe(&paths).lock().await.is_none());
+    }
 }

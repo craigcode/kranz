@@ -1,40 +1,46 @@
 [CmdletBinding()]
 param(
-    [Parameter()]
-    [string[]] $Target = @("$env:SystemDrive\")
+    [string[]] $Target = @("$env:SystemDrive\"),
+    [string] $KranzPath = "$PSScriptRoot\..\target\debug\kranz.exe",
+    [string] $ExpectedSha256
 )
 
 $ErrorActionPreference = 'Stop'
-$repoRoot = Split-Path -Parent $PSScriptRoot
-$manifest = Join-Path $repoRoot 'Cargo.toml'
-$cargoArgs = @(
-    'run'
-    '--locked'
-    '--manifest-path'
-    $manifest
-    '--package'
-    'kranz'
-    '--'
-    'sandbox-prepare'
-)
 
-foreach ($requestedRoot in ($Target | Sort-Object -Unique)) {
-    if ([string]::IsNullOrWhiteSpace($requestedRoot)) {
-        throw 'AppContainer host preparation received an empty target.'
+# Build and record the digest in an ordinary shell. Privileged preparation
+# never invokes a compiler or searches PATH for a command.
+if ($KranzPath -notmatch '^[A-Za-z]:[\\/]' -or [System.IO.Path]::GetFileName($KranzPath) -ne 'kranz.exe') {
+    throw 'Pass -KranzPath with an absolute local path to a trusted kranz.exe.'
+}
+$exe = [System.IO.Path]::GetFullPath($KranzPath)
+if (-not [System.IO.File]::Exists($exe)) {
+    throw "Missing $exe. Build kranz.exe first in a non-elevated shell or supply -KranzPath to a trusted build."
+}
+if ($ExpectedSha256 -notmatch '\A[0-9a-fA-F]{64}\z') {
+    throw 'Pass -ExpectedSha256 with the SHA-256 of the trusted executable recorded before elevation.'
+}
+if (-not $Target) {
+    throw 'AppContainer host preparation requires at least one local drive root.'
+}
+$prepareArgs = @('sandbox-prepare')
+foreach ($root in ($Target | Sort-Object -Unique)) {
+    if ($root -notmatch '\A[A-Za-z]:\\\z') {
+        throw "AppContainer host preparation target must be a local drive root (X:\): $root"
     }
-    $root = [System.IO.Path]::GetFullPath($requestedRoot)
-    if ($root -notmatch '^[A-Za-z]:\\$') {
-        throw "AppContainer host preparation target must be a local drive root (X:\): $requestedRoot"
-    }
-    $cargoArgs += @('--target', $root)
+    $prepareArgs += @('--target', $root)
 }
 
-# The Rust command owns the security-sensitive operation so the same exact
-# drive-root DACL path and null-device descriptor path are compiled,
-# cross-checked, and used by both operators and protected CI. This script is
-# only the elevated source-checkout convenience wrapper; rerun it after boot
-# because Windows resets \Device\Null's descriptor.
-& cargo @cargoArgs
-if ($LASTEXITCODE -ne 0) {
-    throw "kranz sandbox-prepare failed with exit code $LASTEXITCODE"
+# Keep the verified file open without write or delete sharing until the
+# process returns. Both the script and executable belong in trusted folders.
+$stream = [System.IO.File]::Open($exe, 'Open', 'Read', 'Read')
+try {
+    if ((Get-FileHash -InputStream $stream -Algorithm SHA256).Hash -ne $ExpectedSha256) {
+        throw "SHA-256 mismatch for $exe. Verify the build before preparing this host."
+    }
+    & $exe @prepareArgs
+    if ($LASTEXITCODE -ne 0) {
+        throw "kranz sandbox-prepare failed with exit code $LASTEXITCODE"
+    }
+} finally {
+    $stream.Dispose()
 }

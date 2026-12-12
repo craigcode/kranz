@@ -197,6 +197,88 @@ async fn draft_parks_ticket_for_review_with_mission_recorded() {
 }
 
 #[tokio::test]
+async fn direct_start_and_resume_refuse_a_parked_signal_without_its_receipt() {
+    if !setup() {
+        return;
+    }
+    let (_dir, root) = init_repo();
+    write_ticket(&root, "rl", TICKET_BODY);
+    let backend = Arc::new(MockBackend::with_scripts(vec![orch_script(vec![
+        "seeded".to_string(),
+        plan_json("Add rate limiting."),
+    ])]));
+    let host = MissionHost::with_backend(root.clone(), backend.clone());
+    host.draft("rl", false).await.unwrap();
+    let id = Ticket::mission_for(&root, "rl").unwrap();
+    let before = backend.started_specs().len();
+    // A legacy plan with only the projection was parked by the queue drain.
+    write_ticket(
+        &root,
+        "rl",
+        "---\nsignal: sig-rate\nsignal-proposal: consented\n---\n## Goal\nAdd rate limiting.\n",
+    );
+    Ticket::write_state(&root, "rl", TicketState::Parked, None).unwrap();
+    // Even a second, ordinary link sorted before the signal cannot hide it.
+    write_ticket(&root, "another", TICKET_BODY);
+    Ticket::record_mission(&root, "another", &id).unwrap();
+    let err = host.start(&id).await.unwrap_err();
+    assert_eq!(err.status, axum::http::StatusCode::CONFLICT);
+    assert!(err.message.contains("no verified consent receipt"));
+
+    // The direct CLI run path resumes and drives the engine without a host.
+    let mut engine = kranz_engine::orchestrator::MissionEngine::resume(
+        backend.clone(),
+        root.clone(),
+        &id,
+        kranz_engine::event_log::LockForce::No,
+    )
+    .unwrap();
+    let err = engine.run().await.unwrap_err();
+    assert!(
+        err.to_string().contains("no verified consent receipt"),
+        "{err}"
+    );
+    assert_eq!(backend.started_specs().len(), before);
+    assert_eq!(Ticket::read_state(&root, "rl"), TicketState::Parked);
+    kranz_engine::signals::proposal::consent_signal_proposal(&root, "rl", "operator", None, None)
+        .unwrap();
+    Ticket::ensure_mission_signal_consent(&root, &id)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn approved_signal_mission_retains_its_receipt_requirement_after_relinking() {
+    if !setup() {
+        return;
+    }
+    let (_dir, root) = init_repo();
+    write_ticket(
+        &root,
+        "rl",
+        "---\nsignal: sig-rate\nsignal-proposal: unconsented\n---\n## Goal\nAdd rate limiting.\n",
+    );
+    kranz_engine::signals::proposal::consent_signal_proposal(&root, "rl", "operator", None, None)
+        .unwrap();
+    let backend = Arc::new(MockBackend::with_scripts(vec![orch_script(vec![
+        "seeded".to_string(),
+        plan_json("Add rate limiting."),
+    ])]));
+    let host = MissionHost::with_backend(root.clone(), backend.clone());
+    host.draft("rl", false).await.unwrap();
+    let id = Ticket::mission_for(&root, "rl").unwrap();
+    Ticket::record_mission(&root, "rl", "m-replacement").unwrap();
+    Ticket::ensure_mission_signal_consent(&root, &id)
+        .await
+        .unwrap();
+    let ledger = root.join(".kranz/signals/ledger.jsonl");
+    let before = backend.started_specs().len();
+    std::fs::write(ledger, b"unverifiable\n").unwrap();
+    assert!(host.start(&id).await.is_err());
+    assert_eq!(backend.started_specs().len(), before);
+}
+
+#[tokio::test]
 async fn draft_rejects_an_invalid_slug_as_bad_request() {
     if !setup() {
         return;

@@ -347,6 +347,7 @@ impl MissionEngine {
                 return Err(error);
             }
 
+            gate_sandbox.check_cleanup()?;
             if !self.verify_after_gate(&reviewed_checkout, &mut gate_sandbox)? {
                 return Ok(Some(MissionStatus::Blocked));
             }
@@ -590,6 +591,7 @@ impl MissionEngine {
             }
             let (ok, output) =
                 run_shell_command_sandboxed(&gate_root, &decl.command, &env, &gate_sandbox).await;
+            gate_sandbox.check_cleanup()?;
             if !self.verify_after_gate(&reviewed_checkout, &mut gate_sandbox)? {
                 return Ok(Some(MissionStatus::Blocked));
             }
@@ -864,58 +866,15 @@ impl MissionEngine {
                     pty_assertion_ids.join(", ")
                 )),
             )?;
-            // Vacuous-green backstop (ticket pty-script-skip-vacuous-green):
-            // "their last round verdict stands" is only honest when a
-            // verdict EXISTS. A declared pty-script whose session SKIPPED
-            // every round (this host cannot drive a pty) has no
-            // validation.pty.transcript event in the log — the declared
-            // functional validation never executed, so the gate must not
-            // green on that silence. The finding carries the
-            // command-assertion class: non-waivable, escalatable to the
-            // operator as author-broken, exactly like a failed command
-            // assertion.
+            // Missing evidence in the current round is non-waivable, even
+            // if the same assertion passed against an earlier candidate.
             self.log.flush()?;
             let events = EventLog::read_events(self.log.events_path())?;
             for assertion in unexecuted_pty_assertions(&contract, &events) {
-                findings.push(Finding {
-                    command_outcome: None,
-                    subject: assertion.id.clone(),
-                    severity: "critical".to_string(),
-                    evidence: format!(
-                        "declared pty-script assertion `{}` has no validation.pty.transcript \
-                         verdict in the mission log: it never executed in any validation \
-                         round (this host cannot drive a pty session — the round's evidence \
-                         block carries the SKIP as a FAIL line naming the reason — or its \
-                         transcript artifact could not be written), so the declared \
-                         functional validation never ran",
-                        assertion.id
-                    ),
-                    suggested_fix: "run the mission on a unix host that can drive pty \
-                        sessions, or drop the pty-script assertion from the validation \
-                        contract"
-                        .to_string(),
-                    class: "command-assertion".to_string(),
-                    rule: None,
-                });
+                findings.push(pty_finding(assertion, true));
             }
-            // "Their last round verdict stands" is enforced here, not left to
-            // the validator that read the FAIL line (audit M8): an assertion
-            // whose most recent session failed fails the gate like a failed
-            // command assertion.
             for assertion in failed_pty_assertions(&contract, &events) {
-                findings.push(Finding {
-                    command_outcome: None,
-                    subject: assertion.id.clone(),
-                    severity: "critical".to_string(),
-                    evidence: format!(
-                        "declared pty-script assertion `{}` failed in its most recent session                          (the latest validation.pty.transcript verdict for it is not PASS; the                          transcript is referenced from that event)",
-                        assertion.id
-                    ),
-                    suggested_fix: "make the terminal session meet the scripted expectations;                         the next validation round drives it again"
-                        .to_string(),
-                    class: "command-assertion".to_string(),
-                    rule: None,
-                });
+                findings.push(pty_finding(assertion, false));
             }
         }
 

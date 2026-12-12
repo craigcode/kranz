@@ -3210,6 +3210,10 @@ impl MissionEngine {
             )));
         }
 
+        // The CLI and hosted start paths can resume an approved mission
+        // without ever claiming a queue entry. Recheck here before spend.
+        Ticket::ensure_mission_signal_consent(&self.paths.repo_root, self.mission_id()).await?;
+
         // WorkspaceProvider seam (design D-B, ticket workspace-provider-seam):
         // resolve the configured workspace.provider BEFORE any side effects —
         // an unknown provider name fails closed here, at run start, rather
@@ -6397,6 +6401,10 @@ impl MissionEngine {
         let mut records = Vec::new();
         let mut outcomes: HashMap<String, CommandOutcome> = HashMap::new();
         for assertion in command_assertions {
+            // Emit the preceding run's evidence before surfacing its cleanup error.
+            if sandbox.check_cleanup().is_err() {
+                break;
+            }
             let id = &assertion.id;
             match assertion.command.as_deref() {
                 Some(command) => {
@@ -6516,6 +6524,10 @@ impl MissionEngine {
         let mut results = Vec::new();
         let mut records = Vec::new();
         for assertion in command_assertions {
+            // Emit the preceding run's evidence before surfacing its cleanup error.
+            if sandbox.check_cleanup().is_err() {
+                break;
+            }
             let id = assertion.id.clone();
             match assertion.command.as_deref() {
                 Some(command) => {
@@ -6713,6 +6725,7 @@ impl MissionEngine {
         // every validator finding whose trimmed subject matches, below —
         // after findings are collected and before they are emitted.
         let mut due_command_outcomes: HashMap<String, CommandOutcome> = HashMap::new();
+        let mut pty_verdicts = HashMap::new();
 
         // Harness-fault triggers (feature f-1-2): the boundary before this
         // round's own ContractCommandResult events are emitted, so
@@ -6768,6 +6781,7 @@ impl MissionEngine {
                     return Err(error);
                 }
             }
+            gate_sandbox.check_cleanup()?;
             // Pty-script assertions (ticket pty-functional-validation): the
             // M5 functional-QA lane extended to terminal-interactive targets.
             // Driven engine-side in THIS evidence pass — same root, same
@@ -6784,6 +6798,7 @@ impl MissionEngine {
             )
             .await;
             for artifact in &pty_run.artifacts {
+                pty_verdicts.insert(artifact.assertion_id.clone(), artifact.pass);
                 if let Err(error) = self.emit(EventKind::ValidationPtyTranscript {
                     milestone_id: milestone_id.clone(),
                     assertion_id: artifact.assertion_id.clone(),
@@ -6803,8 +6818,8 @@ impl MissionEngine {
             // pty-script-skip-vacuous-green): the FAIL evidence line above
             // goes to the functional validator, but validator discretion is
             // exactly the vacuous-green hole — surface the skip as a loud
-            // per-round decision too, and let the final gate's
-            // unexecuted-assertion backstop carry the consequence.
+            // per-round decision too. The engine adds a critical finding
+            // below even if the functional validator reports a pass.
             if !pty_run.skipped.is_empty() {
                 let ids: Vec<&str> = pty_run
                     .skipped
@@ -6833,6 +6848,7 @@ impl MissionEngine {
                     return Err(error);
                 }
             }
+            gate_sandbox.check_cleanup()?;
             let combined = match (rendered, pty_run.rendered) {
                 (Some(mut base), Some(pty)) => {
                     base.push_str(&pty);
@@ -6889,6 +6905,7 @@ impl MissionEngine {
                     }
                 }
 
+                gate_sandbox.check_cleanup()?;
                 let notdue_pty_run = crate::pty_harness::run_pty_assertions(
                     &not_due_contract,
                     &root,
@@ -7293,6 +7310,21 @@ impl MissionEngine {
 
             for finding in report.findings {
                 findings.push((outcome.run_id.clone(), finding));
+            }
+        }
+
+        // A reviewer can miss a FAIL line. Only an actual, recorded pass
+        // from this invocation can satisfy a due terminal assertion.
+        for assertion in due_contract
+            .iter()
+            .filter(|a| a.check == AssertionCheck::PtyScript)
+        {
+            let verdict = pty_verdicts.get(&assertion.id).copied();
+            if verdict != Some(true) {
+                findings.push((
+                    crate::reducer::ENGINE_RUN_ID.to_owned(),
+                    pty_finding(assertion, verdict.is_none()),
+                ));
             }
         }
 
@@ -8828,7 +8860,9 @@ impl MissionEngine {
             | AgentEvent::PermissionRequested { raw, .. }
             | AgentEvent::PermissionResponded { raw, .. } => raw,
         };
-        if let Some(transcript) = self.orch_transcript.as_mut() {
+        // A multi-block assistant frame has only one raw source record.
+        // Keep mirroring all its deltas, without synthetic null records.
+        if let Some(transcript) = self.orch_transcript.as_mut().filter(|_| !raw.is_null()) {
             writeln!(transcript, "{}", scrub::scrub(&serde_json::to_string(raw)?))?;
         }
         let (tag, content) = match event {
@@ -9595,20 +9629,44 @@ fn commit_changed_paths(repo: &GitRepo, sha: &str) -> Result<Vec<String>> {
     }
 }
 
-/// Vacuous-green backstop for declared pty-script assertions (ticket
-/// `pty-script-skip-vacuous-green`): the harness emits a
-/// `validation.pty.transcript` event for every session it DROVE — pass or
-/// fail, the round's verdict is evidence either way — so a declared
-/// assertion with NO such event in the log never executed (every round
-/// skipped it, or its transcript artifact could not be written). The final
-/// gate re-runs only command assertions; without this check a declared
-/// pty-script that skipped on every round would green the mission without
-/// its declared functional validation ever executing.
+fn pty_finding(assertion: &Assertion, missing: bool) -> Finding {
+    let id = &assertion.id;
+    let evidence = if missing {
+        format!("declared pty-script assertion {id} has no validation.pty.transcript verdict for the latest validation round. The session never executed in this round or its transcript could not be recorded")
+    } else {
+        format!("declared pty-script assertion {id} failed in its most recent session. See the latest validation.pty.transcript event for the transcript")
+    };
+    Finding {
+        command_outcome: None,
+        subject: id.clone(),
+        severity: "critical".into(),
+        evidence,
+        suggested_fix: if missing {
+            "Check terminal support, sandbox setup and transcript storage, then retry the validation round."
+        } else {
+            "Correct the terminal behavior and run the scripted checks again."
+        }.into(),
+        class: "command-assertion".into(),
+        rule: None,
+    }
+}
+
+/// A skipped session, setup failure or missing artifact in the current
+/// round must never inherit a verdict from a previous candidate. All
+/// assertions are due by the final milestone.
+fn latest_pty_round(events: &[Event]) -> &[Event] {
+    let start = events
+        .iter()
+        .rposition(|e| matches!(e.kind, EventKind::MilestoneValidating { .. }))
+        .map_or(0, |index| index + 1);
+    &events[start..]
+}
+
 fn unexecuted_pty_assertions<'a>(
     contract: &'a [Assertion],
     events: &[Event],
 ) -> Vec<&'a Assertion> {
-    let executed: std::collections::HashSet<&str> = events
+    let executed: std::collections::HashSet<&str> = latest_pty_round(events)
         .iter()
         .filter_map(|event| match &event.kind {
             EventKind::ValidationPtyTranscript { assertion_id, .. } => Some(assertion_id.as_str()),
@@ -9630,7 +9688,7 @@ fn unexecuted_pty_assertions<'a>(
 /// passed supersedes them.
 fn failed_pty_assertions<'a>(contract: &'a [Assertion], events: &[Event]) -> Vec<&'a Assertion> {
     let mut latest: HashMap<&str, crate::gate::GateVerdict> = HashMap::new();
-    for event in events {
+    for event in latest_pty_round(events) {
         if let EventKind::ValidationPtyTranscript {
             assertion_id,
             verdict,
@@ -10000,6 +10058,28 @@ pub(crate) mod tests {
             MissionEngine::create(backend, root, "goal", MissionConfig::default()).unwrap();
         let events_path = engine.paths.events_file();
         (engine, events_path)
+    }
+
+    #[test]
+    fn orchestrator_transcript_skips_continuation_blocks_without_raw_frames() {
+        let Some((_dir, root)) = lessons_test_repo() else {
+            return;
+        };
+        let (mut engine, _) = emit_test_engine(&root);
+        let path = root.join("transcript");
+        engine.orch_transcript = Some(std::fs::File::create(&path).unwrap());
+        for raw in [
+            serde_json::json!({"type":"assistant"}),
+            serde_json::Value::Null,
+        ] {
+            engine
+                .mirror_orch_event("orch", &AgentEvent::Other { raw })
+                .unwrap();
+        }
+        assert_eq!(
+            std::fs::read_to_string(path).unwrap(),
+            "{\"type\":\"assistant\"}\n"
+        );
     }
 
     /// An emit whose fold would fail must append NOTHING: the log stays
@@ -11787,7 +11867,8 @@ pub(crate) mod tests {
             "worker": { "model": "haiku" },
             "allowBelowDefaultWorkerModel": true
         });
-        assert!(preview_config_patch(&cfg, &good).is_ok());
+        assert!(preview_config_patch(&cfg, &good).is_err());
+        assert!(config::apply_validated_patch(&cfg, &good).is_ok());
     }
 
     #[tokio::test]
@@ -12386,9 +12467,7 @@ pub(crate) mod tests {
 
     /// The validation-boundary floor check (orchestrator.rs:6332-6356) is a
     /// distinct code path from the milestone-start one: a floor that is
-    /// clear at start but raised before validation — exactly what the
-    /// runtime-patchable `diskFloorBytes` control-inbox command allows an
-    /// operator to do mid-milestone — must still block, and must do so
+    /// clear at start but breached before validation must block, and do so
     /// before any validator worker is spawned.
     #[cfg(unix)]
     #[tokio::test]
@@ -14222,6 +14301,20 @@ pub(crate) mod tests {
             transcript_event("a-pty-2", crate::gate::GateVerdict::Pass, 2),
         ];
         assert!(flagged_ids(&contract, &events).is_empty());
+
+        // A new round can lose one transcript to setup or artifact failure.
+        // Its earlier pass is stale even if other assertions ran again.
+        let mut events = events;
+        events.push(Event {
+            seq: 3,
+            ts: chrono::Utc::now(),
+            mission_id: "m".into(),
+            kind: EventKind::MilestoneValidating {
+                milestone_id: "ms-1".into(),
+            },
+        });
+        events.push(transcript_event("a-pty", crate::gate::GateVerdict::Pass, 4));
+        assert_eq!(flagged_ids(&contract, &events), vec!["a-pty-2"]);
 
         // A contract with no pty assertions flags nothing, events or not.
         assert!(flagged_ids(&contract[2..], &[]).is_empty());
