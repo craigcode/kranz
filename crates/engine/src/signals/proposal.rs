@@ -10,7 +10,7 @@ use crate::signals::source::{
 };
 use crate::signals::triage::{triage_signal, SignalsConfig, TriageDecision};
 use crate::ticket::{Ticket, TicketState};
-use chrono::{DateTime, Utc};
+use crate::timestamp::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -465,7 +465,7 @@ pub fn ingest_verified_signal<S: SignalSource>(
     headers: &BTreeMap<String, String>,
     body: &[u8],
     config: &SignalsConfig,
-    now: DateTime<Utc>,
+    now: Timestamp,
     replay_cache: &mut ReplayCache,
 ) -> Result<IngestResult> {
     let repo_id = repo_root
@@ -494,7 +494,7 @@ pub fn ingest_verified_signal_for_repo<S: SignalSource>(
     headers: &BTreeMap<String, String>,
     body: &[u8],
     config: &SignalsConfig,
-    now: DateTime<Utc>,
+    now: Timestamp,
     replay_cache: &mut ReplayCache,
 ) -> Result<IngestResult> {
     let verified = match source.verify(headers, body, now, replay_cache) {

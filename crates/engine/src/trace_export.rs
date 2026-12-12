@@ -229,19 +229,19 @@ pub fn write_export_output(path: &std::path::Path, bytes: &[u8]) -> crate::error
 mod tests {
     use super::*;
     use crate::reducer::fold;
+    use crate::timestamp::Timestamp;
     use crate::types::*;
-    use chrono::{DateTime, TimeZone, Utc};
 
     const MISSION: &str = "m-1";
 
-    fn base_ts() -> DateTime<Utc> {
-        Utc.with_ymd_and_hms(2026, 1, 2, 3, 4, 5).unwrap()
+    fn base_ts() -> Timestamp {
+        Timestamp::from_ymd_hms(2026, 1, 2, 3, 4, 5).unwrap()
     }
 
     fn ev(seq: u64, kind: crate::events::EventKind) -> Event {
         Event {
             seq,
-            ts: base_ts() + chrono::Duration::seconds(seq as i64),
+            ts: base_ts() + time::SignedDuration::seconds(seq as i64),
             mission_id: MISSION.to_string(),
             kind,
         }

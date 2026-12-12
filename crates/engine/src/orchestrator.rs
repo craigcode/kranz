@@ -902,7 +902,7 @@ impl MissionEngine {
             let mut probe = Box::new(self.state.clone());
             let probe_event = Box::new(Event {
                 seq: self.state.last_seq + 1,
-                ts: chrono::Utc::now(),
+                ts: crate::timestamp::Timestamp::now(),
                 mission_id: self.paths.mission_id.clone(),
                 kind: kind.clone(),
             });
@@ -1936,7 +1936,7 @@ impl MissionEngine {
                     &std::fs::read_to_string(&index).unwrap_or_default(),
                     &self.state.mission.id,
                     &plan.goal,
-                    chrono::Utc::now().date_naive(),
+                    crate::timestamp::Timestamp::now().date(),
                 );
                 std::fs::write(&index, index_body)?;
                 let research_file = wt_paths.research_file();
@@ -1989,7 +1989,7 @@ impl MissionEngine {
                 &std::fs::read_to_string(&index).unwrap_or_default(),
                 &self.state.mission.id,
                 &plan.goal,
-                chrono::Utc::now().date_naive(),
+                crate::timestamp::Timestamp::now().date(),
             );
             std::fs::write(&index, index_body)?;
             let research_file = self.paths.research_file();
@@ -2861,7 +2861,7 @@ impl MissionEngine {
             &std::fs::read_to_string(&index).unwrap_or_default(),
             &self.state.mission.id,
             &plan.goal,
-            chrono::Utc::now().date_naive(),
+            crate::timestamp::Timestamp::now().date(),
         );
         std::fs::write(&index, index_body)?;
         let research_file = active_paths.research_file();
@@ -11701,8 +11701,8 @@ pub(crate) mod tests {
             model: "m".to_string(),
             quant: "n/a".to_string(),
             weight_hash: None,
-            started_at: chrono::Utc::now(),
-            ended_at: Some(chrono::Utc::now()),
+            started_at: crate::timestamp::Timestamp::now(),
+            ended_at: Some(crate::timestamp::Timestamp::now()),
             tokens: TokenUsage::default(),
             cost_usd: None,
             transcript_path: "t.jsonl".to_string(),
@@ -11764,7 +11764,7 @@ pub(crate) mod tests {
                 validation_contract: vec![],
                 milestones: vec![milestone.clone()],
                 status: MissionStatus::Running,
-                created_at: chrono::Utc::now(),
+                created_at: crate::timestamp::Timestamp::now(),
                 base_branch: "main".to_string(),
                 base_sha: None,
                 mission_branch: "kranz/mission-m-1".to_string(),
@@ -11804,7 +11804,7 @@ pub(crate) mod tests {
         let events = vec![
             Event {
                 seq: 1,
-                ts: chrono::Utc::now(),
+                ts: crate::timestamp::Timestamp::now(),
                 mission_id: "m-1".to_string(),
                 kind: EventKind::WorkerEgressDenied {
                     run_id: "run-1".to_string(),
@@ -11817,7 +11817,7 @@ pub(crate) mod tests {
             },
             Event {
                 seq: 2,
-                ts: chrono::Utc::now(),
+                ts: crate::timestamp::Timestamp::now(),
                 mission_id: "m-1".to_string(),
                 kind: EventKind::WorkerEgressDenied {
                     run_id: "run-unrelated".to_string(),
@@ -14261,7 +14261,7 @@ pub(crate) mod tests {
         ];
         let transcript_event = |id: &str, verdict: crate::gate::GateVerdict, seq: u64| Event {
             seq,
-            ts: chrono::Utc::now(),
+            ts: crate::timestamp::Timestamp::now(),
             mission_id: "m".to_string(),
             kind: EventKind::ValidationPtyTranscript {
                 milestone_id: "ms-1".to_string(),
@@ -14307,7 +14307,7 @@ pub(crate) mod tests {
         let mut events = events;
         events.push(Event {
             seq: 3,
-            ts: chrono::Utc::now(),
+            ts: crate::timestamp::Timestamp::now(),
             mission_id: "m".into(),
             kind: EventKind::MilestoneValidating {
                 milestone_id: "ms-1".into(),

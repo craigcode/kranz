@@ -22,6 +22,7 @@ use kranz_engine::git_ops::GitRepo;
 use kranz_engine::orchestrator::MissionEngine;
 use kranz_engine::queue::{self, QueueEntry};
 use kranz_engine::ticket::{Ticket, TicketState};
+use kranz_engine::timestamp::Timestamp;
 use std::path::{Path, PathBuf};
 
 // Relocated into kranz-engine (roadmap f-1-1): the pure draft decision helpers
@@ -169,7 +170,7 @@ pub fn render_ticket_ready(
             let until = row
                 .ticket
                 .defer_until
-                .map(|ts| ts.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+                .map(|ts| ts.to_rfc3339_seconds())
                 .unwrap_or_default();
             out.push_str(&format!(
                 "{:<slug_w$}  {:<3}  {:<state_w$}  {:<25}  {}\n",
@@ -351,7 +352,7 @@ pub fn cmd_ticket_list(repo: &Path) -> String {
 /// arbiter, there is no scheduler. `--include-deferred` appends the parked
 /// deferred tickets with their defer times for operator visibility.
 pub fn cmd_ticket_ready(repo: &Path, include_deferred: bool) -> String {
-    let now = chrono::Utc::now();
+    let now = Timestamp::now();
     let tickets = Ticket::list(repo);
     let mut ready: Vec<TicketRow<'_>> = Vec::new();
     let mut deferred: Vec<TicketRow<'_>> = Vec::new();
@@ -1047,7 +1048,7 @@ mod tests {
         for (i, kind) in kinds.into_iter().enumerate() {
             let event = Event {
                 seq: (i + 1) as u64,
-                ts: chrono::Utc::now(),
+                ts: Timestamp::now(),
                 mission_id: mission_id.to_string(),
                 kind,
             };

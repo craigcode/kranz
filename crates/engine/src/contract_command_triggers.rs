@@ -324,8 +324,8 @@ pub(crate) fn harness_fault_block_detail(entries: &[HarnessFaultEntry]) -> Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::timestamp::Timestamp;
     use crate::types::{Feature, FeatureOrigin, FeatureStatus};
-    use chrono::Utc;
 
     fn base_result(assertion_id: &str) -> ContractCommandResult {
         ContractCommandResult {
@@ -455,7 +455,7 @@ mod tests {
     fn event(seq: u64, mission_id: &str, kind: EventKind) -> Event {
         Event {
             seq,
-            ts: Utc::now(),
+            ts: Timestamp::now(),
             mission_id: mission_id.to_string(),
             kind,
         }

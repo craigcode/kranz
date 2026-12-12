@@ -1,11 +1,12 @@
-use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use kranz_engine::events::{Event, EventKind};
 use kranz_engine::gate_evaluation::{lifecycle::*, protocol::*};
 use kranz_engine::live_permission::Actor;
 use kranz_engine::pack::evaluator::{Enforcement, Kind};
 use kranz_engine::reducer;
+use kranz_engine::timestamp::Timestamp;
+use time::SignedDuration as Duration;
 
-fn at() -> DateTime<Utc> {
+fn at() -> Timestamp {
     "2026-09-16T12:00:00Z".parse().unwrap()
 }
 fn requested(stage: &str) -> Requested {
@@ -14,8 +15,7 @@ fn requested(stage: &str) -> Requested {
         env!("CARGO_MANIFEST_DIR")
     );
     let mut request = Request::from_bytes(&std::fs::read(path).unwrap()).unwrap();
-    request.params.deadline =
-        (at() + Duration::minutes(5)).to_rfc3339_opts(SecondsFormat::Secs, true);
+    request.params.deadline = (at() + Duration::minutes(5)).to_rfc3339_seconds();
     request.params.mission_id = Id::try_from("m-lifecycle".to_string()).unwrap();
     let policy = Policy {
         kind: Kind::Mechanical,

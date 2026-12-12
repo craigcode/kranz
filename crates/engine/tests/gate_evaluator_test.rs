@@ -118,7 +118,7 @@ fn evidence(
         artifacts.push(json!({"id":id,"role":role,"content":{"path":format!("inputs/{id}.json"),"bytes":bytes.len(),"digest":Digest::of(&bytes)},"producer":{"kind":"engine"}}));
     }
     let binding = json!({"subjectDigest":Digest::of(&subject_bytes),"planDigest":Digest::of(&plan),"policyDigest":Digest::of(&policy),"registrationDigest":reg.digest(),"workspaceId":"workspace-1"});
-    let mut request = json!({"jsonrpc":"2.0","id":"attempt-1","method":"gate/evaluate","params":{"schemaVersion":1,"evaluationId":"evaluation-1","attemptId":"attempt-1","gateId":"synthetic-checker","missionId":"mission-1","stage":"plan-approval","subject":subject,"binding":binding,"deadline":(chrono::Utc::now()+chrono::Duration::minutes(2)).format("%Y-%m-%dT%H:%M:%SZ").to_string(),"limits":{"wallTimeMs":30000,"writeTimeMs":1000,"maxFrameBytes":1048576,"maxStdoutBytes":1048576,"maxStderrBytes":1048576,"maxArtifactBytes":67108864,"maxArtifacts":128}}});
+    let mut request = json!({"jsonrpc":"2.0","id":"attempt-1","method":"gate/evaluate","params":{"schemaVersion":1,"evaluationId":"evaluation-1","attemptId":"attempt-1","gateId":"synthetic-checker","missionId":"mission-1","stage":"plan-approval","subject":subject,"binding":binding,"deadline":(kranz_engine::timestamp::Timestamp::now()+time::SignedDuration::minutes(2)).to_rfc3339_seconds(),"limits":{"wallTimeMs":30000,"writeTimeMs":1000,"maxFrameBytes":1048576,"maxStdoutBytes":1048576,"maxStderrBytes":1048576,"maxArtifactBytes":67108864,"maxArtifacts":128}}});
     if let Some(mutation) = mutation {
         mutation(&mut request, &mut artifacts, &mut inputs);
     }

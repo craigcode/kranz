@@ -1,11 +1,12 @@
-use chrono::{Duration, Utc};
 use kranz_engine::gate_evaluation::{
     input_builder::*, lifecycle::*, protocol::*, snapshot::SourceSnapshot,
 };
 use kranz_engine::git_ops::GitRepo;
 use kranz_engine::pack::evaluator::{Enforcement, PinnedRegistration};
+use kranz_engine::timestamp::Timestamp;
 use serde_json::{json, Value};
 use std::path::Path;
+use time::SignedDuration as Duration;
 
 fn id(text: &str) -> Id {
     Id::try_from(text.to_string()).unwrap()
@@ -105,7 +106,7 @@ impl Fixture {
             prior_findings: &[],
             diagnostics: &[],
             source_log_range: None,
-            deadline: Utc::now() + Duration::minutes(5),
+            deadline: Timestamp::now() + Duration::minutes(5),
             limits: Limits {
                 wall_time_ms: 30000,
                 write_time_ms: 1000,
@@ -125,7 +126,7 @@ impl Fixture {
     }
     fn permission(&self) -> kranz_engine::live_permission::Request {
         use kranz_engine::live_permission as live;
-        let now = Utc::now();
+        let now = Timestamp::now();
         let action = json!({"kind":"execute","command":"cargo test"});
         let options = vec![
             json!({"optionId":"yes","kind":"allow_once"}),
@@ -346,7 +347,7 @@ fn gate_inputs_prior_findings_preserve_old_bindings_without_worker_reports() {
     let f = Fixture::new("judgment");
     let built = build(f.input()).unwrap();
     let request = built.evidence.request().clone();
-    let now = Utc::now();
+    let now = Timestamp::now();
     let mut record = Record::new(
         Requested {
             request: request.clone(),
@@ -474,7 +475,7 @@ fn baseline_pair_dossier_is_selected_data_and_cannot_replace_required_receipts()
         "summary": {
             "assertionId": "a-pair", "assertionSha256": "a".repeat(64),
             "checkerSha256": "b".repeat(64), "controlSha256": "c".repeat(64),
-            "recordedAt": Utc::now().to_rfc3339(),
+            "recordedAt": Timestamp::now().to_rfc3339(),
             "spec": {"baselineRevision": "d".repeat(40), "expectedBaseline": {"outcome":"failed", "failureId":"bug"},
                 "expectedCandidate": {"outcome":"passed"}, "environmentLabel":"fixture", "overlayCheckerOnBaseline":true},
             "status":"inconclusive", "detail":"fixture receipt missing", "baseline":null, "candidate":null,

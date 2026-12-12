@@ -556,7 +556,7 @@ pub(crate) fn evaluate_cancellable(
             checker_sha256: identity(&spec.checker_files),
             control_sha256: identity(spec),
             source_revision: revision.to_string(),
-            recorded_at: chrono::Utc::now().to_rfc3339(),
+            recorded_at: crate::timestamp::Timestamp::now().to_rfc3339(),
             platform: format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
             containment: format!(
                 "{}:{}; read-only checkout; scratch-only writes",

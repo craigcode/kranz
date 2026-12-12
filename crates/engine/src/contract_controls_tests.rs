@@ -941,7 +941,7 @@ fn contract_readback_control_disposition_stales_on_changed_inputs_and_exports_wi
         &state,
         &logged,
         Some(&repo),
-        chrono::Utc::now(),
+        crate::timestamp::Timestamp::now(),
     )
     .unwrap();
     assert_eq!(packet.contract_readbacks.len(), 1);

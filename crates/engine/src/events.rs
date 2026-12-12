@@ -12,15 +12,15 @@
 //! - Every status value in the data model must be reachable through some
 //!   event, or the reducer has a dead state (enforced by test).
 
+use crate::timestamp::Timestamp;
 use crate::types::*;
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Event {
     pub seq: u64,
-    pub ts: DateTime<Utc>,
+    pub ts: Timestamp,
     pub mission_id: String,
     #[serde(flatten)]
     pub kind: EventKind,
@@ -1250,7 +1250,7 @@ pub enum EventKind {
         /// replays stay byte-identical); an enforcement decision re-judges
         /// it against its own clock.
         #[serde(rename = "expiresAt")]
-        expires_at: DateTime<Utc>,
+        expires_at: Timestamp,
     },
 
     /// Positive human verdict for a rule whose typed checker is

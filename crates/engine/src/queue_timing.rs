@@ -12,7 +12,7 @@
 
 use crate::events::EventKind;
 use crate::paths::MissionPaths;
-use chrono::{DateTime, Utc};
+use crate::timestamp::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -22,7 +22,7 @@ const RECEIPT_FILE: &str = "queue-receipt.json";
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QueueReceipt {
-    pub queued_at: DateTime<Utc>,
+    pub queued_at: Timestamp,
     /// The mission running in this repository when this one was queued.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub running_at_enqueue: Option<String>,
@@ -47,7 +47,7 @@ pub(crate) fn record_enqueue(repo_root: &Path, mission_id: &str) {
         return;
     }
     let receipt = QueueReceipt {
-        queued_at: Utc::now(),
+        queued_at: Timestamp::now(),
         running_at_enqueue: crate::queue::is_repo_busy(repo_root)
             .filter(|running| running != mission_id),
     };
@@ -81,9 +81,9 @@ pub struct MissionTiming {
     pub mission_id: String,
     /// `None` for a mission that was never queued (a hosted start), or one
     /// queued before receipts existed.
-    pub queued_at: Option<DateTime<Utc>>,
-    pub started_at: Option<DateTime<Utc>>,
-    pub ended_at: Option<DateTime<Utc>>,
+    pub queued_at: Option<Timestamp>,
+    pub started_at: Option<Timestamp>,
+    pub ended_at: Option<Timestamp>,
     pub running_at_enqueue: Option<String>,
     /// Whether the approved plan declared write paths.
     pub declared_write_paths: Option<bool>,
@@ -93,13 +93,13 @@ impl MissionTiming {
     /// Seconds between being queued and starting. `None` when either time is
     /// unknown; never zero by default.
     pub fn waited_secs(&self) -> Option<i64> {
-        let waited = (self.started_at? - self.queued_at?).num_seconds();
+        let waited = (self.started_at? - self.queued_at?).whole_seconds();
         Some(waited.max(0))
     }
 
     /// Seconds between starting and reaching a terminal state.
     pub fn ran_secs(&self) -> Option<i64> {
-        Some((self.ended_at? - self.started_at?).num_seconds().max(0))
+        Some((self.ended_at? - self.started_at?).whole_seconds().max(0))
     }
 }
 

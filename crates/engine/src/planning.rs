@@ -321,7 +321,7 @@ pub fn upsert_mission_index(
     existing: &str,
     mission_id: &str,
     goal: &str,
-    date: chrono::NaiveDate,
+    date: time::Date,
 ) -> String {
     const HEADER: &str = "# Kranz missions\n\nApproved plans, newest last.\n";
     let goal = crate::scrub::truncate_chars(goal.trim(), 120).replace('\n', " ");

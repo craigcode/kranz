@@ -785,7 +785,7 @@ impl MissionEngine {
                                 &finding,
                                 &base,
                                 "HEAD",
-                                chrono::Utc::now(),
+                                crate::timestamp::Timestamp::now(),
                             )?;
                             if let Some(waiver) = waiver {
                                 waived_standard_rules.push((rule.id.clone(), waiver.seq));

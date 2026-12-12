@@ -346,7 +346,7 @@ pub(crate) fn consume(
     };
     let mut probe = record.clone();
     probe
-        .consume(consumption.clone(), chrono::Utc::now())
+        .consume(consumption.clone(), crate::timestamp::Timestamp::now())
         .map_err(invalid)?;
     emit(EventKind::GateResolutionConsumed { consumption })?;
     Ok(())
@@ -368,28 +368,28 @@ pub(crate) struct StageEvaluation<'a> {
 // All decisions are consumed together after the final subject recheck. Pin one
 // deadline before the first evaluator: each checker keeps its two-minute cap,
 // with three minutes left for setup, cleanup and the final authority recheck.
-fn stage_deadline(input: &StageEvaluation<'_>) -> Result<chrono::DateTime<chrono::Utc>> {
+fn stage_deadline(input: &StageEvaluation<'_>) -> Result<crate::timestamp::Timestamp> {
     let count = input
         .registrations
         .iter()
         .filter(|r| r.declaration().stages.contains(&input.stage.stage()))
         .count();
-    deadline_for_checks(chrono::Utc::now(), count)
+    deadline_for_checks(crate::timestamp::Timestamp::now(), count)
 }
 
 fn deadline_for_checks(
-    now: chrono::DateTime<chrono::Utc>,
+    now: crate::timestamp::Timestamp,
     count: usize,
-) -> Result<chrono::DateTime<chrono::Utc>> {
+) -> Result<crate::timestamp::Timestamp> {
     let millis = u64::try_from(count.max(1))
         .ok()
         .and_then(|count| limits().wall_time_ms.checked_mul(count))
         .and_then(|millis| i64::try_from(millis).ok())
         .ok_or_else(|| invalid("stage time budget overflow"))?;
-    let budget = chrono::Duration::try_milliseconds(millis)
-        .and_then(|wall| wall.checked_add(&chrono::Duration::minutes(3)))
+    let budget = time::SignedDuration::milliseconds(millis)
+        .checked_add(time::SignedDuration::minutes(3))
         .ok_or_else(|| invalid("stage time budget overflow"))?;
-    now.checked_add_signed(budget)
+    now.checked_add(budget)
         .ok_or_else(|| invalid("stage deadline overflow"))
 }
 
@@ -428,7 +428,7 @@ pub(crate) fn evaluate_stage(
 fn build_registration(
     input: &StageEvaluation<'_>,
     registration: &PinnedRegistration,
-    deadline: chrono::DateTime<chrono::Utc>,
+    deadline: crate::timestamp::Timestamp,
 ) -> Result<BuiltInput> {
     super::input_builder::build(super::input_builder::BuildInput {
         mission_id: Id::try_from(input.paths.mission_id.clone()).map_err(invalid)?,
@@ -509,13 +509,12 @@ fn refusal(record: &Record, registration: &PinnedRegistration) -> EngineError {
 mod tests {
     use super::*;
     use crate::pack::evaluator::{Enforcement, Kind};
-    use chrono::{Duration, SecondsFormat, Utc};
+    use crate::timestamp::Timestamp;
+    use time::SignedDuration as Duration;
 
     #[test]
     fn gate_stage_deadline_keeps_early_decisions_consumable_after_three_full_checks() {
-        let now = "2026-09-21T12:00:00Z"
-            .parse::<chrono::DateTime<Utc>>()
-            .unwrap();
+        let now = "2026-09-21T12:00:00Z".parse::<Timestamp>().unwrap();
         let deadline = deadline_for_checks(now, 3).unwrap();
         assert_eq!(
             deadline_for_checks(now, 1).unwrap(),
@@ -534,7 +533,7 @@ mod tests {
                 "../../schemas/fixtures/gate-v1/final-gate/request.json"
             ))
             .unwrap();
-            request.params.deadline = deadline.to_rfc3339_opts(SecondsFormat::Secs, true);
+            request.params.deadline = deadline.to_rfc3339_seconds();
             request.params.limits = limits();
             request.params.binding.policy_digest = policy.digest();
             request.params.attempt_id = id("attempt");

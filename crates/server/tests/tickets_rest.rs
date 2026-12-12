@@ -7,6 +7,7 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
 use kranz_engine::ticket::Ticket;
+use kranz_engine::timestamp::Timestamp;
 use serde_json::{json, Value};
 use std::path::Path;
 use std::process::Command;
@@ -1063,7 +1064,7 @@ fn write_complete_mission_events(root: &Path, mission_id: &str) {
     let dir = paths.events_file().parent().unwrap().to_path_buf();
     std::fs::create_dir_all(&dir).unwrap();
 
-    let ts = chrono::Utc::now();
+    let ts = Timestamp::now();
     let events = [
         Event {
             seq: 1,

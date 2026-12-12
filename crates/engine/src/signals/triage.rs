@@ -13,11 +13,12 @@ use crate::reducer;
 use crate::signals::ledger::{DecisionOutcome, SignalLedger, SignalLedgerEntry, SignalRecordKind};
 use crate::signals::sentry::SentryConfig;
 use crate::signals::source::NormalisedSignal;
+use crate::timestamp::Timestamp;
 use crate::types::MissionStatus;
-use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use time::SignedDuration as Duration;
 
 /// Default deduplication window per `(source, fingerprint)`: 24 hours.
 pub const DEFAULT_DEDUPE_WINDOW_SECS: u64 = 24 * 60 * 60;
@@ -245,7 +246,7 @@ pub fn triage_signal(
     signal_id: &str,
     signal: &NormalisedSignal,
     config: &SignalsConfig,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Result<TriageDecision> {
     let entries = SignalLedger::read_entries(repo_root)?;
     let window_secs = config.dedupe_window_for(&signal.source);

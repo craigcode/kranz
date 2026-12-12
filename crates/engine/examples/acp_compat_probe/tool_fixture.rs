@@ -257,14 +257,18 @@ impl Evidence {
     }
 
     pub fn authorize(&mut self, proposal: &Proposal, workspace: &Path) -> Result<String> {
-        self.authorize_at(proposal, workspace, chrono::Utc::now())
+        self.authorize_at(
+            proposal,
+            workspace,
+            kranz_engine::timestamp::Timestamp::now(),
+        )
     }
 
     pub fn authorize_at(
         &mut self,
         proposal: &Proposal,
         workspace: &Path,
-        at: chrono::DateTime<chrono::Utc>,
+        at: kranz_engine::timestamp::Timestamp,
     ) -> Result<String> {
         proposal.validate()?;
         if self.request_id.is_some()
@@ -524,7 +528,7 @@ mod tests {
     #[test]
     fn terminal_evidence_accepts_full_client_terminal_lifecycle_and_rejects_bypass() {
         let ws = Path::new("/workspace");
-        let now = chrono::Utc::now();
+        let now = kranz_engine::timestamp::Timestamp::now();
         let action = json!({
             "kind": "execute",
             "rawInput": {
@@ -552,7 +556,7 @@ mod tests {
             action,
             options: options.clone(),
             observed_at: now,
-            deadline: now + chrono::Duration::seconds(30),
+            deadline: now + time::SignedDuration::seconds(30),
             prohibition: None,
         };
 

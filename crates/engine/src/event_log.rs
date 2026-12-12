@@ -59,8 +59,8 @@ use crate::error::{EngineError, Result};
 use crate::events::{Event, EventKind};
 use crate::paths::MissionPaths;
 use crate::scrub::SecretFinding;
+use crate::timestamp::Timestamp;
 use cap_std::fs::Dir;
-use chrono::Utc;
 #[cfg(unix)]
 use std::ffi::OsString;
 use std::fs::File;
@@ -841,7 +841,7 @@ impl EventLog {
 
         let mut event = Event {
             seq: self.next_seq,
-            ts: Utc::now(),
+            ts: Timestamp::now(),
             mission_id: self.mission_id.clone(),
             kind,
         };
@@ -2027,14 +2027,12 @@ fn proc_pidinfo_identity_token(pid: i32) -> Option<String> {
         return None;
     }
     let secs = i64::try_from(info.pbi_start_tvsec).ok()?;
-    let rendered = chrono::DateTime::from_timestamp(secs, 0)?
-        .format("%a %b %e %H:%M:%S %Y")
-        .to_string();
-    if rendered.is_empty() {
-        None
-    } else {
-        Some(rendered)
-    }
+    time::UtcDateTime::from_unix_timestamp(secs)
+        .ok()?
+        .format(time::macros::format_description!(
+            "[weekday repr:short] [month repr:short] [day padding:space] [hour]:[minute]:[second] [year]"
+        ))
+        .ok()
 }
 
 /// The uncached token lookup [`process_identity_token`] memoizes:
@@ -2198,7 +2196,7 @@ mod tests {
     fn one_event_line() -> String {
         let event = Event {
             seq: 1,
-            ts: Utc::now(),
+            ts: Timestamp::now(),
             mission_id: "m-1".to_string(),
             kind: EventKind::MissionCreated {
                 goal: "goal".into(),
@@ -2601,7 +2599,7 @@ mod tests {
     fn event_line(seq: u64, mission_id: &str) -> String {
         let event = Event {
             seq,
-            ts: Utc::now(),
+            ts: Timestamp::now(),
             mission_id: mission_id.to_string(),
             kind: EventKind::MissionPaused {},
         };

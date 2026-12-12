@@ -23,7 +23,7 @@ use crate::signals::source::{
     SignalSeverity, SignalSource, VerifiedDelivery,
 };
 use crate::signals::write_back::{WriteBackClient, WriteBackOutcome, WriteBackRequest};
-use chrono::{DateTime, Utc};
+use crate::timestamp::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use subtle::ConstantTimeEq as _;
@@ -108,7 +108,7 @@ impl SignalSource for SentrySignalSource {
         &self,
         headers: &BTreeMap<String, String>,
         body: &[u8],
-        now: DateTime<Utc>,
+        now: Timestamp,
         replay_cache: &mut ReplayCache,
     ) -> std::result::Result<VerifiedDelivery, DropReason> {
         if body.len() > MAX_RAW_SIGNAL_BYTES {

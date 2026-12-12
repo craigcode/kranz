@@ -143,14 +143,14 @@ async fn poll_mission(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::{TimeZone, Utc};
     use kranz_engine::events::EventKind;
     use kranz_engine::paths::MissionPaths;
+    use kranz_engine::timestamp::Timestamp;
     use kranz_engine::types::MissionConfig;
     use std::io::Write;
 
-    fn ts(secs: i64) -> chrono::DateTime<Utc> {
-        Utc.timestamp_opt(1_700_000_000 + secs, 0).unwrap()
+    fn ts(secs: i64) -> Timestamp {
+        Timestamp::from_timestamp(1_700_000_000 + secs, 0).unwrap()
     }
 
     /// Append one hand-built event line to a raw events.jsonl (no engine

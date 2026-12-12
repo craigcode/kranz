@@ -125,6 +125,7 @@ pub mod test_dirs;
 pub(crate) mod test_shell;
 pub mod ticket;
 pub mod ticket_notes;
+pub mod timestamp;
 pub mod trace_export;
 pub mod validator_integrity;
 pub mod validator_snapshot;

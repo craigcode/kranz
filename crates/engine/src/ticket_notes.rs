@@ -27,7 +27,7 @@ pub const MAX_DRAFT_NOTES: usize = 50;
 /// `author`, `text`); additive-only like every persisted shape here.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TicketNote {
-    pub ts: chrono::DateTime<chrono::Utc>,
+    pub ts: crate::timestamp::Timestamp,
     pub author: String,
     pub text: String,
 }
@@ -66,7 +66,7 @@ pub fn append_note(repo_root: &Path, slug: &str, author: &str, text: &str) -> Re
         )));
     }
     let note = TicketNote {
-        ts: chrono::Utc::now(),
+        ts: crate::timestamp::Timestamp::now(),
         author: author.to_string(),
         text,
     };

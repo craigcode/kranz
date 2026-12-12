@@ -27,6 +27,7 @@ use kranz_engine::mission_catalog;
 use kranz_engine::orchestrator::{MissionEngine, PlanRequest};
 use kranz_engine::paths::MissionPaths;
 use kranz_engine::reducer;
+use kranz_engine::timestamp::Timestamp;
 use kranz_engine::trace_export;
 use kranz_engine::types::{ControlCommand, GrantKind, MissionConfig, MissionState, MissionStatus};
 use std::io::{IsTerminal, Write};
@@ -158,7 +159,7 @@ pub async fn run_cli(cli: Cli) -> Result<i32> {
                 let config = kranz_engine::paths::global_config()
                     .ok_or_else(|| anyhow::anyhow!("cannot locate the home directory"))?;
                 let report =
-                    crate::merged_costs::assess_all(&config, window_days, chrono::Utc::now());
+                    crate::merged_costs::assess_all(&config, window_days, Timestamp::now());
                 if json {
                     println!("{}", serde_json::to_string_pretty(&report)?);
                 } else {
@@ -170,7 +171,7 @@ pub async fn run_cli(cli: Cli) -> Result<i32> {
                     "outcome reason window is too large"
                 );
                 let mut options = kranz_engine::outcomes::OutcomesOptions::resolve(&repo);
-                options.reason_window = Some((window_days, chrono::Utc::now()));
+                options.reason_window = Some((window_days, Timestamp::now()));
                 let outcomes =
                     kranz_engine::outcomes::compute_outcomes_with_options(&repo, &options)?;
                 if json {
@@ -351,7 +352,7 @@ pub async fn run_cli(cli: Cli) -> Result<i32> {
             match command {
                 PermissionCommand::List { id } => {
                     let state = load_state(&repo, &id)?;
-                    let now = chrono::Utc::now();
+                    let now = Timestamp::now();
                     let requests: Vec<_> = state
                         .permissions
                         .values()
@@ -1619,7 +1620,7 @@ pub fn cmd_permission_answer(
         .permissions
         .get(request_id)
         .ok_or_else(|| anyhow!("unknown live permission"))?;
-    record.validate_answer(binding, allow, chrono::Utc::now())?;
+    record.validate_answer(binding, allow, Timestamp::now())?;
     Ok(control::enqueue(
         &paths,
         &ControlCommand::ResolvePermission {
@@ -2136,8 +2137,8 @@ fn cmd_standards_waive(
     expires: &str,
     force_lock: LockForce,
 ) -> Result<i32> {
-    let expires_at = match chrono::DateTime::parse_from_rfc3339(expires) {
-        Ok(parsed) => parsed.with_timezone(&chrono::Utc),
+    let expires_at = match Timestamp::parse_from_rfc3339(expires) {
+        Ok(parsed) => parsed,
         Err(err) => {
             eprintln!("waiver refused: --expires must be an RFC 3339 instant: {err}");
             return Ok(1);

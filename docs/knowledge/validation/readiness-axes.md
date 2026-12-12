@@ -2,13 +2,17 @@
 title: The two readiness axes — AMM projection and contract/consent health
 owner: agent
 freshness: check-on-touch
-last_verified: 2026-12-06
+last_verified: 2026-12-12
 verified_against:
   - crates/cli/src/ready.rs
   - crates/cli/src/amm.rs
   - crates/engine/src/contract_health.rs
   - .kranz/tickets/amm-readiness-projection.md
 ---
+
+Rechecked 2026-12-12 (UTC) against `contract_health.rs`. Two test events
+now use `Timestamp::now()`. The readiness measurements, mapping and
+thresholds are unchanged.
 
 Rechecked 2026-12-06 (UTC) against `contract_health.rs`: its only change is one test literal gaining `consumed_user_messages: Some(0)`. Nothing in this note changed.
 

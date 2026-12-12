@@ -54,8 +54,8 @@
 
 use crate::events::{Event, EventKind};
 use crate::gate::GateVerdict;
+use crate::timestamp::Timestamp;
 use crate::types::{RuleCitation, StandardsPin};
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 /// One rule's disposition in the coverage matrix — D-H's closed vocabulary.
@@ -144,7 +144,7 @@ pub struct WaiverJoin {
     pub approver: String,
     pub surface: String,
     pub reason: String,
-    pub expires_at: DateTime<Utc>,
+    pub expires_at: Timestamp,
 }
 
 /// One row of the coverage matrix: a pinned rule (or a citation that
@@ -219,7 +219,7 @@ pub struct StandardsCoverage {
     /// the emission, so the append stamp IS the instant the effective
     /// statuses were judged (events.rs's D-H verification note).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub resolved_at: Option<DateTime<Utc>>,
+    pub resolved_at: Option<Timestamp>,
     /// Every applicable rule's disposition, in the pin's stable id order,
     /// then any `not-applicable` citation rows (sorted by id, revision,
     /// digest).
@@ -241,7 +241,7 @@ pub struct StandardsCoverage {
 /// disagree about which manifest the mission consented to).
 pub fn standards_coverage(mission_id: &str, events: &[Event]) -> Option<StandardsCoverage> {
     let mut pin: Option<(u64, StandardsPin)> = None;
-    let mut resolution: Option<(u64, DateTime<Utc>)> = None;
+    let mut resolution: Option<(u64, Timestamp)> = None;
     let mut findings: Vec<(u64, &crate::types::Finding, &str)> = Vec::new();
     let mut gates: Vec<(u64, &str, GateVerdict, &str, &[String])> = Vec::new();
     let mut drift: Vec<DriftRecord> = Vec::new();
@@ -249,7 +249,7 @@ pub fn standards_coverage(mission_id: &str, events: &[Event]) -> Option<Standard
     // The fold's evaluation instant: the log's own frontier (the latest
     // event instant in the mission's slice), never a wall clock — waiver
     // expiry is judged as of the evidence, keeping replays byte-identical.
-    let mut frontier: Option<DateTime<Utc>> = None;
+    let mut frontier: Option<Timestamp> = None;
 
     for event in events.iter().filter(|e| e.mission_id == mission_id) {
         frontier = Some(frontier.map_or(event.ts, |seen| seen.max(event.ts)));
@@ -674,8 +674,8 @@ mod tests {
 
     /// A fixed instant for every fixture event (the fold treats ts as data;
     /// a constant keeps expected outputs pinnable).
-    fn ts() -> DateTime<Utc> {
-        chrono::TimeZone::with_ymd_and_hms(&chrono::Utc, 2026, 1, 2, 3, 4, 5).unwrap()
+    fn ts() -> Timestamp {
+        crate::timestamp::Timestamp::from_ymd_hms(2026, 1, 2, 3, 4, 5).unwrap()
     }
 
     fn ev(seq: u64, kind: EventKind) -> Event {
@@ -1390,7 +1390,7 @@ mod tests {
             reason: "upstream false positive, tracked as zz-123".to_string(),
             approver: "local-operator".to_string(),
             surface: "cli".to_string(),
-            expires_at: ts() + chrono::Duration::hours(1),
+            expires_at: ts() + time::SignedDuration::hours(1),
         }
     }
 
@@ -1431,7 +1431,7 @@ mod tests {
         assert_eq!(join.approver, "local-operator");
         assert_eq!(join.surface, "cli");
         assert_eq!(join.reason, "upstream false positive, tracked as zz-123");
-        assert_eq!(join.expires_at, ts() + chrono::Duration::hours(1));
+        assert_eq!(join.expires_at, ts() + time::SignedDuration::hours(1));
 
         // Unrelated rows receive no authority: the passing rule is
         // untouched by a waiver that never named it.
@@ -1550,7 +1550,7 @@ mod tests {
         assert_eq!(fail_row(&live).disposition, RuleDisposition::Waived);
 
         let mut later = ev(8, EventKind::MissionPaused {});
-        later.ts = ts() + chrono::Duration::hours(2);
+        later.ts = ts() + time::SignedDuration::hours(2);
         events.push(later);
         let expired = standards_coverage("m-1", &events).expect("a pin folds");
         let row = fail_row(&expired);

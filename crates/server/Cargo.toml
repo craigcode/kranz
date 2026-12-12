@@ -25,11 +25,11 @@ serde_json.workspace = true
 subtle.workspace = true
 anyhow.workspace = true
 tokio.workspace = true
-chrono.workspace = true
 tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+time.workspace = true
 tempfile.workspace = true
 tokio-tungstenite = "0.30"
 tower = { version = "0.5", features = ["util"] }

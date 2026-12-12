@@ -1614,8 +1614,8 @@ impl GitRepo {
     pub fn count_first_parent_commits(
         &self,
         branch: &str,
-        since: &chrono::DateTime<chrono::Utc>,
-        until: &chrono::DateTime<chrono::Utc>,
+        since: &crate::timestamp::Timestamp,
+        until: &crate::timestamp::Timestamp,
     ) -> Result<u64> {
         if branch.starts_with('-') {
             return Err(EngineError::Git(format!(
@@ -1941,13 +1941,11 @@ impl GitRepo {
                 "refusing path_changed_since with non-repository path {path:?}"
             )));
         }
-        let since_date =
-            chrono::NaiveDate::parse_from_str(since_ymd, "%Y-%m-%d").map_err(|_| {
-                EngineError::Git(format!(
-                    "refusing path_changed_since with non YYYY-MM-DD date {since_ymd:?}"
-                ))
-            })?;
-        let normalized_since = since_date.format("%Y-%m-%d");
+        let normalized_since = crate::timestamp::parse_date(since_ymd).map_err(|_| {
+            EngineError::Git(format!(
+                "refusing path_changed_since with non YYYY-MM-DD date {since_ymd:?}"
+            ))
+        })?;
         if normalized_since.to_string() != since_ymd {
             return Err(EngineError::Git(format!(
                 "refusing path_changed_since with non YYYY-MM-DD date {since_ymd:?}"

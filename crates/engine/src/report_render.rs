@@ -614,10 +614,10 @@ pub fn render_mission_report(
     let paused = paused_time(events, completed_ts);
     let elapsed = std::cmp::max(
         completed_ts - mission.created_at - paused,
-        chrono::Duration::zero(),
+        time::SignedDuration::ZERO,
     );
     let _ = write!(md, "**Elapsed:** {}", format_duration(elapsed));
-    if paused > chrono::Duration::zero() {
+    if paused > time::SignedDuration::ZERO {
         let _ = write!(md, " ({} paused)", format_duration(paused));
     }
     let _ = writeln!(md);
@@ -1054,9 +1054,9 @@ fn collect_validation_rounds(events: &[Event]) -> Vec<ValidationRound<'_>> {
 /// Total time the mission spent paused: fold `mission.paused`/`mission.resumed`
 /// spans; a pause still open at `end` counts up to `end` (defensive — a
 /// completed mission always resumed).
-fn paused_time(events: &[Event], end: chrono::DateTime<chrono::Utc>) -> chrono::Duration {
-    let mut total = chrono::Duration::zero();
-    let mut paused_at: Option<chrono::DateTime<chrono::Utc>> = None;
+fn paused_time(events: &[Event], end: crate::timestamp::Timestamp) -> time::SignedDuration {
+    let mut total = time::SignedDuration::ZERO;
+    let mut paused_at: Option<crate::timestamp::Timestamp> = None;
     for event in events {
         match &event.kind {
             EventKind::MissionPaused {} => {
@@ -1079,8 +1079,8 @@ fn paused_time(events: &[Event], end: chrono::DateTime<chrono::Utc>) -> chrono::
 }
 
 /// `4h 02m 09s` / `4m 02s` / `42s` (whole seconds; sub-second missions say 0s).
-fn format_duration(d: chrono::Duration) -> String {
-    let secs = d.num_seconds().max(0);
+fn format_duration(d: time::SignedDuration) -> String {
+    let secs = d.whole_seconds().max(0);
     let (h, m, s) = (secs / 3600, (secs % 3600) / 60, secs % 60);
     if h > 0 {
         format!("{h}h {m:02}m {s:02}s")
@@ -1231,7 +1231,7 @@ mod tests {
             validation_contract: vec![],
             milestones: vec![],
             status: MissionStatus::Approved,
-            created_at: chrono::Utc::now(),
+            created_at: crate::timestamp::Timestamp::now(),
             base_branch: "main".into(),
             base_sha: Some("abc".into()),
             mission_branch: "kranz/mission-m-test".into(),

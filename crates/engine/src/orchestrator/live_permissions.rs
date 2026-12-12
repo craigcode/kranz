@@ -96,7 +96,7 @@ impl MissionEngine {
                                 "permission request has no active worker run".into(),
                             )
                         })?;
-                    let now = chrono::Utc::now();
+                    let now = crate::timestamp::Timestamp::now();
                     if request.binding.mission_id != self.state.mission.id
                         || request.proposal.engine_session_id != run.sdk_session_id
                         || run.role != Role::Worker
@@ -196,7 +196,7 @@ impl MissionEngine {
             .get(&resolution.request_id)
             .cloned()
             .ok_or_else(|| EngineError::InvalidState("permission peer is no longer live".into()))?;
-        if !record.pending(chrono::Utc::now())
+        if !record.pending(crate::timestamp::Timestamp::now())
             || record.request.binding_digest != resolution.binding_digest
             || self.permission_authority()?
                 != (
@@ -211,7 +211,7 @@ impl MissionEngine {
         record.validate_answer(
             &resolution.binding_digest,
             resolution.allow,
-            chrono::Utc::now(),
+            crate::timestamp::Timestamp::now(),
         )?;
         let proposal = record.request.proposal.clone();
         // The reducer rejects policy prohibitions and uncertified allow options.
@@ -257,7 +257,7 @@ impl MissionEngine {
             .filter(|(_, r)| {
                 r.closed.is_none()
                     && r.resolution.is_none()
-                    && chrono::Utc::now() >= r.request.proposal.deadline
+                    && crate::timestamp::Timestamp::now() >= r.request.proposal.deadline
             })
             .map(|(id, _)| id.clone())
             .collect();
@@ -355,7 +355,7 @@ mod tests {
             json!({"optionId":"one","kind":"allow_once"}),
             json!({"optionId":"no","kind":"reject_once"}),
         ];
-        let now = chrono::Utc::now();
+        let now = crate::timestamp::Timestamp::now();
         Proposal {
             id: format!("permission-{}", uuid::Uuid::new_v4()),
             engine_session_id: session_id.into(),
@@ -367,7 +367,7 @@ mod tests {
             action,
             options,
             observed_at: now,
-            deadline: now + chrono::Duration::seconds(300),
+            deadline: now + time::SignedDuration::seconds(300),
             prohibition: None,
         }
     }
@@ -621,10 +621,18 @@ mod tests {
                 closed: None,
             };
             assert!(record
-                .validate_answer(&record.request.binding_digest, true, chrono::Utc::now())
+                .validate_answer(
+                    &record.request.binding_digest,
+                    true,
+                    crate::timestamp::Timestamp::now()
+                )
                 .is_err());
             record
-                .validate_answer(&record.request.binding_digest, false, chrono::Utc::now())
+                .validate_answer(
+                    &record.request.binding_digest,
+                    false,
+                    crate::timestamp::Timestamp::now(),
+                )
                 .unwrap();
             let (responder, _answers) = PermissionResponder::channel();
             assert!(responder.respond(&proposal, true).is_err());
@@ -778,7 +786,7 @@ mod tests {
             .unwrap();
         let (plan_digest, policy_digest) = engine.permission_authority().unwrap();
         let mut proposal = proposal(session_id);
-        proposal.deadline = proposal.observed_at + chrono::Duration::milliseconds(ttl_ms);
+        proposal.deadline = proposal.observed_at + time::SignedDuration::milliseconds(ttl_ms);
         let request = Request::new(
             proposal,
             live_permission::Binding {
@@ -819,9 +827,10 @@ mod tests {
         tokio::pin!(batch_cancelled);
         batch_cancelled.as_mut().enable();
         tokio::time::sleep(
-            (expired.proposal.deadline - chrono::Utc::now())
-                .to_std()
-                .unwrap_or_default()
+            std::time::Duration::try_from(
+                expired.proposal.deadline - crate::timestamp::Timestamp::now(),
+            )
+            .unwrap_or_default()
                 + Duration::from_millis(10),
         )
         .await;
@@ -839,7 +848,8 @@ mod tests {
             Some("deadline expired")
         );
         assert!(expired_answers.recv().await.is_none());
-        assert!(engine.state.permissions[&sibling.proposal.id].pending(chrono::Utc::now()));
+        assert!(engine.state.permissions[&sibling.proposal.id]
+            .pending(crate::timestamp::Timestamp::now()));
         engine
             .resolve_live_permission(Resolution {
                 request_id: sibling.proposal.id.clone(),

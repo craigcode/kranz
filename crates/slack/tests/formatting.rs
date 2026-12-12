@@ -5,6 +5,7 @@
 use kranz_engine::outcomes::{
     AutonomyRatio, EscalationKind, EscalationRow, GrantLatency, LatencyBucket, Outcomes,
 };
+use kranz_engine::timestamp::Timestamp;
 use kranz_slack::format::{
     build_blocked, build_complete, build_help, build_home_view, build_needs_context,
     build_new_mission_ack, build_outcomes_summary, build_plan_ready, build_plan_review,
@@ -466,7 +467,7 @@ fn outcomes_slack_card_shows_ratio_buckets_and_escalation_count() {
         },
         signal_consent_latency: None,
         escalations: vec![EscalationRow {
-            ts: chrono::DateTime::from_timestamp(0, 0).unwrap(),
+            ts: Timestamp::from_timestamp(0, 0).unwrap(),
             mission_id: "m-1".into(),
             kind: EscalationKind::Grant,
             summary: "cargo test".into(),
@@ -604,7 +605,7 @@ fn outcomes_slack_card_empty_history_renders_gracefully() {
 fn permission_card_escapes_hidden_text_and_never_offers_allow() {
     use kranz_engine::live_permission::{self, Binding, Proposal, Request};
     use serde_json::json;
-    let now = chrono::Utc::now();
+    let now = Timestamp::now();
     let workspace = tempfile::tempdir().unwrap();
     let action = json!({"rawInput":{"command":"npm \u{202e}\u{200b}test"}});
     let options = vec![json!({"optionId":"allow","kind":"allow_once"})];
@@ -620,7 +621,7 @@ fn permission_card_escapes_hidden_text_and_never_offers_allow() {
             action,
             options,
             observed_at: now,
-            deadline: now + chrono::Duration::seconds(60),
+            deadline: now + time::SignedDuration::seconds(60),
             prohibition: None,
         },
         Binding {

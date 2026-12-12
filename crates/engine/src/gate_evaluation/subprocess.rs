@@ -265,11 +265,12 @@ impl DockerEvaluator {
         {
             return Err("registration changed before execution".into());
         }
-        let deadline = chrono::DateTime::parse_from_rfc3339(&evidence.request.params.deadline)
-            .map_err(|_| "invalid deadline")?;
-        let remaining = (deadline.with_timezone(&chrono::Utc) - chrono::Utc::now())
-            .to_std()
-            .map_err(|_| "evaluation deadline expired")?;
+        let deadline =
+            crate::timestamp::Timestamp::parse_from_rfc3339(&evidence.request.params.deadline)
+                .map_err(|_| "invalid deadline")?;
+        let remaining =
+            std::time::Duration::try_from(deadline - crate::timestamp::Timestamp::now())
+                .map_err(|_| "evaluation deadline expired")?;
         let wall = remaining.min(Duration::from_millis(
             evidence.request.params.limits.wall_time_ms,
         ));
@@ -1099,7 +1100,7 @@ mod endpoint_tests {
             artifacts.push(json!({"id":id,"role":role,"content":{"path":format!("inputs/{id}.json"),"bytes":bytes.len(),"digest":Digest::of(&bytes)},"producer":{"kind":"engine"}}));
         }
         let binding = json!({"subjectDigest":Digest::of(&subject_bytes),"planDigest":Digest::of(&plan),"policyDigest":Digest::of(&policy),"registrationDigest":reg.digest(),"workspaceId":"workspace-1"});
-        let mut request = json!({"jsonrpc":"2.0","id":"attempt-1","method":"gate/evaluate","params":{"schemaVersion":1,"evaluationId":"evaluation-1","attemptId":"attempt-1","gateId":"synthetic-checker","missionId":"mission-1","stage":"plan-approval","subject":subject,"binding":binding,"deadline":(chrono::Utc::now()+chrono::Duration::minutes(2)).format("%Y-%m-%dT%H:%M:%SZ").to_string(),"limits":{"wallTimeMs":10000,"writeTimeMs":1000,"maxFrameBytes":1048576,"maxStdoutBytes":1048576,"maxStderrBytes":1048576,"maxArtifactBytes":67108864,"maxArtifacts":128}}});
+        let mut request = json!({"jsonrpc":"2.0","id":"attempt-1","method":"gate/evaluate","params":{"schemaVersion":1,"evaluationId":"evaluation-1","attemptId":"attempt-1","gateId":"synthetic-checker","missionId":"mission-1","stage":"plan-approval","subject":subject,"binding":binding,"deadline":(crate::timestamp::Timestamp::now()+time::SignedDuration::minutes(2)).to_rfc3339_seconds(),"limits":{"wallTimeMs":10000,"writeTimeMs":1000,"maxFrameBytes":1048576,"maxStdoutBytes":1048576,"maxStderrBytes":1048576,"maxArtifactBytes":67108864,"maxArtifacts":128}}});
         let manifest = serde_json::to_vec(&json!({"schemaVersion":1,"missionId":"mission-1","binding":request["params"]["binding"],"artifacts":artifacts})).unwrap();
         request["params"]["evidence"] = json!({"path":"inputs/manifest.json","digest":Digest::of(&manifest),"bytes":manifest.len()});
         let ev = FrozenEvidence::new(

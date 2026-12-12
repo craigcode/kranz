@@ -91,7 +91,7 @@ fn rate(numerator: u64, denominator: u64) -> Option<f64> {
 }
 
 fn mission_resolution_times(events: &[Event]) -> HashMap<(String, u64), Vec<u64>> {
-    let mut open: HashMap<(String, u64), chrono::DateTime<chrono::Utc>> = HashMap::new();
+    let mut open: HashMap<(String, u64), crate::timestamp::Timestamp> = HashMap::new();
     let mut durations: HashMap<(String, u64), Vec<u64>> = HashMap::new();
     let mut revisions: HashMap<String, u64> = HashMap::new();
     for event in events {
@@ -120,7 +120,8 @@ fn mission_resolution_times(events: &[Event]) -> HashMap<(String, u64), Vec<u64>
                         }
                         GateVerdict::Pass => {
                             if let Some(started) = open.remove(&key) {
-                                let millis = (event.ts - started).num_milliseconds().max(0) as u64;
+                                let millis =
+                                    (event.ts - started).whole_milliseconds().max(0) as u64;
                                 durations.entry(key).or_default().push(millis);
                             }
                         }
@@ -140,7 +141,7 @@ fn mission_resolution_times(events: &[Event]) -> HashMap<(String, u64), Vec<u64>
             } => {
                 let key = (rule_id.clone(), *rule_revision);
                 if let Some(started) = open.remove(&key) {
-                    let millis = (event.ts - started).num_milliseconds().max(0) as u64;
+                    let millis = (event.ts - started).whole_milliseconds().max(0) as u64;
                     durations.entry(key).or_default().push(millis);
                 }
             }
@@ -418,7 +419,7 @@ mod tests {
     fn event(seq: u64, seconds: i64, mission: &str, kind: EventKind) -> Event {
         Event {
             seq,
-            ts: chrono::DateTime::from_timestamp(1_800_000_000 + seconds, 0).unwrap(),
+            ts: crate::timestamp::Timestamp::from_timestamp(1_800_000_000 + seconds, 0).unwrap(),
             mission_id: mission.to_string(),
             kind,
         }
@@ -559,7 +560,8 @@ mod tests {
                     reason: "reviewed exception".to_string(),
                     approver: crate::standards_waiver::LOCAL_OPERATOR.to_string(),
                     surface: "cli".to_string(),
-                    expires_at: chrono::DateTime::from_timestamp(1_900_000_000, 0).unwrap(),
+                    expires_at: crate::timestamp::Timestamp::from_timestamp(1_900_000_000, 0)
+                        .unwrap(),
                 },
             ));
         }

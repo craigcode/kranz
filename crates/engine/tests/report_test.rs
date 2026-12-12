@@ -3,10 +3,10 @@
 //! with intent and evidence inline, and keeps the validation/contract
 //! sections in their established order — all deterministic from the log.
 
-use chrono::{TimeZone, Utc};
 use kranz_engine::events::{Event, EventKind};
 use kranz_engine::reducer;
 use kranz_engine::report_render::render_mission_report;
+use kranz_engine::timestamp::Timestamp;
 use kranz_engine::types::{
     Assertion, AssertionCheck, MissionConfig, Plan, PlanFeature, PlanMilestone,
 };
@@ -14,7 +14,7 @@ use kranz_engine::types::{
 fn ev(seq: u64, kind: EventKind) -> Event {
     Event {
         seq,
-        ts: Utc.with_ymd_and_hms(2026, 7, 24, 12, 0, 0).unwrap(),
+        ts: Timestamp::from_ymd_hms(2026, 7, 24, 12, 0, 0).unwrap(),
         mission_id: "m-test".into(),
         kind,
     }

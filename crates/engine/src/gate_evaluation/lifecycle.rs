@@ -5,7 +5,7 @@ use super::protocol::{
     Verdict, WirePath,
 };
 use crate::pack::evaluator::{Enforcement, Kind};
-use chrono::{DateTime, Utc};
+use crate::timestamp::Timestamp;
 use serde::{Deserialize, Serialize};
 
 pub const MAX_ATTEMPTS: usize = 2048;
@@ -132,23 +132,23 @@ pub struct Consumed {
 #[serde(rename_all = "camelCase")]
 pub struct Record {
     pub requested: Requested,
-    pub requested_at: DateTime<Utc>,
+    pub requested_at: Timestamp,
     pub requested_seq: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finished: Option<Finished>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub finished_at: Option<DateTime<Utc>>,
+    pub finished_at: Option<Timestamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolution: Option<Resolution>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub resolved_at: Option<DateTime<Utc>>,
+    pub resolved_at: Option<Timestamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub consumed: Option<Consumed>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub closed: Option<String>,
 }
 impl Record {
-    pub fn new(requested: Requested, at: DateTime<Utc>, seq: u64) -> Result<Self, String> {
+    pub fn new(requested: Requested, at: Timestamp, seq: u64) -> Result<Self, String> {
         requested.request.validate()?;
         if requested.policy.digest() != requested.request.params.binding.policy_digest {
             return Err("gate policy bytes differ from the request binding".into());
@@ -175,7 +175,7 @@ impl Record {
         })
     }
 
-    pub fn finish(&mut self, finished: Finished, at: DateTime<Utc>) -> Result<(), String> {
+    pub fn finish(&mut self, finished: Finished, at: Timestamp) -> Result<(), String> {
         let request = &self.requested.request;
         if self.closed.is_some()
             || self.finished.is_some()
@@ -257,7 +257,7 @@ impl Record {
         Ok(Disposition::Proceed)
     }
 
-    pub fn resolve(&mut self, resolution: Resolution, at: DateTime<Utc>) -> Result<(), String> {
+    pub fn resolve(&mut self, resolution: Resolution, at: Timestamp) -> Result<(), String> {
         let request = &self.requested.request;
         if self.closed.is_some()
             || self.finished_at.is_none_or(|finished| at < finished)
@@ -276,7 +276,7 @@ impl Record {
         Ok(())
     }
 
-    pub fn consume(&mut self, consumed: Consumed, at: DateTime<Utc>) -> Result<(), String> {
+    pub fn consume(&mut self, consumed: Consumed, at: Timestamp) -> Result<(), String> {
         let resolution = self.resolution.as_ref().ok_or("gate has no resolution")?;
         let request = &self.requested.request;
         if self.closed.is_some()
@@ -305,10 +305,8 @@ impl Record {
     }
 }
 
-fn deadline(request: &Request) -> Result<DateTime<Utc>, String> {
-    DateTime::parse_from_rfc3339(&request.params.deadline)
-        .map(|d| d.with_timezone(&Utc))
-        .map_err(|e| e.to_string())
+fn deadline(request: &Request) -> Result<Timestamp, String> {
+    Timestamp::parse_from_rfc3339(&request.params.deadline).map_err(|e| e.to_string())
 }
 fn bounded(value: &str, max: usize) -> Result<(), String> {
     if value.trim().is_empty() || value.len() > max {

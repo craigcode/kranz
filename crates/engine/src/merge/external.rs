@@ -86,7 +86,7 @@ impl Audit {
             &mut probe,
             &Event {
                 seq: self.state.last_seq + 1,
-                ts: chrono::Utc::now(),
+                ts: crate::timestamp::Timestamp::now(),
                 mission_id: self.paths.mission_id.clone(),
                 kind: kind.clone(),
             },

@@ -294,8 +294,8 @@ fn nonzero(cost: f64) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Utc;
     use kranz_engine::events::EventKind;
+    use kranz_engine::timestamp::Timestamp;
     use kranz_engine::types::*;
 
     fn base_state() -> MissionState {
@@ -318,7 +318,7 @@ mod tests {
                     validator_guidance: None,
                 }],
                 status: MissionStatus::Running,
-                created_at: Utc::now(),
+                created_at: Timestamp::now(),
                 base_branch: "main".into(),
                 base_sha: None,
                 mission_branch: "kranz/mission-m-1".into(),
@@ -354,7 +354,7 @@ mod tests {
     fn ev(kind: EventKind) -> Event {
         Event {
             seq: 1,
-            ts: Utc::now(),
+            ts: Timestamp::now(),
             mission_id: "m-1".into(),
             kind,
         }

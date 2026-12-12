@@ -3,9 +3,9 @@
 //! operator decision). Drives `SentrySignalSource::verify` directly against a
 //! `ReplayCache` with an explicit server-clock `now`.
 
-use chrono::{TimeZone, Utc};
 use kranz_engine::signals::sentry::{SentryConfig, SentrySignalSource};
 use kranz_engine::signals::source::{DropReason, ReplayCache, SignalSource};
+use kranz_engine::timestamp::Timestamp;
 use std::collections::BTreeMap;
 
 const SECRET: &str = "dummy-replay-test-secret";
@@ -36,7 +36,7 @@ fn body_for(marker: &str) -> Vec<u8> {
 
 fn headers_for(
     body: &[u8],
-    timestamp: chrono::DateTime<Utc>,
+    timestamp: kranz_engine::timestamp::Timestamp,
     request_id: Option<&str>,
     sig_transform: impl FnOnce(String) -> String,
 ) -> BTreeMap<String, String> {
@@ -58,14 +58,14 @@ fn headers_for(
 fn signed_replay_fresh_headers_do_not_bypass() {
     let source = sentry_source();
     let mut cache = ReplayCache::default();
-    let t0 = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+    let t0 = Timestamp::from_ymd_hms(2026, 1, 1, 0, 0, 0).unwrap();
     let body = body_for("same-body");
 
     let h0 = headers_for(&body, t0, Some("r1"), |s| s);
     source.verify(&h0, &body, t0, &mut cache).unwrap();
 
     // Fresh timestamp header and a new request-id: still a replay.
-    let t1 = t0 + chrono::Duration::seconds(10);
+    let t1 = t0 + time::SignedDuration::seconds(10);
     let h1 = headers_for(&body, t1, Some("r2"), |s| s);
     assert_eq!(
         source.verify(&h1, &body, t1, &mut cache),
@@ -99,14 +99,14 @@ fn signed_replay_fresh_headers_do_not_bypass() {
 fn signed_replay_remembered_for_24h_on_server_clock() {
     let source = sentry_source();
     let mut cache = ReplayCache::default();
-    let t0 = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+    let t0 = Timestamp::from_ymd_hms(2026, 1, 1, 0, 0, 0).unwrap();
     let body = body_for("remembered");
 
     let h0 = headers_for(&body, t0, Some("r1"), |s| s);
     source.verify(&h0, &body, t0, &mut cache).unwrap();
 
     for (idx, offset) in [301i64, 3600, 86_399].into_iter().enumerate() {
-        let now = t0 + chrono::Duration::seconds(offset);
+        let now = t0 + time::SignedDuration::seconds(offset);
         let headers = headers_for(&body, now, Some(&format!("r-{idx}")), |s| s);
         assert_eq!(
             source.verify(&headers, &body, now, &mut cache),
@@ -120,7 +120,7 @@ fn signed_replay_remembered_for_24h_on_server_clock() {
 fn signed_replay_distinct_bodies_same_request_id_both_accepted() {
     let source = sentry_source();
     let mut cache = ReplayCache::default();
-    let t0 = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+    let t0 = Timestamp::from_ymd_hms(2026, 1, 1, 0, 0, 0).unwrap();
 
     let body_a = body_for("a");
     let body_b = body_for("b");
@@ -136,10 +136,10 @@ fn signed_replay_distinct_bodies_same_request_id_both_accepted() {
 fn signed_replay_skew_still_refused() {
     let source = sentry_source();
     let mut cache = ReplayCache::default();
-    let t0 = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+    let t0 = Timestamp::from_ymd_hms(2026, 1, 1, 0, 0, 0).unwrap();
     let body = body_for("skewed");
 
-    let skewed_ts = t0 + chrono::Duration::seconds(301);
+    let skewed_ts = t0 + time::SignedDuration::seconds(301);
     let headers = headers_for(&body, skewed_ts, Some("r1"), |s| s);
     assert_eq!(
         source.verify(&headers, &body, t0, &mut cache),
@@ -151,7 +151,7 @@ fn signed_replay_skew_still_refused() {
 fn signed_replay_full_cache_shortens_window() {
     let source = sentry_source();
     let mut cache = ReplayCache::new(16, 300);
-    let t0 = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+    let t0 = Timestamp::from_ymd_hms(2026, 1, 1, 0, 0, 0).unwrap();
 
     let bodies: Vec<Vec<u8>> = (0..17).map(|i| body_for(&format!("body-{i}"))).collect();
 

@@ -4,7 +4,7 @@ use crate::types::{ExecutorTier, RunResult};
 fn append(events: &mut Vec<Event>, kind: EventKind) {
     events.push(Event {
         seq: events.len() as u64 + 1,
-        ts: chrono::DateTime::from_timestamp(events.len() as i64, 0).unwrap(),
+        ts: crate::timestamp::Timestamp::from_timestamp(events.len() as i64, 0).unwrap(),
         mission_id: "m-accounting".into(),
         kind,
     });

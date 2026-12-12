@@ -588,7 +588,7 @@ fn validated_tip_reads_the_latest_well_formed_record() {
     use kranz_engine::merge::{validated_tip, VALIDATED_TIP_DECISION};
     let decision = |seq: u64, summary: String| Event {
         seq,
-        ts: chrono::Utc::now(),
+        ts: kranz_engine::timestamp::Timestamp::now(),
         mission_id: "m-x".into(),
         kind: EventKind::OrchestratorDecision {
             summary,

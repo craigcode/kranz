@@ -381,7 +381,7 @@ fn escalation_records(mission_id: &str, events: &[Event]) -> Vec<EscalationRecor
         let (decision, latency_ms, decision_seq) = match matched {
             Some(i) => {
                 let decided = mission_events[i];
-                let latency = (decided.ts - req.ts).num_milliseconds();
+                let latency = (decided.ts - req.ts).whole_milliseconds();
                 let latency_ms = if latency >= 0 {
                     Some(latency as u64)
                 } else {
@@ -455,7 +455,7 @@ fn escalation_records(mission_id: &str, events: &[Event]) -> Vec<EscalationRecor
                 {
                     continue;
                 }
-                let latency = (decided.ts - block.ts).num_milliseconds();
+                let latency = (decided.ts - block.ts).whole_milliseconds();
                 let latency_ms = if latency >= 0 {
                     Some(latency as u64)
                 } else {
@@ -506,13 +506,13 @@ mod tests {
     use super::*;
     use crate::events::EventKind;
     use crate::gate::GateKind;
+    use crate::timestamp::Timestamp;
     use crate::types::*;
-    use chrono::{DateTime, TimeZone, Utc};
 
     const MISSION: &str = "m-1";
 
-    fn base_ts() -> DateTime<Utc> {
-        Utc.with_ymd_and_hms(2026, 1, 2, 3, 4, 5).unwrap()
+    fn base_ts() -> Timestamp {
+        Timestamp::from_ymd_hms(2026, 1, 2, 3, 4, 5).unwrap()
     }
 
     /// One event per fixture line: ts = base + seq seconds, so a one-seq gap
@@ -520,7 +520,7 @@ mod tests {
     fn ev(seq: u64, kind: EventKind) -> Event {
         Event {
             seq,
-            ts: base_ts() + chrono::Duration::seconds(seq as i64),
+            ts: base_ts() + time::SignedDuration::seconds(seq as i64),
             mission_id: MISSION.to_string(),
             kind,
         }

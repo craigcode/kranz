@@ -238,7 +238,7 @@ mod tests {
         let mut health = ContractHealth::default();
         let event = Event {
             seq: 1,
-            ts: chrono::Utc::now(),
+            ts: crate::timestamp::Timestamp::now(),
             mission_id: "m-typed".into(),
             kind: EventKind::MilestoneBlocked {
                 milestone_id: "ms-1".into(),
@@ -256,7 +256,7 @@ mod tests {
         let mut health = ContractHealth::default();
         let event = Event {
             seq: 1,
-            ts: chrono::Utc::now(),
+            ts: crate::timestamp::Timestamp::now(),
             mission_id: "m-disk".into(),
             kind: EventKind::MilestoneBlocked {
                 milestone_id: "ms-1".into(),

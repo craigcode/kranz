@@ -11,10 +11,10 @@
 //! moments ago. The one boundary test dates a commit by hand via
 //! `GIT_COMMITTER_DATE`.
 
-use chrono::{DateTime, Utc};
 use kranz_engine::comparison_metrics::compute_comparison_report;
 use kranz_engine::events::{Event, EventKind};
 use kranz_engine::git_ops::GitRepo;
+use kranz_engine::timestamp::Timestamp;
 use kranz_engine::types::MissionConfig;
 use std::path::Path;
 use std::process::Command;
@@ -115,21 +115,21 @@ fn seed_mission_branch(
 
 /// The fold's pinned "now": the real clock, so git's real committer dates
 /// (stamped moments ago) land inside the 30-day window.
-fn now() -> DateTime<Utc> {
-    Utc::now()
+fn now() -> Timestamp {
+    Timestamp::now()
 }
 
 fn ev(seq: u64, mission_id: &str, ts_ms: i64, kind: EventKind) -> Event {
     Event {
         seq,
-        ts: DateTime::from_timestamp_millis(ts_ms).unwrap(),
+        ts: Timestamp::from_timestamp_millis(ts_ms).unwrap(),
         mission_id: mission_id.to_string(),
         kind,
     }
 }
 
 /// Write a hand-built events.jsonl with EXPLICIT timestamps (the window
-/// boundary can't be tested with Utc::now() stamping).
+/// boundary can't be tested with Timestamp::now() stamping).
 fn write_timed_events(repo_root: &Path, mission_id: &str, events: Vec<Event>) {
     let dir = repo_root.join(".kranz").join("missions").join(mission_id);
     std::fs::create_dir_all(&dir).unwrap();
@@ -289,7 +289,7 @@ fn comparison_metrics_window_excludes_landings_dated_before_the_cutoff() {
     // walk — back-dating only works chronologically.
     let (dir, repo) = init_repo_with_identity();
     std::fs::write(dir.path().join("README.md"), "hello\n").unwrap();
-    let old_date = (now() - chrono::Duration::days(40)).to_rfc3339();
+    let old_date = (now() - time::SignedDuration::days(40)).to_rfc3339();
     let add = Command::new("git")
         .args(["add", "-A"])
         .current_dir(dir.path())

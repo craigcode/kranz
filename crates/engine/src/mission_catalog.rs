@@ -435,7 +435,7 @@ Approved plans, newest last.
         std::fs::create_dir_all(&dir).unwrap();
         let event = crate::events::Event {
             seq: 1,
-            ts: chrono::Utc::now(),
+            ts: crate::timestamp::Timestamp::now(),
             mission_id: "m-ab".to_string(),
             kind: EventKind::MissionCreated {
                 goal: "fixture mission".to_string(),

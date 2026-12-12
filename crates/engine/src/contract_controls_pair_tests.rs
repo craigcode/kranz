@@ -40,7 +40,7 @@ fn events(reports: &[GateReport]) -> Vec<crate::events::Event> {
         .enumerate()
         .map(|(i, kind)| crate::events::Event {
             seq: i as u64 + 1,
-            ts: chrono::Utc::now(),
+            ts: crate::timestamp::Timestamp::now(),
             mission_id: "m-controls".into(),
             kind,
         })
@@ -322,7 +322,7 @@ fn baseline_pair_actual_revisions_overlay_and_tamper_evidence() {
         &state,
         &logged,
         Some(&repo),
-        chrono::Utc::now(),
+        crate::timestamp::Timestamp::now(),
     )
     .unwrap();
     assert!(packet.baseline_candidates[0].source_and_config_match);

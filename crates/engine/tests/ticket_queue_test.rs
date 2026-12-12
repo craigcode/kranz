@@ -993,7 +993,7 @@ fn write_mission_events(root: &Path, mission_id: &str, complete: bool) {
     let dir = paths.events_file().parent().unwrap().to_path_buf();
     fs::create_dir_all(&dir).unwrap();
 
-    let ts = chrono::Utc::now();
+    let ts = kranz_engine::timestamp::Timestamp::now();
     let mut events = vec![Event {
         seq: 1,
         ts,
@@ -1033,7 +1033,7 @@ fn write_mission_with_isolation(
     fs::create_dir_all(paths.events_file().parent().unwrap()).unwrap();
     let event = Event {
         seq: 1,
-        ts: chrono::Utc::now(),
+        ts: kranz_engine::timestamp::Timestamp::now(),
         mission_id: mission_id.to_string(),
         kind: EventKind::MissionCreated {
             goal: "do the thing".to_string(),
@@ -1140,8 +1140,8 @@ fn queue_timing_reports_waiting_behind_a_running_mission() {
     let write_run = |id: &str, started_after_secs: i64, ran_secs: i64| {
         let paths = kranz_engine::paths::MissionPaths::new(root, id);
         fs::create_dir_all(paths.events_file().parent().unwrap()).unwrap();
-        let t0 = chrono::Utc::now();
-        let at = |secs: i64| t0 + chrono::Duration::seconds(secs);
+        let t0 = kranz_engine::timestamp::Timestamp::now();
+        let at = |secs: i64| t0 + time::SignedDuration::seconds(secs);
         let events = [
             Event {
                 seq: 1,
@@ -1796,9 +1796,7 @@ fn defer_until_parses_and_absent_means_ready_now() {
     assert_eq!(
         t.defer_until,
         Some(
-            chrono::DateTime::parse_from_rfc3339("2026-08-01T09:00:00Z")
-                .unwrap()
-                .with_timezone(&chrono::Utc)
+            kranz_engine::timestamp::Timestamp::parse_from_rfc3339("2026-08-01T09:00:00Z").unwrap()
         )
     );
     // A non-Z offset normalizes to UTC.
@@ -1833,7 +1831,7 @@ fn defer_until_malformed_rejected_naming_ticket() {
 
 #[test]
 fn defer_until_readiness_past_ready_future_not() {
-    let now = chrono::Utc::now();
+    let now = kranz_engine::timestamp::Timestamp::now();
     let mk = |ts: &str| {
         Ticket::parse(
             "t",

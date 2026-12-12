@@ -77,7 +77,7 @@ pub fn work_skip_for_failed_blocker(repo_root: &Path, slug: &str) -> Result<Opti
 pub struct Scheduler;
 
 impl Scheduler {
-    pub fn find_due_tickets(repo_root: &Path, now: chrono::DateTime<chrono::Utc>) -> Vec<Ticket> {
+    pub fn find_due_tickets(repo_root: &Path, now: crate::timestamp::Timestamp) -> Vec<Ticket> {
         Ticket::list(repo_root)
             .into_iter()
             .filter(|t| {
@@ -540,8 +540,8 @@ fn rotate_entry_to_back(repo_root: &Path, entry: &QueueEntry) -> Result<()> {
 mod tests {
     use super::*;
     use crate::events::{Event, EventKind};
+    use crate::timestamp::Timestamp;
     use crate::types::MissionConfig;
-    use chrono::Utc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
@@ -618,7 +618,7 @@ mod tests {
         for (i, kind) in kinds.into_iter().enumerate() {
             let event = Event {
                 seq: (i + 1) as u64,
-                ts: Utc::now(),
+                ts: Timestamp::now(),
                 mission_id: mission_id.to_string(),
                 kind,
             };

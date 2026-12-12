@@ -2576,7 +2576,9 @@ fn remote_workspace_cfg_teardown(
 }
 
 /// The latest `workspace.teardown` on the log as (mode, state, ts).
-fn teardown_outcome(events: &[Event]) -> (String, Option<String>, chrono::DateTime<chrono::Utc>) {
+fn teardown_outcome(
+    events: &[Event],
+) -> (String, Option<String>, kranz_engine::timestamp::Timestamp) {
     let teardown = workspace_lifecycle_events(events, "workspace.teardown");
     assert_eq!(teardown.len(), 1, "exactly one teardown per run()");
     match &teardown[0].kind {
@@ -11463,8 +11465,8 @@ async fn worker_file_write_lands_a_non_meta_commit_and_mission_completes() {
 #[test]
 fn mission_index_upserts_by_id() {
     use kranz_engine::planning::upsert_mission_index;
-    let d1 = chrono::NaiveDate::from_ymd_opt(2026, 7, 2).unwrap();
-    let d2 = chrono::NaiveDate::from_ymd_opt(2026, 7, 3).unwrap();
+    let d1 = time::Date::from_calendar_date(2026, time::Month::July, 2).unwrap();
+    let d2 = time::Date::from_calendar_date(2026, time::Month::July, 3).unwrap();
 
     let one = upsert_mission_index("", "m-aaa", "first goal", d1);
     assert!(one.starts_with("# Kranz missions"), "{one}");
@@ -11499,7 +11501,7 @@ fn mission_index_upserts_by_id() {
 fn mission_index_report_link_appends_once() {
     use kranz_engine::mission_catalog::mark_mission_index_report;
     use kranz_engine::planning::upsert_mission_index;
-    let d = chrono::NaiveDate::from_ymd_opt(2026, 7, 3).unwrap();
+    let d = time::Date::from_calendar_date(2026, time::Month::July, 3).unwrap();
     let index = upsert_mission_index("", "m-aaa", "goal", d);
     let index = upsert_mission_index(&index, "m-bbb", "other goal", d);
 
@@ -11525,7 +11527,7 @@ fn mission_index_report_link_appends_once() {
 fn mission_index_prune_removes_only_named_line() {
     use kranz_engine::mission_catalog::prune_mission_index;
     use kranz_engine::planning::upsert_mission_index;
-    let d = chrono::NaiveDate::from_ymd_opt(2026, 7, 3).unwrap();
+    let d = time::Date::from_calendar_date(2026, time::Month::July, 3).unwrap();
     let index = upsert_mission_index("", "m-aaa", "first goal", d);
     let index = upsert_mission_index(&index, "m-bbb", "second goal", d);
 
@@ -11551,7 +11553,7 @@ fn mission_index_prune_removes_only_named_line() {
 fn mission_index_ids_lists_ids_in_order() {
     use kranz_engine::mission_catalog::{mark_mission_index_report, mission_index_ids};
     use kranz_engine::planning::upsert_mission_index;
-    let d = chrono::NaiveDate::from_ymd_opt(2026, 7, 3).unwrap();
+    let d = time::Date::from_calendar_date(2026, time::Month::July, 3).unwrap();
     let index = upsert_mission_index("", "m-aaa", "first goal", d);
     let index = upsert_mission_index(&index, "m-bbb", "second goal", d);
     let index = mark_mission_index_report(&index, "m-aaa");
@@ -11570,7 +11572,7 @@ fn delete_prunes_missions_index() {
     use kranz_engine::planning::upsert_mission_index;
     let dir = tempfile::tempdir().expect("create tempdir");
     let root = std::fs::canonicalize(dir.path()).expect("canonicalize repo root");
-    let d = chrono::NaiveDate::from_ymd_opt(2026, 7, 3).unwrap();
+    let d = time::Date::from_calendar_date(2026, time::Month::July, 3).unwrap();
 
     let index_dir = root.join(".kranz").join("missions");
     std::fs::create_dir_all(&index_dir).unwrap();

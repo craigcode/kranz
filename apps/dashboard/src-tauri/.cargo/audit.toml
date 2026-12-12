@@ -9,9 +9,8 @@
 # the fix or Tauri leaves GTK 3. See vendor/README.md for provenance.
 # RUSTSEC-2024-0370 is resolved by removing proc-macro-error and its attribute
 # crate.
-# RUSTSEC-2026-0543 (issued 2026-11-17) is the one maintenance advisory
-# ignored: informational, chrono is unmaintained, with no vulnerability
-# reported and no patched version. Waived by the operator on 2026-11-17, with
-# the same entry in the root deny.toml. Ticket `replace-chrono` does the
-# replacement and removes both entries.
+# RUSTSEC-2026-0543 is restricted to the optional, inactive chrono entry
+# from tauri-utils -> serde_with. check-desktop-backports.py verifies that
+# it stays off the build graph. Remove this exception when upstream drops
+# the lockfile edge. See docs/scoping/replace-chrono.md.
 ignore = ["RUSTSEC-2024-0429", "RUSTSEC-2026-0543"]

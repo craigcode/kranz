@@ -1352,9 +1352,9 @@ pub fn one_line(text: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::{TimeZone, Utc};
     use kranz_engine::events::{Event, EventKind};
     use kranz_engine::reducer::fold;
+    use kranz_engine::timestamp::Timestamp;
     use kranz_engine::types::{
         Assertion, AssertionCheck, MissionConfig, Plan, PlanFeature, PlanMilestone,
     };
@@ -1832,7 +1832,7 @@ mod tests {
         fn outcomes_report_cli_text_renders_class_reuse_and_stamp_sections() {
             let tmp = TempDir::new().unwrap();
             let root = tmp.path();
-            // seed_mission stamps Utc::now() per append, so the park→decision
+            // seed_mission stamps Timestamp::now() per append, so the park→decision
             // gap lands far under the 10s default threshold: this grant is a
             // rubber-stamp flag in the text.
             seed_mission(
@@ -2801,7 +2801,7 @@ mod tests {
 
     #[test]
     fn approved_status_folded_from_events_labels_as_approved_not_running() {
-        let ts = Utc.with_ymd_and_hms(2026, 1, 2, 3, 4, 5).unwrap();
+        let ts = Timestamp::from_ymd_hms(2026, 1, 2, 3, 4, 5).unwrap();
         let plan = Plan {
             goal: "build the thing".to_string(),
             validation_contract: vec![Assertion {
@@ -2877,7 +2877,7 @@ mod tests {
             GateScorePoint {
                 mission_id: mission.to_string(),
                 seq,
-                ts: Utc.with_ymd_and_hms(2026, 1, 2, 3, 4, 5).unwrap(),
+                ts: Timestamp::from_ymd_hms(2026, 1, 2, 3, 4, 5).unwrap(),
                 surface,
                 verdict,
                 score: score.map(|(score, _)| score),

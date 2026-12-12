@@ -143,7 +143,7 @@ fn consume(root: &Path, authorized: &str) -> anyhow::Result<Preparation> {
     write_new(
         &root.join("attempt.json"),
         &json!({"authorizedPreparation":authorized,
-        "startedAt":chrono::Utc::now(),"harnessRetries":0,"keychain":false}),
+        "startedAt":crate::timestamp::Timestamp::now(),"harnessRetries":0,"keychain":false}),
     )?;
     Ok(p)
 }
@@ -174,7 +174,7 @@ fn exact_input(value: &Value, workspace: &Path) -> anyhow::Result<()> {
 
 fn authorize(proposal: &Proposal, workspace: &Path) -> anyhow::Result<String> {
     proposal.validate()?;
-    let now = chrono::Utc::now();
+    let now = crate::timestamp::Timestamp::now();
     ensure!(
         proposal.prohibition.is_none()
             && !proposal.ambiguous_display()
@@ -425,7 +425,7 @@ async fn live(root: &Path, p: &Preparation, authorized: &str) -> anyhow::Result<
                     &json!({"requestId":proposal.id,
                     "actionDigest":proposal.action_digest,"optionsDigest":proposal.options_digest,
                     "selectedOption":option,"authorizedPreparation":authorized,
-                    "decidedAt":chrono::Utc::now()}),
+                    "decidedAt":crate::timestamp::Timestamp::now()}),
                 )?;
                 responder.respond(&proposal, true)?;
             }
@@ -579,7 +579,7 @@ fn acp_resource_qualification_grant_refuses_extra_command_or_authority() {
 #[test]
 fn acp_resource_qualification_rejects_missing_consent_and_extra_tool_activity() {
     let workspace = Path::new("/fixture");
-    let now = chrono::Utc::now();
+    let now = crate::timestamp::Timestamp::now();
     let action = json!({"kind":"execute","rawInput":{"command":COMMAND}});
     let options = vec![json!({"optionId":"once","name":"Allow once","kind":"allow_once"})];
     let proposal = Proposal {
@@ -593,7 +593,7 @@ fn acp_resource_qualification_rejects_missing_consent_and_extra_tool_activity() 
         action,
         options,
         observed_at: now,
-        deadline: now + chrono::Duration::seconds(30),
+        deadline: now + time::SignedDuration::seconds(30),
         prohibition: None,
     };
     let permission = AgentEvent::PermissionRequested {
@@ -673,7 +673,7 @@ fn acp_resource_qualification_requires_observed_limits_and_complete_accounting()
     let counters = json!({"oomKill":0,"pidsMax":0,"throttledUsec":10});
     let record = json!({"containerId":"a".repeat(64),"image":RESOURCE_CANDIDATE_IMAGE,
         "supervisorSha256":"b".repeat(64),"owner":"fixture","limits":limits,
-        "observationStartedAt":chrono::Utc::now(),"observationFinishedAt":chrono::Utc::now(),
+        "observationStartedAt":crate::timestamp::Timestamp::now(),"observationFinishedAt":crate::timestamp::Timestamp::now(),
         "state":{"running":false,"oomKilled":false,"exitCode":0},"unavailable":[],
         "namespaceCleanupConfirmed":true,"sample":{"owner":"fixture","elapsedMs":10,
         "complete":true,"wallClockExpired":false,"baseline":counters,"current":counters,
