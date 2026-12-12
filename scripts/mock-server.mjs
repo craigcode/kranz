@@ -601,11 +601,7 @@ function handleControl(m, cmd) {
       }
       break;
     case 'config-change':
-      for (const [role, patch] of Object.entries(cmd.patch ?? {})) {
-        if (m.state.config[role] && typeof patch === 'object' && patch !== null) {
-          Object.assign(m.state.config[role], patch);
-        }
-      }
+      m.state.config = mergeConfig(m.state.config, cmd.patch);
       appendLive(m, 'config.changed', { patch: cmd.patch ?? {} });
       break;
     default:
@@ -617,18 +613,49 @@ function handleControl(m, cmd) {
 // Mission lifecycle handlers (M2.5)
 // ---------------------------------------------------------------------------
 
-/** Deep-ish merge of a partial MissionConfig patch over the canned defaults. */
-function mergeConfig(patch) {
-  const merged = structuredClone(config);
-  if (typeof patch !== 'object' || patch === null) return merged;
-  for (const [key, value] of Object.entries(patch)) {
-    if (typeof value === 'object' && value !== null && typeof merged[key] === 'object') {
-      Object.assign(merged[key], value);
+// Only descend through the mock's own config fields. Include the optional
+// role settings that are absent from the initial demo state.
+const roleShape = {
+  ...defaultRole('', '', 0, 0),
+  backend: '',
+  sandbox: { enforce: '', extraWrite: [], egress: [] },
+};
+const configShape = {
+  ...config,
+  orchestrator: roleShape,
+  worker: roleShape,
+  validatorScrutiny: roleShape,
+  validatorFunctional: roleShape,
+  claudeBinary: '',
+  workerIsolation: '',
+};
+
+function mergeConfig(base, patch = {}, shape = configShape) {
+  if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
+    throw new TypeError('expected config object');
+  }
+  const result = { ...base };
+  for (const key of Object.keys(patch)) {
+    if (!Object.hasOwn(shape, key)) throw new TypeError('unknown config field');
+  }
+  // Write only keys from the trusted shape, and publish the new state only
+  // after the entire patch validates. Previous snapshots stay unchanged.
+  for (const [key, field] of Object.entries(shape)) {
+    if (!Object.hasOwn(patch, key)) continue;
+    const value = patch[key];
+    if (Array.isArray(field)) {
+      if (!Array.isArray(value) || !value.every((item) => typeof item === 'string')) {
+        throw new TypeError('expected a list of strings');
+      }
+      result[key] = value.slice();
+    } else if (typeof field === 'object') {
+      result[key] = mergeConfig(base?.[key], value, field);
     } else {
-      merged[key] = value;
+      if (typeof value !== typeof field) throw new TypeError('invalid config value');
+      result[key] = value;
     }
   }
-  return merged;
+  return result;
 }
 
 function createHostedMission(goal, configPatch) {
@@ -652,7 +679,7 @@ function createHostedMission(goal, configPatch) {
       totalCostUsd: 0,
       pendingUserMessages: [],
       recentDecisions: [],
-      config: mergeConfig(configPatch),
+      config: mergeConfig(config, configPatch),
       lastSeq: 0,
     },
     events: [],
@@ -939,7 +966,7 @@ function serveStatic(res, pathname) {
   res.end(readFileSync(file));
 }
 
-const server = createServer((req, res) => {
+export const server = createServer((req, res) => {
   const url = new URL(req.url, `http://127.0.0.1:${PORT}`);
   const path = url.pathname;
 
@@ -1207,7 +1234,7 @@ server.on('upgrade', (req, socket) => {
   socket.on('error', drop);
 });
 
-server.listen(PORT, '127.0.0.1', () => {
+if (import.meta.main) server.listen(PORT, '127.0.0.1', () => {
   console.log(`kranz mock server: http://127.0.0.1:${PORT} (mission ${MISSION_ID})`);
   console.log(`static dir: ${DIST} ${existsSync(DIST) ? '(serving)' : '(missing — API only)'}`);
 });
