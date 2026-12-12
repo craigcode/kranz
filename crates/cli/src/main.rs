@@ -130,13 +130,11 @@ fn main_inner() -> ExitCode {
 }
 
 async fn run_cli() -> ExitCode {
-    // The dep graph enables BOTH rustls crypto backends (aws-lc-rs via
-    // reqwest, ring via the OTLP client), so rustls cannot auto-select and
-    // panics at the first TLS connection (found live: the Slack bridge's
-    // socket open killed a tokio worker). Pick one, process-wide, first.
-    rustls::crypto::ring::default_provider()
+    // Both provider features are enabled, so automatic selection can panic
+    // on the first TLS connection (including the Slack socket).
+    rustls::crypto::aws_lc_rs::default_provider()
         .install_default()
-        .expect("install rustls ring CryptoProvider before any TLS use");
+        .expect("install the AWS-LC provider before any TLS use");
 
     tracing_subscriber::fmt()
         .with_env_filter(

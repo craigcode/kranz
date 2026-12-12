@@ -372,6 +372,18 @@ mod tests {
         }
     }
 
+    #[test]
+    fn permission_ttl_rejects_calendar_overflow_without_panicking() {
+        let mut request = proposal("session");
+        request.observed_at = "+262142-12-31T23:54:59Z".parse().unwrap();
+        request.deadline = "+262142-12-31T23:59:59Z".parse().unwrap();
+        request.validate().unwrap();
+
+        // A replayed observation can fall too late to represent the TTL bound.
+        request.observed_at += time::SignedDuration::SECOND;
+        assert!(request.validate().is_err());
+    }
+
     struct Peer {
         log_path: PathBuf,
         drained: Arc<AtomicUsize>,

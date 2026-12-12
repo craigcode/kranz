@@ -2520,7 +2520,7 @@ mod tests {
             assert!(
                 args.windows(2)
                     .any(|w| w[0] == "--user" && w[1] == expected),
-                "missing --user {expected}: {args:?}"
+                "container user must match the session owner"
             );
         }
     }
@@ -3314,7 +3314,7 @@ mod git_mount_tests {
         };
         let err =
             try_container_run_args(&inputs, &spec, Path::new("claude"), &[], None).unwrap_err();
-        assert!(err.contains("forbidden delimiter"), "unexpected: {err}");
+        assert!(err.contains("forbidden delimiter"));
         let gate_err = try_container_gate_run_args(
             &inputs,
             &spec,
@@ -3323,10 +3323,7 @@ mod git_mount_tests {
             "kranz-gate-colon",
         )
         .unwrap_err();
-        assert!(
-            gate_err.contains("forbidden delimiter"),
-            "unexpected: {gate_err}"
-        );
+        assert!(gate_err.contains("forbidden delimiter"));
     }
 
     /// 2026-11-10 audit CTR-4 / ACP-1: a directory entry that is a symlink to

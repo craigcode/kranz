@@ -66,7 +66,7 @@ jobs:
           git config --global user.name kranz-ci
           git config --global user.email ci@kranz.local
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
 
@@ -264,9 +264,8 @@ jobs:
 
       # `aws-lc-sys` cannot assemble its ARM64 crypto with MSVC alone: cl.exe
       # will not build the .S sources and the link dies on a missing
-      # chacha-armv8.o. clang is REQUIRED on this leg, not merely nice to
-      # have. (aws-lc is pulled in by rustls feature unification even though
-      # main() installs the ring provider — see crates/cli/src/main.rs.)
+      # chacha-armv8.o. The CLI selects the AWS-LC provider at startup,
+      # so this Windows ARM64 build requires clang.
       #
       # NOTE: as of the 2026-08 image the runner already ships clang, so the
       # guard below short-circuits and the `choco install` path is UNPROVEN.

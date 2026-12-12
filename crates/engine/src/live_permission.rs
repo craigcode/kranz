@@ -50,7 +50,10 @@ impl Proposal {
             || self.action_digest != digest(&self.action)?
             || self.options_digest != digest(&self.options)?
             || self.deadline <= self.observed_at
-            || self.deadline > self.observed_at + time::SignedDuration::seconds(REQUEST_TTL_SECS)
+            || self
+                .observed_at
+                .checked_add(time::SignedDuration::seconds(REQUEST_TTL_SECS))
+                .is_none_or(|latest| self.deadline > latest)
             || serde_json::to_vec(self)?.len() > MAX_REQUEST_BYTES
         {
             return Err(EngineError::Backend(
