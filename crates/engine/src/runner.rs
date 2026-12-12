@@ -196,8 +196,8 @@ impl LogTarget<'_> {
 // Sink: transcript + event-log fan-out for one run's stream
 // ---------------------------------------------------------------------------
 
-/// Where a run's event stream lands: every event's raw JSON goes to the
-/// transcript (one line each, scrubbed); selected events are recorded to the
+/// Where a run's event stream lands: each raw frame goes to the
+/// transcript once, scrubbed. Selected events are recorded to the
 /// [`LogTarget`] as `worker.message` deltas (scrubbed + truncated).
 pub struct RunSink<'a, 'l> {
     pub log: &'a mut LogTarget<'l>,
@@ -222,8 +222,12 @@ impl RunSink<'_, '_> {
             | AgentEvent::PermissionRequested { raw, .. }
             | AgentEvent::PermissionResponded { raw, .. } => raw,
         };
-        let line = scrub::scrub(&serde_json::to_string(raw)?);
-        writeln!(self.transcript, "{line}")?;
+        // Multiple normalized blocks can refer to one wire frame. Null
+        // denotes a continuation, still eligible for normalized event logging.
+        if !raw.is_null() {
+            let line = scrub::scrub(&serde_json::to_string(raw)?);
+            writeln!(self.transcript, "{line}")?;
+        }
 
         let (tag, content, denied) = match event {
             AgentEvent::Text { text, .. } => ("text", text.clone(), false),
@@ -696,9 +700,9 @@ async fn run_session_body(
     // session stream has closed and collect the denials THIS proxy recorded
     // (the shared mission JSONL may interleave concurrent M3 runs; the
     // in-memory records attribute exactly).
-    let denied_egress = match egress_proxy {
-        Some(proxy) => proxy.shutdown().await?,
-        None => Vec::new(),
+    let (denied_egress, proxy_omitted) = match egress_proxy {
+        Some(proxy) => proxy.shutdown_with_counts().await?,
+        None => (Vec::new(), 0),
     };
 
     let exit = session.exit_status().unwrap_or_else(|| {
@@ -777,7 +781,7 @@ async fn run_session_body(
     if !denied_egress.is_empty() {
         let mut seen = std::collections::HashSet::new();
         let mut denials = Vec::new();
-        let mut omitted_count = 0u64;
+        let mut omitted_count = proxy_omitted;
         for denial in &denied_egress {
             let key = (denial.host.as_str(), denial.port);
             if seen.contains(&key) || denials.len() >= DURABLE_EGRESS_DENIAL_CAP {
@@ -1018,6 +1022,9 @@ fn trailing_fenced_block(text: &str) -> Option<&str> {
                 }
             }
             Some(opened) => {
+                if line.trim() != "```" {
+                    return None;
+                }
                 last_closed = Some((opened, (start, cursor)));
                 open = None;
             }
@@ -1056,49 +1063,28 @@ fn trailing_fenced_block(text: &str) -> Option<&str> {
     }
 }
 
-fn parse_strict_validator_report_slice(slice: &str) -> Option<ValidatorReport> {
-    let value: serde_json::Value = serde_json::from_str(slice).ok()?;
-    let map = value.as_object()?;
-    if !(map.contains_key("findings") || map.contains_key("summary")) {
-        return None;
+/// Accept the terminal structured answer only. Persisted reports retain
+/// their legacy defaults, but a live verdict must explicitly supply both
+/// fields. Deserializing directly also rejects duplicate field names.
+pub fn parse_validator_report(text: &str) -> Option<ValidatorReport> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Verdict {
+        findings: Vec<crate::types::Finding>,
+        summary: String,
     }
-    if !map.keys().all(|k| k == "findings" || k == "summary") {
-        return None;
-    }
-    let mut report: ValidatorReport = serde_json::from_value(value).ok()?;
-    // `commandOutcome` is engine-written only (see `Finding::command_outcome`);
-    // a validator's own report JSON can never set it on its findings.
-    for finding in &mut report.findings {
+
+    let trimmed = text.trim();
+    let body = trailing_fenced_block(trimmed).unwrap_or(trimmed);
+    let Verdict {
+        mut findings,
+        summary,
+    } = serde_json::from_str(body).ok()?;
+    for finding in &mut findings {
+        // Only the engine can attach a command outcome.
         finding.command_outcome = None;
     }
-    Some(report)
-}
-
-/// [`parse_report`] for [`ValidatorReport`], hardened against vacuous
-/// `{}` deserialization and earlier fenced JSON blocks in validator prose.
-pub fn parse_validator_report(text: &str) -> Option<ValidatorReport> {
-    let trimmed = text.trim();
-    if let Some(block) = sole_fenced_block(trimmed) {
-        if let Some(report) = parse_strict_validator_report_slice(block) {
-            return Some(report);
-        }
-    }
-    if let Some(block) = trailing_fenced_block(trimmed) {
-        if let Some(report) = parse_strict_validator_report_slice(block) {
-            return Some(report);
-        }
-    }
-    if let Some(report) = parse_strict_validator_report_slice(trimmed) {
-        return Some(report);
-    }
-    if let (Some(start), Some(end)) = (trimmed.find('{'), trimmed.rfind('}')) {
-        if start < end {
-            if let Some(report) = parse_strict_validator_report_slice(&trimmed[start..=end]) {
-                return Some(report);
-            }
-        }
-    }
-    fenced_block(trimmed).and_then(parse_strict_validator_report_slice)
+    Some(ValidatorReport { findings, summary })
 }
 
 // ---------------------------------------------------------------------------
@@ -2385,6 +2371,7 @@ mod tests {
     fn apply_egress_grants_merges_into_fs_net_sandbox_inputs() {
         fn fs_net_sandbox(egress: Vec<String>) -> crate::sandbox::ResolvedSandbox {
             crate::sandbox::ResolvedSandbox {
+                seatbelt_proxy_port: None,
                 backend: crate::sandbox::SandboxBackend::Seatbelt,
                 inputs: crate::sandbox::SandboxInputs {
                     enforce: crate::types::SandboxEnforce::FsNet,
@@ -2445,6 +2432,7 @@ mod tests {
     #[test]
     fn composition_audit_egress_grants_extend_the_allowlist_never_replace() {
         let mut sandbox = Some(crate::sandbox::ResolvedSandbox {
+            seatbelt_proxy_port: None,
             backend: crate::sandbox::SandboxBackend::Seatbelt,
             inputs: crate::sandbox::SandboxInputs {
                 enforce: crate::types::SandboxEnforce::FsNet,
@@ -2905,6 +2893,20 @@ mod tests {
         assert!(!spec.env.contains_key("HOME"));
         assert!(!spec.env.contains_key("CLAUDE_CONFIG_DIR"));
         assert!(!spec.env.contains_key("GIT_AUTHOR_NAME"));
+    }
+
+    #[test]
+    fn validator_rejects_incomplete_ambiguous_or_withdrawn_answers() {
+        for text in [
+            r#"{"summary":"interrupted"}"#,
+            r#"{"findings":[]}"#,
+            r#"{"findings":[],"summary":"incomplete","summary":"pass"}"#,
+            r#"{"findings":[],"summary":"example"} withdrawn"#,
+            "```json\n{\"findings\":[],\"summary\":\"example\"}\n``` withdrawn",
+            "```json\n{\"findings\":[],\"summary\":\"example\"}\n```\nwithdrawn",
+        ] {
+            assert!(parse_validator_report(text).is_none(), "{text}");
+        }
     }
 
     #[test]

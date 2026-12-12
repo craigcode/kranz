@@ -320,7 +320,9 @@ pub fn validated_tip(events: &[crate::events::Event]) -> Option<String> {
         crate::events::EventKind::OrchestratorDecision { summary, .. } => summary
             .strip_prefix(VALIDATED_TIP_DECISION)
             .map(|sha| sha.trim().to_string())
-            .filter(|sha| sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit())),
+            .filter(|sha| {
+                matches!(sha.len(), 40 | 64) && sha.bytes().all(|b| b.is_ascii_hexdigit())
+            }),
         _ => None,
     })
 }
@@ -517,12 +519,7 @@ where
         }
     }
 
-    let diff = repo.diff_full(base_sha, &mission_tip_sha)?;
-    let allowlist = repo
-        .show_file(&live_base_sha, scrub::SECRET_ALLOWLIST_PATH)?
-        .map(|bytes| scrub::read_allowlist_text(&String::from_utf8_lossy(&bytes)))
-        .unwrap_or_default();
-    let findings = scrub::filter_allowed(scrub::scan_unified_diff(&diff), &allowlist);
+    let findings = repo.secret_scan_range(Some(&live_base_sha), base_sha, &mission_tip_sha)?;
     if !findings.is_empty() {
         return Ok(MergeReport::SecretScanFailed { findings });
     }
@@ -548,20 +545,15 @@ where
         .as_ref()
         .map(|metadata| with_kranz_trailers(&format!("Merge {mission_branch}"), metadata));
 
-    // Sweep scratch leftovers from any earlier merge that died between add
-    // and remove (a panic, kill -9, power loss): stale kranz-merge-* temp
-    // dirs and their .git/worktrees registrations would otherwise pile up
-    // forever. Best-effort — this merge proceeds either way.
-    remove_stale_scratch_worktrees(repo);
-
+    // Only the owner of a freshly created worktree can remove it.
+    // A prefix cannot distinguish a crash remnant from operator work.
     let scratch_path =
         std::env::temp_dir().join(format!("kranz-merge-{}", uuid::Uuid::new_v4().simple()));
     repo.add_detached_worktree(&scratch_path, &live_base_sha)?;
     // RAII cleanup, created immediately after the worktree so a panic or an
     // overlooked error path cannot leak it. Drop is best-effort (warn, never
     // propagate): a merge that already landed must be reported as Merged,
-    // not turned into an error by a failed cleanup — the sweep above retries
-    // the removal on the next merge anyway.
+    // not turned into an error by a failed cleanup.
     let _scratch_cleanup = ScratchWorktree {
         repo,
         path: scratch_path.clone(),
@@ -824,8 +816,7 @@ where
 /// missed) cannot leak the temp directory and its
 /// `.git/worktrees/kranz-merge-*` registration. Cleanup is best-effort: a
 /// failure is logged at warn and never propagated, so a merge whose report is
-/// already decided keeps that report — [`remove_stale_scratch_worktrees`]
-/// retries the removal at the start of the next merge.
+/// already decided keeps that report.
 struct ScratchWorktree<'a> {
     repo: &'a GitRepo,
     path: std::path::PathBuf,
@@ -837,44 +828,9 @@ impl Drop for ScratchWorktree<'_> {
             tracing::warn!(
                 path = %self.path.display(),
                 %error,
-                "failed to remove merge scratch worktree; the next merge will retry"
+                "failed to remove merge scratch worktree; inspect before manual cleanup"
             );
         }
-    }
-}
-
-/// Best-effort removal of `kranz-merge-*` scratch worktrees leaked by an
-/// earlier merge that died between add and remove, plus a
-/// `git worktree prune` for registrations whose directories are already gone
-/// (invisible to `worktree remove`). Failures are logged and swallowed — a
-/// stale leftover must never block a fresh merge.
-fn remove_stale_scratch_worktrees(repo: &GitRepo) {
-    match repo.list_worktrees() {
-        Ok(worktrees) => {
-            for worktree in worktrees {
-                let path = Path::new(&worktree);
-                let is_scratch = path
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.starts_with("kranz-merge-"));
-                if !is_scratch {
-                    continue;
-                }
-                if let Err(error) = repo.remove_worktree(path) {
-                    tracing::warn!(
-                        path = %path.display(),
-                        %error,
-                        "failed to remove stale merge scratch worktree"
-                    );
-                }
-            }
-        }
-        Err(error) => {
-            tracing::warn!(%error, "failed to list worktrees for stale merge-scratch cleanup")
-        }
-    }
-    if let Err(error) = repo.prune_worktrees() {
-        tracing::warn!(%error, "failed to prune stale worktree registrations");
     }
 }
 

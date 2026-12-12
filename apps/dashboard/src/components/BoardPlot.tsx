@@ -127,7 +127,7 @@ export function BoardPlot({ model, selectedKey, onSelectCraft }: BoardPlotProps)
   const selectedKeyRef = useRef<string | null>(selectedKey);
   const anchorRef = useRef<{ modelNowMs: number; perfMs: number }>({
     modelNowMs: model.nowMs,
-    perfMs: typeof performance !== 'undefined' ? performance.now() : 0,
+    perfMs: 0,
   });
   const transitionEndMsRef = useRef<number>(-Infinity);
   const syncRef = useRef<(() => void) | null>(null);
@@ -249,6 +249,7 @@ export function BoardPlot({ model, selectedKey, onSelectCraft }: BoardPlotProps)
       }
     };
     sizeRef.current = { w: el.clientWidth || 800, h: el.clientHeight || 500 };
+    anchorRef.current.perfMs = typeof performance !== 'undefined' ? performance.now() : 0;
     sync();
 
     const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(measure) : null;

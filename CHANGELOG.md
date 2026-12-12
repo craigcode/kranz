@@ -5,6 +5,12 @@ Notable user-visible changes are documented here. This project follows
 
 ## Unreleased
 
+- Final validation now stops if a gate changes the reviewed checkout. File moves trigger checks for both paths, and incomplete validator replies no longer count as passes.
+- Merge, explicit push and dashboard PR handoff now scan the full mission history, including intermediate commits. Use a full checkout. Push and PR handoff require the validated commit to match the mission branch.
+- Merge cleanup removes only its own temporary worktree. Inspect leftover worktrees manually after an interruption.
+- The dashboard cancels pending Iterate requests on navigation. Signal tickets require a recorded consent receipt before planning or execution.
+- Container gates verify guest ownership during cleanup. On macOS, sessions using `fs+net` can connect only to their assigned egress proxy.
+- Even G2 now requires Even App 2.2.10 and SDK 0.0.16. Token entry stays disabled until the bridge is ready.
 - Changed: a `buildOutputDirs` entry containing a backslash is now refused at config load and as a runtime patch; use `/` as the separator.
 - Fixed: the `buildOutputDirs` tracked-file check now counts the entry's exact path, literally and case-insensitively, and a failed check records its reason in the decision.
 - Fixed: a `buildOutputDirs` entry whose spelling differs from the directory on disk (for example by case) is skipped, not removed.

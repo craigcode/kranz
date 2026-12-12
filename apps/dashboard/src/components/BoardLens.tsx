@@ -64,6 +64,12 @@ function seedStoreMissionState(id: string, known: MissionState | undefined): voi
 
 export function BoardLens({ demo = false }: BoardLensProps) {
   const repoId = useKranzStore((s) => s.repoId);
+  // Never render the previous repository's selection, polls or transition
+  // history, even for a frame while the next repository is loading.
+  return <BoardSession key={JSON.stringify([repoId, demo])} demo={demo} />;
+}
+
+function BoardSession({ demo }: { demo: boolean }) {
   const tickets = useKranzStore((s) => s.tickets);
   const missions = useKranzStore((s) => s.missions);
   const loadTickets = useKranzStore((s) => s.loadTickets);
@@ -83,70 +89,47 @@ export function BoardLens({ demo = false }: BoardLensProps) {
   const [pollingPaused, setPollingPaused] = useState(false);
   const pollingPausedRef = useRef(false);
 
-  const scopeKey = `${repoId ?? ''}:${demo}`;
   const genRef = useRef<number>(0);
   const lastListFetchRef = useRef<number>(-Infinity);
   const lastStateFetchRef = useRef<Map<string, number>>(new Map());
-  const prevModelRef = useRef<{ scopeKey: string; model: FleetModel } | null>(null);
   const missionStatesRef = useRef<ReadonlyMap<string, MissionState>>(missionStates);
-  missionStatesRef.current = missionStates;
+  useEffect(() => { missionStatesRef.current = missionStates; }, [missionStates]);
 
   // Compute current running mission IDs from the store's rows
-  const runningMissionIds = useMemo(() => {
-    if (demo) return [];
+  const runningIds = useMemo(() => {
+    const ids = new Set<string>();
+    if (demo) return ids;
     const rows = buildRows(tickets, missions);
-    const ids: string[] = [];
     for (const r of rows) {
       if (pipelineStage(r.item) === 'running' && r.missionId !== undefined) {
-        ids.push(r.missionId);
+        ids.add(r.missionId);
       }
     }
     return ids;
   }, [demo, tickets, missions]);
 
-  const runningIdsRef = useRef<ReadonlySet<string>>(new Set());
-  runningIdsRef.current = new Set(runningMissionIds);
-
-  // Reset all local state when repository changes or demo mode toggles
+  const runningIdsRef = useRef<ReadonlySet<string>>(runningIds);
   useEffect(() => {
-    genRef.current += 1;
-    lastListFetchRef.current = -Infinity;
-    lastStateFetchRef.current.clear();
-    setMissionStates(new Map());
-    setStatePollError(null);
-    setSelectedCraftKey(null);
-    setSelectedAskId(null);
-    setDemoStep(0);
-    setNowMs(Date.now());
-    pollingPausedRef.current = false;
-    setPollingPaused(false);
-  }, [repoId, demo]);
-
-  // Discard state for any mission that is no longer in the `running` stage
-  useEffect(() => {
-    if (demo) return;
-    const activeSet = new Set(runningMissionIds);
+    runningIdsRef.current = runningIds;
     for (const id of lastStateFetchRef.current.keys()) {
-      if (!activeSet.has(id)) {
-        lastStateFetchRef.current.delete(id);
-      }
+      if (!runningIds.has(id)) lastStateFetchRef.current.delete(id);
     }
-    setMissionStates((prev) => {
-      let changed = false;
-      for (const id of prev.keys()) {
-        if (!activeSet.has(id)) {
-          changed = true;
-          break;
-        }
-      }
-      if (!changed) return prev;
-      const next = new Map<string, MissionState>();
-      for (const [id, st] of prev) {
-        if (activeSet.has(id)) next.set(id, st);
-      }
-      return next;
-    });
-  }, [demo, runningMissionIds]);
+  }, [runningIds]);
+
+  // Discard stopped missions before rendering. This also prevents a stale
+  // decision from appearing if the mission later returns to running.
+  if (Array.from(missionStates.keys()).some((id) => !runningIds.has(id))) {
+    setMissionStates(new Map([...missionStates].filter(([id]) => runningIds.has(id))));
+  }
+
+  useEffect(() => {
+    const lastFetch = lastStateFetchRef.current;
+    return () => {
+      genRef.current += 1;
+      lastListFetchRef.current = -Infinity;
+      lastFetch.clear();
+    };
+  }, []);
 
   // Mirror live WebSocket state updates for a connected running mission
   useEffect(() => {
@@ -185,6 +168,8 @@ export function BoardLens({ demo = false }: BoardLensProps) {
           .then((st) => {
             if (genRef.current !== gen || !runningIdsRef.current.has(id)) return;
             setMissionStates((prev) => {
+              const newer = prev.get(id);
+              if (newer && newer.lastSeq > st.lastSeq) return prev;
               const next = new Map(prev);
               next.set(id, st);
               return next;
@@ -249,8 +234,8 @@ export function BoardLens({ demo = false }: BoardLensProps) {
   // Whenever new running missions appear in the store, fetch their state if due
   useEffect(() => {
     if (demo) return;
-    fetchRunningStates(false);
-  }, [demo, runningMissionIds, fetchRunningStates]);
+    fetchRunningStates(false, { tokenGate: false });
+  }, [demo, runningIds, fetchRunningStates]);
 
   // Polling timers + visibilitychange handler (slice 3 D-B)
   useEffect(() => {
@@ -298,7 +283,7 @@ export function BoardLens({ demo = false }: BoardLensProps) {
         document.removeEventListener('visibilitychange', onVisibilityChange);
       }
     };
-  }, [demo, repoId, pollingPaused, refreshLists, fetchRunningStates]);
+  }, [demo, pollingPaused, refreshLists, fetchRunningStates]);
 
   const resumePolling = useCallback(() => {
     pollingPausedRef.current = false;
@@ -310,34 +295,25 @@ export function BoardLens({ demo = false }: BoardLensProps) {
     fetchRunningStates(true);
   }, [refreshLists, fetchRunningStates]);
 
-  // Build the FleetModel purely; commit prevModelRef inside useEffect so StrictMode never wipes transitions
-  const currentHash = typeof window !== 'undefined' ? window.location.hash : undefined;
-  const model = useMemo(() => {
-    const prev = prevModelRef.current?.scopeKey === scopeKey ? prevModelRef.current.model : null;
-    if (demo) {
-      const snap = demoSnapshotAt(demoStep, nowMs);
-      return buildFleetModel(
-        snap.tickets,
-        snap.missions,
-        snap.missionStates,
-        snap.nowMs,
-        prev,
-        currentHash,
+  // Keep the previous model in React state. Speculative renders must never
+  // advance the transition history of a committed board.
+  const hash = typeof window !== 'undefined' ? window.location.hash : undefined;
+  const snapshot = useMemo(
+    () => demo ? demoSnapshotAt(demoStep, nowMs) : { tickets, missions, missionStates, nowMs },
+    [demo, demoStep, tickets, missions, missionStates, nowMs],
+  );
+  const [previous, setPrevious] = useState<{
+    snapshot: typeof snapshot;
+    hash?: string;
+    model: FleetModel;
+  } | null>(null);
+  const model = previous?.snapshot === snapshot && previous.hash === hash
+    ? previous.model
+    : buildFleetModel(
+        snapshot.tickets, snapshot.missions, snapshot.missionStates, snapshot.nowMs,
+        previous?.model, hash,
       );
-    }
-    return buildFleetModel(
-      tickets,
-      missions,
-      missionStates,
-      nowMs,
-      prev,
-      currentHash,
-    );
-  }, [scopeKey, demo, demoStep, tickets, missions, missionStates, nowMs, currentHash]);
-
-  useEffect(() => {
-    prevModelRef.current = { scopeKey, model };
-  }, [scopeKey, model]);
+  if (model !== previous?.model) setPrevious({ snapshot, hash, model });
 
   // Resolve the currently selected ask
   const selectedAsk: BoardAsk | null = useMemo(() => {

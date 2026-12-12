@@ -125,27 +125,42 @@ pub(crate) fn same_failure_after_fix(
         return false;
     }
 
-    let Some(finding_idx) = prior_events[prior_idx + 1..]
-        .iter()
-        .position(|event| match &event.kind {
+    // A fix from another validation round or another finding is not
+    // evidence that this assertion was retried after a targeted repair.
+    let mut subjects = HashSet::new();
+    for event in &prior_events[prior_idx + 1..] {
+        match &event.kind {
+            EventKind::MilestoneValidating { milestone_id: mid } if mid == milestone_id => break,
             EventKind::ValidationFinding {
                 milestone_id: mid,
                 finding,
                 ..
-            } => mid == milestone_id && finding.subject.trim() == assertion_id,
-            _ => false,
-        })
-        .map(|rel| prior_idx + 1 + rel)
-    else {
-        return false;
-    };
-
-    prior_events[finding_idx + 1..].iter().any(|event| {
-        matches!(
-            &event.kind,
-            EventKind::FixFeatureCreated { milestone_id: mid, .. } if mid == milestone_id
-        )
-    })
+            } if mid == milestone_id => {
+                subjects.insert(finding.subject.trim());
+            }
+            EventKind::FixFeatureCreated {
+                milestone_id: mid,
+                feature,
+            } if mid == milestone_id && subjects.contains(assertion_id) => {
+                // Legacy fix specs have no structured link. A single subject
+                // is unambiguous. For mixed rounds require an explicit match.
+                if let Some(target) = feature.title.strip_prefix("Fix finding: ") {
+                    if target.trim() == assertion_id {
+                        return true;
+                    }
+                } else if subjects.len() == 1
+                    || feature
+                        .validation_criteria
+                        .iter()
+                        .any(|criterion| criterion.trim() == assertion_id)
+                {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Sets `class = "command-assertion"` on any finding whose trimmed subject
@@ -509,6 +524,52 @@ mod tests {
             "a-1",
             "sha256:same"
         ));
+    }
+
+    #[test]
+    fn unrelated_fix_does_not_escalate_a_repeated_command_failure() {
+        let mut result = base_result("a-1");
+        result.failure_digest = Some("digest".into());
+        let events = [
+            event(
+                1,
+                "m",
+                EventKind::ContractCommandResult {
+                    milestone_id: "ms".into(),
+                    result,
+                },
+            ),
+            event(
+                2,
+                "m",
+                EventKind::ValidationFinding {
+                    milestone_id: "ms".into(),
+                    run_id: "r".into(),
+                    finding: finding_for("a-1"),
+                },
+            ),
+            event(
+                3,
+                "m",
+                EventKind::ValidationFinding {
+                    milestone_id: "ms".into(),
+                    run_id: "r".into(),
+                    finding: finding_for("a-2"),
+                },
+            ),
+            event(
+                4,
+                "m",
+                EventKind::FixFeatureCreated {
+                    milestone_id: "ms".into(),
+                    feature: Feature {
+                        title: "Fix finding: a-2".into(),
+                        ..feature_stub()
+                    },
+                },
+            ),
+        ];
+        assert!(!same_failure_after_fix(&events, "ms", "a-1", "digest"));
     }
 
     #[test]

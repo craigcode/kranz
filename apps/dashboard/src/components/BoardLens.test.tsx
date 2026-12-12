@@ -5,7 +5,7 @@ import { BoardLens } from './BoardLens';
 import { api } from '../lib/api';
 import { buildFleetModel } from '../lib/board/fleet';
 import { useKranzStore } from '../lib/store';
-import { cancelTokenPrompt, clearToken, provideToken, tokenGateListenerCount } from '../lib/token';
+import { cancelTokenPrompt, clearToken, provideToken, tokenGateSnapshot } from '../lib/token';
 import type {
   GateEvaluation,
   LivePermission,
@@ -149,6 +149,7 @@ const INITIAL_STORE = useKranzStore.getState();
 
 beforeEach(() => {
   cleanup();
+  vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null);
   window.location.hash = '#/board';
   Object.defineProperty(document, 'hidden', { configurable: true, value: false });
   useKranzStore.setState(
@@ -168,8 +169,8 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
-  vi.useRealTimers();
   vi.restoreAllMocks();
+  vi.useRealTimers();
 });
 
 describe('BoardLens — slice 3 list, counts, escaping, and polling', () => {
@@ -234,7 +235,7 @@ describe('BoardLens — slice 3 list, counts, escaping, and polling', () => {
 
     render(<BoardLens />);
 
-    await waitFor(() => expect(api.missionState).toHaveBeenCalledWith('m-inflight'));
+    await waitFor(() => expect(api.missionState).toHaveBeenCalledWith('m-inflight', { tokenGate: false }));
 
     const expectedModel = buildFleetModel(
       tickets,
@@ -342,9 +343,8 @@ describe('BoardLens — slice 3 list, counts, escaping, and polling', () => {
     expect(loadTicketsSpy.mock.calls.length).toBeGreaterThanOrEqual(6);
 
     // missionState called ONLY for 'm-running', never for 'm-planning' or 'm-complete'
-    expect(stateSpy).toHaveBeenCalledWith('m-running');
-    expect(stateSpy).not.toHaveBeenCalledWith('m-planning');
-    expect(stateSpy).not.toHaveBeenCalledWith('m-complete');
+    expect(stateSpy).toHaveBeenCalledWith('m-running', { tokenGate: false });
+    expect(new Set(stateSpy.mock.calls.map(([id]) => id))).toEqual(new Set(['m-running']));
     expect(stateSpy.mock.calls.length).toBeLessThanOrEqual(13);
 
     // Hide document and advance 30 seconds -> zero new calls while hidden
@@ -438,9 +438,42 @@ describe('BoardLens — slice 3 list, counts, escaping, and polling', () => {
 
     // No further poll requests, and no waiter parked on the token gate.
     expect(fetchSpy.mock.calls.length).toBe(callsAfterFirstRound);
-    expect(tokenGateListenerCount()).toBe(0);
+    expect(tokenGateSnapshot().needed).toBe(false);
     expect(screen.getByText(/Polling paused — token required/)).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Resume polling' })).toBeTruthy();
+  });
+
+  it('pauses without a token waiter on a 401 for a newly listed running mission', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(NOW_MS);
+    cancelTokenPrompt();
+    clearToken();
+    const mission = makeMission({ id: 'm-new-poll', status: 'running' });
+    const statePath = '/api/missions/m-new-poll/state';
+    let authorized = false;
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (url) => {
+      const path = String(url);
+      const state = path.endsWith(statePath);
+      const data = state ? makeState(mission.id) : path.endsWith('/missions') ? [mission] : [];
+      return new Response(JSON.stringify(data), {
+        status: state && !authorized ? 401 : 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    });
+    useKranzStore.setState({ tickets: [], missions: [] });
+    render(<BoardLens />);
+    await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+    expect(fetchSpy.mock.calls.some(([url]) => String(url).endsWith(statePath))).toBe(true);
+    expect(screen.getByText(/Polling paused/)).toBeTruthy();
+    expect(tokenGateSnapshot().needed).toBe(false);
+    const calls = fetchSpy.mock.calls.length;
+    await act(async () => { await vi.advanceTimersByTimeAsync(30_000); });
+    expect(fetchSpy.mock.calls.length).toBe(calls);
+    authorized = true;
+    fireEvent.click(screen.getByRole('button', { name: 'Resume polling' }));
+    await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+    expect(fetchSpy.mock.calls.length).toBeGreaterThan(calls);
+    expect(screen.queryByText(/Polling paused/)).toBeNull();
   });
 
   it('DD3: clicking Resume polling issues new requests and clears the paused state', async () => {
@@ -582,7 +615,7 @@ describe('trajectory act in place — slice 6 reusing existing panels', () => {
 
     const { container } = render(<BoardLens />);
 
-    await waitFor(() => expect(api.missionState).toHaveBeenCalledWith('m-q'));
+    await waitFor(() => expect(api.missionState).toHaveBeenCalledWith('m-q', { tokenGate: false }));
 
     const cases: Array<{ kind: string; missionId: string; heading: string }> = [
       { kind: 'permission', missionId: 'm-perm', heading: 'One-call permission' },
@@ -674,7 +707,7 @@ describe('trajectory act in place — slice 6 reusing existing panels', () => {
     });
 
     const { container } = render(<BoardLens />);
-    await waitFor(() => expect(api.missionState).toHaveBeenCalledWith('m-b'));
+    await waitFor(() => expect(api.missionState).toHaveBeenCalledWith('m-b', { tokenGate: false }));
 
     const items = container.querySelectorAll('.trajectory-board-ask-item[data-ask-kind="grant"]');
     expect(items).toHaveLength(2);
@@ -786,6 +819,9 @@ describe('trajectory act in place — slice 6 reusing existing panels', () => {
   it('advances nowMs during list refreshes even when zero missions are running (KRZ-H9)', async () => {
     vi.useFakeTimers();
     vi.setSystemTime(NOW_MS);
+    // Test the list clock alone. Each poll redraws the canvas synchronously.
+    // Rendering 6,000 intervening animation frames obscures that behaviour.
+    vi.spyOn(window, 'requestAnimationFrame').mockReturnValue(1);
 
     vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(
       () =>
@@ -853,10 +889,15 @@ describe('trajectory act in place — slice 6 reusing existing panels', () => {
       }),
     ];
 
-    // Advance 100s across 10 list-poll ticks with zero running missions -> nowMs advances, craft finishes lift
+    // Commit the transition at the first poll before advancing past its end.
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(100_000);
+      await vi.advanceTimersByTimeAsync(10_000);
     });
+    expect(loadMissionsSpy).toHaveBeenCalledTimes(2);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(90_000);
+    });
+    expect(loadMissionsSpy).toHaveBeenCalledTimes(11);
     expect(
       container.querySelector('.trajectory-board-chip[data-craft-key="mission-m-landed-fresh"]'),
     ).toBeNull();

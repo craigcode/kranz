@@ -207,8 +207,8 @@ pub(crate) fn from_run(
         duration_ms,
         stdout_tail,
         stderr_tail,
-        stdout_truncated,
-        stderr_truncated,
+        stdout_truncated: stdout_truncated || run.capture[0].summary_truncated,
+        stderr_truncated: stderr_truncated || run.capture[1].summary_truncated,
         failure_digest,
         artefact_ref: None,
     }
@@ -253,6 +253,7 @@ mod tests {
             could_not_start: None,
             stdout_tail: String::new(),
             stderr_tail: String::new(),
+            capture: Default::default(),
             stdout_long_tail: String::new(),
             stderr_long_tail: String::new(),
             duration: Duration::from_millis(100),

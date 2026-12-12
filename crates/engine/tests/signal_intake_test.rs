@@ -220,6 +220,12 @@ fn slice_2_ledger_mac_high_water_scrubbing_and_rollback_detection() {
         SignalLedger::record_received(repo_root, "sentry", None, &oversized, None).unwrap_err();
     assert!(err.to_string().contains("256 KiB"));
 
+    let expands = format!("[{}]", vec![r#"{"cookie":0}"#; 13_000].join(","));
+    assert!(expands.len() < MAX_RAW_SIGNAL_BYTES);
+    let err = SignalLedger::record_received(repo_root, "sentry", None, expands.as_bytes(), None)
+        .unwrap_err();
+    assert!(err.to_string().contains("scrubbed signal"));
+
     // Record a Dropped entry (seq 2).
     let e2 = SignalLedger::record_dropped(repo_root, "sentry", "invalid_signature", None).unwrap();
     assert_eq!(e2.seq, 2);
@@ -296,7 +302,14 @@ fn slice_3_4_5_7_8_end_to_end_sentry_signal_triage_proposal_consent_and_metrics(
     let mut replay = ReplayCache::default();
 
     let mut project_map = BTreeMap::new();
-    project_map.insert("kranz".to_string(), "kranz".to_string());
+    project_map.insert(
+        "kranz".to_string(),
+        repo_root
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned(),
+    );
     let cfg = SignalsConfig {
         project_map,
         dedupe_window_secs: 3600,
@@ -359,17 +372,19 @@ fn slice_3_4_5_7_8_end_to_end_sentry_signal_triage_proposal_consent_and_metrics(
         &mut replay,
     )
     .unwrap();
-    match repeat_res {
+    let repeat_id = match repeat_res {
         IngestResult::Proposed(prop) => {
             assert!(!prop.created);
             assert_eq!(prop.ticket_slug, slug);
             assert_eq!(prop.dedupe_count, 2);
+            prop.signal_id
         }
         other => panic!("expected deduplicated Proposed, got {other:?}"),
-    }
+    };
 
     // Verify proposal frontmatter and that unconsented proposals are blocked from execution.
     let ticket = Ticket::load(&Ticket::md_path(repo_root, &slug)).unwrap();
+    assert_ne!(ticket.signal.as_deref(), Some(repeat_id.as_str()));
     assert!(ticket.is_unconsented_signal_proposal());
     assert!(ticket.ensure_signal_consented().is_err());
     assert_eq!(ticket.traced_from_mission, None);
@@ -388,15 +403,17 @@ fn slice_3_4_5_7_8_end_to_end_sentry_signal_triage_proposal_consent_and_metrics(
     assert_eq!(metrics_before.false_greens.false_greens, 0);
     assert!(metrics_before.false_greens.traced_defects.is_empty());
 
-    // Operator consents and confirms `m-a1b2c3` as `traced-from-mission`.
+    // The repeated delivery id returned to the operator must resolve to
+    // the original proposal, including the id used during admission.
     let consent = consent_signal_proposal(
         repo_root,
-        &slug,
+        &repeat_id,
         "operator:alice",
         Some("m-a1b2c3"),
         Some("m-draft1"),
     )
     .unwrap();
+    assert_eq!(Some(&consent.signal_id), ticket.signal.as_ref());
     assert_eq!(
         consent.confirmed_traced_mission.as_deref(),
         Some("m-a1b2c3")
@@ -404,6 +421,7 @@ fn slice_3_4_5_7_8_end_to_end_sentry_signal_triage_proposal_consent_and_metrics(
     let refreshed = Ticket::load(&Ticket::md_path(repo_root, &slug)).unwrap();
     assert!(!refreshed.is_unconsented_signal_proposal());
     refreshed.ensure_signal_consented().unwrap();
+    refreshed.ensure_recorded_signal_consent(repo_root).unwrap();
     assert_eq!(refreshed.traced_from_mission.as_deref(), Some("m-a1b2c3"));
 
     // Now the confirmed candidate appears in false-green escalation metrics!
@@ -421,6 +439,69 @@ fn slice_3_4_5_7_8_end_to_end_sentry_signal_triage_proposal_consent_and_metrics(
         .signal_consent_latency
         .expect("signal consent latency present");
     assert_eq!(latency.total_decided, 1);
+}
+
+#[test]
+fn concurrent_sentry_deliveries_share_replay_checks_and_one_proposal() {
+    let tmp = init_test_repo();
+    let root = tmp.path();
+    let cfg = SignalsConfig {
+        project_map: BTreeMap::from([(
+            "sample".into(),
+            root.file_name().unwrap().to_string_lossy().into_owned(),
+        )]),
+        ..Default::default()
+    };
+    let dummy_key = "dummy-sentry-placeholder";
+    let source = SentrySignalSource::new(SentryConfig {
+        secret: Some(dummy_key.to_string()),
+        ..Default::default()
+    });
+    let now = Utc::now();
+    let replay = ReplayCache::default();
+    let start = std::sync::Barrier::new(5);
+    let results = std::thread::scope(|scope| {
+        let tasks: Vec<_> = [0, 0, 1, 2, 3].into_iter().map(|marker| {
+            let (cfg, source, start) = (&cfg, &source, &start);
+            let mut cache = replay.clone();
+            scope.spawn(move || {
+                let body = serde_json::to_vec(&serde_json::json!({
+                    "action": "created", "marker": marker,
+                    "data": {"issue": {"id": "1", "shortId": "SAMPLE-1", "level": "error", "project": {"slug":"sample"}}}
+                })).unwrap();
+                let headers = BTreeMap::from([
+                    ("sentry-hook-signature".into(), SentrySignalSource::sign_body(dummy_key, &body)),
+                    ("sentry-hook-timestamp".into(), now.timestamp().to_string()),
+                ]);
+                start.wait();
+                ingest_verified_signal(root, source, &headers, &body, cfg, now, &mut cache).unwrap()
+            })
+        }).collect();
+        tasks
+            .into_iter()
+            .map(|task| task.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    let mut counts = Vec::new();
+    let mut created = 0;
+    for result in results {
+        match result {
+            IngestResult::Proposed(proposal) => {
+                counts.push(proposal.dedupe_count);
+                created += usize::from(proposal.created);
+            }
+            IngestResult::Dropped {
+                reason: DropReason::ReplayedDelivery,
+            } => {}
+            other => panic!("unexpected intake outcome: {other:?}"),
+        }
+    }
+    counts.sort_unstable();
+    assert_eq!(counts, [1, 2, 3, 4]);
+    assert_eq!(created, 1);
+    let tickets = Ticket::list(root);
+    assert_eq!(tickets.len(), 1);
+    assert!(tickets[0].context.contains("Occurrences: 4"));
 }
 
 #[test]
@@ -659,4 +740,101 @@ async fn slice_9_write_back_idempotency_and_crash_recovery() {
     assert!(get_count.load(Ordering::SeqCst) >= 1);
 
     server_handle.abort();
+}
+
+#[tokio::test]
+async fn failed_consent_append_does_not_admit_a_proposal_and_retry_is_idempotent() {
+    use kranz_engine::deps::approve_reviewed_ticket;
+    use kranz_engine::queue::{self, enqueue, QueueEntry};
+    use kranz_engine::ticket::TicketState;
+    use kranz_engine::work::drain_queue_with_probe;
+
+    let tmp = init_test_repo();
+    let repo = tmp.path();
+    let slug = "signal-sample";
+    let entry = QueueEntry {
+        mission_id: "m-sample".into(),
+        ticket_slug: Some(slug.into()),
+        priority: 1,
+        seq: 0,
+    };
+    // Simulate a stale queued item that predates the admission check.
+    enqueue(repo, entry.clone()).unwrap();
+    std::fs::create_dir_all(Ticket::tickets_dir(repo)).unwrap();
+    let md = Ticket::md_path(repo, slug);
+    std::fs::write(&md, "---\nsignal: sig-sample\nsignal-proposal: unconsented\n---\n# Sample\n\n## Goal\nFix sample\n").unwrap();
+    let ledger = SignalLedger::ledger_path(repo);
+    std::fs::create_dir_all(&ledger).unwrap();
+    assert!(consent_signal_proposal(repo, slug, "operator:first", None, None).is_err());
+    assert!(Ticket::load(&md).unwrap().is_unconsented_signal_proposal());
+    std::fs::remove_dir(&ledger).unwrap();
+
+    // Even a legacy projection written before a failed append cannot authorize work.
+    Ticket::mark_signal_consented(repo, slug).unwrap();
+    assert!(Ticket::load(&md)
+        .unwrap()
+        .ensure_recorded_signal_consent(repo)
+        .is_err());
+    assert!(Scheduler::find_due_tickets(repo, Utc::now()).is_empty());
+    assert!(enqueue(repo, entry.clone()).is_err());
+
+    Ticket::record_mission(repo, slug, &entry.mission_id).unwrap();
+    Ticket::write_state(repo, slug, TicketState::Queued, None).unwrap();
+    let drain = || {
+        drain_queue_with_probe(
+            repo,
+            true,
+            |_| async { panic!("unverified signal reached execution") },
+            |_, _| panic!("unverified signal reached readiness"),
+        )
+    };
+    // A ledger I/O error must leave the work queued for recovery.
+    std::fs::create_dir(&ledger).unwrap();
+    assert!(drain().await.is_err());
+    assert!(queue::contains(repo, &entry.mission_id));
+    assert_eq!(Ticket::read_state(repo, slug), TicketState::Queued);
+    std::fs::remove_dir(&ledger).unwrap();
+
+    // Likewise if the Parked status cannot be written.
+    let status = md.with_extension("status");
+    let saved = std::fs::read(&status).unwrap();
+    std::fs::remove_file(&status).unwrap();
+    std::fs::create_dir(&status).unwrap();
+    assert!(
+        drain().await.is_err(),
+        "parking must surface a failed status write"
+    );
+    assert!(queue::contains(repo, &entry.mission_id));
+    std::fs::remove_dir(&status).unwrap();
+    std::fs::write(&status, saved).unwrap();
+
+    let report = drain().await.unwrap();
+    assert_eq!(report.parked, ["m-sample"]);
+    assert!(report.skipped.is_empty());
+    assert!(!queue::contains(repo, &entry.mission_id));
+    assert_eq!(Ticket::read_state(repo, slug), TicketState::Parked);
+    assert!(std::fs::read_to_string(&status)
+        .unwrap()
+        .contains("signal consent required"));
+    assert!(approve_reviewed_ticket(repo, slug, Some(&entry.mission_id), true).is_err());
+
+    consent_signal_proposal(repo, slug, "operator:first", None, None).unwrap();
+    let second = consent_signal_proposal(repo, slug, "operator:second", None, None).unwrap();
+    assert_eq!(second.actor, "operator:first");
+    let records = SignalLedger::read_entries(repo).unwrap();
+    assert_eq!(
+        records
+            .iter()
+            .filter(|e| matches!(e.record, SignalRecordKind::Consented { .. }))
+            .count(),
+        1
+    );
+    Ticket::load(&md)
+        .unwrap()
+        .ensure_recorded_signal_consent(repo)
+        .unwrap();
+    let approved = approve_reviewed_ticket(repo, slug, Some(&entry.mission_id), false).unwrap();
+    assert_eq!(approved.mission_id, entry.mission_id);
+    assert!(queue::contains(repo, &entry.mission_id));
+    assert_eq!(Ticket::read_state(repo, slug), TicketState::Queued);
 }

@@ -16,7 +16,7 @@ pub(crate) struct ReadWork {
 }
 
 impl ReadWork {
-    fn new(capacity: usize) -> Self {
+    pub(crate) fn new(capacity: usize) -> Self {
         Self {
             permits: Arc::new(Semaphore::new(capacity)),
         }
@@ -33,7 +33,7 @@ impl ReadWork {
             .try_acquire_owned()
             .map_err(|_| ApiError {
                 status: StatusCode::SERVICE_UNAVAILABLE,
-                message: "repository readers are busy; retry shortly".into(),
+                message: "repository workers are busy; retry shortly".into(),
                 code: None,
             })?;
         tokio::task::spawn_blocking(move || {
@@ -41,13 +41,44 @@ impl ReadWork {
             work()
         })
         .await
-        .map_err(|error| ApiError::internal(format!("repository reader failed: {error}")))?
+        .map_err(|error| ApiError::internal(format!("repository worker failed: {error}")))?
     }
 }
 
 impl Default for ReadWork {
     fn default() -> Self {
         Self::new(MAX_READ_WORK)
+    }
+}
+
+// Separate budgets keep slow mutations and WebSocket pollers from taking
+// the last REST reader. Both URL aliases clone the same per-repository pools.
+#[derive(Clone, Default)]
+pub(crate) struct RepoWork {
+    pub reads: ReadWork,
+    pub writes: WriteWork,
+    pub live: crate::ws::LiveWork,
+}
+
+#[derive(Clone)]
+pub(crate) struct WriteWork {
+    mutations: ReadWork,
+    pub(crate) handoffs: ReadWork,
+}
+
+impl Default for WriteWork {
+    fn default() -> Self {
+        Self {
+            mutations: ReadWork::new(4),
+            handoffs: ReadWork::new(2),
+        }
+    }
+}
+
+impl std::ops::Deref for WriteWork {
+    type Target = ReadWork;
+    fn deref(&self) -> &Self::Target {
+        &self.mutations
     }
 }
 

@@ -98,16 +98,9 @@ impl fmt::Debug for HooksConfig {
     }
 }
 
-/// Read the `hooks` key out of the same layered config files
-/// ([`config::load`] reads): defaults, then the global file, then the project
-/// file, later layers winning key-wise. Files without a `hooks` key are
-/// skipped; a present-but-invalid `hooks` value is a config error naming the
-/// layer. Absent everywhere ⇒ [`HooksConfig::default`] (no secret ⇒ the
-/// caller refuses closed).
-///
-/// `hooks.autoQueue` is the one operator-only key: the project layer setting
-/// it is a config error, the same refusal `config::load` gives its
-/// operator-only keys.
+/// GitHub verification and consent settings come from the global operator
+/// file. A canonical repository path in hooksByRepository overrides global
+/// defaults. Projects may only reduce their CI drafting budget.
 pub fn load_hooks(repo_root: &Path) -> Result<HooksConfig> {
     let mut layers: Vec<(std::path::PathBuf, bool)> = Vec::new();
     if let Some(global) = paths::global_config() {
@@ -133,14 +126,12 @@ pub fn load_hooks(repo_root: &Path) -> Result<HooksConfig> {
                 path.display()
             ))
         })?;
+        if project_layer {
+            config::check_project_layer_keys(&value, &serde_json::json!({}), &path)?;
+        }
         if let Some(hooks) = value.get("hooks") {
-            if project_layer && hooks.get("autoQueue").is_some() {
-                return Err(EngineError::Config(format!(
-                    "{}: the project config layer may not set \"hooks.autoQueue\" — it lets a \
-                     remote comment queue a plan nobody reviewed locally. Operator-only keys \
-                     are settable from the global layer (~/.kranz/config.json) only.",
-                    path.display()
-                )));
+            if !hooks.is_object() {
+                return Err(EngineError::Config("hooks must be an object".into()));
             }
             if project_layer {
                 let ceiling = merged
@@ -161,10 +152,38 @@ pub fn load_hooks(repo_root: &Path) -> Result<HooksConfig> {
             }
             config::deep_merge(&mut merged, hooks);
         }
+        if !project_layer {
+            if let Some(entries) = value.get("hooksByRepository") {
+                let entries = entries.as_object().ok_or_else(|| {
+                    EngineError::Config("hooksByRepository must be an object".into())
+                })?;
+                let root = repo_root.canonicalize()?;
+                let key = root.to_str().ok_or_else(|| {
+                    EngineError::Config("hook repository path must be UTF-8".into())
+                })?;
+                if let Some(repo) = entries.get(key) {
+                    if !repo.is_object() {
+                        return Err(EngineError::Config(
+                            "repository hooks must be an object".into(),
+                        ));
+                    }
+                    config::deep_merge(&mut merged, repo);
+                }
+            }
+        }
     }
 
-    serde_json::from_value(merged)
-        .map_err(|e| EngineError::Config(format!("hooks configuration does not deserialize: {e}")))
+    let cfg: HooksConfig = serde_json::from_value(merged)
+        .map_err(|_| EngineError::Config("hooks configuration does not deserialize".into()))?;
+    if cfg.fix_label.trim().is_empty()
+        || cfg.queue_label.trim().is_empty()
+        || cfg.secret.as_deref().is_some_and(|s| s.trim().is_empty())
+    {
+        return Err(EngineError::Config(
+            "hook labels and configured secret must be nonblank".into(),
+        ));
+    }
+    Ok(cfg)
 }
 
 // ---------------------------------------------------------------------------
@@ -428,6 +447,9 @@ fn parse_comment(event: &str, payload: &Value, cfg: &HooksConfig) -> Option<Trig
         return None;
     }
     let body = payload.pointer("/comment/body")?.as_str()?;
+    if cfg.queue_label.trim().is_empty() || cfg.fix_label.trim().is_empty() {
+        return None;
+    }
     let consent = if body.contains(&cfg.queue_label) {
         if cfg.auto_queue {
             Consent::PreConsentedQueue
@@ -533,37 +555,68 @@ pub fn trigger_slug(kind: TriggerKind, dedup_id: &str) -> String {
 /// `cfg.ci_drafts_per_hour` `trigger-ci-*` tickets were written in the last
 /// hour (audit M23). A ticket that already exists for this trigger is a
 /// duplicate, not a new draft, so it is always allowed through to be
-/// reported as one. An unreadable tickets directory counts as no tickets.
+/// reported as one. This advisory check fails closed on I/O errors. Hook
+/// handlers must use [`reserve_trigger_ticket`] to include creation under lock.
 pub fn ci_draft_allowed(repo_root: &Path, trigger: &Trigger, cfg: &HooksConfig) -> bool {
+    check_ci_draft_allowed(repo_root, trigger, cfg).unwrap_or(false)
+}
+
+fn check_ci_draft_allowed(repo_root: &Path, trigger: &Trigger, cfg: &HooksConfig) -> Result<bool> {
+    use std::io::ErrorKind;
     if trigger.kind != TriggerKind::CiFailure {
-        return true;
+        return Ok(true);
     }
     let slug = trigger_slug(trigger.kind, &trigger.dedup_id);
-    if std::fs::symlink_metadata(Ticket::md_path(repo_root, &slug)).is_ok() {
-        return true;
+    match std::fs::symlink_metadata(Ticket::md_path(repo_root, &slug)) {
+        Ok(_) => return Ok(true),
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
     }
+    let entries = match std::fs::read_dir(Ticket::tickets_dir(repo_root)) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(cfg.ci_drafts_per_hour > 0),
+        Err(e) => return Err(e.into()),
+    };
     let hour = std::time::Duration::from_secs(3600);
-    let recent = std::fs::read_dir(Ticket::tickets_dir(repo_root))
-        .map(|entries| {
-            entries
-                .flatten()
-                .filter(|entry| {
-                    entry.file_name().to_str().is_some_and(|name| {
-                        name.starts_with("trigger-ci-") && name.ends_with(".md")
-                    })
-                })
-                .filter(|entry| {
-                    entry
-                        .metadata()
-                        .and_then(|meta| meta.modified())
-                        .ok()
-                        .and_then(|at| at.elapsed().ok())
-                        .is_none_or(|age| age < hour)
-                })
-                .count()
-        })
-        .unwrap_or(0);
-    recent < cfg.ci_drafts_per_hour as usize
+    let mut recent = 0;
+    for entry in entries {
+        let entry = entry?;
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with("trigger-ci-") && name.ends_with(".md"))
+            && entry.metadata()?.modified()?.elapsed().unwrap_or_default() < hour
+        {
+            recent += 1;
+        }
+    }
+    Ok(recent < cfg.ci_drafts_per_hour as usize)
+}
+
+/// Serialize CI budget checks and ticket creation across all processes
+/// serving this repository. None indicates the hourly limit was reached.
+pub fn reserve_trigger_ticket(
+    repo_root: &Path,
+    trigger: &Trigger,
+    cfg: &HooksConfig,
+) -> Result<Option<TriggerDraft>> {
+    if trigger.kind != TriggerKind::CiFailure {
+        return draft_trigger_ticket(repo_root, trigger).map(Some);
+    }
+    let repo = cap_std::fs::Dir::open_ambient_dir(repo_root, cap_std::ambient_authority())?;
+    let kranz = crate::paths::open_real_subdir(&repo, ".kranz", &repo_root.join(".kranz"), true)?;
+    let tickets =
+        crate::paths::open_real_subdir(&kranz, "tickets", &Ticket::tickets_dir(repo_root), true)?;
+    // A dot-prefixed name cannot collide with a valid ticket's status.
+    let _guard = crate::paths::acquire_runtime_lock(
+        &tickets,
+        ".ci-drafts.status",
+        std::time::Duration::from_secs(10),
+    )?;
+    if !check_ci_draft_allowed(repo_root, trigger, cfg)? {
+        return Ok(None);
+    }
+    draft_trigger_ticket(repo_root, trigger).map(Some)
 }
 
 /// Write the trigger's ticket, deduped by slug: an existing ticket file for

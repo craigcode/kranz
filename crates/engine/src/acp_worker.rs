@@ -1211,7 +1211,13 @@ pub(crate) async fn docker_client_for_egress(
         return Ok(host.client);
     }
     let docker = crate::acp_container::trusted_control_program(&sandbox.inputs, "docker")?;
-    crate::gate_evaluation::subprocess::DockerEvaluator::new(&docker).map_err(EngineError::Backend)
+    let mut client = crate::gate_evaluation::subprocess::DockerEvaluator::new(&docker)
+        .map_err(EngineError::Backend)?;
+    client
+        .freeze_context()
+        .await
+        .map_err(EngineError::Backend)?;
+    Ok(client)
 }
 
 #[cfg(test)]

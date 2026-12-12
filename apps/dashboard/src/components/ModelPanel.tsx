@@ -2,7 +2,7 @@
 // Clicking a row opens a small inline editor that POSTs a config-change
 // control command (applies to the NEXT spawn — the engine emits config.changed).
 
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import { useKranzStore } from '../lib/store';
 import {
   BACKEND_OPTIONS,
@@ -48,33 +48,15 @@ function RoleEditor(props: {
   onApply: (selection: RoleSelectionPatch) => void;
   onCancel: () => void;
 }) {
-  const [backend, setBackend] = useState<AgentBackend>(props.config.backend ?? 'claude');
-  const [model, setModel] = useState(props.config.model);
-  const [effort, setEffort] = useState(props.config.reasoningEffort);
-  const [allowBelowDefaultWorkerModel, setAllowBelowDefaultWorkerModel] = useState(
-    props.allowBelowDefaultWorkerModel,
-  );
-  const [touched, setTouched] = useState({
-    backend: false,
-    model: false,
-    effort: false,
-    allowBelowDefaultWorkerModel: false,
-  });
-  useEffect(() => {
-    if (!touched.backend) setBackend(props.config.backend ?? 'claude');
-  }, [props.config.backend, touched.backend]);
-  useEffect(() => {
-    if (!touched.model) setModel(props.config.model);
-  }, [props.config.model, touched.model]);
-  useEffect(() => {
-    if (!touched.effort) setEffort(props.config.reasoningEffort);
-  }, [props.config.reasoningEffort, touched.effort]);
-  useEffect(() => {
-    if (!touched.allowBelowDefaultWorkerModel) {
-      setAllowBelowDefaultWorkerModel(props.allowBelowDefaultWorkerModel);
-    }
-  }, [props.allowBelowDefaultWorkerModel, touched.allowBelowDefaultWorkerModel]);
-  const hasChanges = Object.values(touched).some(Boolean);
+  // Untouched fields follow incoming config changes. Only explicit edits
+  // belong in the patch, including an explicit false for the worker opt-in.
+  const [changes, setChanges] = useState<RoleSelectionPatch>({});
+  const backend = changes.backend ?? props.config.backend ?? 'claude';
+  const model = changes.model ?? props.config.model;
+  const effort = changes.effort ?? props.config.reasoningEffort;
+  const allowBelowDefaultWorkerModel =
+    changes.allowBelowDefaultWorkerModel ?? props.allowBelowDefaultWorkerModel;
+  const hasChanges = Object.keys(changes).length > 0;
   return (
     <div className="role-editor">
       <label className="role-editor-field">
@@ -82,8 +64,7 @@ function RoleEditor(props: {
         <select
           value={backend}
           onChange={(e) => {
-            setBackend(e.target.value as AgentBackend);
-            setTouched((current) => ({ ...current, backend: true }));
+            setChanges({ ...changes, backend: e.target.value as AgentBackend });
           }}
           aria-label={`${props.label} backend`}
         >
@@ -102,8 +83,7 @@ function RoleEditor(props: {
           value={model}
           placeholder={MODEL_PLACEHOLDERS[backend]}
           onChange={(e) => {
-            setModel(e.target.value);
-            setTouched((current) => ({ ...current, model: true }));
+            setChanges({ ...changes, model: e.target.value });
           }}
           aria-label={`${props.label} model`}
         />
@@ -113,8 +93,7 @@ function RoleEditor(props: {
         <select
           value={effort}
           onChange={(e) => {
-            setEffort(e.target.value);
-            setTouched((current) => ({ ...current, effort: true }));
+            setChanges({ ...changes, effort: e.target.value });
           }}
           aria-label={`${props.label} reasoning effort`}
         >
@@ -131,11 +110,7 @@ function RoleEditor(props: {
             type="checkbox"
             checked={allowBelowDefaultWorkerModel}
             onChange={(e) => {
-              setAllowBelowDefaultWorkerModel(e.target.checked);
-              setTouched((current) => ({
-                ...current,
-                allowBelowDefaultWorkerModel: true,
-              }));
+              setChanges({ ...changes, allowBelowDefaultWorkerModel: e.target.checked });
             }}
           />
           allow a below-default worker model for this mission
@@ -149,15 +124,11 @@ function RoleEditor(props: {
         <button
           type="button"
           className="btn-small btn-primary"
-          disabled={!hasChanges || (touched.model && model.trim() === '') || props.applying}
+          disabled={!hasChanges || (changes.model !== undefined && model.trim() === '') || props.applying}
           onClick={() =>
             props.onApply({
-              ...(touched.backend ? { backend } : {}),
-              ...(touched.model ? { model: model.trim() } : {}),
-              ...(touched.effort ? { effort } : {}),
-              ...(touched.allowBelowDefaultWorkerModel
-                ? { allowBelowDefaultWorkerModel }
-                : {}),
+              ...changes,
+              ...(changes.model !== undefined ? { model: model.trim() } : {}),
             })
           }
         >
@@ -170,17 +141,15 @@ function RoleEditor(props: {
 
 export function ModelPanel() {
   const missionId = useKranzStore((s) => s.missionId);
+  return <MissionModels key={missionId} missionId={missionId} />;
+}
+
+function MissionModels({ missionId }: { missionId: string | null }) {
   const config = useKranzStore((s) => s.state?.config ?? null);
   const sendControl = useKranzStore((s) => s.sendControl);
   const [editing, setEditing] = useState<ConfigRoleKey | null>(null);
   const [applying, setApplying] = useState<ConfigRoleKey | null>(null);
   const [notice, setNotice] = useState<{ kind: 'ok' | 'error'; text: string } | null>(null);
-
-  useEffect(() => {
-    setEditing(null);
-    setApplying(null);
-    setNotice(null);
-  }, [missionId]);
 
   if (!config) {
     return (

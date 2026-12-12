@@ -99,7 +99,11 @@ impl MissionEngine {
         // against its own FIRST parent (`commit_changed_paths`), never the
         // previous range entry — chaining interleaves merge parents and can
         // fail a genuine meta commit's path check, inflating the count.
-        let commits = self.active_repo().commits_between(&base, "HEAD")?;
+        let reviewed_checkout =
+            validator_integrity::CheckoutFingerprint::capture(self.active_repo())?;
+        let commits = self
+            .active_repo()
+            .commits_between(&base, &reviewed_checkout.head)?;
         let gate_mission_id = self.state.mission.id.clone();
         let mut non_meta_commit_count = 0usize;
         // The union of paths the mission diff touches — the `whenPaths`
@@ -148,7 +152,9 @@ impl MissionEngine {
         // add-then-revert pair cancels out, and drop mission-record paths
         // (plan.json, plan.md, revised-plan.md, research.md, report.md,
         // .kranz/missions/index.md) before judging emptiness.
-        let net_changed_paths = self.active_repo().changed_paths(&base, "HEAD")?;
+        let net_changed_paths = self
+            .active_repo()
+            .changed_paths(&base, &reviewed_checkout.head)?;
         let net_non_record_paths = net_changed_paths
             .iter()
             .filter(|path| !contract_sweep::is_mission_record_path(&gate_mission_id, path))
@@ -170,14 +176,7 @@ impl MissionEngine {
         if !self.check_completion_review(None)? {
             return Ok(Some(MissionStatus::Blocked));
         }
-        let reviewed_checkout = self
-            .state
-            .mission
-            .reviewer_independence
-            .filter(|policy| !policy.is_empty())
-            .map(|_| validator_integrity::CheckoutFingerprint::capture(self.active_repo()))
-            .transpose()?;
-        if !self.check_final_review_checkout(reviewed_checkout.as_ref())? {
+        if !self.check_final_review_checkout(&reviewed_checkout)? {
             return Ok(Some(MissionStatus::Blocked));
         }
 
@@ -348,6 +347,10 @@ impl MissionEngine {
                 return Err(error);
             }
 
+            gate_sandbox.check_cleanup()?;
+            if !self.verify_after_gate(&reviewed_checkout, &mut gate_sandbox)? {
+                return Ok(Some(MissionStatus::Blocked));
+            }
             let command_outcome = Some(crate::command_output::command_outcome(
                 &run,
                 limit.secs,
@@ -588,6 +591,10 @@ impl MissionEngine {
             }
             let (ok, output) =
                 run_shell_command_sandboxed(&gate_root, &decl.command, &env, &gate_sandbox).await;
+            gate_sandbox.check_cleanup()?;
+            if !self.verify_after_gate(&reviewed_checkout, &mut gate_sandbox)? {
+                return Ok(Some(MissionStatus::Blocked));
+            }
             let rule_ids = gate_rule_ids.remove(&decl.id).unwrap_or_default();
             pack_gates.push(
                 crate::pack::PackGate::from_run(&decl.id, &decl.command, ok, output)
@@ -859,58 +866,15 @@ impl MissionEngine {
                     pty_assertion_ids.join(", ")
                 )),
             )?;
-            // Vacuous-green backstop (ticket pty-script-skip-vacuous-green):
-            // "their last round verdict stands" is only honest when a
-            // verdict EXISTS. A declared pty-script whose session SKIPPED
-            // every round (this host cannot drive a pty) has no
-            // validation.pty.transcript event in the log — the declared
-            // functional validation never executed, so the gate must not
-            // green on that silence. The finding carries the
-            // command-assertion class: non-waivable, escalatable to the
-            // operator as author-broken, exactly like a failed command
-            // assertion.
+            // Missing evidence in the current round is non-waivable, even
+            // if the same assertion passed against an earlier candidate.
             self.log.flush()?;
             let events = EventLog::read_events(self.log.events_path())?;
             for assertion in unexecuted_pty_assertions(&contract, &events) {
-                findings.push(Finding {
-                    command_outcome: None,
-                    subject: assertion.id.clone(),
-                    severity: "critical".to_string(),
-                    evidence: format!(
-                        "declared pty-script assertion `{}` has no validation.pty.transcript \
-                         verdict in the mission log: it never executed in any validation \
-                         round (this host cannot drive a pty session — the round's evidence \
-                         block carries the SKIP as a FAIL line naming the reason — or its \
-                         transcript artifact could not be written), so the declared \
-                         functional validation never ran",
-                        assertion.id
-                    ),
-                    suggested_fix: "run the mission on a unix host that can drive pty \
-                        sessions, or drop the pty-script assertion from the validation \
-                        contract"
-                        .to_string(),
-                    class: "command-assertion".to_string(),
-                    rule: None,
-                });
+                findings.push(pty_finding(assertion, true));
             }
-            // "Their last round verdict stands" is enforced here, not left to
-            // the validator that read the FAIL line (audit M8): an assertion
-            // whose most recent session failed fails the gate like a failed
-            // command assertion.
             for assertion in failed_pty_assertions(&contract, &events) {
-                findings.push(Finding {
-                    command_outcome: None,
-                    subject: assertion.id.clone(),
-                    severity: "critical".to_string(),
-                    evidence: format!(
-                        "declared pty-script assertion `{}` failed in its most recent session                          (the latest validation.pty.transcript verdict for it is not PASS; the                          transcript is referenced from that event)",
-                        assertion.id
-                    ),
-                    suggested_fix: "make the terminal session meet the scripted expectations;                         the next validation round drives it again"
-                        .to_string(),
-                    class: "command-assertion".to_string(),
-                    rule: None,
-                });
+                findings.push(pty_finding(assertion, false));
             }
         }
 
@@ -923,12 +887,12 @@ impl MissionEngine {
             findings.extend(box_future(|| self.judge_contract_assertions(&judgement)).await?);
         }
 
-        if !self.check_final_review_checkout(reviewed_checkout.as_ref())? {
+        if !self.check_final_review_checkout(&reviewed_checkout)? {
             return Ok(Some(MissionStatus::Blocked));
         }
 
         if findings.is_empty() {
-            return box_future(|| self.complete_mission(reviewed_checkout.as_ref()))
+            return box_future(|| self.complete_mission(&reviewed_checkout))
                 .await
                 .map(Some);
         }
@@ -1036,7 +1000,7 @@ impl MissionEngine {
                 self.emit_waive_decision(&waived)?;
                 // Report AFTER the waive decision (so the gate waiver is in
                 // the replayed history) and BEFORE mission.completed.
-                box_future(|| self.complete_mission(reviewed_checkout.as_ref()))
+                box_future(|| self.complete_mission(&reviewed_checkout))
                     .await
                     .map(Some)
             }
@@ -1133,15 +1097,26 @@ impl MissionEngine {
     // Completion report (roadmap M1)
     // -----------------------------------------------------------------------
 
+    // Do not let one command alter the input to the next, even if a later
+    // command would restore the checkout before the final fingerprint.
+    fn verify_after_gate(
+        &mut self,
+        before: &validator_integrity::CheckoutFingerprint,
+        sandbox: &mut crate::command_exec::GateSandbox,
+    ) -> Result<bool> {
+        let verified = self.check_final_review_checkout(before);
+        if !matches!(verified, Ok(true)) {
+            sandbox.cleanup()?;
+        }
+        verified
+    }
+
     /// Require final gates and lesson preparation to preserve the reviewed
     /// checkpoint. Any drift starts a fresh, durable validation epoch.
     fn check_final_review_checkout(
         &mut self,
-        before: Option<&validator_integrity::CheckoutFingerprint>,
+        before: &validator_integrity::CheckoutFingerprint,
     ) -> Result<bool> {
-        let Some(before) = before else {
-            return Ok(true);
-        };
         // Worker checkpoints commit their retained work. A clean baseline is
         // necessary: status lines cannot distinguish two edits to the same
         // already-dirty path, and uncommitted work has no commit identity.
@@ -1160,12 +1135,17 @@ impl MissionEngine {
                 Err(error) => format!("cannot verify checkout identity: {error}"),
             }
         };
+        self.block_final_drift(detail)?;
+        Ok(false)
+    }
+
+    fn block_final_drift(&mut self, detail: String) -> Result<()> {
         let milestone_id = self
             .state
             .mission
             .milestones
             .last()
-            .expect("final validation has a milestone")
+            .ok_or_else(|| EngineError::InvalidState("no final milestone".into()))?
             .id
             .clone();
         // Start a new review epoch before parking. This survives resume and
@@ -1174,13 +1154,23 @@ impl MissionEngine {
         self.emit(EventKind::MilestoneValidating {
             milestone_id: milestone_id.clone(),
         })?;
-        self.block_reviewer_independence(
-            &milestone_id,
-            format!(
-                "final validation changed the reviewed checkout ({detail}); rerun required review"
-            ),
-        )?;
-        Ok(false)
+        let reason = format!(
+            "final validation changed the reviewed checkout ({detail}); rerun required review"
+        );
+        if self
+            .state
+            .mission
+            .reviewer_independence
+            .is_some_and(|policy| !policy.is_empty())
+        {
+            return self.block_reviewer_independence(&milestone_id, reason);
+        }
+        self.emit_decision(&reason, None)?;
+        self.emit(EventKind::MilestoneBlocked {
+            milestone_id,
+            block_context: Some(BlockContext::engine(BlockCause::ContractBug)),
+            reason,
+        })
     }
 
     /// Complete the mission: capture at most one cross-mission lesson, note
@@ -1195,7 +1185,7 @@ impl MissionEngine {
     /// completion of a mission that already passed its final gate.
     pub(super) async fn complete_mission(
         &mut self,
-        reviewed_checkout: Option<&validator_integrity::CheckoutFingerprint>,
+        reviewed_checkout: &validator_integrity::CheckoutFingerprint,
     ) -> Result<MissionStatus> {
         if !self.check_completion_review(None)?
             || !self.check_final_review_checkout(reviewed_checkout)?
@@ -1223,7 +1213,31 @@ impl MissionEngine {
             )?,
             None => self.emit_decision("no cross-mission lesson captured", None)?,
         }
+        // One engine-owned metadata commit may follow the verified source.
+        // Bind it to its single parent and the exact report/lesson paths.
+        let paths = self.active_paths();
+        let mut allowed = lesson_paths.clone().unwrap_or_default();
+        allowed.push(paths.report_file());
+        allowed.push(paths.missions_dir().join("index.md"));
         self.write_mission_report(lesson_paths);
+        let repo = self.active_repo();
+        let candidate = validator_integrity::CheckoutFingerprint::capture(repo)?;
+        let tip = &candidate.head;
+        let branch = &self.state.mission.mission_branch;
+        if repo.branch_tip(branch)? != *tip
+            || (tip != &reviewed_checkout.head
+                && (!repo.has_only_parent(tip, &reviewed_checkout.head)?
+                    || repo
+                        .changed_paths(&reviewed_checkout.head, tip)?
+                        .iter()
+                        .any(|path| !allowed.contains(&repo.root().join(path)))))
+            || !self.check_final_review_checkout(&candidate)?
+        {
+            if self.state.mission.status != MissionStatus::Blocked {
+                self.block_final_drift("unexpected report commit or mission branch".into())?;
+            }
+            return Ok(MissionStatus::Blocked);
+        }
         if !box_future(|| self.external_completion_checks(None)).await? {
             return Ok(MissionStatus::Blocked);
         }
@@ -1235,8 +1249,13 @@ impl MissionEngine {
         self.clear_open_questions("mission completed", |_| true)?;
         // Seal the commit the gates and validators accepted, so the merge can
         // refuse a mission branch that moves after this point.
-        let branch = self.state.mission.mission_branch.clone();
-        let tip = self.repo.branch_tip(&branch)?;
+        if !self.check_final_review_checkout(&candidate)? {
+            return Ok(MissionStatus::Blocked);
+        }
+        if self.repo.branch_tip(&self.state.mission.mission_branch)? != *tip {
+            self.block_final_drift("mission branch moved before sealing".into())?;
+            return Ok(MissionStatus::Blocked);
+        }
         self.emit_decision(
             &format!("{}{tip}", crate::merge::VALIDATED_TIP_DECISION),
             None,

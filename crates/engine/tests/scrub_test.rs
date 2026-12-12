@@ -333,9 +333,19 @@ config = {\"backend\":\"codex\",\"model\":\"gpt-5-codex\",\"sandbox\":{\"enforce
 
 #[test]
 fn ingest_scanner_leaves_committed_mission_reports_unchanged() {
+    kranz_engine::test_dirs::remove_git_config_at_exit();
     let started = Instant::now();
     let repo = workspace_root();
-    let reports = collect_named_files(&repo.join(".kranz").join("missions"), "report.md");
+    // Read the committed blobs directly. Runtime trees can contain large
+    // linked workspaces and are outside the scope of this assertion.
+    let git = kranz_engine::git_ops::GitRepo::open(&repo).unwrap();
+    let head = git.head_sha().unwrap();
+    let reports: Vec<_> = git
+        .ls_tree_recursive(&head, ".kranz/missions")
+        .unwrap()
+        .into_iter()
+        .filter(|entry| entry.path.ends_with("/report.md"))
+        .collect();
 
     assert!(
         reports.len() >= 5,
@@ -343,8 +353,9 @@ fn ingest_scanner_leaves_committed_mission_reports_unchanged() {
         reports.len()
     );
     for report in &reports {
-        let text = std::fs::read_to_string(report).expect("read committed report");
-        let location = rel_path(&repo, report);
+        assert!(matches!(report.mode.as_str(), "100644" | "100755"));
+        let location = report.path.clone();
+        let text = String::from_utf8(git.show_file(&head, &location).unwrap().unwrap()).unwrap();
         let findings = scan_text_at(&text, &location);
         assert!(
             findings.is_empty(),
@@ -758,9 +769,12 @@ fn collect_named_files(root: &Path, name: &str) -> Vec<PathBuf> {
         };
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.is_dir() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
                 walk(&path, name, out);
-            } else if path.file_name().and_then(|s| s.to_str()) == Some(name) {
+            } else if kind.is_file() && path.file_name().and_then(|s| s.to_str()) == Some(name) {
                 out.push(path);
             }
         }

@@ -38,6 +38,19 @@ describe('clearToken', () => {
 });
 
 describe('awaitToken on 401 rejection', () => {
+  it('removes obsolete requests without cancelling other waiters', async () => {
+    const first = new AbortController();
+    const second = new AbortController();
+    const a = awaitToken(first.signal);
+    const b = awaitToken(second.signal);
+    first.abort();
+    await expect(a).rejects.toMatchObject({ name: 'AbortError' });
+    expect(tokenGateSnapshot().needed).toBe(true);
+    second.abort();
+    await expect(b).rejects.toMatchObject({ name: 'AbortError' });
+    expect(tokenGateSnapshot().needed).toBe(false);
+  });
+
   it('clears a stale sessionStorage token so the next paste is required', async () => {
     setToken('stale-after-restart');
     expect(sessionStorage.getItem(STORAGE_KEY)).toBe('stale-after-restart');

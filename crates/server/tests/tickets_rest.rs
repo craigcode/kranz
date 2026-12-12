@@ -707,17 +707,21 @@ fn hosted_app_with_backend(
     token: &str,
 ) -> (
     axum::Router,
+    std::sync::Arc<kranz_server::MissionHost>,
     std::sync::Arc<kranz_engine::backend_mock::MockBackend>,
 ) {
     let mock = std::sync::Arc::new(kranz_engine::backend_mock::MockBackend::new());
     let backend: std::sync::Arc<dyn kranz_engine::backend::AgentBackend> = mock.clone();
-    let host = kranz_server::MissionHost::with_backend(repo.to_path_buf(), backend);
-    let app = kranz_server::router_with_host(
-        host,
+    let host = std::sync::Arc::new(kranz_server::MissionHost::with_backend(
+        repo.to_path_buf(),
+        backend,
+    ));
+    let app = kranz_server::router_with_shared_host(
+        host.clone(),
         None,
         kranz_server::MutationAuthority::new(token).unwrap(),
     );
-    (app, mock)
+    (app, host, mock)
 }
 
 /// Make `<root>/.kranz/config.json` a FIFO so a draft request's
@@ -871,7 +875,7 @@ fn draft_once_second_concurrent_request_gets_409_not_a_second_mission() {
         let fifo_path = make_config_fifo(&root);
         let mut release_guard = FifoRelease::new(fifo_path);
 
-        let (app, mock) = hosted_app_with_backend(&root, "tok");
+        let (app, host, mock) = hosted_app_with_backend(&root, "tok");
 
         let app1 = app.clone();
         let first = tokio::spawn(async move {
@@ -891,6 +895,17 @@ fn draft_once_second_concurrent_request_gets_409_not_a_second_mission() {
         // request 1 to have actually parked in its config read, rather than
         // hoping a fixed sleep was long enough.
         release_guard.wait_for_reader();
+
+        // The Slack bridge calls this synchronous API on the same host.
+        // It must lose the same claim before reaching the blocked config.
+        let slack = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            host.draft("standalone", false),
+        )
+        .await
+        .expect("Slack draft must not hang")
+        .unwrap_err();
+        assert_eq!(slack.status, StatusCode::CONFLICT);
 
         let app2 = app.clone();
         let second_task = tokio::spawn(async move {
@@ -948,7 +963,7 @@ fn draft_once_concurrent_consent_requests_record_exactly_one_consented() {
         let fifo_path = make_config_fifo(&root);
         let mut release_guard = FifoRelease::new(fifo_path);
 
-        let (app, _mock) = hosted_app_with_backend(&root, "tok");
+        let (app, _host, _mock) = hosted_app_with_backend(&root, "tok");
 
         let app1 = app.clone();
         let first = tokio::spawn(async move {

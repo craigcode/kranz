@@ -20,20 +20,14 @@ use axum::Json;
 use kranz_engine::error::EngineError;
 use kranz_engine::git_ops::GitRepo;
 use kranz_engine::hooks::{self, HooksConfig, Trigger, TriggerDraft};
-use kranz_engine::signals::proposal::{ingest_verified_signal, IngestResult};
+use kranz_engine::signals::proposal::{ingest_verified_signal_for_repo, IngestResult};
 use kranz_engine::signals::sentry::SentrySignalSource;
-use kranz_engine::signals::source::{DropReason, ReplayCache};
+use kranz_engine::signals::source::DropReason;
 use kranz_engine::signals::triage::SignalsConfig;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
-
-static SENTRY_REPLAY_CACHE: OnceLock<Mutex<ReplayCache>> = OnceLock::new();
-
-fn sentry_replay_cache() -> &'static Mutex<ReplayCache> {
-    SENTRY_REPLAY_CACHE.get_or_init(|| Mutex::new(ReplayCache::default()))
-}
+use std::sync::Arc;
 
 /// `POST /api/hooks/github` — see module docs. Always answers a JSON body;
 /// refusals are honest status codes (401 bad signature, 403 wrong repo or
@@ -135,10 +129,7 @@ pub(crate) async fn github_hook(
     let blocking_trigger = trigger.clone();
     let blocking_cfg = cfg.clone();
     let draft_outcome = tokio::task::spawn_blocking(move || {
-        if !hooks::ci_draft_allowed(&blocking_root, &blocking_trigger, &blocking_cfg) {
-            return Ok(None);
-        }
-        hooks::draft_trigger_ticket(&blocking_root, &blocking_trigger).map(Some)
+        hooks::reserve_trigger_ticket(&blocking_root, &blocking_trigger, &blocking_cfg)
     })
     .await
     .map_err(|error| ApiError::internal(format!("draft task failed: {error}")))??;
@@ -211,14 +202,9 @@ async fn load_hooks_config(repo_root: PathBuf) -> Result<HooksConfig, ApiError> 
         .map_err(|error| hook_config_error(&error))
 }
 
-/// [`load_hooks_config`]'s counterpart for the Sentry route's `signals`
-/// config.
-async fn load_signals_config(repo_root: PathBuf) -> Result<SignalsConfig, ApiError> {
-    tokio::task::spawn_blocking(move || SignalsConfig::load(&repo_root))
-        .await
-        .map_err(|error| ApiError::internal(format!("hook config task failed: {error}")))?
-        .map_err(|error| hook_config_error(&error))
-}
+/// Separate per-repository budget shared by scoped and unscoped Sentry URLs.
+/// A slow intake must leave capacity for ordinary reads and operator actions.
+pub(crate) const MAX_SENTRY_WORK: usize = 4;
 
 /// A webhook config-load failure never reaches the client with the engine's
 /// path-bearing message; the client gets a fixed, path-free body and the
@@ -278,54 +264,50 @@ fn decision_trigger(trigger: &Trigger, outcome: &str, detail: &str) {
 /// Never drafts, queues, or executes a mission automatically; produces at most
 /// an undrafted proposal ticket with `signal-proposal: unconsented`.
 pub(crate) async fn sentry_hook(
+    axum::Extension(context): axum::Extension<Arc<crate::RepoContext>>,
     State(server): State<Arc<ServerState>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     let repo_root = server.host.repo_root().clone();
-    let signals_cfg = load_signals_config(repo_root.clone()).await?;
-    let sentry_cfg = signals_cfg.sentry.clone().unwrap_or_default();
-    // Refuse before anything else when the operator never configured this
-    // source: an unconfigured repo must not gain a `.kranz/signals/` tree or
-    // spend work on requests from whoever can reach the port.
-    if sentry_cfg
-        .secret
-        .as_deref()
-        .is_none_or(|secret| secret.trim().is_empty())
-    {
-        return Err(ApiError::forbidden(
-            "sentry hooks are not configured for this repository (no signals.sentry.secret)",
-        ));
-    }
-    let source = SentrySignalSource::new(sentry_cfg);
-
-    let mut header_map = BTreeMap::new();
-    for (name, value) in &headers {
-        if let Ok(v) = value.to_str() {
-            header_map.insert(name.as_str().to_ascii_lowercase(), v.to_string());
-        }
-    }
-
-    // Ledger verification, fsync and the process-wide locks are blocking
-    // work; keep them off the async workers that serve health, approvals and
-    // WebSockets.
-    let result = tokio::task::spawn_blocking(move || {
-        let mut cache = sentry_replay_cache()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        ingest_verified_signal(
-            &repo_root,
-            &source,
-            &header_map,
-            &body,
-            &signals_cfg,
-            chrono::Utc::now(),
-            &mut cache,
-        )
-    })
-    .await
-    .map_err(|e| ApiError::internal(format!("sentry ingest task failed: {e}")))?
-    .map_err(ApiError::from)?;
+    // Acquire capacity before config I/O, and keep it in the blocking task
+    // even when the HTTP client disconnects. Only check/insert holds the
+    // shared replay cache mutex. Verified writes serialize independently.
+    let result = context
+        .sentry_work
+        .clone()
+        .run(move || {
+            let signals_cfg = SignalsConfig::load(&repo_root).map_err(|e| hook_config_error(&e))?;
+            let sentry_cfg = signals_cfg.sentry.clone().unwrap_or_default();
+            if sentry_cfg
+                .secret
+                .as_deref()
+                .is_none_or(|secret| secret.trim().is_empty())
+            {
+                return Err(ApiError::forbidden(
+                "sentry hooks are not configured for this repository (no signals.sentry.secret)",
+            ));
+            }
+            let source = SentrySignalSource::new(sentry_cfg);
+            let mut header_map = BTreeMap::new();
+            for (name, value) in &headers {
+                if let Ok(v) = value.to_str() {
+                    header_map.insert(name.as_str().to_ascii_lowercase(), v.to_string());
+                }
+            }
+            ingest_verified_signal_for_repo(
+                context.id(),
+                &repo_root,
+                &source,
+                &header_map,
+                &body,
+                &signals_cfg,
+                chrono::Utc::now(),
+                &mut context.sentry_replay.clone(),
+            )
+            .map_err(ApiError::from)
+        })
+        .await?;
 
     match result {
         IngestResult::Dropped { reason } => {
@@ -344,6 +326,7 @@ pub(crate) async fn sentry_hook(
                 | DropReason::MissingTimestamp
                 | DropReason::InvalidTimestamp
                 | DropReason::TimestampSkew => Err(ApiError::unauthorized(reason.as_str())),
+                DropReason::RepositoryMismatch => Err(ApiError::forbidden(reason.as_str())),
                 DropReason::ReplayedDelivery => Err(ApiError::conflict(reason.as_str())),
                 DropReason::BodyTooLarge | DropReason::MalformedPayload => {
                     Err(ApiError::bad_request(reason.as_str()))
@@ -391,6 +374,69 @@ pub(crate) async fn sentry_hook(
                 "candidateMissions": proposal.candidate_missions,
             })),
         )),
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn sentry_aliases_share_a_bounded_pool_separate_from_reads() {
+    use axum::body::Body;
+    use axum::http::Request;
+    use std::time::Duration;
+    use tower::ServiceExt;
+
+    kranz_engine::test_dirs::remove_git_config_at_exit();
+    let temp = tempfile::tempdir().unwrap();
+    let host = crate::MissionHost::with_backend(
+        temp.path().to_owned(),
+        Arc::new(kranz_engine::backend_mock::MockBackend::new()),
+    );
+    let catalog = Arc::new(crate::MultiRepoHost::with_host(Arc::new(host)));
+    let context = catalog.compatibility_context().unwrap();
+    let app = crate::router_with_multi_repo_host_and_addr(
+        catalog,
+        None,
+        crate::MutationAuthority::new("tok").unwrap(),
+        None,
+        true,
+        false,
+    );
+    let mut held = Vec::new();
+    for _ in 0..MAX_SENTRY_WORK {
+        let work = context.sentry_work.clone();
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let task = tokio::spawn(async move {
+            work.run(move || {
+                started.send(()).unwrap();
+                let _ = wait.recv_timeout(Duration::from_secs(10));
+                Ok(())
+            })
+            .await
+        });
+        ready.await.unwrap();
+        held.push((release, task));
+    }
+    for uri in [
+        "/api/hooks/sentry".to_string(),
+        format!("/api/repos/{}/hooks/sentry", context.id()),
+    ] {
+        let request = Request::post(uri)
+            .header("content-type", "application/json")
+            .header("sentry-hook-resource", "issue")
+            .body(Body::from("{}"))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+    let request = Request::get("/api/missions")
+        .header("x-kranz-token", "tok")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(app.oneshot(request).await.unwrap().status(), StatusCode::OK);
+    for (release, task) in held {
+        release.send(()).unwrap();
+        task.await.unwrap().unwrap();
     }
 }
 

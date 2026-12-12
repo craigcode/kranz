@@ -2,7 +2,7 @@
 title: Slack /kranz command surface
 owner: agent
 freshness: check-on-touch
-last_verified: 2026-12-06
+last_verified: 2026-12-12
 verified_against:
   - crates/slack/src/catalog.rs
   - crates/slack/src/inbound.rs
@@ -15,8 +15,15 @@ verified_against:
   - crates/cli/src/host_bridge.rs
   - crates/server/src/host.rs
   - crates/engine/src/planning.rs
+  - crates/engine/src/ticket.rs
+  - crates/engine/src/signals/proposal.rs
+  - crates/engine/src/event_log.rs
   - 'command: cargo test -p kranz-slack'
 ---
+
+Rechecked 2026-12-12 (UTC) against `bridge.rs`, `dispatch.rs` and the
+hosted draft path. Slack reads check for log rollback, and a failed
+consent write stops a signal draft before the bridge calls the host.
 
 Rechecked 2026-12-06 (UTC) against the rolled-back log refusal in `crates/server/src/host.rs`: the merge route now reads the mission's events through `read_events_checked`, so it refuses a log that is behind its recorded high-water mark. No Slack command, routing rule or reply changed.
 
@@ -144,6 +151,13 @@ re-drafted and records a different mission. The typed `queue <slug>` reviewed
 no card and names no mission. A thread reply
 (`Action::Guidance`) is gated too: a planning-mission reply runs a hosted
 planning turn, and steering a running mission is gated as spend-adjacent.
+
+For an unconsented signal proposal, an authorized draft action records the
+Slack actor's consent first. A failed write returns an ephemeral error and
+stops before hosted drafting. The host verifies the ledger receipt and
+reserves the ticket before the planner runs. Status, Home and mission
+projections read checked event logs so a truncated history cannot silently
+replace current state.
 
 ## Action enum · dispatch_action · apply_action
 

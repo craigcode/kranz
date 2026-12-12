@@ -1239,6 +1239,33 @@ fn corpus_export_all_aggregates_and_skips_unreadable_missions() {
 }
 
 #[test]
+fn both_exports_refuse_rolled_back_validation_and_skip_only_that_mission_in_all() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+    write_corpus_mission(repo, "m-current");
+    write_corpus_mission(repo, "m-old");
+    // The prefix alone still contains a passing validation and can be
+    // folded. Only the independent snapshot remembers the missing tail.
+    let paths = kranz_engine::paths::MissionPaths::new(repo, "m-old");
+    let mut state = commands::load_state(repo, "m-old").unwrap();
+    state.last_seq += 1;
+    kranz_engine::reducer::write_snapshot(&state, &paths.state_file()).unwrap();
+    for result in [
+        commands::cmd_export_traces(repo, "m-old"),
+        commands::cmd_export_corpus(repo, "m-old"),
+    ] {
+        let error = result.unwrap_err();
+        assert!(format!("{error:#}").contains("the last snapshot"));
+    }
+    let traces = commands::cmd_export_traces(repo, "m-current").unwrap();
+    let corpus = commands::cmd_export_corpus(repo, "m-current").unwrap();
+    assert_eq!(traces.lines().count(), 1);
+    assert_eq!(corpus.lines().count(), 3);
+    assert_eq!(commands::cmd_export_traces_all(repo), traces);
+    assert_eq!(commands::cmd_export_corpus_all(repo), corpus);
+}
+
+#[test]
 fn status_icons_cover_terminal_states() {
     // Blocked milestone ✖, failed feature ✗, skipped feature ⊘.
     let tmp = tempfile::tempdir().unwrap();
@@ -1626,7 +1653,12 @@ fn grant_commands_enqueue_the_right_control_command() {
     let value: serde_json::Value = queued_command(&files[0]);
     assert_eq!(
         value,
-        serde_json::json!({ "kind": "approve-grant", "command": "gc audit --deep" })
+        serde_json::json!({
+            "kind": "approve-grant",
+            "command": "gc audit --deep",
+            "grant_kind": "command",
+            "request_seq": 3
+        })
     );
 
     seed_pending_grant(repo, "m-b", "gc audit --deep");
@@ -1639,9 +1671,55 @@ fn grant_commands_enqueue_the_right_control_command() {
         serde_json::json!({
             "kind": "deny-grant",
             "command": "gc audit --deep",
+            "grant_kind": "command",
+            "request_seq": 3,
             "reason": "not this run"
         })
     );
+}
+
+#[test]
+fn grant_commands_remain_bound_to_the_original_request_after_same_text_replacement() {
+    use std::io::Write;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+    let mission = "m-repeat";
+    let command = "gc audit --deep";
+    seed_pending_grant(repo, mission, command);
+    let approve = commands::cmd_approve_grant(repo, mission, command).unwrap();
+    let deny = commands::cmd_deny_grant(repo, mission, command, "no").unwrap();
+
+    // Another operator answers first and a new request arrives before drain.
+    let mut log = fs::OpenOptions::new()
+        .append(true)
+        .open(repo.join(".kranz/missions/m-repeat/events.jsonl"))
+        .unwrap();
+    for (seq, kind) in [
+        (
+            4,
+            EventKind::GrantDenied {
+                kind: GrantKind::Command,
+                command: command.into(),
+                reason: "earlier answer".into(),
+            },
+        ),
+        (
+            5,
+            EventKind::GrantRequested {
+                milestone_id: "ms-1".into(),
+                kind: GrantKind::Command,
+                command: command.into(),
+            },
+        ),
+    ] {
+        let entry = event(seq, mission, kind);
+        writeln!(log, "{}", serde_json::to_string(&entry).unwrap()).unwrap();
+    }
+    let fresh = commands::cmd_approve_grant(repo, mission, command).unwrap();
+    assert_eq!(queued_command(&approve)["request_seq"], 3);
+    assert_eq!(queued_command(&deny)["request_seq"], 3);
+    assert_eq!(queued_command(&fresh)["request_seq"], 5);
 }
 
 #[test]

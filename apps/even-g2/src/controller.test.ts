@@ -21,7 +21,7 @@ describe('KranzGlassesController', () => {
   it('requires a review screen and a separate confirmation tap before granting', async () => {
     const api = fixtureApi({
       mission: { status: 'blocked', goal: 'Ship safely' },
-      pendingGrantRequest: { milestoneId: 'ms-1', kind: 'egress', command: 'example.com:443' },
+      pendingGrantRequest: { milestoneId: 'ms-1', kind: 'egress', command: 'example.com:443', requestSeq: 9 },
     })
     let frame: DisplayFrame | undefined
     const controller = new KranzGlassesController(api, (next) => {
@@ -38,14 +38,16 @@ describe('KranzGlassesController', () => {
     expect(api.approveGrant).not.toHaveBeenCalled()
 
     await controller.input('select')
-    expect(api.approveGrant).toHaveBeenCalledWith('m-test', 'example.com:443')
+    expect(api.approveGrant).toHaveBeenCalledWith('m-test', {
+      command: 'example.com:443', kind: 'egress', requestSeq: 9,
+    })
     expect(frame?.mode).toBe('result')
   })
 
   it('cancels confirmation on a swipe', async () => {
     const api = fixtureApi({
       mission: { status: 'blocked', goal: 'Ship safely' },
-      pendingGrantRequest: { milestoneId: 'ms-1', command: 'cargo publish' },
+      pendingGrantRequest: { milestoneId: 'ms-1', kind: 'command', command: 'cargo publish', requestSeq: 3 },
     })
     let frame: DisplayFrame | undefined
     const controller = new KranzGlassesController(api, (next) => {
@@ -98,14 +100,14 @@ describe('KranzGlassesController', () => {
 describe('bounded review and delivery', () => {
   const grantState = (): MissionState => ({
     mission: { status: 'blocked', goal: 'Disposable wearable test' },
-    pendingGrantRequest: { milestoneId: 'ms-1', kind: 'egress', command: 'example.com:443' },
+    pendingGrantRequest: { milestoneId: 'ms-1', kind: 'egress', command: 'example.com:443', requestSeq: 9 },
   })
 
   it.each(['x'.repeat(57), 'echo safe\nrm hidden', 'example.com\u202e:443'])(
     'defers commands that cannot be fully displayed: %s', (command) => {
       expect(actionsFor({
         summary: { id: 'm-test', status: 'blocked', goal: 'test' },
-        state: { ...grantState(), pendingGrantRequest: { milestoneId: 'ms-1', command } },
+        state: { ...grantState(), pendingGrantRequest: { ...grantState().pendingGrantRequest!, command } },
       })).toEqual([])
     },
   )
@@ -172,6 +174,29 @@ describe('bounded review and delivery', () => {
     await controller.input('select')
     expect(controller.currentFrame().mode).toBe('missions')
     expect(api.approveGrant).not.toHaveBeenCalled()
+  })
+
+  it('does not offer decisions on legacy unbound grants', () => {
+    const state = grantState()
+    delete state.pendingGrantRequest!.requestSeq
+    expect(actionsFor({ summary: { id: 'm-test', ...state.mission }, state })).toEqual([])
+  })
+
+  it.each(['approve', 'deny'])('blocks %s when an identical grant is reissued', async (choice) => {
+    const api = fixtureApi(grantState())
+    const controller = new KranzGlassesController(api, () => undefined)
+    await controller.refresh()
+    await controller.input('select')
+    if (choice === 'deny') await controller.input('next')
+    await controller.input('select')
+    expect(controller.currentFrame().mode).toBe('confirm')
+    const replacement = grantState()
+    replacement.pendingGrantRequest!.requestSeq = 12
+    vi.mocked(api.missionState).mockResolvedValue(replacement)
+    await controller.input('select')
+    expect(api.approveGrant).not.toHaveBeenCalled()
+    expect(api.denyGrant).not.toHaveBeenCalled()
+    expect(controller.currentFrame().body).toContain('Decision changed')
   })
 
   it('rejects a grant that changed milestone after it was reviewed', async () => {

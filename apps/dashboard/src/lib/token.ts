@@ -140,7 +140,8 @@ export function tokenGateSnapshot(): TokenGateState {
  * provideToken() (resolve → caller retries) or cancels (reject). Clears any
  * cached token first so a stale post-restart value cannot be retried.
  */
-export function awaitToken(): Promise<void> {
+export function awaitToken(signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.reject(signal.reason);
   // Escalate-only: with two concurrent 401s the second waiter arrives after
   // the first already cleared the stored token, and must not downgrade the
   // prompt from "token invalid or expired" back to the generic wording.
@@ -150,7 +151,25 @@ export function awaitToken(): Promise<void> {
     clearToken();
   }
   return new Promise<void>((resolve, reject) => {
-    waiters.push({ resolve, reject });
+    // Cancelling one action must leave other requests at the gate intact.
+    const onAbort = () => {
+      waiters = waiters.filter((w) => w !== waiter);
+      if (waiters.length === 0) rejectedLast = false;
+      reject(signal?.reason);
+      notify();
+    };
+    const waiter: Waiter = {
+      resolve: () => {
+        signal?.removeEventListener('abort', onAbort);
+        resolve();
+      },
+      reject: (err) => {
+        signal?.removeEventListener('abort', onAbort);
+        reject(err);
+      },
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+    waiters.push(waiter);
     notify();
   });
 }

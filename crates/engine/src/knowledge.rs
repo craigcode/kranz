@@ -11,6 +11,7 @@
 //! (docs/knowledge/decisions/positioning-governance-evidence-layer.md).
 
 use crate::git_ops::GitRepo;
+use cap_std::fs::Dir;
 use chrono::NaiveDate;
 use serde::Serialize;
 use std::path::{Component, Path, PathBuf};
@@ -35,10 +36,11 @@ pub fn render_knowledge_for_planning(
     repo_root: &Path,
     query: &KnowledgeQuery<'_>,
 ) -> Option<String> {
-    let vault = repo_root.join("docs").join("knowledge");
-    if !vault.is_dir() {
-        return None;
-    }
+    let root = Dir::open_ambient_dir(repo_root, cap_std::ambient_authority()).ok()?;
+    let docs =
+        crate::paths::open_real_subdir(&root, "docs", &repo_root.join("docs"), false).ok()?;
+    let vault_path = repo_root.join("docs/knowledge");
+    let vault = crate::paths::open_real_subdir(&docs, "knowledge", &vault_path, false).ok()?;
 
     let mut out = String::with_capacity(KNOWLEDGE_INJECT_MAX_BYTES);
     out.push_str(HEADER);
@@ -52,7 +54,7 @@ pub fn render_knowledge_for_planning(
         return Some(truncate_to_bytes(&out, KNOWLEDGE_INJECT_MAX_BYTES));
     }
 
-    let mut notes = collect_notes(repo_root, &vault);
+    let mut notes = collect_notes(repo_root, &vault, &vault_path);
     if notes.is_empty() && out.trim() == HEADER.trim() {
         return None;
     }
@@ -91,7 +93,7 @@ pub fn render_knowledge_for_planning(
         if out.len() >= KNOWLEDGE_INJECT_MAX_BYTES {
             break;
         }
-        let block = format_note_excerpt(&note);
+        let block = crate::scrub::scrub(&format_note_excerpt(&note));
         if !push_budgeted(&mut out, &block) {
             break;
         }
@@ -376,31 +378,76 @@ struct KnowledgeNote {
     body: String,
 }
 
-fn collect_notes(repo_root: &Path, vault: &Path) -> Vec<KnowledgeNote> {
+const MAX_NOTE_BYTES: u64 = 1024 * 1024;
+
+// Follow only pinned directories. Never reopen a path returned by a walk
+// through the ambient filesystem. Bound depth, work and retained text too.
+fn collect_notes(repo_root: &Path, vault: &Dir, vault_path: &Path) -> Vec<KnowledgeNote> {
     let mut out = Vec::new();
-    let Ok(walker) = walkdir_md(vault) else {
-        return out;
-    };
-    for path in walker {
-        let name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or_default();
-        if name.eq_ignore_ascii_case("index.md") || name.eq_ignore_ascii_case("CONVENTIONS.md") {
-            continue;
+    let mut remaining = 16 * MAX_NOTE_BYTES;
+    let mut entries_left = 8192usize;
+    fn visit(
+        dir: &Dir,
+        path: &Path,
+        root: &Path,
+        out: &mut Vec<KnowledgeNote>,
+        remaining: &mut u64,
+        entries_left: &mut usize,
+    ) {
+        let Ok(entries) = dir.entries() else { return };
+        for entry in entries.flatten() {
+            if *remaining == 0 || *entries_left == 0 {
+                return;
+            }
+            *entries_left -= 1;
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            let full = path.join(&name);
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir()
+                && full
+                    .strip_prefix(root)
+                    .is_ok_and(|p| p.components().count() < 32)
+            {
+                if let Ok(child) = crate::paths::open_real_subdir(dir, &name, &full, false) {
+                    visit(&child, &full, root, out, remaining, entries_left);
+                }
+                continue;
+            }
+            if !kind.is_file()
+                || !name.to_ascii_lowercase().ends_with(".md")
+                || name.eq_ignore_ascii_case("index.md")
+                || name.eq_ignore_ascii_case("CONVENTIONS.md")
+            {
+                continue;
+            }
+            let Ok(text) = crate::paths::read_regular_file_under(
+                dir,
+                Path::new(&name),
+                MAX_NOTE_BYTES.min(*remaining),
+            ) else {
+                continue;
+            };
+            *remaining -= text.len() as u64;
+            let Some(note) = parse_note(&full, root, &text) else {
+                continue;
+            };
+            if !note.freshness.eq_ignore_ascii_case("stale") && !note.verified_against.is_empty() {
+                out.push(note);
+            }
         }
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            continue;
-        };
-        let Some(note) = parse_note(&path, repo_root, &text) else {
-            continue;
-        };
-        // Exclude stale and notes without verified_against.
-        if note.freshness.eq_ignore_ascii_case("stale") || note.verified_against.is_empty() {
-            continue;
-        }
-        out.push(note);
     }
+    visit(
+        vault,
+        vault_path,
+        repo_root,
+        &mut out,
+        &mut remaining,
+        &mut entries_left,
+    );
     out
 }
 
@@ -623,8 +670,9 @@ fn parse_knowledge_frontmatter(
     None
 }
 
-fn render_index_map(vault: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(vault.join("index.md")).ok()?;
+fn render_index_map(vault: &Dir) -> Option<String> {
+    let text =
+        crate::paths::read_regular_file_under(vault, Path::new("index.md"), MAX_NOTE_BYTES).ok()?;
     let (_, body) = parse_knowledge_frontmatter(&text).unwrap_or((Default::default(), text));
     let mut map = String::from("### Vault map\n");
     let mut in_map = false;
@@ -651,7 +699,7 @@ fn render_index_map(vault: &Path) -> Option<String> {
             map.push('\n');
         }
     }
-    Some(map)
+    Some(crate::scrub::scrub(&map))
 }
 
 fn note_referenced(note: &KnowledgeNote, haystack_lower: &str) -> bool {
@@ -811,6 +859,52 @@ mod tests {
         )
         .unwrap();
         fs::write(v.join("CONVENTIONS.md"), "# conventions\n").unwrap();
+    }
+
+    #[test]
+    fn planning_knowledge_refuses_oversized_index_and_scrubs_text() {
+        let tmp = tempfile::tempdir().unwrap();
+        vault(tmp.path());
+        let dir = tmp.path().join("docs/knowledge");
+        let index = dir.join("index.md");
+        fs::write(&index, vec![b'x'; MAX_NOTE_BYTES as usize + 1]).unwrap();
+        assert!(render_knowledge_for_planning(tmp.path(), &KnowledgeQuery::default()).is_none());
+        let marker = ["sk", "ant", "syntheticfixture"].join("-");
+        fs::write(&index, &marker).unwrap();
+        write_note(
+            &dir,
+            "architecture/pipe.md",
+            "live",
+            &["src/test.rs"],
+            &marker,
+        );
+        let text = render_knowledge_for_planning(
+            tmp.path(),
+            &KnowledgeQuery {
+                goal: "architecture/pipe.md",
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!text.contains(&marker));
+        assert!(text.matches("[REDACTED]").count() >= 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn planning_knowledge_refuses_redirects_along_the_entire_path() {
+        let outside = tempfile::tempdir().unwrap();
+        vault(outside.path());
+        for component in ["docs", "docs/knowledge", "docs/knowledge/index.md"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let link = tmp.path().join(component);
+            fs::create_dir_all(link.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(outside.path().join(component), link).unwrap();
+            assert!(
+                render_knowledge_for_planning(tmp.path(), &KnowledgeQuery::default()).is_none(),
+                "{component}"
+            );
+        }
     }
 
     #[test]

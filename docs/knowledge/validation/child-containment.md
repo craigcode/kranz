@@ -2,7 +2,7 @@
 title: Child containment (children are hostile by default)
 owner: human
 freshness: check-on-touch
-last_verified: 2026-12-10
+last_verified: 2026-12-12
 verified_against:
   - AGENTS.md
   - crates/engine/src/agent_env.rs
@@ -16,6 +16,19 @@ verified_against:
   - crates/engine/src/validator_snapshot.rs
   - docs/acp-containment.md
 ---
+
+Rechecked 2026-12-12 (UTC) under the human-note rule. Gate profiles
+exclude existing macOS terminals, Compose limits container privileges and
+protects mission metadata, and a failed container cleanup stops the batch.
+The child containment requirements and gate signal policy here are unchanged.
+
+Rechecked 2026-12-12 (UTC) by an agent under the human-note rule in
+`CONVENTIONS.md`. In `sandbox.rs`, mandatory validator read restrictions
+now fail closed on enumeration errors, and Seatbelt limits `fs+net` TCP
+to the assigned proxy port. Gates without a proxy stay offline. In
+`command_exec.rs`, container gates supervise cleanup by verified ID and
+scrub captured records before taking output tails. The containment rules
+and gate signal policy in this note are unchanged.
 
 Rechecked 2026-12-10 (UTC) by an agent under the human-note rule in `CONVENTIONS.md`, against new comments and test-only additions in `crates/engine/src/sandbox.rs`: `bubblewrap_args` now carries a comment explaining why a read-write rebind of a writable root that is an ancestor of the operator's Cargo cache cannot leave that cache writable, backed by new tests (including a Linux live-bubblewrap test and a HOME/TMPDIR contract-home variant) that settle this by proof rather than code reading. Nothing this note states changed.
 

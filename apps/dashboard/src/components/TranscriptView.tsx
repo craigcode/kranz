@@ -144,6 +144,10 @@ function renderEntry(entry: TranscriptEntry, idx: number) {
 
 export function TranscriptView({ runId }: { runId: string }) {
   const missionId = useKranzStore((s) => s.missionId);
+  return <Transcript key={JSON.stringify([missionId, runId])} missionId={missionId} runId={runId} />;
+}
+
+function Transcript({ missionId, runId }: { missionId: string | null; runId: string }) {
   const state = useKranzStore((s) => s.state);
   const selectRun = useKranzStore((s) => s.selectRun);
 
@@ -153,8 +157,6 @@ export function TranscriptView({ runId }: { runId: string }) {
   useEffect(() => {
     if (!missionId) return;
     let cancelled = false;
-    setEntries(null);
-    setError(null);
     api
       .transcript(missionId, runId)
       .then((data) => {

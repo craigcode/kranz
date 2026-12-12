@@ -7,6 +7,7 @@
 
 import { useState } from 'react';
 import { api } from '../lib/api';
+import { useRouteAction } from '../lib/useRouteAction';
 import { repoHash, ticketHash } from '../lib/routes';
 
 export function NewTicket() {
@@ -14,6 +15,7 @@ export function NewTicket() {
   const [title, setTitle] = useState('');
   const [goal, setGoal] = useState('');
   const [context, setContext] = useState('');
+  const startCreation = useRouteAction();
   const [creating, setCreating] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -21,6 +23,8 @@ export function NewTicket() {
 
   const create = async () => {
     if (!canSubmit) return;
+    const creation = startCreation();
+    if (!creation) return;
     setCreating(true);
     setError(null);
     try {
@@ -29,10 +33,12 @@ export function NewTicket() {
         title: title.trim(),
         goal: goal.trim() !== '' ? goal.trim() : undefined,
         context: context.trim() !== '' ? context.trim() : undefined,
-      });
-      window.location.hash = ticketHash(created.slug);
+      }, creation.scope);
+      if (creation.current()) window.location.hash = ticketHash(created.slug);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      if (creation.current()) setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      creation.finish();
       setCreating(false);
     }
   };

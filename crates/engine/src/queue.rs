@@ -263,11 +263,7 @@ pub fn enqueue(repo_root: &Path, entry: QueueEntry) -> Result<QueueEntry> {
         .clone()
         .or_else(|| crate::ticket::Ticket::slug_for_mission(repo_root, &entry.mission_id));
     if let Some(slug) = linked_slug.as_deref() {
-        let md_path = crate::ticket::Ticket::md_path(repo_root, slug);
-        if md_path.exists() {
-            let ticket = crate::ticket::Ticket::load(&md_path)?;
-            ticket.ensure_signal_consented()?;
-        }
+        crate::ticket::Ticket::check_linked_consent(repo_root, slug)?;
     }
 
     let dir = queue_dir(repo_root);

@@ -295,6 +295,14 @@ pub fn read_events_checked(paths: &MissionPaths) -> Result<Vec<Event>> {
     Ok(events)
 }
 
+/// Validate the full history and its rollback witnesses before applying a
+/// reader cursor. A truncated prefix must not look like an idle live feed.
+pub fn read_events_after_checked(paths: &MissionPaths, after_seq: u64) -> Result<Vec<Event>> {
+    let mut events = read_events_checked(paths)?;
+    events.retain(|event| event.seq > after_seq);
+    Ok(events)
+}
+
 /// The repository root and mission id a log sits under, recovered from its
 /// path (`<repo>/.kranz/missions/<id>/events.jsonl`). Used to locate the
 /// authority key and the seal floor from the static reader entry points,

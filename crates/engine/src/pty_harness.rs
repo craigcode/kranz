@@ -35,8 +35,8 @@
 //! only the target tree is wrapped, and the harness never widens what the
 //! wrap allows. The wrapped child leads a new session (`setsid` +
 //! `TIOCSCTTY`), so the end-of-script SIGKILL reaches the whole group, and
-//! the container arm's named teardown runs on a killed client exactly as in
-//! the bounded runner.
+//! the same ownership guard as the bounded runner checks guest removal
+//! even if the runtime client exited independently.
 //!
 //! ## Script format
 //!
@@ -236,6 +236,9 @@ pub(crate) async fn run_pty_assertions(
     let mut artifacts = Vec::new();
     let mut skipped = Vec::new();
     for assertion in pty_assertions {
+        if sandbox.check_cleanup().is_err() {
+            break;
+        }
         let Some(script) = assertion.pty_script.clone() else {
             // Mirrors the `(check=command but no command — cannot run)` arm:
             // a malformed contract entry is rendered, never silently dropped.
@@ -247,9 +250,18 @@ pub(crate) async fn run_pty_assertions(
             ));
             continue;
         };
+        let Some(session_deadline) = std::time::Instant::now().checked_add(Duration::from_secs(
+            script.timeout_secs.unwrap_or(DEFAULT_SESSION_TIMEOUT_SECS),
+        )) else {
+            rendered.push_str(&format!(
+                "- [{}] pty-script → FAIL (invalid session timeout)\n",
+                assertion.id
+            ));
+            continue;
+        };
         // The same final env + wrap the bounded runner computes per command;
         // a wrap failure fails CLOSED as evidence (the session did not run).
-        let (wrapped, env) =
+        let (mut wrapped, mut env) =
             match crate::command_exec::prepare_gate_command(&script.command, env, sandbox) {
                 Ok(prepared) => prepared,
                 Err(error) => {
@@ -261,6 +273,35 @@ pub(crate) async fn run_pty_assertions(
                     continue;
                 }
             };
+        // This guard outlives the blocking client's cancellation guard.
+        // Container setup and the blocking driver spend one wall-clock
+        // budget. Cleanup still runs to completion on timeout.
+        let lease = match tokio::time::timeout_at(
+            session_deadline.into(),
+            crate::command_exec::GateLease::prepare(&mut wrapped, &mut env, sandbox),
+        )
+        .await
+        {
+            Ok(Ok(lease)) => lease,
+            failure => {
+                let mut note = match failure {
+                    Ok(Err(error)) => format!("container setup failed: {error}"),
+                    _ => "session timed out during container setup".to_owned(),
+                };
+                if let Err(error) = sandbox.check_cleanup() {
+                    note.push_str(&format!(" ({error})"));
+                }
+                rendered.push_str(&format!(
+                    "- [{}] pty-script → FAIL ({note})\n",
+                    assertion.id
+                ));
+                skipped.push(PtySkippedAssertion {
+                    assertion_id: assertion.id.clone(),
+                    note,
+                });
+                continue;
+            }
+        };
         let root = root.to_path_buf();
         let command = script.command.clone();
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -269,9 +310,9 @@ pub(crate) async fn run_pty_assertions(
             cancelled: Arc::clone(&cancelled),
             completed: completion,
         };
-        let outcome = tokio::task::spawn_blocking(move || {
+        let mut outcome = tokio::task::spawn_blocking(move || {
             let _completed = completed;
-            imp::run_session(&script, &wrapped, &root, &env, cancelled)
+            imp::run_session(&script, &wrapped, &root, &env, cancelled, session_deadline)
         })
         .await
         .unwrap_or_else(|join_error| PtyRunOutcome {
@@ -284,6 +325,14 @@ pub(crate) async fn run_pty_assertions(
             note: Some(format!("pty driver task failed: {join_error}")),
         });
         drop(cancel_on_drop);
+        if let Err(error) = lease.finish().await {
+            outcome.verdict = PtyVerdict::Fail;
+            let note = outcome.note.get_or_insert_with(String::new);
+            if !note.is_empty() {
+                note.push_str(". ");
+            }
+            note.push_str(&format!("gate container cleanup unconfirmed: {error}"));
+        }
         let (line, artifact, skip) = fold_outcome(assertion, &command, &outcome, runs_dir);
         rendered.push_str(&line);
         if let Some(artifact) = artifact {
@@ -338,9 +387,9 @@ fn fold_outcome(
     // The transcript lands as a validation artifact regardless of verdict —
     // a FAILING session's transcript is the most valuable evidence of all.
     // A write failure drops the reference (never emit a file: ref whose
-    // bytes are absent) but keeps the verdict.
+    // bytes are absent). Without evidence a session cannot count as passing.
     let transcript_rel = write_transcript(runs_dir, &assertion.id, outcome);
-    let pass = outcome.verdict == PtyVerdict::Pass;
+    let pass = outcome.verdict == PtyVerdict::Pass && transcript_rel.is_some();
     let detail = step_summary(outcome);
     let verdict = if pass { "PASS" } else { "FAIL" };
     let reference = transcript_rel
@@ -461,7 +510,11 @@ mod imp {
         cwd: &Path,
         env: &HashMap<String, String>,
         cancelled: Arc<AtomicBool>,
+        session_deadline: Instant,
     ) -> PtyRunOutcome {
+        if Instant::now() >= session_deadline {
+            return spawn_failure("pty session timed out before spawn".into());
+        }
         if cancelled.load(Ordering::Acquire) {
             return spawn_failure("pty validation cancelled before spawn".to_string());
         }
@@ -612,8 +665,6 @@ mod imp {
             child_eof: false,
             cancelled,
         };
-        let session_deadline = Instant::now()
-            + Duration::from_secs(script.timeout_secs.unwrap_or(DEFAULT_SESSION_TIMEOUT_SECS));
         let mut steps = Vec::new();
         let mut failed = false;
         for (index, step) in script.steps.iter().enumerate() {
@@ -646,12 +697,15 @@ mod imp {
 
         // Termination: a target still running at script end gets the group
         // SIGKILL (session leader's pgid IS its pid); an already-exited
-        // target is only reaped. The container arm's named teardown runs
-        // exactly when the bounded runner would run it — the client was
-        // killed before an exit code arrived.
+        // target is only reaped. The outer lease checks the guest in both cases.
         let exited = child.try_wait().ok().flatten();
         let note = match exited {
-            Some(status) => Some(format!("target exited ({status})")),
+            Some(status) => {
+                if wrapped.container_name.is_some() && !status.success() {
+                    failed = true;
+                }
+                Some(format!("target exited ({status})"))
+            }
             None => {
                 // The child is unreaped here, so its pid is ours to walk
                 // from: the group and every descendant, whatever session it
@@ -687,16 +741,6 @@ mod imp {
                         "pty target did not reap within 10s of SIGKILL despite a drained \
                          pty; dropping the handle (the killed target may remain \
                          unreaped until the engine exits)"
-                    );
-                }
-                if let Some((program, args)) = &wrapped.timeout_teardown {
-                    // Best-effort, bounded — the same 30s teardown bound
-                    // the bounded runner applies to a killed container
-                    // client; a teardown failure is ignored.
-                    let _ = crate::command_exec::run_with_timeout(
-                        program,
-                        args,
-                        Duration::from_secs(30),
                     );
                 }
                 Some("target terminated by harness (script complete)".to_string())
@@ -866,7 +910,9 @@ mod imp {
         session_deadline: Instant,
         index: usize,
     ) -> PtyStepOutcome {
-        let deadline = (Instant::now() + step_timeout).min(session_deadline);
+        let deadline = Instant::now()
+            .checked_add(step_timeout)
+            .map_or(session_deadline, |limit| limit.min(session_deadline));
         // Compile once per step; an invalid pattern is a contract-authoring
         // error and fails the assertion NAMED, exactly like a contract
         // command that cannot run.
@@ -904,7 +950,7 @@ mod imp {
                 };
             }
             let fresh = drain(master, session);
-            if matched(&session.transcript) {
+            if matched(&session.transcript) && Instant::now() < deadline {
                 return PtyStepOutcome {
                     step: index,
                     ok: true,
@@ -962,6 +1008,7 @@ mod imp {
         _cwd: &Path,
         _env: &HashMap<String, String>,
         _cancelled: Arc<AtomicBool>,
+        _session_deadline: std::time::Instant,
     ) -> PtyRunOutcome {
         PtyRunOutcome {
             verdict: PtyVerdict::Skipped,
@@ -1306,6 +1353,34 @@ mod tests {
         // gate's unexecuted-assertion backstop flags it via the missing
         // transcript verdict instead.
         assert!(run.skipped.is_empty());
+    }
+
+    #[test]
+    fn pty_pass_without_a_writable_transcript_is_failure_evidence() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let assertion = Assertion {
+            id: "a-pty".into(),
+            statement: "terminal check".into(),
+            check: AssertionCheck::PtyScript,
+            command: None,
+            milestone: None,
+            negative_control: None,
+            timeout_secs: None,
+            pty_script: None,
+        };
+        let outcome = PtyRunOutcome {
+            verdict: PtyVerdict::Pass,
+            steps: Vec::new(),
+            transcript: Vec::new(),
+            truncated: false,
+            note: None,
+        };
+        let (line, artifact, _) = fold_outcome(&assertion, "./repl", &outcome, file.path());
+        assert!(artifact.is_none());
+        assert!(
+            line.contains("→ FAIL") && line.contains("transcript write failed"),
+            "{line}"
+        );
     }
 
     /// Regression for ticket `pty-script-skip-vacuous-green`: a DECLARED

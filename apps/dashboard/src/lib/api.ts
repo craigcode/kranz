@@ -132,7 +132,13 @@ async function parseJsonBody<T>(res: Response): Promise<T> {
   }
 }
 
-export interface GetJsonOptions {
+interface RequestScope {
+  /** Pin all steps of one action to the repository that originated it. */
+  repoId?: string | null;
+  signal?: AbortSignal;
+}
+
+export interface GetJsonOptions extends RequestScope {
   /** false: reject a 401 immediately (see isTokenRequired) instead of parking
    *  on the token gate. For interval-driven background polls only — a poll
    *  tick must never (re)open the TokenPrompt or pile waiters onto the gate.
@@ -145,17 +151,18 @@ export async function getJson<T>(path: string, opts?: GetJsonOptions): Promise<T
   // ?token=). Always attach when we have one — loopback ignores it.
   // Capture repository scope once: a token retry after navigation must keep
   // targeting the operation's original repository.
-  const requestPath = scopedApiPath(path);
+  const requestPath = scopedApiPath(path, opts?.repoId);
   for (;;) {
+    opts?.signal?.throwIfAborted();
     const token = resolveToken();
     const headers: Record<string, string> = {};
     if (token !== null) headers['x-kranz-token'] = token;
-    const res = await fetch(serverBase() + requestPath, { headers });
+    const res = await fetch(serverBase() + requestPath, { headers, signal: opts?.signal });
     if (res.status === 401) {
       if (opts?.tokenGate === false) {
         throw await errorFrom(res, `GET ${path} failed: 401 token required`);
       }
-      await awaitToken();
+      await awaitToken(opts?.signal);
       continue;
     }
     if (!res.ok) {
@@ -170,21 +177,23 @@ export async function getJson<T>(path: string, opts?: GetJsonOptions): Promise<T
  * and retries with the newly pasted token (loops until success, a non-401
  * failure, or the user cancels the prompt).
  */
-export async function postJson<T>(path: string, body: unknown): Promise<T> {
+export async function postJson<T>(path: string, body: unknown, scope?: RequestScope): Promise<T> {
   // Same fixed-scope rule as GET: never retarget a parked mutation because
   // the operator selected another repository while entering a token.
-  const requestPath = scopedApiPath(path);
+  const requestPath = scopedApiPath(path, scope?.repoId);
   for (;;) {
+    scope?.signal?.throwIfAborted();
     const token = resolveToken();
     const headers: Record<string, string> = { 'content-type': 'application/json' };
     if (token !== null) headers['x-kranz-token'] = token;
     const res = await fetch(serverBase() + requestPath, {
       method: 'POST',
       headers,
+      signal: scope?.signal,
       body: JSON.stringify(body),
     });
     if (res.status === 401) {
-      await awaitToken(); // clears stale token, then waits for a fresh paste
+      await awaitToken(scope?.signal); // clears stale token, then waits for a fresh paste
       continue;
     }
     if (!res.ok) {
@@ -219,8 +228,8 @@ export const api = {
     return getJson(`/api/missions/${encodeURIComponent(id)}/state`, opts);
   },
 
-  standards(id: string): Promise<MissionStandardsView> {
-    return getJson(`/api/missions/${encodeURIComponent(id)}/standards`);
+  standards(id: string, opts?: GetJsonOptions): Promise<MissionStandardsView> {
+    return getJson(`/api/missions/${encodeURIComponent(id)}/standards`, opts);
   },
 
   approveStandardsWaiver(
@@ -229,11 +238,13 @@ export const api = {
       ruleId: string;
       revision: number;
       findingSubject: string;
+      candidateId: string;
       reason: string;
       expiresAt: string;
     },
+    scope?: RequestScope,
   ): Promise<StandardsWaiverResult> {
-    return postJson(`/api/missions/${encodeURIComponent(id)}/standards/waiver`, body);
+    return postJson(`/api/missions/${encodeURIComponent(id)}/standards/waiver`, body, scope);
   },
 
   workspace(id: string): Promise<WorkspaceSummary> {
@@ -259,8 +270,8 @@ export const api = {
     return getJson(`/api/missions/${encodeURIComponent(id)}/plan.md`);
   },
 
-  reportMd(id: string): Promise<{ markdown: string }> {
-    return getJson(`/api/missions/${encodeURIComponent(id)}/report.md`);
+  reportMd(id: string, scope?: RequestScope): Promise<{ markdown: string }> {
+    return getJson(`/api/missions/${encodeURIComponent(id)}/report.md`, scope);
   },
 
   reviewPacket(id: string): Promise<{ packet: { missionId: string; throughSeq: number; observedAt: string }; markdown: string }> {
@@ -388,10 +399,10 @@ export const api = {
 
   // --- mission lifecycle (server-hosted engine; M2.5) ----------------------
 
-  createMission(goal: string, config?: Record<string, unknown>): Promise<{ id: string }> {
+  createMission(goal: string, config?: Record<string, unknown>, scope?: RequestScope): Promise<{ id: string }> {
     const body: { goal: string; config?: Record<string, unknown> } = { goal };
     if (config !== undefined) body.config = config;
-    return postJson('/api/missions', body);
+    return postJson('/api/missions', body, scope);
   },
 
   planningTurn(id: string, text: string): Promise<{ reply: string }> {
@@ -443,8 +454,8 @@ export const api = {
     title: string;
     goal?: string;
     context?: string;
-  }): Promise<TicketSummary> {
-    return postJson('/api/tickets', fields);
+  }, scope?: RequestScope): Promise<TicketSummary> {
+    return postJson('/api/tickets', fields, scope);
   },
 
   draftTicket(

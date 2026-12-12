@@ -720,7 +720,9 @@ pub(super) async fn reap_dead_owner_ledgers(
             // Only a local socket this user owns: never a TCP or SSH
             // endpoint taken from a file.
             Some(serde_json::Value::String(ep)) if owned_local_socket(ep) => {
-                ledger_client.pin_local_endpoint(ep);
+                if ledger_client.pin_local_endpoint(ep).is_err() {
+                    continue;
+                }
             }
             Some(_) => continue,
         }

@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, fireEvent, cleanup, waitFor } from '@testing-library/react';
+import { act, render, screen, fireEvent, cleanup, waitFor } from '@testing-library/react';
 import { TicketDetail } from './TicketDetail';
 import { useKranzStore } from '../lib/store';
 import type { Ticket, TicketSummary } from '../lib/types';
@@ -90,6 +90,19 @@ beforeEach(() => {
 });
 
 describe('TicketDetail', () => {
+  it('does not mix an old ticket response with the current ticket controls', async () => {
+    let finish!: (value: Ticket) => void;
+    vi.mocked(api.ticket)
+      .mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }))
+      .mockResolvedValueOnce(makeTicket({ slug: 'new', title: 'New ticket', missionId: 'm-new' }));
+    const { rerender } = render(<TicketDetail slug="old" />);
+    rerender(<TicketDetail slug="new" />);
+    expect(await screen.findByText('New ticket')).toBeTruthy();
+    await act(async () => { finish(makeTicket({ slug: 'old', title: 'Old ticket', missionId: 'm-old' })); });
+    expect(screen.queryByText('Old ticket')).toBeNull();
+    expect(screen.getByText('New ticket')).toBeTruthy();
+  });
+
   it('shows hidden characters in ticket text as escapes', async () => {
     vi.mocked(api.ticket).mockResolvedValueOnce(
       makeTicket({ title: 'Fix \u202ethe bug', goal: 'Ship\u200b the fix.' }),

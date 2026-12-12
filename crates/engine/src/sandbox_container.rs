@@ -54,7 +54,7 @@
 //! Engine-run gates (ticket container-gate-wrapper): the same `run --rm -i
 //! --read-only` shape also executes validation/final/merge gate commands
 //! inside the mission container — see [`container_gate_run_args`] for the
-//! gate-specific deltas (named container for timeout teardown, the gate's
+//! gate-specific deltas (named container with verified cleanup, the gate's
 //! sanitized env forwarded via `-e`, and a toolchain posture that mounts the
 //! rustup toolchain + npm cache read-only but NEVER the real Cargo root:
 //! the gate's `CARGO_HOME` is a seeded cache-only home precisely because the
@@ -837,9 +837,9 @@ pub struct ContainerSpec {
     /// non-empty egress list. `None` for every other posture. The runner sets
     /// this only after the relay and authenticated host proxy are ready.
     pub network: Option<String>,
-    /// Daemon-owned worker container name paired with `network`. Naming lets
-    /// boundary teardown force-remove the worker after a killed runtime
-    /// client or timeout; `None` for postures without the per-run boundary.
+    /// Worker container name paired with `network`. The pair supplies the
+    /// per-boundary label used for verified teardown after a client timeout.
+    /// `None` for postures without the per-run boundary.
     pub name: Option<String>,
 }
 
@@ -980,7 +980,7 @@ pub(crate) fn validate_sandbox_container_inputs(
 /// relay's 64 (a `cargo build -j` or an `npm ci` legitimately forks wide)
 /// but finite: without it a fork bomb inside the container takes the HOST
 /// down, since the container shares the host's pid resources.
-const CONTAINER_PIDS_LIMIT: &str = "512";
+pub(crate) const CONTAINER_PIDS_LIMIT: u32 = 512;
 
 /// `run --rm -i --read-only` plus the hardening the egress relay already
 /// gets — the shared prologue: the writable set is exactly the declared
@@ -1238,7 +1238,7 @@ fn try_push_authority_masks(
 
     // These paths remain readable but immutable. Never stack a host bind
     // over a private authority view, which would restore hidden content.
-    let _ = crate::sandbox::ensure_writable_git_metadata_subdirs(inputs);
+    crate::sandbox::ensure_writable_git_metadata_subdirs(inputs).map_err(|e| e.to_string())?;
     let writes = crate::sandbox::authority_write_denies(inputs);
     let git = crate::sandbox::git_metadata_write_denies(inputs);
     for path in writes
@@ -1394,13 +1394,12 @@ fn try_push_toolchain_caches(
     ] {
         let host = if let Some(isolated) = &validated_isolated {
             Some(isolated.join(default_subdir))
+        } else if var == "CARGO_HOME" {
+            crate::agent_env::contract_cargo_cache_source()
         } else {
             std::env::var_os(var)
                 .map(std::path::PathBuf::from)
-                .or_else(|| {
-                    std::env::var_os("HOME")
-                        .map(|h| std::path::PathBuf::from(h).join(default_subdir))
-                })
+                .or_else(|| crate::agent_env::operator_home().map(|h| h.join(default_subdir)))
         };
         if let Some(host) = host {
             if global
@@ -1521,7 +1520,12 @@ pub(crate) fn try_container_run_args(
     try_push_toolchain_caches(&mut out, ToolchainMount::Session)?;
     try_push_authority_masks(&mut out, inputs)?;
     if inputs.enforce == crate::types::SandboxEnforce::FsNet && !inputs.egress.is_empty() {
-        if let (Some(network), Some(_)) = (&spec.network, proxy_url) {
+        let boundary = spec.network.as_ref().and_then(|network| {
+            crate::container_egress::worker_boundary_label(network, spec.name.as_deref())
+                .map(|label| (network, label))
+        });
+        if let (Some((network, label)), Some(_)) = (boundary, proxy_url) {
+            out.extend(["--label".to_string(), label]);
             out.push("--network".to_string());
             out.push(network.clone());
             push_network(&mut out, inputs, proxy_url);
@@ -1556,6 +1560,35 @@ const GATE_FORWARD_ENV_SKIP: &[&str] = &[
     "NPM_CONFIG_CACHE",
 ];
 
+/// Only managed, noncredential settings may be literal arguments. Every
+/// passthrough gets an inert name in the cleared runtime process so a guest
+/// DOCKER_HOST, LD_PRELOAD, etc. cannot configure the client. Docker's
+/// name-only `-e` copies the value into the guest without putting it on
+/// argv or writing a plaintext file to disk.
+const GATE_VALUE_PREFIX: &str = "KRANZ_GATE_VALUE_";
+
+fn gate_payload_variable(key: &str) -> bool {
+    !GATE_FORWARD_ENV_SKIP.contains(&key)
+        && !matches!(
+            key,
+            "PATH" | "CARGO_HOME" | "KRANZ_BASE_SHA" | "TERM" | "LANG" | "LC_ALL" | "TZ" | "USER"
+        )
+}
+
+/// Attach the payload only to the create invocation, after freezing the
+/// operator's runtime environment for start, inspection, and cleanup.
+#[cfg(any(target_os = "macos", target_os = "linux", all(unix, test)))]
+pub(crate) fn add_gate_payload(
+    client: &mut std::collections::HashMap<String, String>,
+    payload: &std::collections::HashMap<String, String>,
+) {
+    for (key, value) in payload {
+        if gate_payload_variable(key) {
+            client.insert(format!("{GATE_VALUE_PREFIX}{key}"), value.clone());
+        }
+    }
+}
+
 /// Build the `<runtime> run` argv for ONE engine-run gate command (ticket
 /// container-gate-wrapper): the same read-only-root + declared-mount shape
 /// an agent session gets, with four gate-specific deltas.
@@ -1564,10 +1597,9 @@ const GATE_FORWARD_ENV_SKIP: &[&str] = &[
 ///   user-authored shell lines needing real shell semantics — the same
 ///   trust decision the host gate makes in `command_exec::shell_argv`), not
 ///   an agent binary.
-/// - `--name <container_name>`: the bounded core's timeout SIGKILL reaches
-///   the runtime CLIENT's process group, not the in-container tree (the
-///   daemon owns those processes), so the caller force-removes the named
-///   container on the timeout path. `--rm` still reaps every normal exit.
+/// - `--name <container_name>` identifies each command for operators. The
+///   caller splits this plan into create and start, verifies the ownership
+///   label and full ID, then confirms removal on exit or cancellation.
 /// - The gate's COMPLETE sanitized env crosses via `-e` flags — `docker run`
 ///   forwards no client env into the container, and contract commands need
 ///   `KRANZ_BASE_SHA`, the cache-only `CARGO_HOME`, and PATH. The env the
@@ -1619,17 +1651,36 @@ pub(crate) fn try_container_gate_run_args(
     push_network(&mut out, inputs, None);
     let mut forwarded: Vec<(&String, &String)> = env.iter().collect();
     forwarded.sort_by_key(|(key, _)| *key);
+    let mut setup = String::new();
     for (key, value) in forwarded {
         if GATE_FORWARD_ENV_SKIP.contains(&key.as_str()) {
             continue;
         }
         out.push("-e".to_string());
-        out.push(format!("{key}={value}"));
+        if gate_payload_variable(key) {
+            // Names become shell identifiers. Values are never parsed as code.
+            if key.starts_with(GATE_VALUE_PREFIX)
+                || key.is_empty()
+                || !key.bytes().enumerate().all(|(i, b)| {
+                    b == b'_' || b.is_ascii_alphabetic() || (i > 0 && b.is_ascii_digit())
+                })
+            {
+                return Err("invalid container gate environment variable name".into());
+            }
+            let alias = format!("{GATE_VALUE_PREFIX}{key}");
+            out.push(alias.clone());
+            setup.push_str(&format!(
+                "export {key}=\"${{{alias}?}}\" || exit 125; unset {alias}\n"
+            ));
+        } else {
+            out.push(format!("{key}={value}"));
+        }
     }
     out.push(spec.image.clone());
     out.push("sh".to_string());
     out.push("-c".to_string());
-    out.push(command.to_string());
+    setup.push_str(command);
+    out.push(setup);
     Ok(out)
 }
 
@@ -2131,8 +2182,9 @@ mod tests {
         let mut inputs = inputs(SandboxEnforce::FsNet);
         inputs.egress = vec!["crates.io:443".to_string()];
         let mut spec = spec();
-        spec.network = Some("kranz-egress-test".to_string());
-        spec.name = Some("kranz-egress-worker-test".to_string());
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        spec.network = Some(format!("kranz-egress-{id}"));
+        spec.name = Some(format!("kranz-egress-worker-{id}"));
         let args = container_run_args(
             &inputs,
             &spec,
@@ -2143,14 +2195,28 @@ mod tests {
 
         assert!(
             args.windows(2)
-                .any(|w| w[0] == "--network" && w[1] == "kranz-egress-test"),
+                .any(|w| w[0] == "--network" && w[1] == format!("kranz-egress-{id}")),
             "proxy-routed fs+net must use the per-run internal network: {args:?}"
         );
         assert!(
             args.windows(2)
-                .any(|w| w[0] == "--name" && w[1] == "kranz-egress-worker-test"),
+                .any(|w| w[0] == "--name" && w[1] == format!("kranz-egress-worker-{id}")),
             "the daemon-owned worker must be named for timeout teardown: {args:?}"
         );
+        assert!(args
+            .windows(2)
+            .any(|w| w[0] == "--label" && w[1] == format!("com.kranz.boundary-id={id}")));
+        spec.name = Some("kranz-egress-worker-mismatched".into());
+        let mismatch = container_run_args(
+            &inputs,
+            &spec,
+            Path::new("claude"),
+            &[],
+            Some("http://kranz-egress:3128"),
+        );
+        assert!(mismatch
+            .windows(2)
+            .any(|w| w[0] == "--network" && w[1] == "none"));
         for var in ["HTTPS_PROXY", "HTTP_PROXY"] {
             assert!(
                 args.windows(2)
@@ -2444,7 +2510,7 @@ mod tests {
             .any(|w| w[0] == "--security-opt" && w[1] == "no-new-privileges"));
         assert!(args
             .windows(2)
-            .any(|w| w[0] == "--pids-limit" && w[1] == CONTAINER_PIDS_LIMIT));
+            .any(|w| w[0] == "--pids-limit" && w[1] == CONTAINER_PIDS_LIMIT.to_string()));
         #[cfg(unix)]
         {
             // The owner of the rw session mount, so container writes land as
@@ -2500,6 +2566,29 @@ mod tests {
             out.windows(2)
                 .any(|w| w[0] == "-e" && w[1] == format!("CARGO_HOME={root}")),
             "session mode must forward the cache-only CARGO_HOME: {out:?}"
+        );
+    }
+
+    #[test]
+    fn container_gate_rejects_unprotectable_git_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut plan = inputs(SandboxEnforce::Fs);
+        plan.session_cwd = dir.path().join("session");
+        plan.mission_dir = dir.path().join("mission");
+        plan.tmpdir = dir.path().join("scratch");
+        plan.extra_write.clear();
+        let git = plan.session_cwd.join(".git");
+        for path in [&git, &plan.mission_dir, &plan.tmpdir] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        std::fs::write(git.join("config"), "[core]\nrepositoryformatversion = 0\n").unwrap();
+        std::fs::write(git.join("hooks"), "not a directory").unwrap();
+        let result =
+            try_container_gate_run_args(&plan, &spec(), "true", &Default::default(), "test");
+        // Neither the generated arguments nor the error should expose host paths in CI.
+        assert!(
+            matches!(result, Err(reason) if reason.contains("cannot protect Git metadata directory")),
+            "expected gate setup to reject an unprotectable Git metadata directory"
         );
     }
 
@@ -2581,7 +2670,8 @@ mod tests {
             "the gate container must carry the caller-chosen name: {args:?}"
         );
         assert!(
-            joined.ends_with(&format!("{DEFAULT_IMAGE} sh -c cargo test --workspace")),
+            joined.contains(&format!("{DEFAULT_IMAGE} sh -c "))
+                && joined.ends_with("cargo test --workspace"),
             "image then sh -c payload: {args:?}"
         );
 
@@ -2591,7 +2681,7 @@ mod tests {
                 .position(|w| w[0] == "-e" && w[1] == needle)
                 .unwrap_or_else(|| panic!("missing -e {needle}: {args:?}"))
         };
-        assert!(index_of("AAA_FIRST=1") < index_of("ZZZ_BASE=deadbeef"));
+        assert!(index_of("KRANZ_GATE_VALUE_AAA_FIRST") < index_of("KRANZ_GATE_VALUE_ZZZ_BASE"));
         index_of("CARGO_HOME=/scratch/cache-only");
         index_of("PATH=/usr/bin:/bin");
         // …minus the keys the builder emits itself (no caller-valued
@@ -2607,6 +2697,51 @@ mod tests {
                 "builder-owned env key must not be forwarded with the caller value: {skipped}\n{args:?}"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn container_gate_payload_uses_name_only_arguments_and_literal_guest_values() {
+        let payload = "synthetic sentinel ' \"\n$((1+1))";
+        let env = std::collections::HashMap::from([("CREDENTIAL".into(), payload.into())]);
+        let args = try_container_gate_run_args(
+            &inputs(SandboxEnforce::Fs),
+            &spec(),
+            "test -z \"$KRANZ_GATE_VALUE_CREDENTIAL\" && printf '%s' \"$CREDENTIAL\"",
+            &env,
+            "gate",
+        )
+        .unwrap();
+        assert!(!args.join(" ").contains("synthetic sentinel"));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["-e", "KRANZ_GATE_VALUE_CREDENTIAL"]));
+        let mut client = ContainerRuntime::Docker.client_env();
+        add_gate_payload(&mut client, &env);
+        // Emulate Docker passing only the requested environment key.
+        let output = std::process::Command::new("/bin/sh")
+            .env_clear()
+            .env(
+                "KRANZ_GATE_VALUE_CREDENTIAL",
+                &client["KRANZ_GATE_VALUE_CREDENTIAL"],
+            )
+            .arg("-c")
+            .arg(args.last().unwrap())
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, payload.as_bytes());
+        assert!(output.stderr.is_empty());
+        let invalid = std::collections::HashMap::from([("bad name".into(), payload.into())]);
+        let refusal = try_container_gate_run_args(
+            &inputs(SandboxEnforce::Fs),
+            &spec(),
+            "true",
+            &invalid,
+            "gate",
+        )
+        .unwrap_err();
+        assert!(!refusal.contains("synthetic sentinel"));
     }
 
     /// The gate toolchain posture (ticket container-gate-wrapper): the real

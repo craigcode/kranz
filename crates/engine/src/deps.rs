@@ -5,7 +5,6 @@
 use crate::error::{EngineError, Result};
 use crate::event_log::EventLog;
 use crate::paths::MissionPaths;
-use crate::queue::{self, QueueEntry};
 use crate::reducer;
 use crate::ticket::{Ticket, TicketState};
 use crate::types::MissionStatus;
@@ -133,10 +132,21 @@ pub fn approve_ticket(
     explicit_mission: Option<&str>,
     force: bool,
 ) -> Result<ApprovedTicket> {
-    Ticket::ensure_valid_slug(slug)?;
+    let _guard = Ticket::lock_status(repo_root, slug)?;
+    approve_locked(repo_root, slug, explicit_mission, force)
+}
+
+/// Both approval surfaces hold the ticket lock from the first check of
+/// the current owner until the queue entry and its sidecar are published.
+fn approve_locked(
+    repo_root: &Path,
+    slug: &str,
+    explicit_mission: Option<&str>,
+    force: bool,
+) -> Result<ApprovedTicket> {
     let ticket_path = Ticket::tickets_dir(repo_root).join(format!("{slug}.md"));
     let ticket = Ticket::load(&ticket_path)?;
-    ticket.ensure_signal_consented()?;
+    ticket.ensure_recorded_signal_consent(repo_root)?;
 
     // Deferral (D-BW-3): a ticket whose `defer-until` is still in the future
     // is fail-closed refused, naming the time — never silently skipped. The
@@ -193,16 +203,7 @@ pub fn approve_ticket(
             })?,
     };
 
-    let entry = queue::enqueue(
-        repo_root,
-        QueueEntry {
-            mission_id,
-            ticket_slug: Some(slug.to_string()),
-            priority: ticket.priority,
-            seq: 0,
-        },
-    )?;
-    Ticket::write_state(repo_root, slug, TicketState::Queued, None)?;
+    let entry = Ticket::enqueue_locked(repo_root, slug, mission_id, ticket.priority)?;
     Ok(ApprovedTicket {
         mission_id: entry.mission_id,
         priority: entry.priority,
@@ -222,14 +223,14 @@ pub fn approve_reviewed_ticket(
     reviewed_mission: Option<&str>,
     force: bool,
 ) -> Result<ApprovedTicket> {
-    Ticket::ensure_valid_slug(slug)?;
+    let _guard = Ticket::lock_status(repo_root, slug)?;
     if let Some(reviewed) = reviewed_mission {
         let current = Ticket::mission_for(repo_root, slug);
         if current.as_deref() != Some(reviewed) {
             return Err(redrafted(slug, current.as_deref(), reviewed));
         }
     }
-    approve_ticket(repo_root, slug, reviewed_mission, force)
+    approve_locked(repo_root, slug, reviewed_mission, force)
 }
 
 fn redrafted(slug: &str, current: Option<&str>, reviewed: &str) -> EngineError {

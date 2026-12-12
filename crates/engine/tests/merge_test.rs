@@ -347,6 +347,57 @@ fn dirty_tracked_tree_is_refused_without_running_gates_or_touching_base() {
 }
 
 #[test]
+fn merge_preserves_unrelated_worktree_with_scratch_prefix() {
+    if !setup() {
+        return;
+    }
+    let (dir, repo, seed) = seeded_repo();
+    seed_mission_branch(&dir, &repo, &seed, "src/lib.rs", "fn a() {}\n");
+    let other = tempfile::tempdir().unwrap();
+    let path = other.path().join("kranz-merge-developer");
+    repo.add_detached_worktree(&path, &seed).unwrap();
+    std::fs::write(path.join("draft"), "uncommitted").unwrap();
+    let report = merge_mission(
+        &repo,
+        "main",
+        &seed,
+        "kranz/mission-x",
+        None,
+        None,
+        passing_executor,
+    )
+    .unwrap();
+    assert!(matches!(report, MergeReport::Merged { .. }));
+    assert_eq!(
+        std::fs::read_to_string(path.join("draft")).unwrap(),
+        "uncommitted"
+    );
+    assert_eq!(repo.list_worktrees().unwrap().len(), 2);
+}
+
+#[test]
+fn renamed_paths_trigger_both_source_and_destination_checks() {
+    if !setup() {
+        return;
+    }
+    let (dir, repo, _) = seeded_repo();
+    write(&dir, "apps/dashboard/original", "moved\n");
+    raw_git(dir.path(), &["add", "apps"]);
+    raw_git(dir.path(), &["commit", "-m", "original"]);
+    let before = repo.head_sha().unwrap();
+    raw_git(
+        dir.path(),
+        &["mv", "apps/dashboard/original", "destination"],
+    );
+    raw_git(dir.path(), &["commit", "-m", "move"]);
+    assert_eq!(
+        repo.changed_paths(&before, "HEAD").unwrap(),
+        ["apps/dashboard/original", "destination"]
+    );
+    assert!(repo.dashboard_touched(&before, "HEAD").unwrap());
+}
+
+#[test]
 fn passing_gates_produce_a_no_ff_merge_commit_with_two_parents() {
     if !setup() {
         return;

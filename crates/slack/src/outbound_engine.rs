@@ -16,6 +16,8 @@ use crate::client::SlackClient;
 use crate::config::{NotifyFlags, SlackConfig};
 use crate::outbound::{classify, NotifyClass, Outbound};
 use anyhow::Result;
+use kranz_engine::event_log::read_events_checked;
+#[cfg(test)]
 use kranz_engine::event_log::EventLog;
 use kranz_engine::paths::MissionPaths;
 use kranz_engine::reducer;
@@ -404,7 +406,7 @@ async fn poll_mission_with_poster(
     // the bridge started. The snapshot remains only as a fallback when the
     // disk read itself fails.
     if !cursors.contains_key(mission_id) {
-        let events = EventLog::read_events(&events_path)?;
+        let events = read_events_checked(&paths)?;
         let state = reducer::fold(&events)?;
         let persisted_seq = match NotifyCursors::load(repo_root) {
             Ok(on_disk) => on_disk.by_mission.get(mission_id).copied(),
@@ -431,7 +433,7 @@ async fn poll_mission_with_poster(
     }
 
     let cursor = cursors.get_mut(mission_id).expect("just checked");
-    let new_events = EventLog::read_events_after(&events_path, cursor.last_seq)?;
+    let new_events = kranz_engine::event_log::read_events_after_checked(&paths, cursor.last_seq)?;
     let seq_at_entry = cursor.last_seq;
     let mut outcome = Ok(());
     for event in &new_events {
@@ -440,12 +442,12 @@ async fn poll_mission_with_poster(
         if reducer::apply(&mut cursor.state, event).is_err() {
             // Re-fold up to this event and retry once; on failure, resync the
             // cursor to head and skip (never wedge the loop).
-            match refold_at(&events_path, event.seq) {
+            match refold_at(&paths, event.seq) {
                 Ok(rebuilt) => cursor.state = rebuilt,
                 Err(e) => {
                     tracing::warn!(mission = %mission_id, error = %e, "slack re-fold failed; resyncing");
                     let resync = (|| -> Result<MissionState> {
-                        let events = EventLog::read_events(&events_path)?;
+                        let events = read_events_checked(&paths)?;
                         Ok(reducer::fold(&events)?)
                     })();
                     match resync {
@@ -499,8 +501,8 @@ async fn poll_mission_with_poster(
 }
 
 /// Rebuild state from the log prefix ending at `seq` (mirrors the server WS).
-fn refold_at(events_path: &Path, seq: u64) -> Result<MissionState> {
-    let events = EventLog::read_events(events_path)?;
+fn refold_at(paths: &MissionPaths, seq: u64) -> Result<MissionState> {
+    let events = read_events_checked(paths)?;
     let upto = usize::try_from(seq).unwrap_or(usize::MAX).min(events.len());
     Ok(reducer::fold(&events[..upto])?)
 }
@@ -1047,7 +1049,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         seed_mission(tmp.path(), "m-dummy1", "goal");
         let paths = MissionPaths::new(tmp.path(), "m-dummy1");
-        let events = EventLog::read_events(&paths.events_file()).unwrap();
+        let events = read_events_checked(&paths).unwrap();
         MissionCursor {
             state: reducer::fold(&events).unwrap(),
             last_seq,

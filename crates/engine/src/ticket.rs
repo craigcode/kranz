@@ -35,6 +35,34 @@ use std::path::{Path, PathBuf};
 /// Default priority when frontmatter omits it (1 high … 3 low).
 const DEFAULT_PRIORITY: u8 = 2;
 
+// Record the required receipt in the authenticated mission history. A later
+// draft can replace the ticket sidecar, but cannot detach this requirement.
+const SIGNAL_ORIGIN: &str = "signal proposal consent required for this mission";
+
+#[derive(Serialize, Deserialize)]
+struct SignalOrigin {
+    signal: String,
+    ticket: String,
+}
+
+impl SignalOrigin {
+    fn verify(&self, repo: &Path) -> Result<()> {
+        let entries = crate::signals::ledger::SignalLedger::read_entries(repo)?;
+        if entries.iter().any(|entry| {
+            entry
+                .record
+                .consent_actor(&self.signal, &self.ticket)
+                .is_some()
+        }) {
+            return Ok(());
+        }
+        Err(EngineError::InvalidState(format!(
+            "ticket '{}' has no verified consent receipt for signal '{}'",
+            self.ticket, self.signal
+        )))
+    }
+}
+
 /// Heading [`Ticket::mission_goal`] appends before the task class (empty
 /// when the ticket declares none), and [`parse_task_class_from_goal`] looks
 /// for on the way back out.
@@ -327,6 +355,42 @@ struct StatusFile {
     /// ticket→mission link `kranz ticket approve <slug>` resolves by.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     mission_id: Option<String>,
+}
+
+/// A draft owns its Drafting state only while the recorded mission matches.
+/// Dropping a failed or cancelled turn restores the previous state and link
+/// without resetting a newer draft, a queued mission or an operator decision.
+pub struct ReservedDraft {
+    pub(crate) repo: PathBuf,
+    pub(crate) ticket: Ticket,
+    pub(crate) mission_id: String,
+    pub(crate) goal: String,
+    previous: StatusFile,
+}
+
+impl ReservedDraft {
+    fn rollback_if_owned(&self) -> Result<()> {
+        let slug = &self.ticket.slug;
+        let _guard = Ticket::lock_status(&self.repo, slug)?;
+        let Some(current) = Ticket::read_status_file(&self.repo, slug) else {
+            return Ok(());
+        };
+        if current.state != TicketState::Drafting
+            || current.mission_id.as_deref() != Some(&self.mission_id)
+            || crate::queue::contains(&self.repo, &self.mission_id)
+        {
+            return Ok(());
+        }
+        Ticket::write_status_file(&self.repo, slug, &self.previous)
+    }
+}
+
+impl Drop for ReservedDraft {
+    fn drop(&mut self) {
+        if let Err(error) = self.rollback_if_owned() {
+            tracing::error!(slug = %self.ticket.slug, %error, "failed to restore ticket after draft failure");
+        }
+    }
 }
 
 /// One observed frontmatter/sidecar disagreement: the committed frontmatter
@@ -774,6 +838,97 @@ impl Ticket {
         Ok(())
     }
 
+    /// Queued missions can predate tickets. If a linked ticket is present,
+    /// both enqueue and drain must verify the same admission evidence.
+    pub(crate) fn check_linked_consent(repo_root: &Path, slug: &str) -> Result<()> {
+        Self::ensure_valid_slug(slug)?;
+        let md = Self::md_path(repo_root, slug);
+        match std::fs::symlink_metadata(&md) {
+            Ok(_) => Self::load(&md)?.ensure_recorded_signal_consent(repo_root),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn signal_origin(&self) -> Option<SignalOrigin> {
+        (self.signal.is_some() || self.signal_proposal.is_some()).then(|| SignalOrigin {
+            signal: self
+                .signal
+                .clone()
+                .unwrap_or_else(|| format!("sig-{}", self.slug)),
+            ticket: self.slug.clone(),
+        })
+    }
+
+    pub(crate) fn record_signal_origin(
+        &self,
+        repo: &Path,
+        engine: &mut crate::orchestrator::MissionEngine,
+    ) -> Result<()> {
+        if let Some(origin) = self.signal_origin() {
+            self.ensure_signal_consented()?;
+            origin.verify(repo)?;
+            engine.record_decision(SIGNAL_ORIGIN, Some(serde_json::to_string(&origin)?))?;
+        }
+        Ok(())
+    }
+
+    /// Direct starts, including resumes, do not pass through the queue drain.
+    /// Check every ticket link, including a legacy queue entry without a
+    /// sidecar. Ledger verification can read all retained raw payloads.
+    pub async fn ensure_mission_signal_consent(repo_root: &Path, mission_id: &str) -> Result<()> {
+        let repo = repo_root.to_owned();
+        let id = mission_id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            use crate::events::EventKind;
+            if !crate::paths::MissionPaths::is_safe_id(&id) {
+                return Err(EngineError::InvalidState("unsafe mission id".into()));
+            }
+            let paths = crate::paths::MissionPaths::new(&repo, &id);
+            // Each binding adds a requirement. No decision, even one with
+            // matching text, can supply consent or cancel another binding.
+            for event in crate::event_log::read_events_checked(&paths)? {
+                if let EventKind::OrchestratorDecision {
+                    summary,
+                    detail,
+                    consumed_user_messages: Some(0),
+                } = event.kind
+                {
+                    if summary == SIGNAL_ORIGIN {
+                        let origin: SignalOrigin =
+                            serde_json::from_str(detail.as_deref().unwrap_or_default())?;
+                        origin.verify(&repo)?;
+                    }
+                }
+            }
+            let mut slugs = Self::linked_slugs(&repo, &id)?;
+            slugs.extend(
+                crate::queue::list(&repo)
+                    .into_iter()
+                    .filter(|entry| entry.mission_id == id)
+                    .filter_map(|entry| entry.ticket_slug),
+            );
+            slugs.sort();
+            slugs.dedup();
+            for slug in slugs {
+                Self::check_linked_consent(&repo, &slug)?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|error| EngineError::Other(format!("checking signal consent failed: {error}")))?
+    }
+
+    /// Check admission against the verified ledger. The frontmatter is a
+    /// projection and cannot authorize a draft or run on its own.
+    pub fn ensure_recorded_signal_consent(&self, repo_root: &Path) -> Result<()> {
+        self.ensure_signal_consented()?;
+        if let Some(origin) = self.signal_origin() {
+            origin.verify(repo_root)?;
+        }
+        Ok(())
+    }
+
     /// Fold the whole ticket into one readable-markdown message: the goal plus
     /// a compact appendix carrying scoping answers, acceptance hints, context,
     /// and (when set) the task class — enough for a draft driver to seed the
@@ -861,6 +1016,22 @@ impl Ticket {
     /// Path of the sibling status file for a slug.
     fn status_path(repo_root: &Path, slug: &str) -> PathBuf {
         Self::tickets_dir(repo_root).join(format!("{slug}.status"))
+    }
+
+    /// Lock a stable sibling inode because each status update replaces the
+    /// sidecar. The leading dot excludes the lock from ticket slug scans.
+    pub(crate) fn lock_status(repo_root: &Path, slug: &str) -> Result<std::fs::File> {
+        Self::ensure_valid_slug(slug)?;
+        let repo = cap_std::fs::Dir::open_ambient_dir(repo_root, cap_std::ambient_authority())?;
+        let kranz =
+            crate::paths::open_real_subdir(&repo, ".kranz", &repo_root.join(".kranz"), true)?;
+        let tickets =
+            crate::paths::open_real_subdir(&kranz, "tickets", &Self::tickets_dir(repo_root), true)?;
+        crate::paths::acquire_runtime_lock(
+            &tickets,
+            &format!(".draft-{slug}.status"),
+            std::time::Duration::from_secs(10),
+        )
     }
 
     /// Path of the ticket markdown for a slug.
@@ -961,6 +1132,103 @@ impl Ticket {
         resolved.state
     }
 
+    /// Check hosted and CLI draft admission before starting a planner.
+    pub fn ensure_draftable(&self, repo: &Path) -> Result<()> {
+        let state = Self::read_state(repo, &self.slug);
+        if matches!(
+            state,
+            TicketState::Drafting
+                | TicketState::Queued
+                | TicketState::Running
+                | TicketState::Done
+                | TicketState::Superseded
+                | TicketState::Wontfix
+        ) {
+            return Err(EngineError::InvalidState(format!(
+                "ticket '{}' cannot be drafted while in state '{state:?}'",
+                self.slug
+            )));
+        }
+        self.ensure_recorded_signal_consent(repo)
+    }
+
+    /// Read all input before atomically publishing the draft and mission link.
+    pub fn reserve_draft(self, repo: &Path, mission_id: &str) -> Result<ReservedDraft> {
+        Self::ensure_valid_slug(&self.slug)?;
+        let mut goal = self.mission_goal();
+        if let Some(notes) = crate::ticket_notes::draft_context(repo, &self.slug)? {
+            goal.push_str(&notes);
+        }
+        // CLI and hosted drafts can race across processes. Serialize the
+        // final check and publication, then release before planner startup.
+        let _guard = Self::lock_status(repo, &self.slug)?;
+        self.ensure_draftable(repo)?;
+        let previous = Self::read_status_file(repo, &self.slug).unwrap_or(StatusFile {
+            state: TicketState::New,
+            note: None,
+            mission_id: None,
+        });
+        Self::write_status_file(
+            repo,
+            &self.slug,
+            &StatusFile {
+                state: TicketState::Drafting,
+                note: None,
+                mission_id: Some(mission_id.to_owned()),
+            },
+        )?;
+        Ok(ReservedDraft {
+            repo: repo.to_owned(),
+            ticket: self,
+            mission_id: mission_id.to_owned(),
+            goal,
+            previous,
+        })
+    }
+
+    /// Caller holds the slug's status lock across the read and this write.
+    fn write_status_file(repo: &Path, slug: &str, sf: &StatusFile) -> Result<()> {
+        let json = serde_json::to_string_pretty(sf)?;
+        atomic_write(&Self::status_path(repo, slug), json.as_bytes())?;
+        Ok(())
+    }
+
+    /// Caller holds the same status lock as draft reservation, from the
+    /// eligibility and mission checks through publication. Bind even a
+    /// legacy ticket to its selected mission before a drainer can claim it.
+    pub(crate) fn enqueue_locked(
+        repo: &Path,
+        slug: &str,
+        mission_id: String,
+        priority: u8,
+    ) -> Result<crate::queue::QueueEntry> {
+        let previous = Self::read_status_file(repo, slug).ok_or_else(|| {
+            EngineError::InvalidState(format!("ticket '{slug}' lost its draft status"))
+        })?;
+        Self::write_status_file(
+            repo,
+            slug,
+            &StatusFile {
+                state: TicketState::Queued,
+                note: None,
+                mission_id: Some(mission_id.clone()),
+            },
+        )?;
+        let entry = crate::queue::QueueEntry {
+            mission_id,
+            ticket_slug: Some(slug.to_string()),
+            priority,
+            seq: 0,
+        };
+        match crate::queue::enqueue(repo, entry) {
+            Ok(entry) => Ok(entry),
+            Err(error) => {
+                Self::write_status_file(repo, slug, &previous)?;
+                Err(error)
+            }
+        }
+    }
+
     /// Write the pipeline state (plus an optional note) as JSON. Nothing
     /// time-based is recorded, so the file is a pure function of its inputs.
     pub fn write_state(
@@ -969,9 +1237,7 @@ impl Ticket {
         state: TicketState,
         note: Option<String>,
     ) -> Result<()> {
-        Self::ensure_valid_slug(slug)?;
-        let dir = Self::tickets_dir(repo_root);
-        std::fs::create_dir_all(&dir)?;
+        let _guard = Self::lock_status(repo_root, slug)?;
         // Preserve an existing mission link: state flips (Review→Queued→Done)
         // must never erase which mission the draft created.
         let mission_id = Self::read_status_file(repo_root, slug).and_then(|sf| sf.mission_id);
@@ -980,9 +1246,7 @@ impl Ticket {
             note,
             mission_id,
         };
-        let json = serde_json::to_string_pretty(&sf)?;
-        atomic_write(&Self::status_path(repo_root, slug), json.as_bytes())?;
-        Ok(())
+        Self::write_status_file(repo_root, slug, &sf)
     }
 
     fn read_status_file(repo_root: &Path, slug: &str) -> Option<StatusFile> {
@@ -1059,9 +1323,7 @@ impl Ticket {
     /// to the orchestrator's refined phrasing (observed live on the first
     /// drafted batch).
     pub fn record_mission(repo_root: &Path, slug: &str, mission_id: &str) -> Result<()> {
-        Self::ensure_valid_slug(slug)?;
-        let dir = Self::tickets_dir(repo_root);
-        std::fs::create_dir_all(&dir)?;
+        let _guard = Self::lock_status(repo_root, slug)?;
         let (state, note) = match Self::read_status_file(repo_root, slug) {
             Some(sf) => (sf.state, sf.note),
             None => (TicketState::Drafting, None),
@@ -1071,9 +1333,7 @@ impl Ticket {
             note,
             mission_id: Some(mission_id.to_string()),
         };
-        let json = serde_json::to_string_pretty(&sf)?;
-        atomic_write(&Self::status_path(repo_root, slug), json.as_bytes())?;
-        Ok(())
+        Self::write_status_file(repo_root, slug, &sf)
     }
 
     /// The mission recorded by [`Self::record_mission`], if any.
@@ -1091,40 +1351,43 @@ impl Ticket {
     /// tickets ever record the same mission id — an unexpected state, so a
     /// duplicate link is also logged.
     pub fn slug_for_mission(repo_root: &Path, mission_id: &str) -> Option<String> {
+        let mut slugs = Self::linked_slugs(repo_root, mission_id).ok()?;
+        slugs.sort();
+        let first = slugs.first()?;
+        for duplicate in &slugs[1..] {
+            tracing::warn!(
+                mission_id,
+                resolved = %first,
+                duplicate = %duplicate,
+                "multiple tickets link one mission; using the first by sorted slug"
+            );
+        }
+        Some(first.clone())
+    }
+
+    fn linked_slugs(repo_root: &Path, mission_id: &str) -> Result<Vec<String>> {
         if mission_id.is_empty() {
-            return None;
+            return Ok(Vec::new());
         }
         let dir = Self::tickets_dir(repo_root);
-        let rd = std::fs::read_dir(&dir).ok()?;
-        let mut slugs: Vec<String> = rd
-            .flatten()
-            .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("status"))
-            .filter_map(|e| {
-                e.path()
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .filter(|s| Self::valid_slug(s))
-                    .map(str::to_string)
-            })
-            .collect();
-        slugs.sort();
-        let mut found: Option<String> = None;
-        for slug in slugs {
-            if Self::mission_for(repo_root, &slug).as_deref() == Some(mission_id) {
-                match &found {
-                    None => found = Some(slug),
-                    Some(first) => {
-                        tracing::warn!(
-                            mission_id,
-                            resolved = %first,
-                            duplicate = %slug,
-                            "multiple tickets link one mission; using the first by sorted slug"
-                        );
-                    }
-                }
+        let rd = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e.into()),
+        };
+        let mut slugs = Vec::new();
+        for entry in rd {
+            let name = entry?.file_name();
+            let Some(slug) = name.to_str().and_then(|name| name.strip_suffix(".status")) else {
+                continue;
+            };
+            if Self::valid_slug(slug)
+                && Self::mission_for(repo_root, slug).as_deref() == Some(mission_id)
+            {
+                slugs.push(slug.to_string());
             }
         }
-        found
+        Ok(slugs)
     }
 
     /// Append the orchestrator's verbatim clarifying questions to the ticket
@@ -1840,6 +2103,84 @@ fn bullet_item(line: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concurrent_draft_reservations_have_one_owner_and_restore_prior_review() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path();
+        let slug = "draft-race";
+        let path = Ticket::scaffold(repo, slug, "Title", Some("Goal"), None).unwrap();
+        let ticket = Ticket::load(&path).unwrap();
+        Ticket::write_state(repo, slug, TicketState::Review, Some("original".into())).unwrap();
+        Ticket::record_mission(repo, slug, "m-before").unwrap();
+
+        let start = std::sync::Barrier::new(8);
+        let results = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..8)
+                .map(|n| {
+                    let ticket = ticket.clone();
+                    let start = &start;
+                    scope.spawn(move || {
+                        start.wait();
+                        ticket.reserve_draft(repo, &format!("m-{n}"))
+                    })
+                })
+                .collect();
+            // Keep the winner alive until every competing reservation has returned.
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
+        assert_eq!(
+            results
+                .iter()
+                .filter(|r| matches!(r, Err(EngineError::InvalidState(_))))
+                .count(),
+            7
+        );
+        let owner = results.iter().find_map(|r| r.as_ref().ok()).unwrap();
+        assert_eq!(
+            Ticket::mission_for(repo, slug).as_deref(),
+            Some(owner.mission_id.as_str())
+        );
+        assert_eq!(Ticket::read_state(repo, slug), TicketState::Drafting);
+
+        drop(results);
+        assert_eq!(
+            Ticket::sidecar_record(repo, slug),
+            Some((TicketState::Review, Some("original".into())))
+        );
+        assert_eq!(Ticket::mission_for(repo, slug).as_deref(), Some("m-before"));
+    }
+
+    #[test]
+    fn draft_rollback_preserves_replacement_owner_and_operator_state() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path();
+        let slug = "draft-cancel";
+        let path = Ticket::scaffold(repo, slug, "Title", Some("Goal"), None).unwrap();
+        let ticket = Ticket::load(&path).unwrap();
+        let old = ticket.clone().reserve_draft(repo, "m-old").unwrap();
+        Ticket::record_mission(repo, slug, "m-replacement").unwrap();
+        drop(old);
+        assert_eq!(
+            Ticket::mission_for(repo, slug).as_deref(),
+            Some("m-replacement")
+        );
+        assert_eq!(Ticket::read_state(repo, slug), TicketState::Drafting);
+
+        Ticket::write_state(repo, slug, TicketState::Review, None).unwrap();
+        let current = ticket.reserve_draft(repo, "m-current").unwrap();
+        Ticket::write_state(repo, slug, TicketState::Queued, None).unwrap();
+        drop(current);
+        assert_eq!(Ticket::read_state(repo, slug), TicketState::Queued);
+        assert_eq!(
+            Ticket::mission_for(repo, slug).as_deref(),
+            Some("m-current")
+        );
+    }
 
     #[test]
     fn h16_ticket_template_and_parse_sections_resist_newline_and_fence_heading_injection() {

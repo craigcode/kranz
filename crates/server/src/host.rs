@@ -36,7 +36,7 @@ use kranz_engine::backend_claude::ClaudeBackend;
 use kranz_engine::config;
 use kranz_engine::cost::{self, CostEstimate};
 use kranz_engine::deps;
-use kranz_engine::draft::{drive_draft, DraftOutcome};
+use kranz_engine::draft::{drive_reserved_draft, DraftOutcome};
 use kranz_engine::error::EngineError;
 use kranz_engine::event_log::{read_events_checked, EventLog, LockForce};
 use kranz_engine::git_ops::GitRepo;
@@ -139,6 +139,7 @@ pub struct MissionHost {
     /// `backend`: real hosts probe configured CLIs, while hosts supplied an
     /// already-constructed backend treat that backend as available.
     readiness_probe: ReadinessProbe,
+    disk_probe: DiskProbe,
 }
 
 /// Cached `GET /api/queue` readiness for the current queue front only.
@@ -166,6 +167,8 @@ struct DrainState {
 /// real shell-backed default and tests can inject a scripted stub — the same
 /// seam shape as [`MissionHost::with_backend`] for the agent backend.
 type GateExecutor = Arc<dyn Fn(&str, &Path) -> (bool, String) + Send + Sync>;
+
+type DiskProbe = fn(&Path) -> kranz_engine::disk_preflight::DiskPreflight;
 
 type ReadinessProbe =
     fn(
@@ -276,6 +279,7 @@ impl MissionHost {
             global_run_permits: None,
             gate_executor: real_gate_executor(),
             readiness_front_cache: Mutex::new(None),
+            disk_probe: kranz_engine::disk_preflight::check,
             readiness_probe: kranz_engine::backend_readiness::probe_mission,
         }
     }
@@ -293,8 +297,16 @@ impl MissionHost {
             global_run_permits: None,
             gate_executor: real_gate_executor(),
             readiness_front_cache: Mutex::new(None),
+            disk_probe: kranz_engine::disk_preflight::check,
             readiness_probe: injected_backend_readiness,
         }
+    }
+
+    /// Keep router tests independent of the volume hosting their fixtures.
+    #[doc(hidden)]
+    pub fn with_disk_probe(mut self, probe: DiskProbe) -> Self {
+        self.disk_probe = probe;
+        self
     }
 
     /// Host with an injected gate-suite executor (tests script CI gate
@@ -315,6 +327,7 @@ impl MissionHost {
             global_run_permits: None,
             gate_executor: Arc::new(gate_executor),
             readiness_front_cache: Mutex::new(None),
+            disk_probe: kranz_engine::disk_preflight::check,
             readiness_probe: kranz_engine::backend_readiness::probe_mission,
         }
     }
@@ -334,6 +347,7 @@ impl MissionHost {
             global_run_permits: Some(global_run_permits),
             gate_executor: real_gate_executor(),
             readiness_front_cache: Mutex::new(None),
+            disk_probe: kranz_engine::disk_preflight::check,
             readiness_probe: kranz_engine::backend_readiness::probe_mission,
         }
     }
@@ -356,6 +370,7 @@ impl MissionHost {
             global_run_permits: Some(global_run_permits),
             gate_executor: real_gate_executor(),
             readiness_front_cache: Mutex::new(None),
+            disk_probe: kranz_engine::disk_preflight::check,
             readiness_probe: injected_backend_readiness,
         }
     }
@@ -443,50 +458,17 @@ impl MissionHost {
     /// create its planning mission through this host — so the create path
     /// registers it in `missions` and its lifecycle events stream over
     /// `GET /api/missions/:id/ws` exactly like `POST /api/missions` — then run
-    /// [`drive_draft`] (roadmap f-1-1) to completion against that hosted
+    /// [`drive_reserved_draft`] (roadmap f-1-1) to completion against that hosted
     /// engine. The engine is dropped and the registry entry removed once the
     /// draft turn ends (mirroring [`run_to_end`]'s drop-then-remove ordering)
     /// so the mission stays observable/resumable afterward; no operator
     /// checkout restoration happens here — a headless server has no checkout
     /// to restore.
     pub async fn draft(&self, slug: &str, then_enqueue: bool) -> Result<DraftOutcome, ApiError> {
-        Ticket::ensure_valid_slug(slug)?;
-        let ticket_path = Ticket::tickets_dir(&self.repo_root).join(format!("{slug}.md"));
-        if !ticket_path.is_file() {
-            return Err(ApiError::not_found(format!("ticket '{slug}' not found")));
-        }
-        let ticket = Ticket::load(&ticket_path)?;
-        ticket
-            .ensure_signal_consented()
-            .map_err(|e| ApiError::conflict(e.to_string()))?;
-
-        let cfg = config_for_ticket(config::load(&self.repo_root)?, &ticket);
-        let backend = self.backend(cfg.claude_binary.as_deref()).await?;
-        let engine =
-            MissionEngine::create(backend, self.repo_root.clone(), &ticket.mission_goal(), cfg)?;
-        let id = engine.mission_id().to_string();
-        let cell = new_cell(Box::new(engine));
-        self.missions
-            .lock()
-            .expect("missions registry lock")
-            .insert(id.clone(), new_planning(Arc::clone(&cell)));
-        self.ensure_sweeper_started();
-
-        let drive_result = {
-            let mut engine = cell.lock().await;
-            drive_draft(&mut engine, &self.repo_root, &ticket, then_enqueue).await
-        };
-
-        // Drop the engine (flushes the log, frees the single-writer lock),
-        // then remove the registry entry — from that moment the mission is
-        // observable and resumable anywhere, same as `run_to_end`.
-        self.missions
-            .lock()
-            .expect("missions registry lock")
-            .remove(&id);
-        drop(cell);
-
-        Ok(drive_result?.outcome)
+        let claim = self.claim_draft(slug)?;
+        let (_, task) = self.spawn_draft_claimed(slug, then_enqueue, claim).await?;
+        task.await
+            .map_err(|e| ApiError::internal(format!("draft task panicked: {e}")))?
     }
 
     /// `POST /api/tickets/:slug/draft`: fire-and-observe twin of
@@ -494,7 +476,7 @@ impl MissionHost {
     /// planning conversation with the orchestrator), so this creates the
     /// planning mission SYNCHRONOUSLY (registering it exactly like `create`,
     /// so its lifecycle streams over `GET /api/missions/:id/ws` immediately),
-    /// then spawns [`drive_draft`] as a background task and returns the
+    /// then spawns [`drive_reserved_draft`] as a background task and returns the
     /// mission id right away. The final outcome (Review vs NeedsContext) is
     /// read back later via `GET /api/tickets/:slug`.
     pub async fn draft_async(&self, slug: &str, then_enqueue: bool) -> Result<String, ApiError> {
@@ -533,75 +515,56 @@ impl MissionHost {
         then_enqueue: bool,
         claim: DraftClaim<'_>,
     ) -> Result<String, ApiError> {
-        use kranz_engine::ticket::TicketState;
+        let (id, _task) = self.spawn_draft_claimed(slug, then_enqueue, claim).await?;
+        Ok(id)
+    }
 
-        // All of this is synchronous filesystem work (slug validation
-        // through the `TicketState::Drafting` write), so it runs off the
-        // tokio worker thread: a stalled read here must not starve other
-        // requests' async progress. `self.backend(..).await` right after
-        // stays async — it is the seam between this blocking segment and
-        // the next one.
+    /// Both the synchronous Slack bridge and REST enter through this path.
+    /// Hold the claim across input checks, backend setup and reservation.
+    async fn spawn_draft_claimed(
+        &self,
+        slug: &str,
+        then_enqueue: bool,
+        claim: DraftClaim<'_>,
+    ) -> Result<
+        (
+            String,
+            tokio::task::JoinHandle<Result<DraftOutcome, ApiError>>,
+        ),
+        ApiError,
+    > {
         let repo_root = self.repo_root.clone();
         let slug_owned = slug.to_string();
-        let (ticket, cfg, prior_state) = tokio::task::spawn_blocking(move || {
+        let (ticket, cfg) = tokio::task::spawn_blocking(move || {
             Ticket::ensure_valid_slug(&slug_owned)?;
             let Some(ticket_path) = existing_ticket_path(&repo_root, &slug_owned) else {
                 return Err(ApiError::not_found(format!(
                     "ticket '{slug_owned}' not found"
                 )));
             };
-            let prior_state = Ticket::read_state(&repo_root, &slug_owned);
-            if matches!(
-                prior_state,
-                TicketState::Drafting
-                    | TicketState::Queued
-                    | TicketState::Running
-                    | TicketState::Done
-                    | TicketState::Superseded
-                    | TicketState::Wontfix
-            ) {
-                return Err(ApiError::conflict(format!(
-                    "ticket '{slug_owned}' cannot be drafted while in state '{prior_state:?}'"
-                )));
-            }
             let ticket = Ticket::load(&ticket_path)?;
             ticket
-                .ensure_signal_consented()
+                .ensure_draftable(&repo_root)
                 .map_err(|e| ApiError::conflict(e.to_string()))?;
+            // Reject invalid notes before creating a planning mission. The
+            // reservation rechecks inputs after asynchronous backend setup.
+            kranz_engine::ticket_notes::draft_context(&repo_root, &slug_owned)?;
             let cfg = config_for_ticket(config::load(&repo_root)?, &ticket);
-            Ticket::write_state(&repo_root, &slug_owned, TicketState::Drafting, None)?;
-            Ok((ticket, cfg, prior_state))
+            Ok((ticket, cfg))
         })
         .await
         .map_err(|e| ApiError::internal(format!("draft prepare task panicked: {e}")))??;
 
-        let backend = match self.backend(cfg.claude_binary.as_deref()).await {
-            Ok(b) => b,
-            Err(e) => {
-                self.rollback_draft_state(slug, prior_state).await;
-                return Err(e);
-            }
-        };
-
+        let backend = self.backend(cfg.claude_binary.as_deref()).await?;
         let repo_root = self.repo_root.clone();
-        let goal = ticket.mission_goal();
-        let engine = match tokio::task::spawn_blocking(move || {
-            MissionEngine::create(backend, repo_root, &goal, cfg)
+        let (engine, draft) = tokio::task::spawn_blocking(move || -> Result<_, ApiError> {
+            let engine =
+                MissionEngine::create(backend, repo_root.clone(), &ticket.mission_goal(), cfg)?;
+            let draft = ticket.reserve_draft(&repo_root, engine.mission_id())?;
+            Ok((engine, draft))
         })
         .await
-        {
-            Ok(Ok(engine)) => engine,
-            Ok(Err(e)) => {
-                self.rollback_draft_state(slug, prior_state).await;
-                return Err(e.into());
-            }
-            Err(join_err) => {
-                self.rollback_draft_state(slug, prior_state).await;
-                return Err(ApiError::internal(format!(
-                    "mission engine create task panicked: {join_err}"
-                )));
-            }
-        };
+        .map_err(|e| ApiError::internal(format!("mission engine create task panicked: {e}")))??;
         let id = engine.mission_id().to_string();
         let cell = new_cell(Box::new(engine));
         self.missions
@@ -613,13 +576,12 @@ impl MissionHost {
         // request itself, so the in-flight claim can release here.
         drop(claim);
 
-        let repo_root = self.repo_root.clone();
         let missions = Arc::clone(&self.missions);
         let mission_id = id.clone();
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             let drive_result = {
                 let mut engine = cell.lock().await;
-                drive_draft(&mut engine, &repo_root, &ticket, then_enqueue).await
+                drive_reserved_draft(&mut engine, draft, then_enqueue).await
             };
             // Same drop-then-remove ordering as `draft`/`run_to_end`: the
             // engine flushes its log and frees the single-writer lock before
@@ -629,12 +591,13 @@ impl MissionHost {
                 .expect("missions registry lock")
                 .remove(&mission_id);
             drop(cell);
-            if let Err(e) = drive_result {
+            if let Err(e) = &drive_result {
                 tracing::error!(mission = %mission_id, error = %e, "hosted ticket draft errored");
             }
+            Ok(drive_result?.outcome)
         });
 
-        Ok(id)
+        Ok((id, task))
     }
 
     /// The shared `kranz_engine::deps` gate (cycle detection, unsatisfied-
@@ -672,23 +635,6 @@ impl MissionHost {
         .await
         .map_err(|e| ApiError::internal(format!("approve ticket task panicked: {e}")))?
         .map_err(ApiError::from)
-    }
-
-    /// Best-effort rollback of the `TicketState::Drafting` write, run on the
-    /// blocking pool like the write it undoes. Errors are swallowed — the
-    /// caller already has a real error to return, and a failed rollback only
-    /// means the ticket needs a manual nudge, never a worse outcome.
-    async fn rollback_draft_state(
-        &self,
-        slug: &str,
-        prior_state: kranz_engine::ticket::TicketState,
-    ) {
-        let repo_root = self.repo_root.clone();
-        let slug = slug.to_string();
-        let _ = tokio::task::spawn_blocking(move || {
-            Ticket::write_state(&repo_root, &slug, prior_state, None)
-        })
-        .await;
     }
 
     /// `POST /api/missions/:id/planning/turn`: one conversational turn. A
@@ -754,6 +700,9 @@ impl MissionHost {
     /// (blocked earlier, server restarted, or CLI-created), resume it from
     /// the event log and run that.
     pub async fn start(&self, id: &str) -> Result<(), ApiError> {
+        // Report refusal to REST and Slack before consuming a hosted engine
+        // or replying that the background run started. The engine rechecks.
+        Ticket::ensure_mission_signal_consent(&self.repo_root, id).await?;
         // Try to consume a hosted planning-phase engine.
         let taken: Option<Box<MissionEngine>> = {
             let mut map = self.missions.lock().expect("missions registry lock");
@@ -1398,7 +1347,7 @@ impl MissionHost {
         if !paths.events_file().is_file() {
             return Err(ApiError::not_found(format!("unknown mission '{id}'")));
         }
-        let events = EventLog::read_events(&paths.events_file())?;
+        let events = read_events_checked(&paths)?;
         let state = kranz_engine::reducer::fold(&events).map_err(ApiError::from)?;
         let has_plan = paths.plan_file().is_file();
         match cleanable_class(state.mission.status, has_plan) {
@@ -1617,6 +1566,7 @@ impl MissionHost {
         // restore-on-exit half of this contract.
         let task_state = Arc::clone(&state);
         let readiness_probe = self.readiness_probe;
+        let disk_probe = self.disk_probe;
         let join = tokio::spawn(async move {
             let _global_run_permit = global_run_permit;
             drain_task(
@@ -1629,6 +1579,7 @@ impl MissionHost {
                     async move { run_mission_headless(backend, repo_root, mission_id).await }
                 },
                 readiness_probe,
+                disk_probe,
             )
             .await;
         });
@@ -1949,7 +1900,7 @@ fn ask_context(repo_root: &Path) -> String {
     }
     for id in ids.into_iter().take(20) {
         let paths = MissionPaths::new(repo_root, &id);
-        let Ok(events) = EventLog::read_events(&paths.events_file()) else {
+        let Ok(events) = read_events_checked(&paths) else {
             continue;
         };
         let Ok(state) = kranz_engine::reducer::fold(&events) else {
@@ -2063,29 +2014,10 @@ async fn drain_task<R, Fut>(
     once: bool,
     run_mission: R,
     readiness_probe: ReadinessProbe,
+    disk_probe: DiskProbe,
 ) where
     R: Fn(String) -> Fut,
     Fut: std::future::Future<Output = anyhow::Result<i32>>,
-{
-    drain_task_with_probe(repo_root, state, once, run_mission, readiness_probe).await;
-}
-
-/// [`drain_task`] with an injectable readiness probe so checkout-restoration
-/// tests remain hermetic on clean CI runners that intentionally have no agent
-/// CLI installed.
-async fn drain_task_with_probe<R, Fut, P>(
-    repo_root: PathBuf,
-    state: Arc<Mutex<DrainState>>,
-    once: bool,
-    run_mission: R,
-    readiness_probe: P,
-) where
-    R: Fn(String) -> Fut,
-    Fut: std::future::Future<Output = anyhow::Result<i32>>,
-    P: Fn(
-        &Path,
-        &str,
-    ) -> kranz_engine::error::Result<kranz_engine::backend_readiness::ReadinessReport>,
 {
     // Capture BEFORE `drain_queue` runs anything — nothing has touched the
     // checkout yet, so this is genuinely the operator's dispatch-time branch.
@@ -2093,9 +2025,11 @@ async fn drain_task_with_probe<R, Fut, P>(
         .ok()
         .and_then(|g| g.current_branch().ok());
 
-    let result = kranz_engine::work::drain_queue_with_probe(
+    let result = kranz_engine::work::drain_queue_with_probes(
         &repo_root,
         once,
+        None,
+        disk_probe,
         |mission_id| {
             let state = Arc::clone(&state);
             let fut = run_mission(mission_id.clone());
@@ -3408,12 +3342,13 @@ mod tests {
         )
         .expect("enqueue second mission");
 
-        drain_task_with_probe(
+        drain_task(
             root.clone(),
             Arc::clone(&state),
             true,
             |_mission_id| async { Ok(0) },
             proceed_readiness,
+            |_| kranz_engine::disk_preflight::DiskPreflight::Sufficient,
         )
         .await;
 
@@ -3431,7 +3366,7 @@ mod tests {
         let state = seed_one_queued(&root, "m-restore");
 
         let run_root = root.clone();
-        drain_task_with_probe(
+        drain_task(
             root.clone(),
             Arc::clone(&state),
             false,
@@ -3446,6 +3381,7 @@ mod tests {
                 }
             },
             proceed_readiness,
+            |_| kranz_engine::disk_preflight::DiskPreflight::Sufficient,
         )
         .await;
 
@@ -3473,7 +3409,7 @@ mod tests {
         let run_root = root.clone();
         let runner_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let called = Arc::clone(&runner_called);
-        drain_task_with_probe(
+        drain_task(
             root.clone(),
             state,
             false,
@@ -3490,6 +3426,7 @@ mod tests {
                 }
             },
             proceed_readiness,
+            |_| kranz_engine::disk_preflight::DiskPreflight::Sufficient,
         )
         .await;
 
@@ -3520,12 +3457,13 @@ mod tests {
         }
         let state = seed_one_queued(&root, "m-skip");
 
-        drain_task_with_probe(
+        drain_task(
             root.clone(),
             Arc::clone(&state),
             false,
             |_mission_id| async { Ok(0) },
             proceed_readiness,
+            |_| kranz_engine::disk_preflight::DiskPreflight::Sufficient,
         )
         .await;
 
@@ -3551,7 +3489,7 @@ mod tests {
         let state = seed_one_queued(&root, "m-dirty");
 
         let run_root = root.clone();
-        drain_task_with_probe(
+        drain_task(
             root.clone(),
             Arc::clone(&state),
             false,
@@ -3567,6 +3505,7 @@ mod tests {
                 }
             },
             proceed_readiness,
+            |_| kranz_engine::disk_preflight::DiskPreflight::Sufficient,
         )
         .await;
 

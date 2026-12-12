@@ -29,11 +29,13 @@ const POLL_MS = 5000;
 
 export function HookStatusPanel() {
   const missionId = useKranzStore((s) => s.missionId);
+  return missionId === null ? null : <HookSignals key={missionId} missionId={missionId} />;
+}
+
+function HookSignals({ missionId }: { missionId: string }) {
   const [projection, setProjection] = useState<MissionHookStatus | null>(null);
 
   useEffect(() => {
-    setProjection(null);
-    if (missionId === null) return;
     let cancelled = false;
     const refresh = () => {
       void api
@@ -53,7 +55,7 @@ export function HookStatusPanel() {
   }, [missionId]);
 
   const signaled = (projection?.runs ?? []).filter((run) => run.signal !== undefined);
-  if (missionId === null || signaled.length === 0) return null;
+  if (signaled.length === 0) return null;
 
   return (
     <section className="panel panel-hook-status">

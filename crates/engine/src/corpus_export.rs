@@ -60,6 +60,7 @@ use crate::error::Result;
 use crate::events::{Event, EventKind};
 use crate::gate::{GateSurface, GateVerdict};
 use crate::provenance::{DivergenceLink, ProvenanceChain};
+use crate::scrub::scrub;
 use crate::types::{DivergenceCandidate, MissionState};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -307,7 +308,7 @@ fn divergence_records(mission_id: &str, chain: &ProvenanceChain) -> Vec<Divergen
                     used_resolutions[i] = true;
                     resolution = Some(DivergenceResolution {
                         selected: *selected,
-                        reason: reason.clone(),
+                        reason: scrub(reason),
                         decided_by: decided_by.clone(),
                         resolved_seq: *resolved_seq,
                     });
@@ -355,7 +356,7 @@ fn escalation_records(mission_id: &str, events: &[Event]) -> Vec<EscalationRecor
                         mission_id: mission_id.to_string(),
                         kind: EscalationKind::Steer,
                         milestone_id: None,
-                        ask: text.clone(),
+                        ask: scrub(text),
                         decision: "steered".to_string(),
                         latency_ms: None,
                         ask_seq: e.seq,
@@ -388,7 +389,7 @@ fn escalation_records(mission_id: &str, events: &[Event]) -> Vec<EscalationRecor
                 };
                 let decision = match &decided.kind {
                     EventKind::GrantApproved { .. } => "approved".to_string(),
-                    EventKind::GrantDenied { reason, .. } => format!("denied: {reason}"),
+                    EventKind::GrantDenied { reason, .. } => format!("denied: {}", scrub(reason)),
                     _ => unreachable!("pair_grant_decisions only matches grant decisions"),
                 };
                 (decision, latency_ms, Some(decided.seq))
@@ -400,8 +401,9 @@ fn escalation_records(mission_id: &str, events: &[Event]) -> Vec<EscalationRecor
             kind: EscalationKind::Grant,
             milestone_id: Some(milestone_id.clone()),
             ask: format!(
-                "{}: {command}",
-                crate::escalation_metrics::grant_kind_str(kind)
+                "{}: {}",
+                crate::escalation_metrics::grant_kind_str(kind),
+                scrub(command)
             ),
             decision,
             latency_ms,
@@ -460,7 +462,7 @@ fn escalation_records(mission_id: &str, events: &[Event]) -> Vec<EscalationRecor
                     None
                 };
                 (
-                    format!("unblocked: {unblock_reason}"),
+                    format!("unblocked: {}", scrub(unblock_reason)),
                     latency_ms,
                     Some(decided.seq),
                 )
@@ -471,7 +473,7 @@ fn escalation_records(mission_id: &str, events: &[Event]) -> Vec<EscalationRecor
             mission_id: mission_id.to_string(),
             kind: EscalationKind::Block,
             milestone_id: Some(milestone_id.clone()),
-            ask: reason.clone(),
+            ask: scrub(reason),
             decision,
             latency_ms,
             ask_seq: block.seq,
@@ -807,6 +809,79 @@ mod tests {
 
     fn export(dir: &std::path::Path, events: &[Event]) -> Vec<CorpusRecord> {
         export_corpus(dir, MISSION, events).unwrap()
+    }
+
+    #[test]
+    fn historical_export_scrubs_free_text_without_changing_provenance_or_pairing() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let secret = format!("sk-{}", "legacy".repeat(5));
+        let mut events = fixture_events();
+        // Exercise old, unsanitized fields directly. A grant still needs
+        // to pair on its original exact command before output is scrubbed.
+        for event in &mut events {
+            match &mut event.kind {
+                EventKind::PlanApproved { plan, .. } => {
+                    let feature = &mut plan.milestones[0].features[0];
+                    feature.spec = format!("spec {secret}");
+                    feature.validation_criteria = vec![format!("check {secret}")];
+                }
+                EventKind::WorkerCompleted {
+                    report: Some(report),
+                    ..
+                } => {
+                    report.summary = format!("summary {secret}");
+                    report.test_evidence = serde_json::json!({"evidence":secret})
+                        .to_string()
+                        .replace("sk-", r"\u0073k-");
+                    report.commits = vec![format!("deadbeef message {secret}")];
+                }
+                EventKind::DivergenceResolved { reason, .. }
+                | EventKind::MilestoneBlocked { reason, .. }
+                | EventKind::MilestoneUnblocked { reason, .. }
+                    if event.seq <= 14 =>
+                {
+                    *reason = format!("reason {secret}");
+                }
+                EventKind::GrantRequested { command, .. } if event.seq == 15 => {
+                    *command = format!("tool {secret}");
+                }
+                EventKind::GrantApproved { .. } => {
+                    event.kind = EventKind::GrantDenied {
+                        kind: GrantKind::Command,
+                        command: format!("tool {secret}"),
+                        reason: format!("denied because {secret}"),
+                    };
+                }
+                EventKind::UserMessage { text, .. } => *text = format!("steer {secret}"),
+                _ => {}
+            }
+        }
+        let state = crate::reducer::fold(&events).unwrap();
+        let pairs = crate::trace_export::export_validated_traces(&state, &events);
+        let traces = crate::trace_export::to_jsonl(&pairs);
+        assert!(!traces.contains(&secret));
+        assert_eq!(traces.matches("[REDACTED]").count(), 5);
+        let records = export(tmp.path(), &events);
+        let corpus = to_jsonl(&records);
+        assert!(!corpus.contains(&secret));
+        assert_eq!(corpus.matches("[REDACTED]").count(), 11);
+        let CorpusRecord::WorkerTrace(trace) = &records[0] else {
+            panic!("missing trace")
+        };
+        assert_eq!(trace.instruction, pairs[0].instruction);
+        assert_eq!(trace.response, pairs[0].response);
+        assert_eq!(trace.run_id, "r-pass");
+        assert_eq!(trace.gate_chain[0].seq, 3);
+        let CorpusRecord::Divergence(divergence) = &records[1] else {
+            panic!("missing divergence")
+        };
+        assert_eq!(divergence.candidates, candidates());
+        assert_eq!(divergence.resolution.as_ref().unwrap().resolved_seq, 14);
+        assert!(records
+            .iter()
+            .any(|record| matches!(record, CorpusRecord::Escalation(row)
+            if row.ask_seq == 15 && row.decision_seq == Some(16)
+                && row.decision == "denied: denied because [REDACTED]")));
     }
 
     #[test]

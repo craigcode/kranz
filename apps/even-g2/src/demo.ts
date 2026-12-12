@@ -1,4 +1,4 @@
-import type { KranzApi, MissionState, MissionSummary } from './contracts'
+import type { GrantDecision, KranzApi, MissionState, MissionSummary } from './contracts'
 
 const summaries: MissionSummary[] = [
   {
@@ -35,6 +35,7 @@ const states = new Map<string, MissionState>([
       pendingGrantRequest: {
         milestoneId: 'ms-2',
         kind: 'egress',
+        requestSeq: 42,
         command: 'api.github.com:443',
       },
       pendingQuestions: [
@@ -68,14 +69,19 @@ export class DemoKranzApi implements KranzApi {
     return Promise.resolve(structuredClone(state))
   }
 
-  approveGrant(id: string, command: string): Promise<void> {
+  approveGrant(id: string, grant: GrantDecision): Promise<void> {
     const state = states.get(id)
-    if (state?.pendingGrantRequest?.command === command) delete state.pendingGrantRequest
+    const pending = state?.pendingGrantRequest
+    if (!state || !pending || pending.command !== grant.command ||
+        pending.kind !== grant.kind || pending.requestSeq !== grant.requestSeq) {
+      return Promise.reject(new Error('Grant request changed'))
+    }
+    delete state.pendingGrantRequest
     return Promise.resolve()
   }
 
-  denyGrant(id: string, command: string, _reason: string): Promise<void> {
-    return this.approveGrant(id, command)
+  denyGrant(id: string, grant: GrantDecision, _reason: string): Promise<void> {
+    return this.approveGrant(id, grant)
   }
 
   answerQuestion(id: string, questionId: string, _answer: string, _option: number): Promise<void> {

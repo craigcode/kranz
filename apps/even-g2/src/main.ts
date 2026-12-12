@@ -36,8 +36,8 @@ app.innerHTML = `
     <form id="token-form" ${demo ? 'hidden' : ''}>
       <label for="token">Serve mutation token</label>
       <div class="token-row">
-        <input id="token" name="token" type="password" autocomplete="off" placeholder="Paste token" />
-        <button type="submit">Use token</button>
+        <input id="token" type="password" autocomplete="off" placeholder="Paste token" disabled />
+        <button type="submit" disabled>Use token</button>
       </div>
       <p>Stored for this WebView session only. Never placed in the URL.</p>
     </form>
@@ -52,8 +52,24 @@ function requiredElement<T extends Element>(selector: string): T {
 }
 
 const mirrorElement = requiredElement<HTMLElement>('#mirror')
+const tokenForm = requiredElement<HTMLFormElement>('#token-form')
+const tokenInput = requiredElement<HTMLInputElement>('#token')
+const tokenSubmit = requiredElement<HTMLButtonElement>('#token-form button')
 
-const bridge = await waitForEvenAppBridge()
+// Install before waiting for the bridge. Even a stalled bridge must never
+// allow a native form navigation with a token in the query string.
+tokenForm.addEventListener('submit', (event) => {
+  event.preventDefault()
+  if (tokenInput.disabled || !tokenInput.value.trim()) return
+  setMutationToken(tokenInput.value)
+  tokenInput.value = ''
+  void loadMissions()
+})
+
+const bridge = await waitForEvenAppBridge().catch((error: unknown) => {
+  mirrorElement.textContent = 'Even App bridge unavailable. Reopen this page in Even App.'
+  throw error
+})
 let pageCreated = false
 let rendering: Promise<unknown> = Promise.resolve()
 let lastBridgeWriteAt = 0
@@ -131,7 +147,7 @@ async function loadMissions(): Promise<void> {
       footer: 'token stays in this session',
       mode: 'loading',
     })
-    document.querySelector<HTMLInputElement>('#token')?.focus()
+    tokenInput.focus()
     return
   }
   await controller.refresh()
@@ -174,15 +190,8 @@ for (const button of document.querySelectorAll<HTMLButtonElement>('[data-input]'
   button.addEventListener('click', () => dispatch(button.dataset.input as Input))
 }
 document.querySelector('#refresh')?.addEventListener('click', () => void loadMissions())
-document.querySelector<HTMLFormElement>('#token-form')?.addEventListener('submit', (event) => {
-  event.preventDefault()
-  const input = document.querySelector<HTMLInputElement>('#token')
-  if (input?.value.trim()) {
-    setMutationToken(input.value)
-    input.value = ''
-    void loadMissions()
-  }
-})
+tokenInput.disabled = demo
+tokenSubmit.disabled = demo
 
 window.addEventListener('beforeunload', unsubscribe)
 await loadMissions()

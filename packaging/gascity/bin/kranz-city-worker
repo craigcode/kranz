@@ -86,6 +86,34 @@ if [ "$NATIVE_QUEUE" = "1" ]; then
 else
     LOCK="$SPOOL/.worker-lock"
 fi
+# Serialize the entire stale-check, removal and publication. Two restart
+# attempts must never both decide to remove the same dead holder and one
+# then remove the other's newly published lock. Keep this inode stable.
+# The kernel releases the guard on crash, and we close it before any work.
+acquire_guard() {
+    if command -v flock >/dev/null 2>&1; then
+        flock -n -E 75 9
+    elif command -v python3 >/dev/null 2>&1; then
+        # macOS without the standalone flock utility.
+        python3 -c '
+import fcntl, sys
+try:
+    fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    sys.exit(75)
+'
+    else
+        echo "kranz-city-worker: flock or python3 required for worker locking" >&2
+        return 1
+    fi
+}
+exec 9>> "$LOCK.acquire"
+acquire_guard
+case $? in
+    0) : ;;
+    75) echo "kranz-city-worker: another worker is acquiring $LOCK; exiting"; exit 0 ;;
+    *) echo "kranz-city-worker: cannot serialize worker acquisition; exiting" >&2; exit 1 ;;
+esac
 if ! mkdir "$LOCK" 2>/dev/null; then
     read -r LOCK_PID LOCK_TOKEN < "$LOCK/holder" 2>/dev/null || LOCK_PID=""
     if [ -z "$LOCK_PID" ]; then
@@ -126,9 +154,37 @@ if ! mkdir "$LOCK" 2>/dev/null; then
         exit 0
     fi
 fi
-printf '%s %s\n' "$$" "$(pid_start_token "$$")" > "$LOCK/holder.tmp.$$" 2>/dev/null &&
-    mv -f "$LOCK/holder.tmp.$$" "$LOCK/holder" 2>/dev/null || true
-trap 'rm -f "$LOCK/holder" 2>/dev/null; rmdir "$LOCK" 2>/dev/null' EXIT INT TERM
+HOLDER="$$ $(pid_start_token "$$")"
+if ! printf '%s\n' "$HOLDER" > "$LOCK/holder.tmp.$$" ||
+    ! mv -f "$LOCK/holder.tmp.$$" "$LOCK/holder"; then
+    rm -f "$LOCK/holder.tmp.$$"
+    rmdir "$LOCK" 2>/dev/null
+    echo "kranz-city-worker: cannot record lock ownership; exiting" >&2
+    exit 1
+fi
+IDLE_PID=""
+cleanup_worker() {
+    if [ -n "$IDLE_PID" ]; then
+        kill "$IDLE_PID" 2>/dev/null || true
+    fi
+    # Never remove a successor's lock, even if our holder file was replaced.
+    if [ "$(cat "$LOCK/holder" 2>/dev/null)" = "$HOLDER" ]; then
+        rm -f "$LOCK/holder" 2>/dev/null
+        rmdir "$LOCK" 2>/dev/null
+    fi
+}
+trap 'cleanup_worker' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+exec 9>&-
+
+# A foreground sleep can defer signal traps for the entire idle interval.
+idle_wait() {
+    sleep 15 &
+    IDLE_PID=$!
+    wait "$IDLE_PID"
+    IDLE_PID=""
+}
 
 write_native_rigs() {
     # $1 = destination file. One raw path per line; consumers always use
@@ -168,6 +224,7 @@ mission_status() {
 native_terminal_return() {
     RIG_LIST=$(mktemp "$WORK_ROOT/.kranz-rigs.XXXXXX") || return 1
     write_native_rigs "$RIG_LIST" || { rm -f "$RIG_LIST"; return 1; }
+    RESULT=1
     while IFS= read -r RIG_DIR; do
         [ -d "$RIG_DIR/.git" ] || continue
         for SOURCE in "$RIG_DIR"/.kranz/missions/*/enqueue-source.json; do
@@ -189,17 +246,18 @@ native_terminal_return() {
             esac
             jq -n --arg rig "$RIG_DIR" --arg missionId "$MID" --arg beadId "$ID" \
                 '{rigDir:$rig, missionId:$missionId, beadId:$beadId}'
-            rm -f "$RIG_LIST"
-            return 0
+            RESULT=$?
+            break 2
         done
     done < "$RIG_LIST"
     rm -f "$RIG_LIST"
-    return 1
+    return "$RESULT"
 }
 
 native_queue_front() {
     RIG_LIST=$(mktemp "$WORK_ROOT/.kranz-rigs.XXXXXX") || return 1
     write_native_rigs "$RIG_LIST" || { rm -f "$RIG_LIST"; return 1; }
+    RESULT=1
     while IFS= read -r RIG_DIR; do
         [ -d "$RIG_DIR/.git" ] || continue
         for ENTRY in "$RIG_DIR"/.kranz/queue/*.json; do
@@ -220,12 +278,12 @@ native_queue_front() {
                 [ "$SOURCE_MID" = "$MID" ] && [ -n "$ID" ] || break
             jq -n --arg rig "$RIG_DIR" --arg missionId "$MID" --arg beadId "$ID" \
                 '{rigDir:$rig, missionId:$missionId, beadId:$beadId}'
-            rm -f "$RIG_LIST"
-            return 0
+            RESULT=$?
+            break 2
         done
     done < "$RIG_LIST"
     rm -f "$RIG_LIST"
-    return 1
+    return "$RESULT"
 }
 
 drain_native_one() {
@@ -247,7 +305,7 @@ drain_native_one() {
             in_progress) : ;;
             "")
                 echo "kranz-city-worker: bead $ID state unreadable; native mission $MID left queued" >&2
-                return 0
+                return 75
                 ;;
             *)
                 echo "kranz-city-worker: bead $ID is '$STATUS'; abandoning stale native mission $MID"
@@ -289,7 +347,7 @@ if [ "$NATIVE_QUEUE" = "1" ]; then
         drain_native_one
         CODE=$?
         if [ "$CODE" -ne 0 ]; then
-            sleep 15
+            idle_wait
         fi
     done
 fi
@@ -314,7 +372,16 @@ for MARKER in "$SPOOL"/*.inflight "$SPOOL"/*.deferred; do
     esac
     BASE="${MARKER%.inflight}"
     BASE="${BASE%.deferred}"
-    ID=$(jq -r '.id // empty' < "$BASE.json" 2>/dev/null) || ID=""
+    # A crash or failed rename during deferral can leave both markers,
+    # with the receipt under either name. Deferral always takes priority.
+    RECEIPT="$BASE.json"
+    if [ -e "$BASE.deferred" ]; then
+        [ "$MARKER" = "$BASE.deferred" ] || continue
+        if [ -e "$BASE.json.deferred" ]; then
+            RECEIPT="$BASE.json.deferred"
+        fi
+    fi
+    ID=$(jq -r '.id // empty' < "$RECEIPT" 2>/dev/null) || ID=""
     if [ -z "$ID" ]; then
         echo "kranz-city-worker: recovery entry $BASE is unreadable; left in place" >&2
         continue
@@ -348,48 +415,63 @@ done
 defer_entry() {
     # $1 = the entry's .json path
     BASE="${1%.json}"
-    for EXT in md json inflight events.log; do
-        [ -e "$BASE.$EXT" ] && mv "$BASE.$EXT" "$BASE.$EXT.deferred"
+    # Publish the recovery marker first, keeping .inflight through the
+    # last rename. A partial move must not turn a receipt back into work.
+    if ! (set -C; : > "$BASE.deferred"); then
+        echo "kranz-city-worker: cannot mark $BASE deferred; retained in-flight entry" >&2
+        return 75
+    fi
+    for EXT in md json events.log inflight; do
+        [ -e "$BASE.$EXT" ] || continue
+        if [ -e "$BASE.$EXT.deferred" ] || ! mv "$BASE.$EXT" "$BASE.$EXT.deferred"; then
+            echo "kranz-city-worker: cannot defer $BASE.$EXT; retained recovery markers" >&2
+            return 75
+        fi
     done
-    : > "$BASE.deferred"
 }
 
 drain_one() {
-    ENV_FILE=$(ls "$SPOOL"/*.json 2>/dev/null | sort | head -1)
-    [ -n "$ENV_FILE" ] || return 1
-    MFILE="${ENV_FILE%.json}.md"
-    # Parse the record as DATA (see the header): jq, never source.
-    ID=$(jq -r '.id // empty' < "$ENV_FILE") || ID=""
-    RIG_DIR=$(jq -r '.rigDir // empty' < "$ENV_FILE") || RIG_DIR=""
-    MAX_CYCLES=$(jq -r '.maxCycles // "1"' < "$ENV_FILE") || MAX_CYCLES="1"
-    if [ -z "$ID" ] || [ -z "$RIG_DIR" ]; then
-        # An unreadable record is an operator problem, not a reason to
-        # destroy a brief: log, skip past it this pass, leave it in place.
-        echo "kranz-city-worker: $ENV_FILE is not a parseable spool record; left in place" >&2
-        sleep 15
-        return 0
+    # The shell expands the sorted glob without splitting filenames.
+    for ENV_FILE in "$SPOOL"/*.json; do
+        [ -f "$ENV_FILE" ] || continue
+        BASE="${ENV_FILE%.json}"
+        # Only startup recovery can reconcile a previous attempt. Leave
+        # uncertain or partially deferred entries alone, even if a second
+        # City lookup would return in_progress. Keep scanning for work.
+        if [ -e "$BASE.inflight" ] || [ -e "$BASE.deferred" ] || [ -e "$BASE.inflight.deferred" ]; then
+            continue
+        fi
+        MFILE="$BASE.md"
+        # Parse the record as DATA (see the header): jq, never source.
+        ID=$(jq -r '.id // empty' < "$ENV_FILE") || ID=""
+        RIG_DIR=$(jq -r '.rigDir // empty' < "$ENV_FILE") || RIG_DIR=""
+        MAX_CYCLES=$(jq -r '.maxCycles // "1"' < "$ENV_FILE") || MAX_CYCLES="1"
+        if [ -z "$ID" ] || [ -z "$RIG_DIR" ]; then
+            echo "kranz-city-worker: $ENV_FILE is not a parseable spool record; left in place" >&2
+            continue
+        fi
+        # Only an in_progress bead is ours. A concrete other state is
+        # stale, while an unreadable state must not destroy queued work.
+        STATUS=$(bead_status "$ID")
+        case $STATUS in
+            in_progress) run_entry; return $? ;;
+            "") echo "kranz-city-worker: bead $ID state unreadable; entry left for a later pass" >&2 ;;
+            *)
+                echo "kranz-city-worker: bead $ID is '$STATUS' (not in_progress); dropping stale spool entry"
+                rm -f "$BASE".*
+                return 0
+                ;;
+        esac
+    done
+    return 1
+}
+
+run_entry() {
+    # Mark in-flight exclusively BEFORE the mission starts (see the header).
+    if ! (set -C; : > "$BASE.inflight"); then
+        echo "kranz-city-worker: cannot mark $BASE in flight; refusing to run" >&2
+        return 75
     fi
-    # Ownership guard: only an in_progress bead is ours to run. A CONCRETE
-    # other state (released and reclaimed elsewhere, or driven terminal)
-    # makes the entry stale — drop it. An UNREADABLE state is unknown —
-    # leave the entry for a later pass (a transient City failure must not
-    # destroy queued work, the same rule the sweep's release path keeps).
-    STATUS=$(bead_status "$ID")
-    case $STATUS in
-        in_progress) : ;;
-        "")
-            echo "kranz-city-worker: bead $ID state unreadable; entry left for a later pass" >&2
-            sleep 15
-            return 0
-            ;;
-        *)
-            echo "kranz-city-worker: bead $ID is '$STATUS' (not in_progress); dropping stale spool entry"
-            rm -f "${ENV_FILE%.json}".*
-            return 0
-            ;;
-    esac
-    # Mark in-flight BEFORE the mission starts (see the header).
-    : > "${ENV_FILE%.json}.inflight"
     echo "kranz-city-worker: bead $ID -> kranz exec (rig $RIG_DIR)"
     "$BIN_DIR/kranz-run-bead" "$CITY" "$ID" "$MFILE" "$RIG_DIR" "$MAX_CYCLES"
     # Terminal confirmation (13th-pass): sweep ONLY on a confirmed terminal
@@ -405,18 +487,22 @@ drain_one() {
             ;;
         *)
             echo "kranz-city-worker: bead $ID terminal state UNCONFIRMED after the run ('${STATUS:-unknown}') — entry deferred aside, NOT re-run and NOT destroyed" >&2
-            defer_entry "$ENV_FILE"
+            defer_entry "$ENV_FILE" || return 75
             ;;
     esac
     return 0
 }
 
 if [ "$ONCE" = "--once" ]; then
-    drain_one || echo "kranz-city-worker: spool empty"
-    exit 0
+    drain_one
+    case $? in
+        0) exit 0 ;;
+        1) echo "kranz-city-worker: no runnable spool entry"; exit 0 ;;
+        *) exit 75 ;;
+    esac
 fi
 
 echo "kranz-city-worker: watching $SPOOL"
 while :; do
-    drain_one || sleep 15
+    drain_one || idle_wait
 done

@@ -7,6 +7,7 @@
 //! event log itself.
 
 use crate::events::Event;
+use crate::scrub::scrub;
 use crate::types::{
     Feature, FeatureStatus, Milestone, MilestoneStatus, MissionState, Role, RunResult,
 };
@@ -85,24 +86,27 @@ pub fn export_validated_traces(state: &MissionState, _events: &[Event]) -> Vec<I
             continue;
         };
 
-        let mut instruction = feature.spec.clone();
+        // Historical plans and reports may predate current secret rules.
+        // Scrub before adding headings so structured evidence can still be
+        // parsed as JSON. Leave the replay keys and model provenance intact.
+        let mut instruction = scrub(&feature.spec);
         if !feature.validation_criteria.is_empty() {
             instruction.push_str("\n\nValidation criteria:\n");
             for criterion in &feature.validation_criteria {
                 instruction.push_str("- ");
-                instruction.push_str(criterion);
+                instruction.push_str(&scrub(criterion));
                 instruction.push('\n');
             }
         }
 
-        let mut response = report.summary.clone();
+        let mut response = scrub(&report.summary);
         if !report.test_evidence.is_empty() {
             response.push_str("\n\nTest evidence:\n");
-            response.push_str(&report.test_evidence);
+            response.push_str(&scrub(&report.test_evidence));
         }
         if !report.commits.is_empty() {
             response.push_str("\n\nCommits:\n");
-            response.push_str(&report.commits.join("\n"));
+            response.push_str(&scrub(&report.commits.join("\n")));
         }
 
         pairs.push(InstructionPair {

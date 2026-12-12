@@ -27,14 +27,19 @@ describe('HttpKranzApi', () => {
     })
     const api = new HttpKranzApi(fetchMock)
 
-    await api.approveGrant('m/a', 'api.github.com:443')
+    const grant = { command: 'api.github.com:443', kind: 'egress', requestSeq: 13 } as const
+    await api.approveGrant('m/a', grant)
 
     expect(fetchMock).toHaveBeenCalledTimes(2)
     const [url, init] = fetchMock.mock.calls[1] ?? []
     expect(url).toBe('/api/repos/kranz/missions/m%2Fa/grant/approve')
     expect(String(url)).not.toContain('secret')
     expect(new Headers(init?.headers).get('x-kranz-token')).toBe('secret token')
-    expect(init?.body).toBe('{"command":"api.github.com:443"}')
+    expect(JSON.parse(String(init?.body))).toEqual(grant)
+    await api.denyGrant('m/a', grant, 'Denied')
+    const [denyUrl, denyInit] = fetchMock.mock.calls[2] ?? []
+    expect(denyUrl).toBe('/api/repos/kranz/missions/m%2Fa/grant/deny')
+    expect(JSON.parse(String(denyInit?.body))).toEqual({ ...grant, reason: 'Denied' })
   })
 
   it('skips an unavailable default repository and scopes reads to a healthy project', async () => {

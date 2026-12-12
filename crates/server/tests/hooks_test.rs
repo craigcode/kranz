@@ -122,13 +122,11 @@ fn init_repo() -> (TempDir, PathBuf) {
 fn init_hook_repo(secret: Option<&str>) -> (TempDir, PathBuf) {
     let (dir, root) = init_repo();
     if let Some(secret) = secret {
-        let kranz = root.join(".kranz");
-        std::fs::create_dir_all(&kranz).unwrap();
-        std::fs::write(
-            kranz.join("config.json"),
-            json!({ "hooks": { "secret": secret, "allowUsers": ["reviewer"] } }).to_string(),
-        )
-        .unwrap();
+        std::fs::create_dir_all(root.join(".kranz")).unwrap();
+        update_operator_hooks(|value| {
+            value["hooksByRepository"][root.to_str().unwrap()] =
+                json!({"secret":secret,"allowUsers":["reviewer"]});
+        });
     }
     (dir, root)
 }
@@ -245,18 +243,22 @@ fn mission_status(repo: &Path, mission_id: &str) -> MissionStatus {
 static AUTO_QUEUE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn set_operator_auto_queue(enabled: bool) {
-    let global = kranz_engine::paths::global_config().expect("isolated home resolves");
+    update_operator_hooks(|value| value["hooks"]["autoQueue"] = json!(enabled));
+}
+
+fn update_operator_hooks(edit: impl FnOnce(&mut Value)) {
+    static WRITER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = WRITER.lock().unwrap();
+    let global = kranz_engine::paths::global_config().unwrap();
     std::fs::create_dir_all(global.parent().unwrap()).unwrap();
-    // Other tests in this binary read the same file concurrently. Replace it
-    // by rename so none of them ever sees a half-written document (a
-    // truncated read is a config error, which turned an unrelated 403 into a
-    // 400).
-    let staged = global.with_extension(format!("json.{}.tmp", std::process::id()));
-    std::fs::write(
-        &staged,
-        json!({ "hooks": { "autoQueue": enabled } }).to_string(),
-    )
-    .unwrap();
+    let mut value: Value = if global.exists() {
+        serde_json::from_slice(&std::fs::read(&global).unwrap()).unwrap()
+    } else {
+        json!({})
+    };
+    edit(&mut value);
+    let staged = global.with_extension("json.tmp");
+    std::fs::write(&staged, value.to_string()).unwrap();
     std::fs::rename(&staged, &global).unwrap();
 }
 
@@ -812,7 +814,7 @@ fn init_sentry_repo(secret: Option<&str>) -> (TempDir, PathBuf) {
             kranz.join("config.json"),
             json!({
                 "signals": {
-                    "projectMap": { "hello": "hello" },
+                    "projectMap": { "hello": kranz_server::MultiRepoHost::single(root.clone()).unwrap().default_repo().unwrap() },
                     "dedupeWindowSecs": 3600,
                     "rules": [{
                         "name": "prod-errors",
@@ -835,7 +837,7 @@ fn init_sentry_repo(secret: Option<&str>) -> (TempDir, PathBuf) {
 /// Builds a Sentry webhook payload with a unique per-call marker field (ignored
 /// by the adapter) so each POSTed body is distinct. The Sentry replay cache keys
 /// on the signed raw body, so byte-identical bodies from separate calls would
-/// otherwise collide as replays against the server's process-wide replay cache.
+/// otherwise collide as replays against the repository's replay cache.
 fn sentry_payload() -> Value {
     static CALL_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let call_id = CALL_COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1191,4 +1193,62 @@ async fn sentry_hook_proposes_unconsented_ticket_and_requires_explicit_consent_t
     let ticket = Ticket::load(&Ticket::md_path(&root, &slug)).unwrap();
     assert!(!ticket.is_unconsented_signal_proposal());
     assert_eq!(ticket.traced_from_mission.as_deref(), Some("m-seed01"));
+}
+
+#[tokio::test]
+async fn sentry_project_mapping_is_checked_before_storage_and_replay_is_repo_scoped() {
+    isolate_git_env();
+    let (_a, alpha) = init_repo();
+    let (_b, beta) = init_repo();
+    let shared = json!({
+        "signals": {
+            "projectMap": {"hello": "beta"},
+            "sentry": {"secret": SECRET}
+        }
+    });
+    for root in [&alpha, &beta] {
+        std::fs::create_dir_all(root.join(".kranz")).unwrap();
+        std::fs::write(root.join(".kranz/config.json"), shared.to_string()).unwrap();
+    }
+    let catalog = kranz_server::MultiRepoHost::from_config(
+        serde_json::from_value(json!({
+            "defaultRepo":"beta",
+            "repos":[{"id":"alpha","root":alpha},{"id":"beta","root":beta}]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let app = kranz_server::router_with_multi_repo_host_and_addr(
+        Arc::new(catalog),
+        None,
+        kranz_server::MutationAuthority::new("tok").unwrap(),
+        None,
+        true,
+        false,
+    );
+    let body = sentry_payload();
+    let post = |url: &str| {
+        let mut req = sentry_post(Some(SECRET), "issue", &body);
+        *req.uri_mut() = url.parse().unwrap();
+        app.clone().oneshot(req)
+    };
+    assert_eq!(
+        post("/api/repos/alpha/hooks/sentry")
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert!(!alpha.join(".kranz/signals").exists());
+    assert!(Ticket::list(&alpha).is_empty());
+    assert!(post("/api/repos/beta/hooks/sentry")
+        .await
+        .unwrap()
+        .status()
+        .is_success());
+    assert_eq!(Ticket::list(&beta).len(), 1);
+    assert_eq!(
+        post("/api/hooks/sentry").await.unwrap().status(),
+        StatusCode::CONFLICT
+    );
 }

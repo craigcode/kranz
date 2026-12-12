@@ -197,6 +197,88 @@ async fn draft_parks_ticket_for_review_with_mission_recorded() {
 }
 
 #[tokio::test]
+async fn direct_start_and_resume_refuse_a_parked_signal_without_its_receipt() {
+    if !setup() {
+        return;
+    }
+    let (_dir, root) = init_repo();
+    write_ticket(&root, "rl", TICKET_BODY);
+    let backend = Arc::new(MockBackend::with_scripts(vec![orch_script(vec![
+        "seeded".to_string(),
+        plan_json("Add rate limiting."),
+    ])]));
+    let host = MissionHost::with_backend(root.clone(), backend.clone());
+    host.draft("rl", false).await.unwrap();
+    let id = Ticket::mission_for(&root, "rl").unwrap();
+    let before = backend.started_specs().len();
+    // A legacy plan with only the projection was parked by the queue drain.
+    write_ticket(
+        &root,
+        "rl",
+        "---\nsignal: sig-rate\nsignal-proposal: consented\n---\n## Goal\nAdd rate limiting.\n",
+    );
+    Ticket::write_state(&root, "rl", TicketState::Parked, None).unwrap();
+    // Even a second, ordinary link sorted before the signal cannot hide it.
+    write_ticket(&root, "another", TICKET_BODY);
+    Ticket::record_mission(&root, "another", &id).unwrap();
+    let err = host.start(&id).await.unwrap_err();
+    assert_eq!(err.status, axum::http::StatusCode::CONFLICT);
+    assert!(err.message.contains("no verified consent receipt"));
+
+    // The direct CLI run path resumes and drives the engine without a host.
+    let mut engine = kranz_engine::orchestrator::MissionEngine::resume(
+        backend.clone(),
+        root.clone(),
+        &id,
+        kranz_engine::event_log::LockForce::No,
+    )
+    .unwrap();
+    let err = engine.run().await.unwrap_err();
+    assert!(
+        err.to_string().contains("no verified consent receipt"),
+        "{err}"
+    );
+    assert_eq!(backend.started_specs().len(), before);
+    assert_eq!(Ticket::read_state(&root, "rl"), TicketState::Parked);
+    kranz_engine::signals::proposal::consent_signal_proposal(&root, "rl", "operator", None, None)
+        .unwrap();
+    Ticket::ensure_mission_signal_consent(&root, &id)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn approved_signal_mission_retains_its_receipt_requirement_after_relinking() {
+    if !setup() {
+        return;
+    }
+    let (_dir, root) = init_repo();
+    write_ticket(
+        &root,
+        "rl",
+        "---\nsignal: sig-rate\nsignal-proposal: unconsented\n---\n## Goal\nAdd rate limiting.\n",
+    );
+    kranz_engine::signals::proposal::consent_signal_proposal(&root, "rl", "operator", None, None)
+        .unwrap();
+    let backend = Arc::new(MockBackend::with_scripts(vec![orch_script(vec![
+        "seeded".to_string(),
+        plan_json("Add rate limiting."),
+    ])]));
+    let host = MissionHost::with_backend(root.clone(), backend.clone());
+    host.draft("rl", false).await.unwrap();
+    let id = Ticket::mission_for(&root, "rl").unwrap();
+    Ticket::record_mission(&root, "rl", "m-replacement").unwrap();
+    Ticket::ensure_mission_signal_consent(&root, &id)
+        .await
+        .unwrap();
+    let ledger = root.join(".kranz/signals/ledger.jsonl");
+    let before = backend.started_specs().len();
+    std::fs::write(ledger, b"unverifiable\n").unwrap();
+    assert!(host.start(&id).await.is_err());
+    assert_eq!(backend.started_specs().len(), before);
+}
+
+#[tokio::test]
 async fn draft_rejects_an_invalid_slug_as_bad_request() {
     if !setup() {
         return;
@@ -226,4 +308,70 @@ async fn draft_of_a_missing_ticket_is_not_found() {
         .await
         .expect_err("must 404");
     assert_eq!(err.status, axum::http::StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn hosted_drafts_validate_notes_lifecycle_and_signal_receipt_before_launch() {
+    if !setup() {
+        return;
+    }
+    let (_dir, root) = init_repo();
+    let mock = Arc::new(MockBackend::new());
+    let host = MissionHost::with_backend(root.clone(), mock.clone());
+    write_ticket(&root, "sample", TICKET_BODY);
+    let notes = Ticket::tickets_dir(&root).join("sample.notes.jsonl");
+    std::fs::write(&notes, "broken\n").unwrap();
+    Ticket::write_state(&root, "sample", TicketState::Review, Some("prior".into())).unwrap();
+    Ticket::record_mission(&root, "sample", "m-prior").unwrap();
+    assert!(host.draft_async("sample", false).await.is_err());
+    assert!(host.draft("sample", false).await.is_err());
+    assert_eq!(Ticket::read_state(&root, "sample"), TicketState::Review);
+    assert_eq!(
+        Ticket::mission_for(&root, "sample").as_deref(),
+        Some("m-prior")
+    );
+    std::fs::remove_file(notes).unwrap();
+
+    for state in [TicketState::Queued, TicketState::Running, TicketState::Done] {
+        Ticket::write_state(&root, "sample", state, None).unwrap();
+        assert_eq!(
+            host.draft("sample", false).await.unwrap_err().status,
+            axum::http::StatusCode::CONFLICT
+        );
+        assert_eq!(Ticket::read_state(&root, "sample"), state);
+    }
+    write_ticket(&root, "signal", "---\nsignal: sig-sample\nsignal-proposal: consented\n---\n# Sample\n\n## Goal\nFix sample\n");
+    assert_eq!(
+        host.draft("signal", false).await.unwrap_err().status,
+        axum::http::StatusCode::CONFLICT
+    );
+    assert!(kranz_engine::paths::MissionPaths::list_missions(&root).is_empty());
+    assert!(mock.started_specs().is_empty());
+}
+
+#[test]
+fn dropping_failed_draft_restores_only_its_own_ticket_reservation() {
+    let root = TempDir::new().unwrap();
+    let repo = root.path();
+    write_ticket(repo, "retry", TICKET_BODY);
+    Ticket::write_state(repo, "retry", TicketState::Review, Some("prior".into())).unwrap();
+    Ticket::record_mission(repo, "retry", "m-prior").unwrap();
+    let status = Ticket::tickets_dir(repo).join("retry.status");
+    let original = std::fs::read(&status).unwrap();
+    let start = || {
+        Ticket::load(&Ticket::md_path(repo, "retry"))
+            .unwrap()
+            .reserve_draft(repo, "m-failed")
+            .unwrap()
+    };
+    drop(start());
+    assert_eq!(std::fs::read(&status).unwrap(), original);
+    let pending = start();
+    Ticket::record_mission(repo, "retry", "m-replacement").unwrap();
+    drop(pending);
+    assert_eq!(
+        Ticket::mission_for(repo, "retry").as_deref(),
+        Some("m-replacement")
+    );
+    assert_eq!(Ticket::read_state(repo, "retry"), TicketState::Drafting);
 }

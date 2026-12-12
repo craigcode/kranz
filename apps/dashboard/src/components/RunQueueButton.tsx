@@ -4,7 +4,7 @@
 // "Queue" (ticket-queueing, per D-A) — this triggers the drain/claim/skip
 // loop itself.
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { api, ApiError, isTokenRequired } from '../lib/api';
 import type { QueueState } from '../lib/types';
 
@@ -18,26 +18,28 @@ export function RunQueueButton() {
   /** True while the drain POST is in flight (guards double-click). */
   const [draining, setDraining] = useState(false);
 
-  const refresh = useCallback(async () => {
-    try {
-      // tokenGate:false — a background poll must not park on the token gate
-      // (it would reopen a dismissed TokenPrompt on the next tick).
-      const state = await api.queue({ tokenGate: false });
-      setQueue(state);
-      setTokenRequired(false);
-    } catch (err) {
-      // 401 shows as a passive status; anything else keeps the last known
-      // state and the next poll tick retries.
-      if (isTokenRequired(err)) setTokenRequired(true);
-    }
-  }, []);
-
-  const timer = useRef<number | undefined>(undefined);
   useEffect(() => {
-    void refresh();
-    timer.current = window.setInterval(() => void refresh(), POLL_MS);
-    return () => window.clearInterval(timer.current);
-  }, [refresh]);
+    let cancelled = false;
+    const refresh = () => {
+      // Polls must not reopen a dismissed token prompt.
+      void api.queue({ tokenGate: false })
+        .then((state) => {
+          if (cancelled) return;
+          setQueue(state);
+          setTokenRequired(false);
+        })
+        .catch((err: unknown) => {
+          // Keep the last known state and retry on the next tick.
+          if (!cancelled && isTokenRequired(err)) setTokenRequired(true);
+        });
+    };
+    refresh();
+    const timer = window.setInterval(refresh, POLL_MS);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, []);
 
   const onClick = useCallback(() => {
     setError(null);

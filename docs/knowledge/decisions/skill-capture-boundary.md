@@ -2,7 +2,7 @@
 title: Skill capture stays outside the harness
 owner: operator
 freshness: check-on-touch
-last_verified: 2026-11-25
+last_verified: 2026-12-12
 verified_against:
   - docs/knowledge/decisions/positioning-governance-evidence-layer.md
   - docs/roadmap.md
@@ -11,6 +11,9 @@ verified_against:
   - .kranz/tickets/m5-skill-capture-positioning-decision.md
   - .kranz/tickets/training-corpus-export.md
 ---
+
+Rechecked 2026-12-12 (UTC) against the positioning note's clarification
+of raw transcript frames. The skill capture decision is unchanged.
 
 Rechecked 2026-11-25 (UTC) against the positioning note, which gained only a dated recheck line for the milestone tag change. The boundary described here is unchanged.
 

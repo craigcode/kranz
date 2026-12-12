@@ -17,6 +17,10 @@ use tower::ServiceExt;
 const WAIT: Duration = Duration::from_secs(10);
 
 fn app(root: &Path, reads: ReadWork) -> Router {
+    app_with_writes(root, reads, WriteWork::default())
+}
+
+fn app_with_writes(root: &Path, reads: ReadWork, writes: WriteWork) -> Router {
     // This literal also verifies that the public ServerState API retains its
     // original constructible shape; the limiter belongs to the router.
     let state = Arc::new(crate::ServerState {
@@ -39,6 +43,8 @@ fn app(root: &Path, reads: ReadWork) -> Router {
             })
             .with_state(state),
         )
+        .layer(Extension(crate::ws::LiveWork::with_reads(reads.clone())))
+        .layer(Extension(writes))
         .layer(Extension(reads))
 }
 
@@ -163,7 +169,7 @@ async fn read_work_http_overload_rejects_expensive_routes_while_health_stays_liv
         assert!(value["error"]
             .as_str()
             .unwrap()
-            .contains("readers are busy"));
+            .contains("workers are busy"));
     }
     let response = tokio::time::timeout(WAIT, router.clone().oneshot(request("/api/health")))
         .await
@@ -295,4 +301,34 @@ async fn read_work_ws_busy_poll_preserves_cursor_and_revalidates_corrupt_prefix(
     .await
     .unwrap();
     server.abort();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn slow_pr_handoff_leaves_mutations_health_and_reads_available() {
+    let tmp = tempfile::tempdir().unwrap();
+    seed(tmp.path(), 0);
+    let writes = WriteWork {
+        mutations: ReadWork::new(1),
+        handoffs: ReadWork::new(1),
+    };
+    let app = app_with_writes(tmp.path(), ReadWork::new(1), writes.clone());
+    let (release, task) = hold(writes.handoffs.clone()).await;
+    let req = Request::post("/api/missions/m-read-work/pr-handoff/create")
+        .header(crate::TOKEN_HEADER, "read-work-mutation")
+        .header("content-type", "application/json")
+        .body(Body::from("{}"))
+        .unwrap();
+    assert_eq!(
+        app.clone().oneshot(req).await.unwrap().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    for path in ["/api/health", "/api/missions/m-read-work/state"] {
+        assert_eq!(
+            app.clone().oneshot(request(path)).await.unwrap().status(),
+            StatusCode::OK
+        );
+    }
+    assert!(writes.run(|| Ok(())).await.is_ok());
+    release.send(()).unwrap();
+    task.await.unwrap().unwrap();
 }

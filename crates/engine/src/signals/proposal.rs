@@ -121,10 +121,19 @@ pub fn create_or_update_proposal(
         if !md_path.exists() {
             break;
         }
+        // Serialize the occurrence edit with consent and draft reservation.
+        // Re-read after locking so it cannot put an old marker back.
+        let _guard = Ticket::lock_status(repo_root, &chosen_slug)?;
         let existing = Ticket::load(&md_path)?;
         let state = Ticket::read_state(repo_root, &chosen_slug);
-        let same_signal_identity = existing.context.contains(&expected_fp_line)
-            && existing.context.contains(&expected_src_line);
+        let same_signal_identity = existing
+            .context
+            .lines()
+            .any(|line| line == expected_fp_line)
+            && existing
+                .context
+                .lines()
+                .any(|line| line == expected_src_line);
         if same_signal_identity
             && existing.is_unconsented_signal_proposal()
             && state == TicketState::New
@@ -312,7 +321,16 @@ pub fn consent_signal_proposal(
         ));
     }
 
-    let ticket = resolve_signal_ticket(repo_root, slug_or_signal_id)?;
+    let selected = resolve_signal_ticket(repo_root, slug_or_signal_id)?;
+    let _guard = Ticket::lock_status(repo_root, &selected.slug)?;
+    let ticket = Ticket::load(&Ticket::md_path(repo_root, &selected.slug))?;
+    if ticket.signal != selected.signal
+        || (ticket.signal.is_none() && ticket.signal_proposal.is_none())
+    {
+        return Err(EngineError::InvalidState(
+            "signal proposal changed during consent".into(),
+        ));
+    }
     let signal_id = ticket
         .signal
         .clone()
@@ -328,7 +346,6 @@ pub fn consent_signal_proposal(
                 "invalid traced-from-mission id '{traced}'"
             )));
         }
-        Ticket::seed_traced_from_mission(repo_root, &ticket.slug, traced)?;
         SignalLedger::append(
             repo_root,
             SignalRecordKind::Linked {
@@ -338,11 +355,11 @@ pub fn consent_signal_proposal(
                 actor: actor.to_string(),
             },
         )?;
+        Ticket::seed_traced_from_mission(repo_root, &ticket.slug, traced)?;
         confirmed_link = Some(traced.to_string());
     }
 
-    Ticket::mark_signal_consented(repo_root, &ticket.slug)?;
-    SignalLedger::append(
+    let receipt = SignalLedger::append(
         repo_root,
         SignalRecordKind::Consented {
             signal_id: signal_id.clone(),
@@ -351,6 +368,12 @@ pub fn consent_signal_proposal(
             mission_id: mission_id.map(str::to_string),
         },
     )?;
+
+    let actor = receipt
+        .record
+        .consent_actor(&signal_id, &ticket.slug)
+        .ok_or_else(|| EngineError::InvalidState("invalid signal consent receipt".into()))?;
+    Ticket::mark_signal_consented(repo_root, &ticket.slug)?;
 
     Ok(ConsentResult {
         signal_id,
@@ -374,6 +397,50 @@ fn resolve_signal_ticket(repo_root: &Path, slug_or_signal_id: &str) -> Result<Ti
             )));
         }
     }
+    // Each delivery gets its own id. A deduplicated delivery points at a
+    // ticket that retained its original id. Resolve the alias only through
+    // signed proposals and never transfer consent to a reused ticket slug.
+    let entries = SignalLedger::read_entries(repo_root)?;
+    let mut matched = None;
+    for entry in &entries {
+        if let SignalRecordKind::Proposed {
+            signal_id,
+            ticket_slug,
+            fingerprint,
+            ..
+        } = &entry.record
+        {
+            if signal_id != slug_or_signal_id {
+                continue;
+            }
+            if matched.is_some_and(|prior| prior != (ticket_slug, fingerprint)) {
+                return Err(EngineError::InvalidState(format!(
+                    "signal '{slug_or_signal_id}' has multiple proposals; specify the ticket slug"
+                )));
+            }
+            matched = Some((ticket_slug, fingerprint));
+        }
+    }
+    if let Some((slug, fingerprint)) = matched {
+        Ticket::ensure_valid_slug(slug)?;
+        let ticket = Ticket::load(&Ticket::md_path(repo_root, slug))?;
+        let original = entries.iter().find_map(|entry| match &entry.record {
+            SignalRecordKind::Proposed {
+                signal_id,
+                ticket_slug,
+                fingerprint: fp,
+                ..
+            } if ticket_slug == slug && fp == fingerprint => Some(signal_id),
+            _ => None,
+        });
+        if ticket.signal.as_ref() != original {
+            return Err(EngineError::InvalidState(format!(
+                "ticket '{slug}' no longer matches signal '{slug_or_signal_id}'"
+            )));
+        }
+        return Ok(ticket);
+    }
+    // Legacy signal tickets may predate the first Proposed record.
     for t in Ticket::list(repo_root) {
         if t.signal.as_deref() == Some(slug_or_signal_id) {
             return Ok(t);
@@ -387,12 +454,41 @@ fn resolve_signal_ticket(repo_root: &Path, slug_or_signal_id: &str) -> Result<Ti
 /// Full deterministic intake pipeline for a monitoring [`SignalSource`]:
 /// 1. Verify signature, size cap, timestamp skew, and replay cache. A failure
 ///    is returned as `Dropped` and never written to the ledger.
-/// 2. Persist scrubbed raw payload and `Received` ledger record.
-/// 3. Normalise and validate fields against strict allowlists.
+/// 2. Normalise and match the project against the receiving repository.
+/// 3. Persist scrubbed raw payload and `Received` ledger record.
 /// 4. Triage deterministically (`Proposed`, `Parked`, or `NotACodeChange`).
 /// 5. If `Proposed`, write/update an undrafted proposal ticket with
 ///    `signal-proposal: unconsented`. Never drafts, queues, or spawns a process.
 pub fn ingest_verified_signal<S: SignalSource>(
+    repo_root: &Path,
+    source: &S,
+    headers: &BTreeMap<String, String>,
+    body: &[u8],
+    config: &SignalsConfig,
+    now: DateTime<Utc>,
+    replay_cache: &mut ReplayCache,
+) -> Result<IngestResult> {
+    let repo_id = repo_root
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    ingest_verified_signal_for_repo(
+        repo_id,
+        repo_root,
+        source,
+        headers,
+        body,
+        config,
+        now,
+        replay_cache,
+    )
+}
+
+/// The hosting catalog can assign an id different from the checkout's
+/// directory name. Only the id assigned to this authenticated route counts.
+#[allow(clippy::too_many_arguments)]
+pub fn ingest_verified_signal_for_repo<S: SignalSource>(
+    repo_id: &str,
     repo_root: &Path,
     source: &S,
     headers: &BTreeMap<String, String>,
@@ -425,6 +521,22 @@ pub fn ingest_verified_signal<S: SignalSource>(
         }
     };
 
+    // Unknown projects follow the documented park path. Known projects
+    // must never leave even a raw payload in a different repository.
+    if config
+        .project_map
+        .get(&normalised.project)
+        .is_some_and(|target| target.is_empty() || target != repo_id)
+    {
+        return Ok(IngestResult::Dropped {
+            reason: DropReason::RepositoryMismatch,
+        });
+    }
+
+    // Keep occurrence calculation and proposal publication together. This
+    // lock is independent of the short in-memory replay check and is only
+    // taken for authenticated, normalized, correctly routed deliveries.
+    let _intake = SignalLedger::lock_intake(repo_root)?;
     let (received_entry, _raw_sha) = SignalLedger::record_received(
         repo_root,
         source.source_id(),

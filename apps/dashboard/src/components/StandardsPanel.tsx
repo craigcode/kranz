@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { api, ApiError } from '../lib/api';
 import { useKranzStore } from '../lib/store';
+import { useRouteAction } from '../lib/useRouteAction';
 import type {
   MissionStandardsView,
   StandardsWaiverCandidate,
@@ -14,69 +15,91 @@ function defaultExpiry(): string {
 
 export function StandardsPanel() {
   const missionId = useKranzStore((state) => state.missionId);
+  const repoId = useKranzStore((state) => state.repoId);
+  return missionId === null ? null : (
+    <MissionStandards key={JSON.stringify([repoId, missionId])} missionId={missionId} />
+  );
+}
+
+function MissionStandards({ missionId }: { missionId: string }) {
   const lastSeq = useKranzStore((state) => state.state?.lastSeq ?? 0);
   const [view, setView] = useState<MissionStandardsView | null>(null);
   const [selected, setSelected] = useState<StandardsWaiverCandidate | null>(null);
+  const startApproval = useRouteAction(selected?.candidateId);
   const [reason, setReason] = useState('');
   const [expires, setExpires] = useState(defaultExpiry);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [recorded, setRecorded] = useState<string | null>(null);
 
-  const refresh = useCallback(async () => {
-    if (missionId === null) return;
-    const next = await api.standards(missionId);
-    setView(next);
-  }, [missionId]);
-
+  const [refreshCount, setRefreshCount] = useState(0);
   useEffect(() => {
-    setView(null);
+    const controller = new AbortController();
+    void api.standards(missionId, { tokenGate: false, signal: controller.signal })
+      .then((next) => { if (!controller.signal.aborted) setView(next); })
+      .catch(() => { /* Retain the latest complete projection. */ });
+    return () => controller.abort();
+  }, [missionId, lastSeq, refreshCount]);
+
+  const candidates = (view?.waiverCandidates ?? []).filter((candidate) =>
+    /^[a-f0-9]{64}$/.test(candidate.candidateId),
+  );
+  if (selected && !candidates.some((candidate) =>
+    candidate.candidateId === selected.candidateId &&
+    candidate.runId === selected.runId &&
+    candidate.findingEvidence === selected.findingEvidence
+  )) {
     setSelected(null);
-    setError(null);
-    setRecorded(null);
     setReason('');
     setExpires(defaultExpiry());
-    void refresh().catch(() => setView({}));
-  }, [refresh]);
-
-  useEffect(() => {
-    if (lastSeq === 0) return;
-    void refresh().catch(() => undefined);
-  }, [lastSeq, refresh]);
+    setError('The waiver evidence changed. Review the current finding before approving.');
+  }
 
   const rows = view?.coverage?.rules ?? [];
   const counts = new Map<string, number>();
   for (const row of rows) counts.set(row.disposition, (counts.get(row.disposition) ?? 0) + 1);
 
-  const approveWaiver = useCallback(async () => {
-    if (missionId === null || selected === null) return;
+  const approveWaiver = async () => {
+    if (selected === null) return;
     if (reason.trim() === '' || expires === '') {
       setError('Reason and expiry are required.');
       return;
     }
+    const approval = startApproval();
+    if (!approval) return;
     setSubmitting(true);
     setError(null);
     setRecorded(null);
     try {
       const result = await api.approveStandardsWaiver(missionId, {
+        candidateId: selected.candidateId,
         ruleId: selected.rule.id,
         revision: selected.rule.revision,
         findingSubject: selected.findingSubject,
         reason: reason.trim(),
         expiresAt: new Date(expires).toISOString(),
-      });
+      }, approval.scope);
+      if (!approval.current()) return;
       setRecorded(
         `Waiver seq ${result.seq} recorded for ${result.rule.id} r${result.rule.revision}; diff sha256:${result.diffDigest}.`,
       );
       setSelected(null);
       setReason('');
-      await refresh();
+      setRefreshCount((count) => count + 1);
     } catch (cause: unknown) {
+      if (!approval.current()) return;
+      if (cause instanceof ApiError && cause.status === 409) {
+        setSelected(null);
+        setReason('');
+        setExpires(defaultExpiry());
+        setRefreshCount((count) => count + 1);
+      }
       setError(cause instanceof ApiError ? cause.message : String(cause));
     } finally {
+      approval.finish();
       setSubmitting(false);
     }
-  }, [expires, missionId, reason, refresh, selected]);
+  };
 
   if (view === null || (view.manifest === undefined && view.coverage === undefined)) return null;
 
@@ -141,12 +164,17 @@ export function StandardsPanel() {
         </div>
       ))}
 
-      {(view.waiverCandidates ?? []).map((candidate) => (
+      {candidates.map((candidate) => (
         <button
           type="button"
           className="standards-waiver-open"
-          key={`${candidate.rule.id}-${candidate.findingSubject}`}
+          key={candidate.candidateId}
+          disabled={submitting}
           onClick={() => {
+            if (selected?.candidateId !== candidate.candidateId) {
+              setReason('');
+              setExpires(defaultExpiry());
+            }
             setSelected(candidate);
             setRecorded(null);
             setError(null);
@@ -161,6 +189,11 @@ export function StandardsPanel() {
           <strong>Approve exact human waiver</strong>
           <p><code>{selected.rule.id} r{selected.rule.revision}</code> — {selected.rule.statement}</p>
           <p className="standards-evidence">Evidence: {selected.findingEvidence}</p>
+          <p className="standards-evidence">Run {selected.runId} · diff sha256:{selected.diffDigest}</p>
+          <details>
+            <summary>Affected paths ({selected.affectedPaths.length})</summary>
+            <pre>{selected.affectedPaths.join('\n')}</pre>
+          </details>
           <label>
             Reason
             <textarea value={reason} onChange={(event) => setReason(event.target.value)} />

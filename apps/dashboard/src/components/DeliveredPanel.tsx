@@ -4,7 +4,7 @@
 // the report + diff-stat inline, an UNMERGED badge, the gated Merge button,
 // and optional PR handoff (copyable push / gh create — never auto-push).
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { api, ApiError } from '../lib/api';
 import { renderMarkdown } from '../lib/markdown';
 import { visible } from '../lib/presentation';
@@ -20,7 +20,12 @@ const SAFE_PR_URL_RE = /^https?:\/\//i;
 /** The digest a `base_policy_changed` merge refusal asks to have echoed. */
 const BASE_POLICY_DIGEST_RE = /acceptBasePolicy "([0-9a-f]{64})"/;
 
-export function DeliveredPanel({ missionId, status, onMerged }: Props) {
+export function DeliveredPanel(props: Props) {
+  if (props.status !== 'complete') return null;
+  return <CompletedMission key={props.missionId} {...props} />;
+}
+
+function CompletedMission({ missionId, onMerged }: Props) {
   const [merged, setMerged] = useState<boolean | null>(null);
   const [reportMarkdown, setReportMarkdown] = useState<string | null>(null);
   const [diffStat, setDiffStat] = useState<string | null>(null);
@@ -32,29 +37,14 @@ export function DeliveredPanel({ missionId, status, onMerged }: Props) {
   // Set when the last merge was refused because the base branch's gate suite
   // or secret allowlist changed since approval: the digest to accept.
   const [changedPolicy, setChangedPolicy] = useState<string | null>(null);
-  const activeRef = useRef({ mounted: true, missionId, status });
-  activeRef.current.missionId = missionId;
-  activeRef.current.status = status;
+  const mounted = useRef(false);
 
-  useEffect(() => {
-    activeRef.current.mounted = true;
-    return () => {
-      activeRef.current.mounted = false;
-    };
+  useLayoutEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
   }, []);
 
   useEffect(() => {
-    setMerged(null);
-    setReportMarkdown(null);
-    setDiffStat(null);
-    setPrHandoff(null);
-    setMerging(false);
-    setCreatingPr(false);
-    setPrUrl(null);
-    setChangedPolicy(null);
-    setError(null);
-    if (status !== 'complete') return;
-
     let cancelled = false;
     void api
       .missions()
@@ -87,58 +77,48 @@ export function DeliveredPanel({ missionId, status, onMerged }: Props) {
     return () => {
       cancelled = true;
     };
-  }, [missionId, status]);
+  }, [missionId]);
 
   const onMerge = useCallback((acceptBasePolicy?: string) => {
-    const reqMissionId = missionId;
-    const isCurrent = () =>
-      activeRef.current.mounted &&
-      activeRef.current.missionId === reqMissionId &&
-      activeRef.current.status === 'complete';
     setError(null);
     setChangedPolicy(null);
     setMerging(true);
     (acceptBasePolicy === undefined
-      ? api.merge(reqMissionId)
-      : api.merge(reqMissionId, acceptBasePolicy)
+      ? api.merge(missionId)
+      : api.merge(missionId, acceptBasePolicy)
     )
       .then(() => {
-        if (!isCurrent()) return;
+        if (!mounted.current) return;
         setMerged(true);
         onMerged?.();
       })
       .catch((err: unknown) => {
-        if (!isCurrent()) return;
+        if (!mounted.current) return;
         setError(err instanceof ApiError ? err.message : String(err));
         if (err instanceof ApiError && err.code === 'base_policy_changed') {
           setChangedPolicy(BASE_POLICY_DIGEST_RE.exec(err.message)?.[1] ?? null);
         }
       })
       .finally(() => {
-        if (isCurrent()) setMerging(false);
+        if (mounted.current) setMerging(false);
       });
   }, [missionId, onMerged]);
 
   const onCreatePr = useCallback(() => {
-    const reqMissionId = missionId;
-    const isCurrent = () =>
-      activeRef.current.mounted &&
-      activeRef.current.missionId === reqMissionId &&
-      activeRef.current.status === 'complete';
     setError(null);
     setCreatingPr(true);
     api
-      .createPr(reqMissionId)
+      .createPr(missionId)
       .then((r) => {
-        if (!isCurrent()) return;
+        if (!mounted.current) return;
         setPrUrl(r.url);
       })
       .catch((err: unknown) => {
-        if (!isCurrent()) return;
+        if (!mounted.current) return;
         setError(err instanceof ApiError ? err.message : String(err));
       })
       .finally(() => {
-        if (isCurrent()) setCreatingPr(false);
+        if (mounted.current) setCreatingPr(false);
       });
   }, [missionId]);
 
@@ -150,7 +130,7 @@ export function DeliveredPanel({ missionId, status, onMerged }: Props) {
     }
   }, []);
 
-  if (status !== 'complete' || merged !== false) return null;
+  if (merged !== false) return null;
 
   return (
     <div className="delivered-panel">

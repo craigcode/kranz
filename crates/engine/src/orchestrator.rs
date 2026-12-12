@@ -637,21 +637,18 @@ impl MissionEngine {
         let paths = MissionPaths::new(&repo_root, mission_id);
         write_kranz_gitignore(&paths)?;
 
-        let events = EventLog::read_events(&paths.events_file())?;
-        // Rollback check BEFORE the fold (audit 2026-09-01 H6). Truncating
-        // `events.jsonl` at a line boundary leaves a perfectly valid log:
-        // contiguous seqs, matching mission ids, intact hash chain. What it
-        // does is roll the mission back past a `grant.denied`, a
-        // `milestone.failed`, or a `validation.finding` — and resume used to
-        // fold the shortened file as truth and then OVERWRITE `state.json`
-        // with the result, destroying the only other copy of the high-water
-        // mark. `state.json` is repo-writable too, so this is a detector, not
-        // a boundary: an attacker who truncates the log must now also match
-        // the snapshot, and the honest name for that is "harder", not
-        // "impossible".
-        crate::event_log::check_no_rollback(&paths, &events)?;
-        let state = reducer::fold(&events)?;
+        // Use the pre-lock read only for acquisition settings. Another
+        // owner may finish between this read and the writer handoff.
+        let state = reducer::fold(&crate::event_log::read_events_checked(&paths)?)?;
+        let log = EventLog::acquire(
+            &paths,
+            mission_id,
+            Duration::from_millis(state.config.event_stream_throttle_ms),
+            force,
+        )?;
 
+        let events = crate::event_log::read_events_checked(&paths)?;
+        let state = reducer::fold(&events)?;
         // The most recent orchestrator session's sdk id (events are in seq
         // order, so the last matching worker.spawned wins).
         let orch_session_id = events.iter().rev().find_map(|e| match &e.kind {
@@ -662,13 +659,6 @@ impl MissionEngine {
             } => Some(sdk_session_id.clone()),
             _ => None,
         });
-
-        let log = EventLog::acquire(
-            &paths,
-            mission_id,
-            Duration::from_millis(state.config.event_stream_throttle_ms),
-            force,
-        )?;
 
         // Reap per-feature worktrees/branches orphaned by a crash mid parallel
         // batch (M3). Any `kranz/wt/<mission>/*` worktree or branch exists only
@@ -3220,6 +3210,10 @@ impl MissionEngine {
             )));
         }
 
+        // The CLI and hosted start paths can resume an approved mission
+        // without ever claiming a queue entry. Recheck here before spend.
+        Ticket::ensure_mission_signal_consent(&self.paths.repo_root, self.mission_id()).await?;
+
         // WorkspaceProvider seam (design D-B, ticket workspace-provider-seam):
         // resolve the configured workspace.provider BEFORE any side effects —
         // an unknown provider name fails closed here, at run start, rather
@@ -4425,13 +4419,12 @@ impl MissionEngine {
             // only scans the engine's dirty-tree checkpoint commit), and the
             // only other whole-range scan runs at merge or push — long after
             // this judgement turn. Scan the feature's NET diff from its
-            // stable recorded base (so a later rewording commit clears an
-            // earlier finding, same as merge) against the allowlist pinned
-            // at plan approval (never the mission's own in-range edits to
-            // it). This is a deterministic engine decision, not a model
-            // judgement turn.
+            // stable recorded base against the approval-pinned allowlist.
+            // A follow-up commit can clear this local feedback check.
+            // Merge, PR handoff and push still refuse the original commit
+            // if the finding remains anywhere in the published history.
             let base_sha = self.state.mission.base_sha.clone();
-            match self.active_repo().secret_scan_range(
+            match self.active_repo().secret_scan_feature_diff(
                 base_sha.as_deref(),
                 &feature_base_sha,
                 "HEAD",
@@ -4471,7 +4464,8 @@ impl MissionEngine {
                              judged against the secret allowlist pinned at plan approval:\n\
                              {rendered}\n\
                              Remove or reword each flagged line in a NEW commit. Editing \
-                             .kranz/secret-allowlist inside the mission waives nothing.",
+                             .kranz/secret-allowlist inside the mission waives nothing. \
+                             Delivery still requires separate review of the original history.",
                             findings.len()
                         ));
                         continue;
@@ -6407,6 +6401,10 @@ impl MissionEngine {
         let mut records = Vec::new();
         let mut outcomes: HashMap<String, CommandOutcome> = HashMap::new();
         for assertion in command_assertions {
+            // Emit the preceding run's evidence before surfacing its cleanup error.
+            if sandbox.check_cleanup().is_err() {
+                break;
+            }
             let id = &assertion.id;
             match assertion.command.as_deref() {
                 Some(command) => {
@@ -6526,6 +6524,10 @@ impl MissionEngine {
         let mut results = Vec::new();
         let mut records = Vec::new();
         for assertion in command_assertions {
+            // Emit the preceding run's evidence before surfacing its cleanup error.
+            if sandbox.check_cleanup().is_err() {
+                break;
+            }
             let id = assertion.id.clone();
             match assertion.command.as_deref() {
                 Some(command) => {
@@ -6723,6 +6725,7 @@ impl MissionEngine {
         // every validator finding whose trimmed subject matches, below —
         // after findings are collected and before they are emitted.
         let mut due_command_outcomes: HashMap<String, CommandOutcome> = HashMap::new();
+        let mut pty_verdicts = HashMap::new();
 
         // Harness-fault triggers (feature f-1-2): the boundary before this
         // round's own ContractCommandResult events are emitted, so
@@ -6778,6 +6781,7 @@ impl MissionEngine {
                     return Err(error);
                 }
             }
+            gate_sandbox.check_cleanup()?;
             // Pty-script assertions (ticket pty-functional-validation): the
             // M5 functional-QA lane extended to terminal-interactive targets.
             // Driven engine-side in THIS evidence pass — same root, same
@@ -6794,6 +6798,7 @@ impl MissionEngine {
             )
             .await;
             for artifact in &pty_run.artifacts {
+                pty_verdicts.insert(artifact.assertion_id.clone(), artifact.pass);
                 if let Err(error) = self.emit(EventKind::ValidationPtyTranscript {
                     milestone_id: milestone_id.clone(),
                     assertion_id: artifact.assertion_id.clone(),
@@ -6813,8 +6818,8 @@ impl MissionEngine {
             // pty-script-skip-vacuous-green): the FAIL evidence line above
             // goes to the functional validator, but validator discretion is
             // exactly the vacuous-green hole — surface the skip as a loud
-            // per-round decision too, and let the final gate's
-            // unexecuted-assertion backstop carry the consequence.
+            // per-round decision too. The engine adds a critical finding
+            // below even if the functional validator reports a pass.
             if !pty_run.skipped.is_empty() {
                 let ids: Vec<&str> = pty_run
                     .skipped
@@ -6843,6 +6848,7 @@ impl MissionEngine {
                     return Err(error);
                 }
             }
+            gate_sandbox.check_cleanup()?;
             let combined = match (rendered, pty_run.rendered) {
                 (Some(mut base), Some(pty)) => {
                     base.push_str(&pty);
@@ -6899,6 +6905,7 @@ impl MissionEngine {
                     }
                 }
 
+                gate_sandbox.check_cleanup()?;
                 let notdue_pty_run = crate::pty_harness::run_pty_assertions(
                     &not_due_contract,
                     &root,
@@ -7306,6 +7313,21 @@ impl MissionEngine {
             }
         }
 
+        // A reviewer can miss a FAIL line. Only an actual, recorded pass
+        // from this invocation can satisfy a due terminal assertion.
+        for assertion in due_contract
+            .iter()
+            .filter(|a| a.check == AssertionCheck::PtyScript)
+        {
+            let verdict = pty_verdicts.get(&assertion.id).copied();
+            if verdict != Some(true) {
+                findings.push((
+                    crate::reducer::ENGINE_RUN_ID.to_owned(),
+                    pty_finding(assertion, verdict.is_none()),
+                ));
+            }
+        }
+
         // Engine-computed out-of-contract-write sweep (M7 tier 1, feature
         // f-1-2): deterministic, side-effect-free, runs alongside the spawned
         // validator sessions above. Attributed to the reserved engine run id,
@@ -7386,32 +7408,6 @@ impl MissionEngine {
             })?;
         }
 
-        if findings.is_empty() {
-            if !self.check_completion_review(Some(&milestone_id))? {
-                return Ok(());
-            }
-            if !box_future(|| self.external_completion_checks(Some(mi))).await? {
-                return Ok(());
-            }
-            let (tag, tag_commit, retagged_from, stale_tag) =
-                self.tag_milestone(&milestone_id).event_fields();
-            // Structured human questions (ticket
-            // structured-human-question-events): asks scoped to this
-            // milestone are moot once it completes — clear them out of the
-            // pending-decision projection.
-            self.clear_open_questions("milestone completed", |q| {
-                q.milestone_id.as_deref() == Some(milestone_id.as_str())
-            })?;
-            self.emit(EventKind::MilestoneCompleted {
-                milestone_id,
-                tag,
-                tag_commit,
-                retagged_from,
-                stale_tag,
-            })?;
-            return Ok(());
-        }
-
         // Harness-fault triggers (feature f-1-2): a failing DUE command
         // assertion that could not start, was shell-rejected, or fails with
         // the same failure digest after a fix cycle meant to address it is
@@ -7454,6 +7450,32 @@ impl MissionEngine {
                 })?;
                 return Ok(());
             }
+        }
+
+        if findings.is_empty() {
+            if !self.check_completion_review(Some(&milestone_id))? {
+                return Ok(());
+            }
+            if !box_future(|| self.external_completion_checks(Some(mi))).await? {
+                return Ok(());
+            }
+            let (tag, tag_commit, retagged_from, stale_tag) =
+                self.tag_milestone(&milestone_id).event_fields();
+            // Structured human questions (ticket
+            // structured-human-question-events): asks scoped to this
+            // milestone are moot once it completes — clear them out of the
+            // pending-decision projection.
+            self.clear_open_questions("milestone completed", |q| {
+                q.milestone_id.as_deref() == Some(milestone_id.as_str())
+            })?;
+            self.emit(EventKind::MilestoneCompleted {
+                milestone_id,
+                tag,
+                tag_commit,
+                retagged_from,
+                stale_tag,
+            })?;
+            return Ok(());
         }
 
         // The conversion turn runs even with the fix-cycle cap exhausted:
@@ -8838,7 +8860,9 @@ impl MissionEngine {
             | AgentEvent::PermissionRequested { raw, .. }
             | AgentEvent::PermissionResponded { raw, .. } => raw,
         };
-        if let Some(transcript) = self.orch_transcript.as_mut() {
+        // A multi-block assistant frame has only one raw source record.
+        // Keep mirroring all its deltas, without synthetic null records.
+        if let Some(transcript) = self.orch_transcript.as_mut().filter(|_| !raw.is_null()) {
             writeln!(transcript, "{}", scrub::scrub(&serde_json::to_string(raw)?))?;
         }
         let (tag, content) = match event {
@@ -9605,20 +9629,44 @@ fn commit_changed_paths(repo: &GitRepo, sha: &str) -> Result<Vec<String>> {
     }
 }
 
-/// Vacuous-green backstop for declared pty-script assertions (ticket
-/// `pty-script-skip-vacuous-green`): the harness emits a
-/// `validation.pty.transcript` event for every session it DROVE — pass or
-/// fail, the round's verdict is evidence either way — so a declared
-/// assertion with NO such event in the log never executed (every round
-/// skipped it, or its transcript artifact could not be written). The final
-/// gate re-runs only command assertions; without this check a declared
-/// pty-script that skipped on every round would green the mission without
-/// its declared functional validation ever executing.
+fn pty_finding(assertion: &Assertion, missing: bool) -> Finding {
+    let id = &assertion.id;
+    let evidence = if missing {
+        format!("declared pty-script assertion {id} has no validation.pty.transcript verdict for the latest validation round. The session never executed in this round or its transcript could not be recorded")
+    } else {
+        format!("declared pty-script assertion {id} failed in its most recent session. See the latest validation.pty.transcript event for the transcript")
+    };
+    Finding {
+        command_outcome: None,
+        subject: id.clone(),
+        severity: "critical".into(),
+        evidence,
+        suggested_fix: if missing {
+            "Check terminal support, sandbox setup and transcript storage, then retry the validation round."
+        } else {
+            "Correct the terminal behavior and run the scripted checks again."
+        }.into(),
+        class: "command-assertion".into(),
+        rule: None,
+    }
+}
+
+/// A skipped session, setup failure or missing artifact in the current
+/// round must never inherit a verdict from a previous candidate. All
+/// assertions are due by the final milestone.
+fn latest_pty_round(events: &[Event]) -> &[Event] {
+    let start = events
+        .iter()
+        .rposition(|e| matches!(e.kind, EventKind::MilestoneValidating { .. }))
+        .map_or(0, |index| index + 1);
+    &events[start..]
+}
+
 fn unexecuted_pty_assertions<'a>(
     contract: &'a [Assertion],
     events: &[Event],
 ) -> Vec<&'a Assertion> {
-    let executed: std::collections::HashSet<&str> = events
+    let executed: std::collections::HashSet<&str> = latest_pty_round(events)
         .iter()
         .filter_map(|event| match &event.kind {
             EventKind::ValidationPtyTranscript { assertion_id, .. } => Some(assertion_id.as_str()),
@@ -9640,7 +9688,7 @@ fn unexecuted_pty_assertions<'a>(
 /// passed supersedes them.
 fn failed_pty_assertions<'a>(contract: &'a [Assertion], events: &[Event]) -> Vec<&'a Assertion> {
     let mut latest: HashMap<&str, crate::gate::GateVerdict> = HashMap::new();
-    for event in events {
+    for event in latest_pty_round(events) {
         if let EventKind::ValidationPtyTranscript {
             assertion_id,
             verdict,
@@ -10010,6 +10058,28 @@ pub(crate) mod tests {
             MissionEngine::create(backend, root, "goal", MissionConfig::default()).unwrap();
         let events_path = engine.paths.events_file();
         (engine, events_path)
+    }
+
+    #[test]
+    fn orchestrator_transcript_skips_continuation_blocks_without_raw_frames() {
+        let Some((_dir, root)) = lessons_test_repo() else {
+            return;
+        };
+        let (mut engine, _) = emit_test_engine(&root);
+        let path = root.join("transcript");
+        engine.orch_transcript = Some(std::fs::File::create(&path).unwrap());
+        for raw in [
+            serde_json::json!({"type":"assistant"}),
+            serde_json::Value::Null,
+        ] {
+            engine
+                .mirror_orch_event("orch", &AgentEvent::Other { raw })
+                .unwrap();
+        }
+        assert_eq!(
+            std::fs::read_to_string(path).unwrap(),
+            "{\"type\":\"assistant\"}\n"
+        );
     }
 
     /// An emit whose fold would fail must append NOTHING: the log stays
@@ -11797,7 +11867,8 @@ pub(crate) mod tests {
             "worker": { "model": "haiku" },
             "allowBelowDefaultWorkerModel": true
         });
-        assert!(preview_config_patch(&cfg, &good).is_ok());
+        assert!(preview_config_patch(&cfg, &good).is_err());
+        assert!(config::apply_validated_patch(&cfg, &good).is_ok());
     }
 
     #[tokio::test]
@@ -12396,9 +12467,7 @@ pub(crate) mod tests {
 
     /// The validation-boundary floor check (orchestrator.rs:6332-6356) is a
     /// distinct code path from the milestone-start one: a floor that is
-    /// clear at start but raised before validation — exactly what the
-    /// runtime-patchable `diskFloorBytes` control-inbox command allows an
-    /// operator to do mid-milestone — must still block, and must do so
+    /// clear at start but breached before validation must block, and do so
     /// before any validator worker is spawned.
     #[cfg(unix)]
     #[tokio::test]
@@ -14232,6 +14301,20 @@ pub(crate) mod tests {
             transcript_event("a-pty-2", crate::gate::GateVerdict::Pass, 2),
         ];
         assert!(flagged_ids(&contract, &events).is_empty());
+
+        // A new round can lose one transcript to setup or artifact failure.
+        // Its earlier pass is stale even if other assertions ran again.
+        let mut events = events;
+        events.push(Event {
+            seq: 3,
+            ts: chrono::Utc::now(),
+            mission_id: "m".into(),
+            kind: EventKind::MilestoneValidating {
+                milestone_id: "ms-1".into(),
+            },
+        });
+        events.push(transcript_event("a-pty", crate::gate::GateVerdict::Pass, 4));
+        assert_eq!(flagged_ids(&contract, &events), vec!["a-pty-2"]);
 
         // A contract with no pty assertions flags nothing, events or not.
         assert!(flagged_ids(&contract[2..], &[]).is_empty());
@@ -17079,6 +17162,21 @@ pub(crate) mod tests {
         );
     }
 
+    // Discovery is covered by the synchronous routing test. Seed the real
+    // backend here so a failed version probe can't send a validator to the
+    // streaming orchestrator mock, which never produces EOF.
+    #[cfg(unix)]
+    async fn validate_with_droid_stub(engine: &mut MissionEngine, stub_path: PathBuf) {
+        engine.seed_kind_backend_for_test(
+            BackendKind::Droid,
+            Arc::new(crate::backend_droid::DroidBackend::new(stub_path)),
+        );
+        tokio::time::timeout(Duration::from_secs(60), engine.validation_round(0))
+            .await
+            .expect("droid stub validation timed out")
+            .expect("validation round must complete through the stub droid backend");
+    }
+
     /// The stub droid's ValidatorReport findings (>=1, per the fixture) fold
     /// into the run loop through the normal machinery: `validation.finding`
     /// events, an orchestrator conversion turn, and a `fixfeature.created`
@@ -17105,12 +17203,7 @@ pub(crate) mod tests {
             .milestones
             .push(codex_scrutiny_milestone());
 
-        let env_guard = DroidStubEnvGuard::engage(&stub_path);
-        engine
-            .validation_round(0)
-            .await
-            .expect("validation round must complete through the stub droid backend");
-        drop(env_guard);
+        validate_with_droid_stub(&mut engine, stub_path).await;
 
         let events = EventLog::read_events(&engine.paths.events_file()).expect("read events.jsonl");
 
@@ -17188,12 +17281,7 @@ pub(crate) mod tests {
             .milestones
             .push(codex_scrutiny_milestone());
 
-        let env_guard = DroidStubEnvGuard::engage(&stub_path);
-        engine
-            .validation_round(0)
-            .await
-            .expect("validation round must complete through the stub droid backend");
-        drop(env_guard);
+        validate_with_droid_stub(&mut engine, stub_path).await;
 
         let events = EventLog::read_events(&engine.paths.events_file()).expect("read events.jsonl");
         let (usage, cost_usd) = events
@@ -17242,12 +17330,7 @@ pub(crate) mod tests {
             .milestones
             .push(codex_scrutiny_milestone());
 
-        let env_guard = DroidStubEnvGuard::engage(&stub_path);
-        engine
-            .validation_round(0)
-            .await
-            .expect("validation round must complete via the same-backend droid retry");
-        drop(env_guard);
+        validate_with_droid_stub(&mut engine, stub_path).await;
 
         let events = EventLog::read_events(&engine.paths.events_file()).expect("read events.jsonl");
 

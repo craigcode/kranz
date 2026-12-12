@@ -166,17 +166,8 @@ pub fn abandon_mission_with(
     let repo_root = canonical_root(repo_root.into());
     let paths = MissionPaths::new(&repo_root, mission_id);
 
-    // Fold the existing log first so we can reject an already-terminal mission
-    // before writing anything.
-    let events = EventLog::read_events(&paths.events_file())?;
-    let state = reducer::fold(&events)?;
-    if is_terminal_status(state.mission.status) {
-        return Err(EngineError::InvalidState(format!(
-            "mission '{mission_id}' is already terminal ({:?}); nothing to abandon",
-            state.mission.status
-        )));
-    }
-
+    // Do not decide terminal status from a pre-lock snapshot.
+    let state = reducer::fold(&crate::event_log::read_events_checked(&paths)?)?;
     // Acquire the lock (LockHeld ⇒ a live engine owns this mission).
     let mut log = EventLog::acquire(
         &paths,
@@ -184,6 +175,14 @@ pub fn abandon_mission_with(
         Duration::from_millis(state.config.event_stream_throttle_ms),
         force,
     )?;
+    let state = reducer::fold(&crate::event_log::read_events_checked(&paths)?)?;
+    if is_terminal_status(state.mission.status) {
+        return Err(EngineError::InvalidState(format!(
+            "mission '{mission_id}' is already terminal ({:?}); nothing to abandon",
+            state.mission.status
+        )));
+    }
+
     let (event, audits) = log.append_with_redaction_audits(EventKind::MissionAbandoned {
         reason: reason.to_string(),
     })?;

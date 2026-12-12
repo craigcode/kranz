@@ -7,12 +7,11 @@
 use crate::config;
 use crate::error::Result;
 use crate::paths::MissionPaths;
-use crate::types::{BackendKind, MissionConfig, MissionState, Role, SandboxEnforce};
+use crate::types::{BackendKind, MissionConfig, Role, SandboxEnforce};
 use serde::{Deserialize, Serialize};
-use std::io::Read;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// Probe outcome enum (ticket acceptance surface).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -124,13 +123,16 @@ pub fn probe_mission(repo_root: &Path, mission_id: &str) -> Result<ReadinessRepo
 
 fn load_mission_config(repo_root: &Path, mission_id: &str) -> Result<MissionConfig> {
     let paths = MissionPaths::new(repo_root, mission_id);
-    if paths.state_file().is_file() {
-        let text = std::fs::read_to_string(paths.state_file())?;
-        if let Ok(state) = serde_json::from_str::<MissionState>(&text) {
-            return Ok(state.config);
-        }
+    // A snapshot is a disposable projection. It must never select a host
+    // executable, even on a read-only status request.
+    let trusted = config::load(repo_root)?;
+    if !paths.events_file().try_exists()? && !paths.state_file().try_exists()? {
+        return Ok(trusted);
     }
-    config::load(repo_root)
+    let events = crate::event_log::read_events_checked(&paths)?;
+    let mut cfg = crate::reducer::fold(&events)?.config;
+    cfg.claude_binary = trusted.claude_binary;
+    Ok(cfg)
 }
 
 /// Pure-ish probe against an already-loaded config (tests inject stubs via
@@ -140,7 +142,9 @@ pub fn probe_config(mission_id: &str, repo_root: &Path, cfg: &MissionConfig) -> 
     let mut warnings = Vec::new();
 
     // Config validation first — invalid model / sandbox mismatch parks.
-    if let Err(e) = config::validate(cfg) {
+    if let Err(e) =
+        config::validate(cfg).and_then(|_| config::validate_claude_binary(cfg, repo_root))
+    {
         let detail = e.to_string();
         let status = ReadinessStatus::Unsupported;
         roles.push(RoleReadiness {
@@ -322,11 +326,11 @@ fn probe_role(role: Role, cfg: &MissionConfig) -> RoleReadiness {
                 next_action: "none".into(),
             },
         },
-        Err(e) => RoleReadiness {
+        Err(_) => RoleReadiness {
             role: role_key.into(),
             backend: backend.clone(),
             status: ReadinessStatus::Missing,
-            detail: e.to_string(),
+            detail: "backend executable unavailable or version check failed".into(),
             next_action: format!("install the {backend} CLI on PATH and re-queue"),
         },
     }
@@ -433,29 +437,26 @@ fn probe_cli_login(binary: &Path, kind: BackendKind) -> AuthProbe {
         Ok((code, out)) => {
             let lower = out.to_ascii_lowercase();
             if kind == BackendKind::Kimi && lower.contains("no providers configured") {
-                return AuthProbe::Unauthenticated(out);
+                return AuthProbe::Unauthenticated("no providers configured".into());
             }
             // An authenticated cursor account with zero entitled models fails
             // every session deterministically (probe item 5); park with the
             // real cause named rather than letting a mission discover it.
             if kind == BackendKind::Cursor && lower.contains("no models available") {
-                return AuthProbe::Unauthenticated(format!(
-                    "cursor account has no entitled models ({out}); provision at least one \
-                     model for the account (docs/scoping/cursor-cli-backend.md item 5)"
-                ));
+                return AuthProbe::Unauthenticated("cursor account has no entitled models".into());
             }
             if lower.contains("not logged")
                 || lower.contains("not authenticated")
                 || lower.contains("unauthenticated")
                 || (lower.contains("please run") && lower.contains("login"))
             {
-                return AuthProbe::Unauthenticated(out);
+                return AuthProbe::Unauthenticated("CLI is not logged in".into());
             }
             if (lower.contains("rate") && lower.contains("limit"))
                 || lower.contains("429")
                 || (lower.contains("quota") && lower.contains("exceed"))
             {
-                return AuthProbe::RateLimited(out);
+                return AuthProbe::RateLimited("provider rate limit or quota reached".into());
             }
             if code == 0 {
                 AuthProbe::Ok
@@ -464,12 +465,12 @@ fn probe_cli_login(binary: &Path, kind: BackendKind) -> AuthProbe {
                 || lower.contains("invalid command")
                 || lower.contains("no such command")
             {
-                AuthProbe::Unknown(format!("auth status unsupported: {out}"))
+                AuthProbe::Unknown("auth status unsupported".into())
             } else {
-                AuthProbe::Unknown(format!("exit {code}: {out}"))
+                AuthProbe::Unknown(format!("exit {code}"))
             }
         }
-        Err(e) => AuthProbe::Unknown(e),
+        Err(_) => AuthProbe::Unknown("login probe failed or timed out".into()),
     }
 }
 
@@ -520,46 +521,12 @@ fn run_bounded(
         .stderr(Stdio::piped())
         .env_clear()
         .envs(crate::agent_env::probe_child_env(&extra));
-    let mut child = command.spawn().map_err(|e| format!("spawn failed: {e}"))?;
-    let stdout_handle = child.stdout.take().map(|out| {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = out.take(64 * 1024).read_to_end(&mut buf);
-            String::from_utf8_lossy(&buf).into_owned()
-        })
-    });
-    let stderr_handle = child.stderr.take().map(|err| {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = err.take(64 * 1024).read_to_end(&mut buf);
-            String::from_utf8_lossy(&buf).into_owned()
-        })
-    });
-    let start = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                let stdout = stdout_handle
-                    .and_then(|h| h.join().ok())
-                    .unwrap_or_default();
-                let stderr = stderr_handle
-                    .and_then(|h| h.join().ok())
-                    .unwrap_or_default();
-                let combined = format!("{stdout}{stderr}").trim().to_string();
-                return Ok((status.code().unwrap_or(-1), combined));
-            }
-            Ok(None) if start.elapsed() >= timeout => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("timed out after {}s", timeout.as_secs()));
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
-            Err(e) => {
-                let _ = child.kill();
-                return Err(format!("wait failed: {e}"));
-            }
-        }
-    }
+    let (status, stdout, stderr) =
+        crate::backend_probe::run_bounded(command, timeout, "login probe")?;
+    Ok((
+        status.code().unwrap_or(-1),
+        format!("{stdout}\n{stderr}").trim().to_string(),
+    ))
 }
 
 fn worst_status(statuses: impl Iterator<Item = ReadinessStatus>) -> ReadinessStatus {
@@ -584,6 +551,50 @@ fn worst_status(statuses: impl Iterator<Item = ReadinessStatus>) -> ReadinessSta
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn readiness_uses_the_operator_binary_even_with_persisted_overrides() {
+        use crate::event_log::{EventLog, LockForce};
+        use crate::events::EventKind;
+        let dir = tempfile::tempdir().unwrap();
+        let paths = MissionPaths::new(dir.path(), "m-ready");
+        let mut log = EventLog::acquire(&paths, "m-ready", Duration::ZERO, LockForce::No).unwrap();
+        let mut cfg = config::load(dir.path()).unwrap();
+        let expected = cfg.claude_binary.take();
+        cfg.claude_binary = Some(dir.path().join("untrusted").display().to_string());
+        log.append(EventKind::MissionCreated {
+            goal: "readiness".into(),
+            base_branch: "main".into(),
+            mission_branch: "kranz/m-ready".into(),
+            config: cfg,
+        })
+        .unwrap();
+        drop(log);
+        let mut cached =
+            crate::reducer::fold(&crate::event_log::read_events_checked(&paths).unwrap()).unwrap();
+        cached.config.claude_binary = Some(dir.path().join("cached").display().to_string());
+        crate::reducer::write_snapshot(&cached, &paths.state_file()).unwrap();
+        let resolved = load_mission_config(dir.path(), "m-ready").unwrap();
+        assert_eq!(resolved.claude_binary, expected);
+    }
+
+    #[test]
+    fn cached_snapshot_is_never_an_executable_authority() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = MissionPaths::new(dir.path(), "m-cache");
+        let snapshot = paths.state_file();
+        std::fs::create_dir_all(snapshot.parent().unwrap()).unwrap();
+        std::fs::write(snapshot, "{}").unwrap();
+        assert!(load_mission_config(dir.path(), "m-cache").is_err());
+
+        let cfg = MissionConfig {
+            claude_binary: Some(dir.path().join("local").display().to_string()),
+            ..Default::default()
+        };
+        let report = probe_config("m-cache", dir.path(), &cfg);
+        assert_eq!(report.overall, ReadinessStatus::Unsupported);
+        assert_eq!(report.roles[0].role, "config");
+    }
+
     use super::*;
     use crate::types::MissionConfig;
 
@@ -899,5 +910,32 @@ mod tests {
         assert_eq!(role.status, ReadinessStatus::Unknown);
         assert!(role.detail.contains("authentication not probed"));
         assert!(!role.next_action.contains("acpCommand"));
+    }
+    #[cfg(unix)]
+    #[test]
+    fn login_probe_keeps_provider_output_out_of_public_details() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let stub = dir.path().join("provider");
+        for text in [
+            "not logged in",
+            "rate limited",
+            "unknown command",
+            "other error",
+        ] {
+            std::fs::write(
+                &stub,
+                format!("#!/bin/sh\necho '{text} PRIVATE_MARKER' >&2\nexit 1\n"),
+            )
+            .unwrap();
+            std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let detail = match probe_cli_login(&stub, BackendKind::Claude) {
+                AuthProbe::Unauthenticated(d)
+                | AuthProbe::RateLimited(d)
+                | AuthProbe::Unknown(d) => d,
+                AuthProbe::Ok => panic!("unexpected successful login"),
+            };
+            assert!(!detail.contains("PRIVATE_MARKER"));
+        }
     }
 }

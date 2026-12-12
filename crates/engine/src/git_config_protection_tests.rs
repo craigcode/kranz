@@ -602,7 +602,7 @@ fn armed_local_network_config_refuses_url_scoped_http_extraheader_remote_vcs_and
         (
             "http.https://github.com.proxy",
             "http://127.0.0.1:8080",
-            "http.https://github.com.proxy",
+            "http.[redacted].proxy",
         ),
         (
             "http.extraheader",
@@ -626,6 +626,7 @@ fn armed_local_network_config_refuses_url_scoped_http_extraheader_remote_vcs_and
         let repo = crate::git_ops::GitRepo::open(root).unwrap();
         git(root, &["config", key, value]);
         let err = repo.refuse_network_on_armed_local_config().unwrap_err();
+        assert!(!err.to_string().contains("https://github.com"));
         assert!(
             err.to_string().contains(expected_substr),
             "expected {expected_substr:?} in error for {key}, got: {err}"

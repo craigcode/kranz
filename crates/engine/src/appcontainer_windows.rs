@@ -2463,7 +2463,7 @@ fn validate_recursive_roots(
             .map(|path| (crate::sandbox::absolutize(&path), true)),
     );
     read_denies.extend(
-        crate::sandbox::validator_read_deny_entries(inputs)
+        crate::sandbox::validator_read_deny_entries(inputs)?
             .into_iter()
             .map(|entry| (crate::sandbox::absolutize(&entry.path), entry.is_dir)),
     );
@@ -2760,15 +2760,15 @@ fn acl_changes(
             });
         }
     }
-    for entry in crate::sandbox::validator_read_deny_entries(inputs) {
-        if entry.path.exists() {
-            changes.push(AclChange {
-                path: entry.path,
-                permissions: deny_all,
-                inherit: entry.is_dir,
-                mode: AclMode::Deny,
-            });
-        }
+    for entry in crate::sandbox::validator_read_deny_entries(inputs)? {
+        // Enumeration proved this mandatory path exists. Let ACL setup
+        // report a race or access error instead of silently omitting it.
+        changes.push(AclChange {
+            path: entry.path,
+            permissions: deny_all,
+            inherit: entry.is_dir,
+            mode: AclMode::Deny,
+        });
     }
     Ok(changes)
 }

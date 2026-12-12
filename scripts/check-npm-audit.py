@@ -29,16 +29,7 @@ import subprocess
 import sys
 
 # GHSA id -> why it is waived. Keep the date and the removal condition.
-WAIVERS = {
-    "GHSA-fc5q-39xc-vjpf": (
-        "picomatch ReDoS through repeated extglobs. Waived by the operator on "
-        "2026-11-17. No fixed picomatch exists; npm's only fix is a forced "
-        "downgrade of vite and vitest by two major versions. picomatch is "
-        "reached only through build and test tools, which check 1 confirms, "
-        "and the pattern would have to come from the repository's own build "
-        "configuration. Remove when a fixed picomatch is released."
-    ),
-}
+WAIVERS: dict[str, str] = {}
 
 BLOCKING = {"high", "critical"}
 
@@ -70,7 +61,9 @@ def blocking_count(report: dict) -> int:
     return sum(int(counts.get(level, 0)) for level in BLOCKING)
 
 
-def judge(shipped: dict, everything: dict) -> tuple[list[str], list[str]]:
+def judge(
+    shipped: dict, everything: dict, waivers: dict[str, str] = WAIVERS
+) -> tuple[list[str], list[str]]:
     """Return (failures, notes) for the two audit reports."""
     failures: list[str] = []
     notes: list[str] = []
@@ -91,11 +84,11 @@ def judge(shipped: dict, everything: dict) -> tuple[list[str], list[str]]:
 
     seen = blocking_advisories(everything)
     for ghsa, what in sorted(seen.items()):
-        if ghsa in WAIVERS:
+        if ghsa in waivers:
             notes.append(f"waived: {ghsa} {what}")
         elif ghsa not in blocking_advisories(shipped):
             failures.append(f"{ghsa} {what}")
-    for ghsa in sorted(set(WAIVERS) - set(seen)):
+    for ghsa in sorted(set(waivers) - set(seen)):
         notes.append(f"waiver no longer needed, remove it: {ghsa}")
     return failures, notes
 
@@ -140,7 +133,8 @@ def self_test() -> int:
                 counts[entry["severity"]] += 1
         return {"vulnerabilities": vulnerabilities, "metadata": {"vulnerabilities": counts}}
 
-    waived = next(iter(WAIVERS))
+    waived = "GHSA-test-only-0000"
+    fixture_waivers = {waived: "synthetic build-tool advisory"}
     clean = report({})
     cases = [
         ("nothing found", clean, clean, 0),
@@ -164,13 +158,17 @@ def self_test() -> int:
     ]
     failed = False
     for name, shipped, everything, expected in cases:
-        failures, _ = judge(shipped, everything)
+        failures, _ = judge(shipped, everything, fixture_waivers)
         if len(failures) != expected:
             failed = True
             print(f"SELF-TEST FAIL: {name}: expected {expected} failure(s), got {failures}")
+    retired = report({"GHSA-fc5q-39xc-vjpf": ("picomatch", "high")})
+    if not judge(clean, retired)[0]:
+        print("SELF-TEST FAIL: retired picomatch waiver still active")
+        failed = True
     if failed:
         return 1
-    print(f"self-test ok: {len(cases)} cases")
+    print(f"self-test ok: {len(cases) + 1} cases")
     return 0
 
 

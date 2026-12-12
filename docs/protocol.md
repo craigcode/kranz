@@ -34,11 +34,10 @@ may additionally carry a stable `code`: `mission_not_hosted`, `turn_in_flight`,
 it is unknown; message-based fallback applies only when the field is absent
 (older servers). Explanatory wording is not the recovery contract.
 
-Expensive reads and parsing run in a bounded blocking-work pool. At capacity,
-GETs return `503` with `{"error":"repository readers are busy; retry shortly"}`.
-Repository aliases share their pool. WebSocket polling defers a busy poll
-without advancing its cursor; each successful poll still authenticates the
-complete log prefix. See [server read work](reviews/2026-09-12-server-read-work.md).
+Each repository shares its capacity across URL aliases. Expensive REST
+reads, writes, pull request creation, Sentry intake and live polling run
+under independent limits. Excess requests receive `503`. Live pollers
+retry when capacity returns, keeping their validated cursor.
 
 Command assertions may include optional
 [`negativeControl`](contract-controls.md) definitions, and an optional
@@ -74,7 +73,7 @@ Absent fields retain legacy behavior.
 | `GET /api/escalation-metrics` | the flight-surgeon console fold (crates/engine/src/escalation_metrics.rs): `{"autonomy":{closedMissions,zeroInterventionMissions,zeroInterventionShare,completed,failed},"rubberStamp":{decidedGrants,p50Ms,p90Ms,underTenSeconds},"falseGreens":{completedMissions,falseGreens,falseGreenRate,withInterventions,zeroIntervention,tracedDefects},"ledger":[{ts,missionId,kind,milestoneId,ask,decision,latencyMs}]}`. Per-host aggregate computed per-request from the mission event logs plus `traced-from-mission` ticket frontmatter; rate/percentile fields are `null` when their denominator is 0 |
 | `GET /api/standards-metrics` | deterministic cross-mission Flight Rules fold, split by stable rule/revision: raw applicable/evaluated/advisory/fail/block/waiver/not-evaluated/false-green counts, honest optional rates, resolution time, score distribution, minimum-sample suppression, and evidence-backed checker smells. Recomputed from event logs and traced-defect tickets; no analytics store |
 | `GET /api/missions/:id/standards` | approval-pinned manifest, six-state rule coverage, and exact current waiver candidates for one mission. Absence remains not-evaluated, never green |
-| `POST /api/missions/:id/standards/waiver` | mutation-authenticated exact human waiver for one current waivable finding; body names rule/revision/finding/reason/expiry. The server re-derives the pin, diff, fingerprint, and authority binding |
+| `POST /api/missions/:id/standards/waiver` | Mutation-authenticated human waiver. Send the reviewed `candidateId` from `GET /standards` with the rule, revision, finding subject, reason and expiry. Under the writer lock the server rechecks the approved pin, exact finding and scoped diff. A missing or stale identity returns 409 and requires fresh review. |
 | `GET /api/missions/outcomes?windowDays=30` | Existing outcomes plus optional additive `outcomeReasons` (mapping v1): current mission state, historical observations and task-class counts. The inclusive activity window selects missions by latest recorded event and retains their full history; reason categories overlap. Other metrics keep their existing scope. `windowDays` is an integer from 0 to 36525, default 30; invalid values return 400. See [recorded outcome reasons](outcome-reasons.md). |
 | `GET /api/cost-per-merged-change?windowDays=30` | cost per merged change for the served repo (KRZ-329; crates/engine/src/outcomes.rs): `{"windowDays","closedInWindow","totalCostUsd","mergedChanges","usdPerMergedChange","zeroInterventionShare"}`. The denominator is derived at fold time from the event logs plus the live ancestry probe (merged.rs), never stored; `usdPerMergedChange`/`zeroInterventionShare` are `null` when their denominator is 0 (absent, never zero). `windowDays` defaults to 30 and is inclusive at both ends |
 | `POST /api/missions/:id/control` | body = `ControlCommand` JSON (`{"kind":"msg","text":"...","interrupt":false}`, `{"kind":"pause"}`, `{"kind":"resume"}`, `{"kind":"config-change","patch":{...}}`, `{"kind":"request-revision","instructions":"..."}`, `{"kind":"approve-revision","revision":1}`, `{"kind":"reject-revision","revision":1}`) → `202 {"queued":true}`; a config patch is merged with current state and validated synchronously, with invalid backend/model/floor selections returning `400` before enqueue |
@@ -115,8 +114,11 @@ ticket pipeline — never a prompt loop, never a run, never a land (ticket
 `trigger-ci-pr-fix-mission`). The route authenticates with the per-repo
 `hooks.secret` HMAC (`X-Hub-Signature-256`: hex HMAC-SHA256 of the raw body),
 NOT the mutation token, and refuses CLOSED when no secret is configured.
-Config (additive, `.kranz/config.json` — gitignored, so the secret is never
-committed): `hooks.secret`, `hooks.fixLabel` (default `kranz:fix`),
+Set GitHub identity and consent in `~/.kranz/config.json`. Move existing
+project credentials there before upgrading. For separate keys, put a `hooks`
+object under `hooksByRepository` keyed by the canonical absolute checkout path.
+These entries override the operator’s global defaults. The project can only
+reduce its CI draft limit. The operator sets `hooks.secret`, `hooks.fixLabel` (default `kranz:fix`),
 `hooks.queueLabel` (default `kranz:fix-and-queue`), and `hooks.allowUsers`
 (GitHub logins explicitly allowed to request work through PR comments,
 compared case-insensitively). An absent or empty `allowUsers` disables comment
@@ -128,7 +130,7 @@ config error). With it on, a queue-labelled comment from an allowed user puts
 the drafted plan in the queue with no local review of the plan; with it off the
 draft parks for review like a plain fix label and the ticket records
 `fix-and-queue-not-enabled`. For example, set `"allowUsers": ["your-github-login"]`
-inside the local `hooks` object to enable your own comment triggers.
+inside the operator’s `hooks` object to enable your own comment triggers.
 Workflow-failure triggers remain independent of this comment allowlist, but
 must originate in the receiving repository; a fork's matching branch name
 does not authorize a draft. A malformed or operator-only-key config, from
@@ -266,18 +268,17 @@ Server → client messages (JSON text frames):
 { "type": "state",    "seq": 420, "state": { ...MissionState } }
 ```
 
-- On connect: one `snapshot` (current fold + its seq).
-- If `?since=` was given and the gap from `since` to head is ≤ 5000 events, the
-  server instead replays `event` frames from `since+1` (no snapshot) — client
-  keeps its state. Larger gap (or `since` ahead of head, or unparsable): fresh
-  `snapshot`. Either way the client just handles both frame kinds.
-- Live tail: server polls events.jsonl (`read_events_after`) every 250 ms and
-  pushes `event` frames in seq order.
-- After every NON-`worker.message` event (lifecycle), the server also pushes a
-  `state` frame (full re-fold) — clients may use it instead of client-side
-  reduction (the Rust reducer stays the single source of truth; the UI is a
-  pure view).
-- Client → server frames are ignored except `{"type":"ping"}` → `{"type":"pong"}`.
+- Each repository accepts up to 32 sessions. Excess upgrades receive `503`.
+- A new session receives a `snapshot`. When `?since=` is at most 5,000 events
+  behind the head, the server replays events starting at `since+1` instead.
+  A cursor ahead of the head gets a snapshot. A malformed cursor gets `400`.
+- Subscribers to the same mission share a verified history for up to 250 ms.
+  Each refresh checks the complete log and rollback witnesses before sending
+  new `event` frames in order. Corruption or rollback closes the connection.
+- After each lifecycle event the server sends a `state` frame. Worker
+  messages only generate `event` frames.
+- Client messages and frames are capped at 4 KiB. A `{"type":"ping"}`
+  message of at most 128 bytes gets `{"type":"pong"}`.
 
 Reconnect contract (plan Phase 3 acceptance): client tracks the last `seq`
 seen; on reconnect passes it as `?since=`; kill/restart of the dashboard or

@@ -618,25 +618,21 @@ fn str_field(value: &Value, key: &str) -> String {
 }
 
 /// One event per content block: text → `Text` (empty skipped), tool_use →
-/// `ToolUse`, anything else (thinking, ...) → `Other`. Every event carries
-/// the full raw line.
+/// `ToolUse`, anything else (thinking, ...) → `Other`. Keep the original
+/// frame on the first event only. Remaining blocks refer to it with null.
 fn parse_assistant(value: Value) -> Vec<AgentEvent> {
-    let Some(blocks) = value
-        .pointer("/message/content")
-        .and_then(Value::as_array)
-        .cloned()
-    else {
+    let Some(blocks) = value.pointer("/message/content").and_then(Value::as_array) else {
         return vec![AgentEvent::Other { raw: value }];
     };
     let mut events = Vec::new();
-    for block in &blocks {
+    for block in blocks {
         match block.get("type").and_then(Value::as_str) {
             Some("text") => {
                 let text = block.get("text").and_then(Value::as_str).unwrap_or("");
                 if !text.is_empty() {
                     events.push(AgentEvent::Text {
                         text: text.to_string(),
-                        raw: value.clone(),
+                        raw: Value::Null,
                     });
                 }
             }
@@ -650,11 +646,19 @@ fn parse_assistant(value: Value) -> Vec<AgentEvent> {
                 events.push(AgentEvent::ToolUse {
                     tool,
                     summary,
-                    raw: value.clone(),
+                    raw: Value::Null,
                 });
             }
-            _ => events.push(AgentEvent::Other { raw: value.clone() }),
+            _ => events.push(AgentEvent::Other { raw: Value::Null }),
         }
+    }
+    match events.first_mut() {
+        Some(
+            AgentEvent::Text { raw, .. }
+            | AgentEvent::ToolUse { raw, .. }
+            | AgentEvent::Other { raw },
+        ) => *raw = value,
+        _ => return vec![AgentEvent::Other { raw: value }],
     }
     events
 }
@@ -801,10 +805,10 @@ fn parse_user(value: Value) -> Vec<AgentEvent> {
     let blocks = value
         .pointer("/message/content")
         .and_then(Value::as_array)
-        .cloned()
+        .map(Vec::as_slice)
         .unwrap_or_default();
     let mut events = Vec::new();
-    for block in &blocks {
+    for block in blocks {
         if block.get("type").and_then(Value::as_str) != Some("tool_result") {
             continue;
         }
@@ -836,13 +840,15 @@ fn parse_user(value: Value) -> Vec<AgentEvent> {
             tool: None,
             denied,
             summary: truncate_chars(&text, SUMMARY_MAX_CHARS),
-            raw: value.clone(),
+            raw: Value::Null,
         });
     }
-    if events.is_empty() {
-        return vec![AgentEvent::Other { raw: value }];
+    if let Some(AgentEvent::ToolResult { raw, .. }) = events.first_mut() {
+        *raw = value;
+        events
+    } else {
+        vec![AgentEvent::Other { raw: value }]
     }
-    events
 }
 
 /// A tool_result `content` is either a plain string or an array of
@@ -1040,6 +1046,8 @@ impl AgentBackend for ClaudeBackend {
         // canonical `/private/var/...` spelling on macOS. Building the profile
         // first left Claude unable to create `$HOME/.claude/session-env`.
         let child_env = claude_child_env(&spec);
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let mut container_guard = None;
         #[cfg(windows)]
         let mut appcontainer_lease = None;
 
@@ -1058,7 +1066,10 @@ impl AgentBackend for ClaudeBackend {
                 if resolved.backend == crate::sandbox::SandboxBackend::Seatbelt
                     && cfg!(target_os = "macos") =>
             {
-                let profile = crate::sandbox::generate_profile(&resolved.inputs);
+                let profile = crate::sandbox::try_generate_profile(
+                    &resolved.inputs,
+                    resolved.seatbelt_proxy_port,
+                )?;
                 // Profiles are runtime evidence, not committed mission
                 // artifacts. `kranz init` ignores `missions/*/runs/`; writing
                 // them at the mission root left every sandboxed run with an
@@ -1088,17 +1099,14 @@ impl AgentBackend for ClaudeBackend {
                 )?);
                 command
             }
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             Some(resolved) if resolved.backend == crate::sandbox::SandboxBackend::Container => {
                 let container = resolved.container.as_ref().ok_or_else(|| {
                     EngineError::Backend(
                         "resolved container sandbox is missing its runtime/image spec".to_string(),
                     )
                 })?;
-                let mut command = tokio::process::Command::new(container.runtime.binary());
-                // A proxy-routed fs+net session (runner wired spec.env) needs
-                // the proxy endpoint INSIDE the container — `docker run` does
-                // not forward client env, so the builder emits -e flags.
-                command.args(crate::sandbox_container::container_run_args(
+                let args = crate::sandbox_container::try_container_run_args(
                     &resolved.inputs,
                     container,
                     &self.binary,
@@ -1106,7 +1114,17 @@ impl AgentBackend for ClaudeBackend {
                     spec.env
                         .get(crate::egress_proxy::HTTPS_PROXY_ENV)
                         .map(String::as_str),
-                ));
+                )
+                .map_err(EngineError::Backend)?;
+                let (guard, command) =
+                    crate::gate_evaluation::subprocess::ContainerGuard::prepare_native(
+                        &resolved.inputs,
+                        container,
+                        args,
+                    )
+                    .await
+                    .map_err(EngineError::Backend)?;
+                container_guard = Some(guard);
                 command
             }
             #[cfg(windows)]
@@ -1139,10 +1157,18 @@ impl AgentBackend for ClaudeBackend {
         // rebuilt from the minimal allowlist (PATH, a scratch HOME, locale)
         // — never the full ambient set, so server secrets (GH_TOKEN,
         // SLACK_*, AWS_*) cannot reach this prompt-injectable child.
+        // A container client already carries its cleared, frozen control
+        // environment. The payload's scratch HOME and credentials must
+        // never retarget the host client or change cleanup's context.
+        if !spec
+            .sandbox
+            .as_ref()
+            .is_some_and(|resolved| resolved.backend == crate::sandbox::SandboxBackend::Container)
+        {
+            command.env_clear().envs(child_env);
+        }
         command
             .current_dir(&spec.cwd)
-            .env_clear()
-            .envs(child_env)
             .stdin(if streaming {
                 Stdio::piped()
             } else {
@@ -1228,6 +1254,8 @@ impl AgentBackend for ClaudeBackend {
             streaming,
             max_turns: spec.max_turns,
             child,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            container_guard,
             #[cfg(windows)]
             job,
             #[cfg(windows)]
@@ -1279,6 +1307,8 @@ pub struct ClaudeSession {
     streaming: bool,
     max_turns: Option<u32>,
     child: Child,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    container_guard: Option<crate::gate_evaluation::subprocess::ContainerGuard>,
     /// Windows only: the kill-on-close Job Object owning the child's process
     /// tree. Ordered *after* `child` so `child` drops first (Rust drops fields
     /// top-to-bottom); either order is safe, but killing the tree after the
@@ -1318,10 +1348,14 @@ impl Drop for ClaudeSession {
 }
 
 impl ClaudeSession {
-    /// Explicit Windows host-state teardown after the helper and hostile child
-    /// are reaped. On other platforms this is a no-op, keeping the event-loop
-    /// call sites uniform.
-    fn cleanup_appcontainer(&mut self) -> Result<()> {
+    /// Reap daemon-owned guests and release Windows leases before
+    /// reporting completion, including abort and stream-error paths.
+    async fn cleanup_sandbox(&mut self) -> Result<()> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some(guard) = self.container_guard.as_mut() {
+            guard.remove().await.map_err(EngineError::Backend)?;
+            self.container_guard = None;
+        }
         #[cfg(windows)]
         {
             if let Some(lease) = self.appcontainer_lease.as_mut() {
@@ -1497,9 +1531,9 @@ impl ClaudeSession {
                 self.stderr_tail(),
             )),
         };
-        if let Err(error) = self.cleanup_appcontainer() {
+        if let Err(error) = self.cleanup_sandbox().await {
             exit = SessionExit::Failed(format!(
-                "claude process exited but AppContainer host-state cleanup failed: {error}"
+                "claude process exited but sandbox cleanup failed: {error}"
             ));
         }
         self.exit = Some(exit);
@@ -1540,9 +1574,10 @@ impl AgentSession for ClaudeSession {
                 Err(e) => {
                     self.kill_child().await;
                     let cleanup = self
-                        .cleanup_appcontainer()
+                        .cleanup_sandbox()
+                        .await
                         .err()
-                        .map(|error| format!("; AppContainer cleanup failed: {error}"))
+                        .map(|error| format!("; sandbox cleanup failed: {error}"))
                         .unwrap_or_default();
                     self.exit = Some(SessionExit::Failed(format!(
                         "error reading claude stdout: {e}; stderr tail: {}{cleanup}",
@@ -1567,10 +1602,10 @@ impl AgentSession for ClaudeSession {
                 // Engine-enforced turn budget (the CLI has no --max-turns):
                 // abort internally; the over-budget message is not emitted.
                 self.kill_child().await;
-                self.exit = Some(match self.cleanup_appcontainer() {
+                self.exit = Some(match self.cleanup_sandbox().await {
                     Ok(()) => SessionExit::Aborted,
                     Err(error) => SessionExit::Failed(format!(
-                        "turn-budget abort could not clean AppContainer host state: {error}"
+                        "turn-budget abort could not clean sandbox state: {error}"
                     )),
                 });
                 continue; // queue is empty here → next iteration returns None
@@ -1604,7 +1639,7 @@ impl AgentSession for ClaudeSession {
         // it (an abort after natural completion keeps Completed).
         let already_exited = matches!(self.child.try_wait(), Ok(Some(_)));
         self.kill_child().await;
-        self.cleanup_appcontainer()?;
+        self.cleanup_sandbox().await?;
         if self.saw_success_result && already_exited {
             self.exit = Some(SessionExit::Completed);
         } else {
@@ -1944,6 +1979,125 @@ mod tests {
             env,
             sandbox: None,
             hook_status: None,
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn native_claude_container_owns_guest_on_abort_drop_and_client_failure() {
+        use crate::sandbox::{ResolvedSandbox, SandboxBackend, SandboxInputs};
+        use crate::sandbox_container::{ContainerRuntime, ContainerSpec};
+        use crate::types::SandboxEnforce;
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let id = "a".repeat(64);
+        let docker = root.path().join("docker");
+        std::fs::write(
+            &docker,
+            format!(
+                r#"#!/bin/sh
+set -eu
+cd '{}'
+test "$DOCKER_HOST" = unix:///trusted.sock
+case "$1" in
+    create)
+        for arg in "$@"; do
+            case "$arg" in com.kranz.gate-owner=*) printf '%s' "$arg" > label ;; esac
+        done
+        test -s label
+        echo "{id}" > owned
+        echo "{id}" ;;
+    container)
+        case "$*" in *"label=$(cat label)"*) ;; *) exit 2 ;; esac
+        if test -e owned; then cat owned; fi ;;
+    start)
+        test "$4" = "{id}"
+        printf '%s\n' '{{"type":"system","subtype":"init"}}'
+        test ! -e fail || exit 3
+        sleep 20 ;;
+    rm)
+        test "$2" = --force && test "$3" = "{id}" || exit 2
+        mv owned removed ;;
+    *) exit 9 ;;
+esac
+"#,
+                root.path().display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = format!("{}:/usr/bin:/bin", root.path().display());
+        let _guard = crate::agent_env::EnvTestGuard::engage(&[
+            ("PATH", &path),
+            ("DOCKER_HOST", "unix:///trusted.sock"),
+            ("DOCKER_CONTEXT", ""),
+        ]);
+        let backend = ClaudeBackend::new(Path::new("/usr/bin/claude"));
+        for action in ["abort", "drop", "failure"] {
+            let cwd = root.path().join("repo");
+            let scratch = root.path().join("scratch");
+            std::fs::create_dir_all(&cwd).unwrap();
+            std::fs::create_dir_all(&scratch).unwrap();
+            let mut spec = env_dump_spec(
+                &cwd,
+                action,
+                HashMap::from([
+                    ("HOME".into(), scratch.display().to_string()),
+                    ("DOCKER_HOST".into(), "unix:///payload.sock".into()),
+                ]),
+            );
+            spec.sandbox = Some(ResolvedSandbox {
+                backend: SandboxBackend::Container,
+                seatbelt_proxy_port: None,
+                inputs: SandboxInputs {
+                    enforce: if action == "drop" {
+                        SandboxEnforce::FsNet
+                    } else {
+                        SandboxEnforce::Fs
+                    },
+                    session_cwd: cwd.clone(),
+                    mission_dir: cwd.join(".kranz/missions/m-1"),
+                    tmpdir: scratch,
+                    egress: vec![],
+                    extra_write: vec![],
+                    validator_read_deny_roots: vec![],
+                },
+                container: Some(ContainerSpec {
+                    runtime: ContainerRuntime::Docker,
+                    image: "stub".into(),
+                    network: None,
+                    name: None,
+                }),
+            });
+            if action == "failure" {
+                std::fs::write(root.path().join("fail"), "").unwrap();
+            }
+            let mut session = backend.start(spec).await.unwrap();
+            assert!(matches!(
+                session.next_event().await.unwrap(),
+                Some(AgentEvent::Init { .. })
+            ));
+            assert!(root.path().join("owned").exists());
+            match action {
+                "abort" => session.abort().await.unwrap(),
+                "failure" => {
+                    assert!(session.next_event().await.unwrap().is_none());
+                    assert!(matches!(
+                        session.exit_status(),
+                        Some(SessionExit::Failed(_))
+                    ));
+                }
+                _ => {}
+            }
+            drop(session);
+            assert!(!root.path().join("owned").exists(), "{action}");
+            assert_eq!(
+                std::fs::read_to_string(root.path().join("removed"))
+                    .unwrap()
+                    .trim(),
+                id
+            );
         }
     }
 

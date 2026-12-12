@@ -5941,6 +5941,21 @@ async fn harness_fault_product_finding_beside_passing_command_creates_fix_featur
 
 #[tokio::test(flavor = "multi_thread")]
 async fn harness_fault_trigger1_cannot_start_blocks_milestone_without_fix_features() {
+    assert_command_fault_blocks(json!([{
+        "subject": "a-1",
+        "severity": "major",
+        "evidence": "could not run the assertion command",
+        "suggestedFix": ""
+    }]))
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn command_fault_blocks_even_when_validator_reports_no_findings() {
+    assert_command_fault_blocks(json!([])).await;
+}
+
+async fn assert_command_fault_blocks(finding: serde_json::Value) {
     if !setup() {
         return;
     }
@@ -5962,13 +5977,6 @@ async fn harness_fault_trigger1_cannot_start_blocks_milestone_without_fix_featur
         timeout_secs: None,
         pty_script: None,
     }];
-
-    let finding = json!([{
-        "subject": "a-1",
-        "severity": "major",
-        "evidence": "could not run the assertion command",
-        "suggestedFix": ""
-    }]);
 
     // The harness fault is detected and the round blocks BEFORE the
     // conversion turn is ever reached (orchestrator.rs: the
@@ -6409,7 +6417,7 @@ async fn harness_fault_trigger2_same_digest_after_fix_blocks_after_one_cycle() {
 /// with no script payload; the harness SKIP arms — non-unix host — are
 /// unit-covered in pty_harness). The functional validator greens its round
 /// anyway (the vacuous-green hole), and still the mission must NOT
-/// complete: the final gate finds no validation.pty.transcript verdict for
+/// complete. The engine finds no validation.pty.transcript verdict for
 /// the declared assertion and raises a critical, non-waivable finding
 /// naming it.
 #[tokio::test(flavor = "multi_thread")]
@@ -6433,7 +6441,7 @@ async fn declared_pty_script_that_never_executes_cannot_green() {
     // Session-start order: worker, orchestrator (streaming), functional
     // validator (greens the round despite the cannot-run evidence line).
     // Orchestrator turns: seed, dirty-tree, judgement f-1-1, then the
-    // final-gate conversion turn — the finding is class "command-assertion",
+    // validation conversion turn — the finding is class "command-assertion",
     // so the orchestrator escalates it to the operator as un-runnable here.
     let backend = Arc::new(MockBackend::with_scripts(vec![
         worker_pass(),
@@ -6478,7 +6486,7 @@ async fn declared_pty_script_that_never_executes_cannot_green() {
             EventKind::ValidationFinding { finding, .. } => Some(finding.clone()),
             _ => None,
         })
-        .expect("final-gate finding surfaced for the unexecuted pty-script");
+        .expect("validation finding surfaced for the unexecuted pty-script");
     assert_eq!(finding.subject, "a-pty");
     assert_eq!(
         finding.class, "command-assertion",
@@ -14114,6 +14122,16 @@ async fn feature_range_scan_respawn_after_rewording_completes() {
         FeatureStatus::Complete
     );
 
+    // Local repair clears the work-in-progress finding, but the original
+    // commit is still reachable. Merge and publication must refuse it.
+    let mission = &engine.state().mission;
+    let git = GitRepo::open(&root).unwrap();
+    let tip = git.branch_tip(&mission.mission_branch).unwrap();
+    assert!(git
+        .secret_scan_range_refusal(mission.base_sha.as_deref().unwrap(), &tip)
+        .unwrap()
+        .is_some());
+
     let fingerprint = leaked_secret_fingerprint();
     let specs: Vec<_> = backend
         .started_specs()
@@ -15721,40 +15739,48 @@ async fn disk_floor_resume_validation_block_clears_and_validation_starts_without
     }
     let (_dir, root) = init_repo();
 
-    // Phase 1: the floor is clear at milestone start (default Some(0)), then
-    // raised to an unreachable ceiling once the worker session starts — so
-    // only the validation-boundary check trips, exactly like
-    // `disk_floor_breached_only_at_validation_blocks_the_milestone`.
+    // Seed a signed, post-worker history at the validation boundary. An
+    // inbox message cannot change an operator safety floor. The fixture
+    // represents a mission whose disk headroom vanished after the commit.
     let cfg = MissionConfig {
         skip_functional: false,
+        disk_floor_bytes: Some(1),
         ..test_cfg()
     };
-    let backend1 = Arc::new(MockBackend::with_scripts(vec![
-        worker_pass(),
-        orch_script(vec![dirty_tree_commit_as_is(), judgement("complete", "")]),
-    ]));
+    let backend1 = Arc::new(MockBackend::new());
     let mut engine = make_engine(&backend1, &root, cfg);
     engine.approve_plan(simple_plan(1, vec![])).unwrap();
     let paths = engine.paths().clone();
     let mission_id = engine.mission_id().to_string();
-
-    let raised = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    drop(engine);
     {
-        let paths_cl = paths.clone();
-        let raised_cl = Arc::clone(&raised);
-        backend1.observe_start(move |_spec| {
-            if !raised_cl.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                control::enqueue(
-                    &paths_cl,
-                    &ControlCommand::ConfigChange {
-                        patch: json!({"diskFloorBytes": u64::MAX}),
-                    },
-                )
-                .unwrap();
-            }
-        });
+        let mut log =
+            EventLog::acquire(&paths, &mission_id, Duration::ZERO, LockForce::No).unwrap();
+        let head = || raw_git(&root, &["rev-parse", "HEAD"]).trim().to_string();
+        log.append(EventKind::MilestoneStarted {
+            milestone_id: "ms-1".into(),
+            start_sha: head(),
+        })
+        .unwrap();
+        log.append(EventKind::FeatureStarted {
+            feature_id: "f-1-1".into(),
+        })
+        .unwrap();
+        std::fs::write(root.join("delivered.txt"), "delivered by fixture\n").unwrap();
+        raw_git(&root, &["add", "delivered.txt"]);
+        raw_git(&root, &["commit", "-m", "deliver fixture"]);
+        log.append(EventKind::FeatureCompleted {
+            feature_id: "f-1-1".into(),
+            commits: vec![head()],
+        })
+        .unwrap();
+        log.append(EventKind::ConfigChanged {
+            patch: json!({"diskFloorBytes":u64::MAX}),
+        })
+        .unwrap();
     }
-
+    let mut engine = MissionEngine::resume(backend1, &root, &mission_id, LockForce::No).unwrap();
+    engine.seed_worker_auth_verdict_for_test(AuthVerdict::Inconclusive);
     let status = timeout(TEST_TIMEOUT, engine.run())
         .await
         .expect("run must not hang")
@@ -15800,13 +15826,12 @@ async fn disk_floor_resume_validation_block_clears_and_validation_starts_without
     // NO operator message, and resume. The validator for the pending
     // validation round starts first; the orchestrator session only runs for
     // the completion lesson turn.
-    control::enqueue(
-        &paths,
-        &ControlCommand::ConfigChange {
-            patch: json!({"diskFloorBytes": 1}),
-        },
-    )
-    .unwrap();
+    EventLog::acquire(&paths, &mission_id, Duration::ZERO, LockForce::No)
+        .unwrap()
+        .append(EventKind::ConfigChanged {
+            patch: json!({"diskFloorBytes":1}),
+        })
+        .unwrap();
     let backend2 = Arc::new(MockBackend::with_scripts(vec![
         validator_with(json!([])),
         orch_script(vec![no_lesson()]),
@@ -16088,13 +16113,12 @@ async fn disk_floor_resume_other_block_cause_is_not_unblocked() {
     // Phase 2: the disk floor is clearly met, and no operator message is
     // sent — a disk-floor resume would ignore this block entirely, so it
     // must stay blocked without starting any session.
-    control::enqueue(
-        &paths,
-        &ControlCommand::ConfigChange {
-            patch: json!({"diskFloorBytes": 1}),
-        },
-    )
-    .unwrap();
+    EventLog::acquire(&paths, &mission_id, Duration::ZERO, LockForce::No)
+        .unwrap()
+        .append(EventKind::ConfigChanged {
+            patch: json!({"diskFloorBytes":1}),
+        })
+        .unwrap();
     let backend2 = Arc::new(MockBackend::with_scripts(vec![]));
     let backend2_dyn: Arc<dyn AgentBackend> = Arc::clone(&backend2) as Arc<dyn AgentBackend>;
     let mut engine = MissionEngine::resume(backend2_dyn, &root, &mission_id, LockForce::No)

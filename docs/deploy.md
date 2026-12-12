@@ -77,31 +77,37 @@ prove that exact image digest before it is treated as a mission runner.
 
 ## 3. The scoped-push flow
 
-The **only** push path in Kranz is `GitRepo::push_mission_branch(remote,
-branch)` in [`crates/engine/src/git_ops.rs`](../crates/engine/src/git_ops.rs).
-It is cloud-opt-in: `kranz exec --push <remote>` is the only shipped caller.
-The interactive/local mission loop and server merge API still never push.
-What the primitive guarantees:
+Only an explicit `kranz exec --push <remote>` requests publication. The
+interactive mission loop and server merge API still never push. Delivery
+uses `GitRepo::push_mission_branch_at` in
+[git_ops.rs](../crates/engine/src/git_ops.rs).
 
-- The branch **must** start with `kranz/`. `main`, `master`, `HEAD`, a bare
-  sha, a `src:dst` refspec, a leading-dash flag, or anything with whitespace is
-  rejected **before any git process runs** (no network). Mission branches are
-  `kranz/mission-<id>`; mission tags live under `kranz/<id>/…`.
-- The push is a plain `git push <remote> <branch>` — never `--force`, never a
-  refspec, never `main`, never a merge. It carries `--no-follow-tags`,
+- The destination must be a valid `kranz/` branch. The engine rejects
+  caller-supplied refspecs, options, and non-mission branches.
+- The source must match the validated commit recorded immediately before
+  mission completion. If the branch moves, delivery stops. Git receives
+  the verified object ID and one explicit destination under
+  `refs/heads/kranz/`. The push carries `--no-follow-tags`,
   `--no-recurse-submodules` and `--no-signed` and clears configured push
-  options, so your own `~/.gitconfig` cannot widen it either.
+  options. It never forces an update.
 - The push is refused when the repository's own `.git/config` (a file a worker
   can write) sets a credential helper, an ssh command, a URL rewrite, a
   transport hook, `remote.<name>.pushurl` or `mirror`, `push.followTags`,
   `push.pushOption`, `push.recurseSubmodules` or `submodule.recurse`. The
-  refusal names every offending key.
-- `kranz exec --push` scans every line the mission added
-  (`base_sha..<branch tip>`) for secrets before pushing and refuses on a
-  finding. Only fingerprints in the base commit's `.kranz/secret-allowlist`
-  waive one; an allowlist edit inside the mission's own range does not.
-- On failure git's stderr is surfaced verbatim, so a bad deploy key or a
-  rejected non-fast-forward lands in the mission log with git's own words.
+  refusal names offending settings and redacts credentials in their keys.
+- The secret scan checks the message and added lines of every commit in
+  `base_sha..<validated tip>`, including intermediate commits and merge
+  resolutions. Only the pinned base's `.kranz/secret-allowlist` can waive
+  a finding. Use a full checkout because incomplete history blocks delivery.
+- Dashboard PR handoff requires the local branch and advertised remote
+  branch to match the validated commit. If the remote branch is missing,
+  the dashboard can show a manual push command for that exact commit.
+  A legacy mission without a completion seal requires manual review.
+  PR creation targets the verified GitHub repository explicitly. Use
+  a standard SSH or HTTPS remote. For GitHub Enterprise, set the operator's
+  `GH_HOST` to the exact hostname.
+- A transport failure reports the Git operation, remote name and exit
+  status. Raw transport output can contain credentials and is withheld.
 - `kranz exec --push <remote>` checks the remote (name shape, configured, no
   armed repository-local config, no `::` remote-helper URL, and a read-only
   `git ls-remote` reachability probe) **before `MissionEngine::create`** —
@@ -117,12 +123,9 @@ container: kranz exec -f mission.md --push origin  # COMPLETE, then scoped push
     human: reviews the kranz/* branch, opens a PR, merges (or not)
 ```
 
-The human is always the merge gate. Kranz publishes a branch; it never opens or
-merges a PR. Back this up at the credential layer: the deploy key / GitHub App
-should itself be scoped so it *can only* push `kranz/*` (the in-code guard is
-defence in depth, not the sole line of defence). On GitHub, a repo ruleset
-restricting push to the `kranz/*` ref pattern for that key is the belt to the
-guard's braces.
+The human controls the merge. `kranz exec --push` publishes only the mission
+branch. Opening a PR from the dashboard requires a separate request. Restrict
+the deploy key or GitHub App to `kranz/*` at the provider as well.
 
 ---
 

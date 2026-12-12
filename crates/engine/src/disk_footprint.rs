@@ -388,21 +388,10 @@ pub fn render_size(size: TreeSize) -> String {
     }
 }
 
-/// The exact, existing operator surface named in [`floor_block_reason`]'s
-/// remedy: the REST control route, which accepts an arbitrary
-/// `config-change` patch (unlike the Slack/CLI `config role` surfaces, which
-/// only reshape a role's model). Kept as one constant so the reason and its
-/// test agree on the wording.
-pub const DISK_FLOOR_OPERATOR_COMMAND: &str =
-    "POST /api/missions/<id>/control with body {\"kind\":\"config-change\",\"patch\":\
-     {\"diskFloorBytes\":<bytes>}}";
+/// Retry an existing mission after freeing space on its volume.
+pub const DISK_FLOOR_OPERATOR_COMMAND: &str = "kranz run --mission <id>";
 
-/// Build the `MilestoneBlocked` reason for a disk-floor block, shared by
-/// both the milestone-start and validation-round call sites. Names the free
-/// space, the floor, the worktree path and its exact byte size, a working
-/// remedy (free space, or an operator command that lowers `diskFloorBytes`
-/// on THIS running mission), and that editing the config file only affects
-/// future missions.
+/// A control-inbox request cannot lower the floor of a running mission.
 pub fn floor_block_reason(
     milestone_id: &str,
     boundary: &str,
@@ -414,9 +403,8 @@ pub fn floor_block_reason(
     format!(
         "disk floor reached at {milestone_id} {boundary}: {} free on the volume of {path}, \
          below the {} floor; the mission worktree {path} takes {}. Free disk space (for \
-         example the build output under {path}), or have the operator lower this mission's \
-         diskFloorBytes (0 disables) with `{DISK_FLOOR_OPERATOR_COMMAND}`, then resume. \
-         Editing the config file only affects new missions, not this running one.",
+         example unused build output under {path}), then resume with `{DISK_FLOOR_OPERATOR_COMMAND}`. \
+         Set diskFloorBytes in the operator config for future missions.",
         render_bytes(free_bytes),
         render_bytes(floor_bytes),
         render_size(size),

@@ -48,6 +48,10 @@ function ListSection({ title, items }: { title: string; items: string[] }) {
 }
 
 export function TicketDetail({ slug }: { slug: string }) {
+  return <TicketContent key={slug} slug={slug} />;
+}
+
+function TicketContent({ slug }: { slug: string }) {
   const [ticket, setTicket] = useState<Ticket | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [selectedTracedMission, setSelectedTracedMission] = useState<string>('');
@@ -63,28 +67,33 @@ export function TicketDetail({ slug }: { slug: string }) {
   const events = useKranzStore((s) => s.events);
   const missionState = useKranzStore((s) => s.state);
 
-  const load = () => {
-    setLoadError(null);
+  const [attempt, setAttempt] = useState(0);
+  useEffect(() => {
+    let cancelled = false;
     api
       .ticket(slug)
       .then((t) => {
+        if (cancelled) return;
         setTicket(t);
         setSelectedTracedMission(t.tracedFromMission ?? '');
       })
-      .catch((err: unknown) => setLoadError(err instanceof Error ? err.message : String(err)));
-  };
-
-  useEffect(() => {
-    load();
+      .catch((err: unknown) => {
+        if (!cancelled) setLoadError(err instanceof Error ? err.message : String(err));
+      });
     void loadTickets();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [slug]);
+    return () => { cancelled = true; };
+  }, [slug, attempt, loadTickets]);
+
+  const retry = () => {
+    setLoadError(null);
+    setAttempt((n) => n + 1);
+  };
 
   if (loadError !== null) {
     return (
       <div className="picker-error" role="alert">
         Could not load ticket: {visible(loadError)}{' '}
-        <button type="button" className="btn-small" onClick={load}>
+        <button type="button" className="btn-small" onClick={retry}>
           retry
         </button>
       </div>

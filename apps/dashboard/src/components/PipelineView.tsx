@@ -8,6 +8,7 @@ import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import { useKranzStore } from '../lib/store';
 import { RunQueueButton } from './RunQueueButton';
 import { api } from '../lib/api';
+import { useRouteAction } from '../lib/useRouteAction';
 import { renderMarkdown } from '../lib/markdown';
 import { visible } from '../lib/presentation';
 import { buildRows, type Row } from '../lib/pipelineRows';
@@ -28,8 +29,6 @@ function ReviewablePlan({ missionId }: { missionId: string }) {
 
   useEffect(() => {
     let cancelled = false;
-    setMarkdown(null);
-    setError(null);
     api
       .planMd(missionId)
       .then((res) => {
@@ -132,7 +131,7 @@ export function ReviewableTicketRow({
           </a>
         )}
       </div>
-      {r.missionId !== undefined && <ReviewablePlan missionId={r.missionId} />}
+      {r.missionId !== undefined && <ReviewablePlan key={r.missionId} missionId={r.missionId} />}
     </>
   );
 }
@@ -146,9 +145,6 @@ function DeliveredReport({ missionId }: { missionId: string }) {
 
   useEffect(() => {
     let cancelled = false;
-    setReport(null);
-    setDiffStat(null);
-    setError(null);
     Promise.all([api.reportMd(missionId), api.diffStat(missionId)])
       .then(([reportRes, diffRes]) => {
         if (cancelled) return;
@@ -227,6 +223,7 @@ function DeleteMissionControl({ missionId }: { missionId: string }) {
  *  seeded with the finished mission's report as context, then routes to the
  *  new ticket's row. */
 function IterateControl({ missionId, className }: { missionId: string; className: string }) {
+  const startCreation = useRouteAction(missionId);
   const [open, setOpen] = useState(false);
   const [direction, setDirection] = useState('');
   const [submitting, setSubmitting] = useState(false);
@@ -234,14 +231,18 @@ function IterateControl({ missionId, className }: { missionId: string; className
 
   const submit = async () => {
     const trimmed = direction.trim();
-    if (trimmed === '') return;
+    if (!trimmed) return;
+    const creation = startCreation();
+    if (!creation) return;
+    const { scope, current } = creation;
     setSubmitting(true);
     setError(null);
     try {
       const report = await api
-        .reportMd(missionId)
+        .reportMd(missionId, scope)
         .then((res) => res.markdown)
         .catch(() => '');
+      if (!current()) return;
       const context =
         report !== ''
           ? `Follow-up on ${missionId}:\n\n${trimmed}\n\n---\n\n${report}`
@@ -251,10 +252,12 @@ function IterateControl({ missionId, className }: { missionId: string; className
         title: trimmed,
         goal: trimmed,
         context,
-      });
-      window.location.hash = ticketHash(created.slug);
+      }, scope);
+      if (current()) window.location.hash = ticketHash(created.slug);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      if (current()) setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      creation.finish();
       setSubmitting(false);
     }
   };
@@ -398,7 +401,7 @@ export function PipelineView({
     }
 
     if (stage === 'landed' && row.missionId !== undefined) {
-      return <IterateControl missionId={row.missionId} className="pipeline-primary-action" />;
+      return <IterateControl key={row.missionId} missionId={row.missionId} className="pipeline-primary-action" />;
     }
 
     if (stage === 'failed') {
@@ -446,7 +449,7 @@ export function PipelineView({
     }
 
     if (stage === 'delivered' && row.missionId !== undefined) {
-      return <IterateControl missionId={row.missionId} className="pipeline-secondary-action" />;
+      return <IterateControl key={row.missionId} missionId={row.missionId} className="pipeline-secondary-action" />;
     }
 
     return null;
@@ -515,10 +518,10 @@ export function PipelineView({
           {renderCleanup(r, stage)}
         </div>
         {stage === 'reviewable' && r.missionId !== undefined && (
-          <ReviewablePlan missionId={r.missionId} />
+          <ReviewablePlan key={r.missionId} missionId={r.missionId} />
         )}
         {stage === 'delivered' && r.missionId !== undefined && (
-          <DeliveredReport missionId={r.missionId} />
+          <DeliveredReport key={r.missionId} missionId={r.missionId} />
         )}
       </li>
     );

@@ -50,6 +50,7 @@ afterEach(() => {
 
 describe('BoardPlot', () => {
   it('degrades to nothing without throwing or logging errors when getContext("2d") returns null (jsdom)', () => {
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null);
     const errSpy = vi.spyOn(console, 'error');
     const model = buildFleetModel([], [], new Map(), NOW_MS);
 

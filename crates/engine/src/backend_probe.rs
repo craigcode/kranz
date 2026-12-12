@@ -30,12 +30,37 @@ pub(crate) fn probe_version(
     // var is injected here, because no version banner needs one.
     command.env_clear();
     command.envs(crate::agent_env::probe_child_env(&[]));
+    let (status, stdout, stderr) = run_bounded(command, timeout, "--version")?;
+    if status.success() {
+        Ok(stdout.trim().to_string())
+    } else {
+        let detail = stderr.trim();
+        if detail.is_empty() {
+            Err(format!("--version exited with {status}"))
+        } else {
+            Err(format!("--version exited with {status}: {detail}"))
+        }
+    }
+}
+
+/// One deadline covers both the leader and inherited output pipes. Retain
+/// at most one bounded tail per stream, even for a noisy subprocess.
+pub(crate) fn run_bounded(
+    mut command: Command,
+    timeout: Duration,
+    label: &str,
+) -> Result<(std::process::ExitStatus, String, String), String> {
+    let deadline = Instant::now() + timeout;
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     #[cfg(unix)]
     command.process_group(0);
 
     let mut child = command
         .spawn()
-        .map_err(|e| format!("could not run --version: {e}"))?;
+        .map_err(|e| format!("could not run {label}: {e}"))?;
     let process_tree = match ProbeProcessTree::new(&child) {
         Ok(process_tree) => process_tree,
         Err(error) => {
@@ -49,21 +74,20 @@ pub(crate) fn probe_version(
     let stdout_rx = drain_bounded(stdout);
     let stderr_rx = drain_bounded(stderr);
 
-    let deadline = Instant::now() + timeout;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) if Instant::now() >= deadline => {
                 process_tree.kill(&mut child);
                 return Err(format!(
-                    "--version did not exit within {}s (killed)",
+                    "{label} did not exit within {}s (timed out, killed)",
                     timeout.as_secs()
                 ));
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(20)),
             Err(error) => {
                 process_tree.kill(&mut child);
-                return Err(format!("could not wait for --version: {error}"));
+                return Err(format!("could not wait for {label}: {error}"));
             }
         }
     };
@@ -82,17 +106,11 @@ pub(crate) fn probe_version(
             return Err(error);
         }
     };
-    if status.success() {
-        Ok(String::from_utf8_lossy(&stdout).trim().to_string())
-    } else {
-        let detail = String::from_utf8_lossy(&stderr);
-        let detail = detail.trim();
-        if detail.is_empty() {
-            Err(format!("--version exited with {status}"))
-        } else {
-            Err(format!("--version exited with {status}: {detail}"))
-        }
-    }
+    Ok((
+        status,
+        String::from_utf8_lossy(&stdout).into_owned(),
+        String::from_utf8_lossy(&stderr).into_owned(),
+    ))
 }
 
 fn drain_bounded<R>(mut reader: R) -> mpsc::Receiver<std::io::Result<Vec<u8>>>
@@ -133,13 +151,13 @@ fn receive_output(
         .recv_timeout(deadline.saturating_duration_since(Instant::now()))
         .map_err(|error| match error {
             mpsc::RecvTimeoutError::Timeout => {
-                format!("--version {stream} pipe did not close before the probe deadline")
+                format!("{stream} pipe did not close before the probe deadline (timed out)")
             }
             mpsc::RecvTimeoutError::Disconnected => {
-                format!("could not read --version {stream}: reader stopped")
+                format!("could not read {stream}: reader stopped")
             }
         })?
-        .map_err(|error| format!("could not read --version {stream}: {error}"))
+        .map_err(|error| format!("could not read {stream}: {error}"))
 }
 
 struct ProbeProcessTree {
@@ -154,7 +172,7 @@ impl ProbeProcessTree {
         #[cfg(windows)]
         let job =
             crate::backend_claude::win_job::JobHandle::create_and_assign(child.as_raw_handle())
-                .map_err(|error| format!("could not isolate --version process tree: {error}"))?;
+                .map_err(|error| format!("could not isolate child process tree: {error}"))?;
         Ok(Self {
             #[cfg(unix)]
             group_pid: child.id(),
@@ -244,6 +262,16 @@ mod tests {
             dumped.contains("PATH="),
             "the probe env needs PATH:\n{dumped}"
         );
+    }
+
+    #[test]
+    fn bounded_command_does_not_wait_for_an_inherited_pipe_after_exit() {
+        let mut command = Command::new("/bin/sh");
+        command.env_clear().args(["-c", "/bin/sleep 10 & exit 0"]);
+        let start = Instant::now();
+        let err = run_bounded(command, Duration::from_millis(300), "fixture").unwrap_err();
+        assert!(err.contains("timed out"), "{err}");
+        assert!(start.elapsed() < Duration::from_secs(3));
     }
 
     #[test]

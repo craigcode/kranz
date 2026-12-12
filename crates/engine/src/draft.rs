@@ -2,8 +2,7 @@
 //! `kranz draft`, hoisted out of the CLI so any surface (CLI, REST) can drive
 //! a ticket through its planning conversation.
 //!
-//! [`drive_draft`] owns the engine call order — `write_state(Drafting)` →
-//! `record_mission` → `planning_turn` (seeded with the whole ticket) →
+//! [`drive_draft`] owns the engine call order — `reserve_draft` → `planning_turn` (seeded with the whole ticket) →
 //! `request_plan` → branch on the result — and the terminal filesystem/queue
 //! side effects ([`Ticket::append_needs_context`],
 //! [`Ticket::append_wrong_plan`], `approve_plan`, `queue::enqueue`). It does
@@ -12,8 +11,7 @@
 
 use crate::error::Result;
 use crate::orchestrator::{MissionEngine, PlanRequest};
-use crate::queue::{self, QueueEntry};
-use crate::ticket::{Ticket, TicketState};
+use crate::ticket::{ReservedDraft, Ticket, TicketState};
 use crate::types::Plan;
 use std::path::Path;
 
@@ -164,47 +162,42 @@ pub struct DraftDrive {
 ///
 /// Backend-agnostic and side-effect-scoped to the ticket/queue filesystem
 /// state — no printing, no checkout restoration (the caller's job). On a seed
-/// or plan-request error the ticket is rolled back to [`TicketState::New`]
-/// and the error is propagated.
+/// or plan-request error the ticket returns to its previous state and the
+/// error is propagated.
 pub async fn drive_draft(
     engine: &mut MissionEngine,
     repo: &Path,
     ticket: &Ticket,
     then_enqueue: bool,
 ) -> Result<DraftDrive> {
-    ticket.ensure_signal_consented()?;
+    let draft = ticket.clone().reserve_draft(repo, engine.mission_id())?;
+    drive_reserved_draft(engine, draft, then_enqueue).await
+}
+
+/// Run a previously reserved draft. The reservation owns rollback until a
+/// terminal state replaces Drafting, including when a background task fails.
+pub async fn drive_reserved_draft(
+    engine: &mut MissionEngine,
+    draft: ReservedDraft,
+    then_enqueue: bool,
+) -> Result<DraftDrive> {
+    let repo = draft.repo.as_path();
+    let ticket = &draft.ticket;
     let slug = ticket.slug.as_str();
-    // Notes load BEFORE any state flip: a corrupt notes file fails the draft
-    // with the ticket untouched, never stranded in Drafting.
-    let notes_context = crate::ticket_notes::draft_context(repo, slug)?;
-    Ticket::write_state(repo, slug, TicketState::Drafting, None)?;
-
-    let mission_id = engine.mission_id().to_string();
-    Ticket::record_mission(repo, slug, &mission_id)?;
-
-    // The RECORDED mission goal stays `ticket.mission_goal()` (approve's
-    // goal-matching and `parse_task_class_from_goal` read it back); the notes
-    // ride along in the SEED MESSAGE only — the drafter sees the ticket's
-    // "why" (D-BW-3) without forking the goal the queue later matches on.
-    let mut goal = ticket.mission_goal();
-    if let Some(section) = notes_context {
-        goal.push_str(&section);
+    let mission_id = draft.mission_id.clone();
+    if engine.mission_id() != mission_id {
+        return Err(crate::error::EngineError::InvalidState(
+            "draft mission mismatch".into(),
+        ));
     }
-    if let Err(e) = engine.planning_turn(&goal).await {
-        Ticket::write_state(repo, slug, TicketState::New, None)?;
-        return Err(e);
-    }
+    // The recorded mission goal stays ticket.mission_goal(). Notes ride in
+    // the seed alone so queue approval continues to match the same goal.
+    engine.planning_turn(&draft.goal).await?;
     // Capture the seed reply (session-start turn) so the caller can display
     // it exactly as pre-hoist `cmd_draft` did; the core itself never prints.
     let seed_reply = engine.take_seed_reply();
 
-    let request = match engine.request_plan().await {
-        Ok(r) => r,
-        Err(e) => {
-            Ticket::write_state(repo, slug, TicketState::New, None)?;
-            return Err(e);
-        }
-    };
+    let request = engine.request_plan().await?;
 
     // A NotReady reply that reads as a complete plan JSON blob means the
     // orchestrator chatted the plan out instead of returning through the plan
@@ -301,20 +294,20 @@ fn approve(
     seed_reply: Option<String>,
 ) -> Result<DraftDrive> {
     let approved_plan = plan.clone();
+    ticket.record_signal_origin(repo, engine)?;
     engine.approve_plan(plan)?;
     let mission_branch = engine.state().mission.mission_branch.clone();
 
     if then_enqueue {
-        queue::enqueue(
-            repo,
-            QueueEntry {
-                mission_id: mission_id.to_string(),
-                ticket_slug: Some(slug.to_string()),
-                priority: ticket.priority,
-                seq: 0, // assigned by enqueue
-            },
-        )?;
-        Ticket::write_state(repo, slug, TicketState::Queued, None)?;
+        let _guard = Ticket::lock_status(repo, slug)?;
+        if Ticket::read_state(repo, slug) != TicketState::Drafting
+            || Ticket::mission_for(repo, slug).as_deref() != Some(mission_id)
+        {
+            return Err(crate::error::EngineError::InvalidState(format!(
+                "ticket '{slug}' no longer belongs to draft {mission_id}"
+            )));
+        }
+        Ticket::enqueue_locked(repo, slug, mission_id.to_string(), ticket.priority)?;
         Ok(DraftDrive {
             outcome: DraftOutcome::Enqueued {
                 mission_id: mission_id.to_string(),

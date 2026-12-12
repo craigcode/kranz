@@ -20,14 +20,15 @@ use kranz_engine::config;
 use kranz_engine::control;
 use kranz_engine::corpus_export;
 use kranz_engine::cost;
-use kranz_engine::event_log::{EventLog, LockForce};
+use kranz_engine::event_log::{read_events_checked, LockForce};
+use kranz_engine::events::Event;
 use kranz_engine::lesson_checks;
 use kranz_engine::mission_catalog;
 use kranz_engine::orchestrator::{MissionEngine, PlanRequest};
 use kranz_engine::paths::MissionPaths;
 use kranz_engine::reducer;
 use kranz_engine::trace_export;
-use kranz_engine::types::{ControlCommand, MissionConfig, MissionState, MissionStatus};
+use kranz_engine::types::{ControlCommand, GrantKind, MissionConfig, MissionState, MissionStatus};
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -964,11 +965,19 @@ fn require_mission(repo: &Path, mission_id: &str) -> Result<MissionPaths> {
 /// truncation is refused rather than reported as current state.
 pub fn load_state(repo: &Path, mission_id: &str) -> Result<MissionState> {
     let paths = require_mission(repo, mission_id)?;
-    let events = kranz_engine::event_log::read_events_checked(&paths)
+    let events = read_events_checked(&paths)
         .with_context(|| format!("reading the event log of mission '{mission_id}'"))?;
     let state = reducer::fold(&events)
         .with_context(|| format!("folding the event log of mission '{mission_id}'"))?;
     Ok(state)
+}
+
+/// Both dataset formats and both selection modes must verify the mission
+/// directory and the rollback witnesses before trusting a validation pass.
+fn read_export_events(paths: &MissionPaths) -> Result<Vec<Event>> {
+    paths.require_no_follow()?;
+    read_events_checked(paths)
+        .with_context(|| format!("reading the event log of mission '{}'", paths.mission_id))
 }
 
 /// Read + fold a mission's event log, then derive the validation-PASSED
@@ -977,8 +986,7 @@ pub fn load_state(repo: &Path, mission_id: &str) -> Result<MissionState> {
 /// invocations over an unchanged log are byte-identical.
 pub fn cmd_export_traces(repo: &Path, mission_id: &str) -> Result<String> {
     let paths = require_mission(repo, mission_id)?;
-    let events = EventLog::read_events(&paths.events_file())
-        .with_context(|| format!("reading the event log of mission '{mission_id}'"))?;
+    let events = read_export_events(&paths)?;
     let state = reducer::fold(&events)
         .with_context(|| format!("folding the event log of mission '{mission_id}'"))?;
     let pairs = trace_export::export_validated_traces(&state, &events);
@@ -993,7 +1001,7 @@ pub fn cmd_export_traces_all(repo: &Path) -> String {
     let mut pairs = Vec::new();
     for mission_id in MissionPaths::list_missions(repo) {
         let paths = MissionPaths::new(repo, &mission_id);
-        let Ok(events) = EventLog::read_events(&paths.events_file()) else {
+        let Ok(events) = read_export_events(&paths) else {
             continue;
         };
         let Ok(state) = reducer::fold(&events) else {
@@ -1012,9 +1020,7 @@ pub fn cmd_export_traces_all(repo: &Path) -> String {
 /// (the corpus anchors the provenance replay's artefact resolution there).
 pub fn cmd_export_corpus(repo: &Path, mission_id: &str) -> Result<String> {
     let paths = require_mission(repo, mission_id)?;
-    paths.require_no_follow()?;
-    let events = EventLog::read_events(&paths.events_file())
-        .with_context(|| format!("reading the event log of mission '{mission_id}'"))?;
+    let events = read_export_events(&paths)?;
     let records = corpus_export::export_corpus(&paths.mission_dir(), mission_id, &events)
         .with_context(|| format!("deriving the training corpus of mission '{mission_id}'"))?;
     Ok(corpus_export::to_jsonl(&records))
@@ -1029,10 +1035,7 @@ pub fn cmd_export_corpus_all(repo: &Path) -> String {
     let mut records = Vec::new();
     for mission_id in MissionPaths::list_missions(repo) {
         let paths = MissionPaths::new(repo, &mission_id);
-        if paths.require_no_follow().is_err() {
-            continue;
-        }
-        let Ok(events) = EventLog::read_events(&paths.events_file()) else {
+        let Ok(events) = read_export_events(&paths) else {
             continue;
         };
         let Ok(mission_records) =
@@ -1633,13 +1636,13 @@ pub fn cmd_permission_answer(
 
 /// Enqueue an ApproveGrant control command. Returns the queued file path.
 pub fn cmd_approve_grant(repo: &Path, mission_id: &str, command: &str) -> Result<PathBuf> {
-    let paths = require_pending_grant(repo, mission_id, command)?;
+    let (paths, kind, seq) = require_pending_grant(repo, mission_id, command)?;
     Ok(control::enqueue(
         &paths,
         &ControlCommand::ApproveGrant {
             command: command.to_string(),
-            grant_kind: None,
-            request_seq: None,
+            grant_kind: Some(kind),
+            request_seq: Some(seq),
         },
     )?)
 }
@@ -1651,14 +1654,14 @@ pub fn cmd_deny_grant(
     command: &str,
     reason: &str,
 ) -> Result<PathBuf> {
-    let paths = require_pending_grant(repo, mission_id, command)?;
+    let (paths, kind, seq) = require_pending_grant(repo, mission_id, command)?;
     Ok(control::enqueue(
         &paths,
         &ControlCommand::DenyGrant {
             command: command.to_string(),
             reason: reason.to_string(),
-            grant_kind: None,
-            request_seq: None,
+            grant_kind: Some(kind),
+            request_seq: Some(seq),
         },
     )?)
 }
@@ -1776,11 +1779,22 @@ fn require_pending_revision(repo: &Path, mission_id: &str, revision: u32) -> Res
 /// Resolve the mission and confirm a grant request for exactly `command` is
 /// parked, so the enqueued approve/deny can't silently target a different (or
 /// absent) request than the operator saw.
-fn require_pending_grant(repo: &Path, mission_id: &str, command: &str) -> Result<MissionPaths> {
+fn require_pending_grant(
+    repo: &Path,
+    mission_id: &str,
+    command: &str,
+) -> Result<(MissionPaths, GrantKind, u64)> {
     let mission_id = control::resolve_active_mission(repo, Some(mission_id))?;
     let state = load_state(repo, &mission_id)?;
     match state.pending_grant_request {
-        Some(pending) if pending.command == command => Ok(MissionPaths::new(repo, &mission_id)),
+        Some(pending) if pending.command == command => {
+            // A replacement can have the same text. The writer must check the
+            // identity read here again when it drains the control directory.
+            let seq = pending
+                .request_seq
+                .ok_or_else(|| anyhow!("mission {mission_id} has no grant request sequence"))?;
+            Ok((MissionPaths::new(repo, &mission_id), pending.kind, seq))
+        }
         Some(pending) => bail!(
             "mission {mission_id} is awaiting a grant for `{}`, not `{command}`",
             pending.command
@@ -1852,21 +1866,21 @@ pub fn cmd_scan(repo: &Path, staged: bool, range: Option<&str>) -> Result<i32> {
         bail!("choose either --staged or --range, not both");
     }
     let git = kranz_engine::git_ops::GitRepo::open(repo)?;
-    let diff = if staged {
-        git.diff_staged()?
-    } else if let Some(range) = range {
-        git.diff_range(range)?
+    let hits = if staged {
+        kranz_engine::scrub::scan_unified_diff(&git.diff_staged()?)
+    } else if let Some((from, to)) = range
+        .and_then(|r| r.split_once(".."))
+        .filter(|(from, to)| !from.is_empty() && !to.is_empty() && !to.starts_with('.'))
+    {
+        git.scan_commit_history(from, to)?
     } else {
-        git.diff_range("HEAD")?
+        kranz_engine::scrub::scan_unified_diff(&git.diff_range(range.unwrap_or("HEAD"))?)
     };
     let allowed = std::fs::read_to_string(repo.join(kranz_engine::scrub::SECRET_ALLOWLIST_PATH))
         .ok()
         .map(|text| kranz_engine::scrub::read_allowlist_text(&text))
         .unwrap_or_default();
-    let findings = kranz_engine::scrub::filter_allowed(
-        kranz_engine::scrub::scan_unified_diff(&diff),
-        &allowed,
-    );
+    let findings = kranz_engine::scrub::filter_allowed(hits, &allowed);
     if findings.is_empty() {
         println!("secret scan passed");
         Ok(0)

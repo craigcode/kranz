@@ -7,7 +7,7 @@ import { useEffect, useState } from 'react';
 import { isMissionBlocked } from '../lib/pendingAsks';
 import { useKranzStore } from '../lib/store';
 import { isApprovedIdle } from '../lib/startAffordance';
-import type { MissionStatus } from '../lib/types';
+import type { MissionState, MissionStatus } from '../lib/types';
 
 const STATUS_LABEL: Record<MissionStatus, string> = {
   planning: 'Planning',
@@ -34,6 +34,12 @@ const ABANDONABLE: ReadonlySet<MissionStatus> = new Set([
 
 export function StatusStrip() {
   const state = useKranzStore((s) => s.state);
+  if (!state) return <div className="status-strip status-planning" />;
+  // Changing mission or status disarms abandon and clears stale errors.
+  return <MissionStatusStrip key={`${state.mission.id}:${state.mission.status}`} state={state} />;
+}
+
+function MissionStatusStrip({ state }: { state: MissionState }) {
   const events = useKranzStore((s) => s.events);
   const sendControl = useKranzStore((s) => s.sendControl);
   const selectedRun = useKranzStore((s) => s.selectedRun);
@@ -44,8 +50,6 @@ export function StatusStrip() {
   const startRun = useKranzStore((s) => s.startRun);
   const [armedAbandon, setArmedAbandon] = useState(false);
   const [controlError, setControlError] = useState<string | null>(null);
-  const missionKey = state?.mission.id ?? null;
-  const statusKey = state?.mission.status ?? null;
 
   // An armed abandon disarms itself: a stray click must not lie in wait.
   useEffect(() => {
@@ -53,14 +57,6 @@ export function StatusStrip() {
     const t = window.setTimeout(() => setArmedAbandon(false), 5000);
     return () => window.clearTimeout(t);
   }, [armedAbandon]);
-
-  // Clear stale control errors and armed abandon when the mission (or its status) changes.
-  useEffect(() => {
-    setControlError(null);
-    setArmedAbandon(false);
-  }, [missionKey, statusKey]);
-
-  if (!state) return <div className="status-strip status-planning" />;
 
   const approvedIdle = isApprovedIdle(state);
   const status = state.mission.status;

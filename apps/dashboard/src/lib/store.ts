@@ -404,14 +404,16 @@ export const useKranzStore = create<KranzStore>()((set, get) => {
       if (get().ticketBusySlug !== null) return;
       set({ ticketError: null, ticketBusySlug: slug });
       const generation = repoGeneration;
+      const stillSelected = missionScope();
       try {
         const { missionId } =
           opts !== undefined ? await api.draftTicket(slug, opts) : await api.draftTicket(slug);
         if (repoGeneration !== generation) return;
-        // connectMission resets draftingSlug (any prior draft's claim is
-        // stale for a new connection), so record ours only after it runs.
-        get().connectMission(missionId);
-        set({ draftingSlug: slug });
+        // A newer selection owns the socket even if the draft finishes later.
+        if (stillSelected()) {
+          get().connectMission(missionId);
+          set({ draftingSlug: slug });
+        }
         await Promise.all([get().loadTickets(), get().loadMissions()]);
       } catch (err) {
         if (repoGeneration !== generation) return;

@@ -2636,6 +2636,7 @@ esac
         let never_peer = write_exec_script(&bin_dir, "never-peer.sh", "touch spawned; exit 1");
         let mut sandboxed_spec = base_spec(&repo_canon, "s-sandboxed");
         sandboxed_spec.sandbox = Some(ResolvedSandbox {
+            seatbelt_proxy_port: None,
             backend: SandboxBackend::Seatbelt,
             inputs: SandboxInputs {
                 enforce: SandboxEnforce::FsNet,

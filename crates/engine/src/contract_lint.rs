@@ -377,7 +377,7 @@ pub(crate) fn run_contract_lint_with_limits(
             continue;
         };
 
-        if overall_start.elapsed() >= overall {
+        if overall_start.elapsed() >= overall || sandbox.check_cleanup().is_err() {
             results.push(AssertionLint {
                 id: assertion.id.clone(),
                 command: command.to_string(),

@@ -10,6 +10,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 /// Maximum clock skew tolerated on a signed signal delivery timestamp (5 minutes).
 pub const MAX_TIMESTAMP_SKEW_SECS: i64 = 300;
@@ -34,6 +35,7 @@ pub enum DropReason {
     InvalidTimestamp,
     TimestampSkew,
     ReplayedDelivery,
+    RepositoryMismatch,
     MalformedPayload,
     UnsupportedEvent,
 }
@@ -49,6 +51,7 @@ impl DropReason {
             DropReason::InvalidTimestamp => "invalid_timestamp",
             DropReason::TimestampSkew => "timestamp_skew",
             DropReason::ReplayedDelivery => "replayed_delivery",
+            DropReason::RepositoryMismatch => "repository_mismatch",
             DropReason::MalformedPayload => "malformed_payload",
             DropReason::UnsupportedEvent => "unsupported_event",
         }
@@ -63,7 +66,11 @@ pub struct VerifiedDelivery {
     pub timestamp: DateTime<Utc>,
 }
 
+type ReplayEntry = (String, String, i64);
+
 /// Bounded replay cache of `(source, delivery_key, insertion_time)`.
+/// Clones share the same entries. Only the check and insertion take the
+/// mutex, after signature and timestamp checks and before any disk I/O.
 ///
 /// The `delivery_key` for a given source must be derived only from values the
 /// source's signature covers. The skew check (`skew_secs`) is a freshness
@@ -79,7 +86,7 @@ pub struct ReplayCache {
     capacity: usize,
     skew_secs: i64,
     retention_secs: i64,
-    entries: VecDeque<(String, String, i64)>,
+    entries: Arc<Mutex<VecDeque<ReplayEntry>>>,
 }
 
 impl Default for ReplayCache {
@@ -103,7 +110,7 @@ impl ReplayCache {
             capacity: capacity.max(16),
             skew_secs,
             retention_secs: retention_secs.max(skew_secs),
-            entries: VecDeque::new(),
+            entries: Default::default(),
         }
     }
 
@@ -125,22 +132,20 @@ impl ReplayCache {
 
         // Evict entries whose insertion time is older than the retention window.
         let cutoff = now_ts - self.retention_secs;
-        self.entries
-            .retain(|(_, _, inserted_at)| *inserted_at >= cutoff);
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        entries.retain(|(_, _, inserted_at)| *inserted_at >= cutoff);
 
-        if self
-            .entries
+        if entries
             .iter()
             .any(|(s, k, _)| s == source && k == delivery_key)
         {
             return Err(DropReason::ReplayedDelivery);
         }
 
-        if self.entries.len() >= self.capacity {
-            self.entries.pop_front();
+        if entries.len() >= self.capacity {
+            entries.pop_front();
         }
-        self.entries
-            .push_back((source.to_string(), delivery_key.to_string(), now_ts));
+        entries.push_back((source.to_string(), delivery_key.to_string(), now_ts));
         Ok(())
     }
 }
@@ -523,9 +528,9 @@ impl GitHubSignalSource {
             body,
             None,
         );
-        let drafted = hooks::draft_trigger_ticket(repo_root, &trigger)
+        let drafted = hooks::reserve_trigger_ticket(repo_root, &trigger, &self.config)
             .map_err(|_| DropReason::MalformedPayload)?;
-        Ok(Some((trigger, drafted)))
+        Ok(drafted.map(|draft| (trigger, draft)))
     }
 }
 

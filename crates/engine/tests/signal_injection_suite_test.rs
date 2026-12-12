@@ -195,7 +195,14 @@ fn signal_injection_corpus_never_executes_or_escapes_fence() {
     let now = Utc.with_ymd_and_hms(2026, 7, 28, 12, 0, 0).unwrap();
 
     let mut project_map = BTreeMap::new();
-    project_map.insert("app-service".to_string(), "app-service".to_string());
+    project_map.insert(
+        "app-service".to_string(),
+        repo_root
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned(),
+    );
     let cfg = SignalsConfig {
         project_map,
         dedupe_window_secs: 3600,
