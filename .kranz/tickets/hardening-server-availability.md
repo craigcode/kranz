@@ -6,7 +6,7 @@ schedule: once
 
 ## Goal
 
-Keep health checks and unrelated requests responsive when mission creation, resume, abandonment or cleanup waits on disk or Git.
+Keep health checks and unrelated requests responsive when mission creation, resume, approval, merge preflight, abandonment or cleanup waits on disk or Git.
 
 ## Remaining scope
 
@@ -17,7 +17,8 @@ The handoff and control handlers already offload blocking operations.
 
 Review the remaining synchronous I/O in `crates/server/src/host.rs` and route prechecks in `rest.rs`.
 Cover configuration loading, backend discovery, engine creation and resume,
-catalog abandonment and terminal mission cleanup. Move blocking work off the
+direct and parked approval, merge preflight, catalog abandonment and
+terminal mission cleanup. Move blocking work off the
 async executor with bounded admission. Keep permits until the blocking work
 returns, even if the client disconnects. Preserve single-writer checks,
 registry state, approval requirements and the existing deletion rules.
@@ -31,5 +32,7 @@ Do not hold registry locks across awaits.
 - Verify that cancellation or failure leaves no leaked permits, registry entries
   or writer locks and cannot delete a running mission. Cover shared Slack callers.
 - Exercise the existing WebSocket limits over a real test connection. Reject a
-  4,097-byte message and a 33rd concurrent session and verify capacity recovers.
+  4,097-byte frame and a fragmented 4,097-byte message separately. After 32 live
+  sessions receive a snapshot, require HTTP 503 on a 33rd handshake for that
+  repository and verify capacity recovers when a session disconnects.
 - Keep the existing Sentry, handoff, control and WebSocket tests green.
