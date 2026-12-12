@@ -6,7 +6,7 @@ use crate::error::{EngineError, Result};
 use crate::hooks::{self, HooksConfig, Trigger};
 use crate::signals::ledger::{SignalLedger, MAX_RAW_SIGNAL_BYTES};
 use crate::signals::write_back::{WriteBackOutcome, WriteBackRequest};
-use chrono::{DateTime, Utc};
+use crate::timestamp::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
@@ -63,7 +63,7 @@ impl DropReason {
 pub struct VerifiedDelivery {
     pub source: String,
     pub delivery_id: String,
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
 }
 
 type ReplayEntry = (String, String, i64);
@@ -121,8 +121,8 @@ impl ReplayCache {
         &mut self,
         source: &str,
         delivery_key: &str,
-        timestamp: DateTime<Utc>,
-        now: DateTime<Utc>,
+        timestamp: Timestamp,
+        now: Timestamp,
     ) -> std::result::Result<(), DropReason> {
         let now_ts = now.timestamp();
         let msg_ts = timestamp.timestamp();
@@ -431,17 +431,15 @@ pub fn header_value<'a>(headers: &'a BTreeMap<String, String>, name: &str) -> Op
 }
 
 /// Parse a Unix-seconds or RFC 3339 timestamp header.
-pub fn parse_timestamp_header(raw: &str) -> std::result::Result<DateTime<Utc>, DropReason> {
+pub fn parse_timestamp_header(raw: &str) -> std::result::Result<Timestamp, DropReason> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(DropReason::MissingTimestamp);
     }
     if let Ok(secs) = trimmed.parse::<i64>() {
-        return DateTime::from_timestamp(secs, 0).ok_or(DropReason::InvalidTimestamp);
+        return Timestamp::from_timestamp(secs, 0).ok_or(DropReason::InvalidTimestamp);
     }
-    DateTime::parse_from_rfc3339(trimmed)
-        .map(|dt| dt.with_timezone(&Utc))
-        .map_err(|_| DropReason::InvalidTimestamp)
+    Timestamp::parse_from_rfc3339(trimmed).map_err(|_| DropReason::InvalidTimestamp)
 }
 
 /// In-process adapter contract for external signal sources (`docs/scoping/signal-intake.md` §D-B).
@@ -455,7 +453,7 @@ pub trait SignalSource: Send + Sync {
         &self,
         headers: &BTreeMap<String, String>,
         body: &[u8],
-        now: DateTime<Utc>,
+        now: Timestamp,
         replay_cache: &mut ReplayCache,
     ) -> std::result::Result<VerifiedDelivery, DropReason>;
 
@@ -509,7 +507,7 @@ impl GitHubSignalSource {
         repo_root: &Path,
         headers: &BTreeMap<String, String>,
         body: &[u8],
-        now: DateTime<Utc>,
+        now: Timestamp,
         replay_cache: &mut ReplayCache,
     ) -> std::result::Result<Option<(Trigger, hooks::TriggerDraft)>, DropReason> {
         // A verification failure is unauthenticated and never written to the
@@ -543,7 +541,7 @@ impl SignalSource for GitHubSignalSource {
         &self,
         headers: &BTreeMap<String, String>,
         body: &[u8],
-        now: DateTime<Utc>,
+        now: Timestamp,
         replay_cache: &mut ReplayCache,
     ) -> std::result::Result<VerifiedDelivery, DropReason> {
         if body.len() > MAX_RAW_SIGNAL_BYTES {
@@ -642,7 +640,7 @@ impl SignalSource for StubSignalSource {
         &self,
         headers: &BTreeMap<String, String>,
         body: &[u8],
-        now: DateTime<Utc>,
+        now: Timestamp,
         replay_cache: &mut ReplayCache,
     ) -> std::result::Result<VerifiedDelivery, DropReason> {
         if body.len() > MAX_RAW_SIGNAL_BYTES {

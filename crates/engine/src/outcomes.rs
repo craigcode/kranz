@@ -18,7 +18,7 @@ pub mod reasons;
 mod reasons_tests;
 
 use crate::events::{Event, EventKind};
-use chrono::{DateTime, Utc};
+use crate::timestamp::Timestamp;
 use serde::{Deserialize, Serialize};
 
 /// Follows the published definition in docs/metrics.md §1, the same rule
@@ -75,7 +75,7 @@ impl EscalationKind {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EscalationRow {
-    pub ts: DateTime<Utc>,
+    pub ts: Timestamp,
     pub mission_id: String,
     pub kind: EscalationKind,
     pub summary: String,
@@ -361,7 +361,7 @@ pub struct ComparisonInputs {
     /// The first terminal event's timestamp — the comparison window's key;
     /// `None` while the mission is open (an open mission is in no closed
     /// window).
-    pub terminal_ts: Option<DateTime<Utc>>,
+    pub terminal_ts: Option<Timestamp>,
     /// The `mission.created` base branch, recovered DIRECTLY from the
     /// event: the landed-changes denominator's anchor even when the strict
     /// reducer rejects the log (the standalone fold's recovery rule,
@@ -563,7 +563,7 @@ pub fn mission_outcomes(mission_id: &str, events: &[Event]) -> MissionOutcomes {
             Some(i) => {
                 used_decisions[i] = true;
                 let decided = mission_events[i];
-                let latency = (decided.ts - req.ts).num_milliseconds();
+                let latency = (decided.ts - req.ts).whole_milliseconds();
                 let latency_ms = if latency >= 0 {
                     Some(latency as u64)
                 } else {
@@ -778,23 +778,23 @@ pub fn mission_outcomes(mission_id: &str, events: &[Event]) -> MissionOutcomes {
     });
     let cycle_time_ms = match (created_ts, terminal_ts) {
         (Some(start), Some(end)) => {
-            let mut paused_ms: i64 = 0;
-            let mut pause_start: Option<DateTime<Utc>> = None;
+            let mut paused_ms: i128 = 0;
+            let mut pause_start: Option<Timestamp> = None;
             for e in &mission_events {
                 match &e.kind {
                     EventKind::MissionPaused {} => pause_start = Some(e.ts),
                     EventKind::MissionResumed {} => {
                         if let Some(p) = pause_start.take() {
-                            paused_ms += (e.ts - p).num_milliseconds().max(0);
+                            paused_ms += (e.ts - p).whole_milliseconds().max(0);
                         }
                     }
                     _ => {}
                 }
             }
             if let Some(p) = pause_start {
-                paused_ms += (end - p).num_milliseconds().max(0);
+                paused_ms += (end - p).whole_milliseconds().max(0);
             }
-            Some(((end - start).num_milliseconds() - paused_ms).max(0) as u64)
+            Some(((end - start).whole_milliseconds() - paused_ms).max(0) as u64)
         }
         _ => None,
     };
@@ -920,7 +920,7 @@ struct ReuseAcc {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OutcomesOptions {
     /// Activity-cohort window for outcome reasons only; None means all recorded history.
-    pub reason_window: Option<(u64, DateTime<Utc>)>,
+    pub reason_window: Option<(u64, Timestamp)>,
     /// Grants APPROVED in under this many ms are flagged as rubber-stamp
     /// signals (strictly under; at/over is not flagged).
     pub rubber_stamp_threshold_ms: u64,
@@ -931,7 +931,7 @@ pub struct OutcomesOptions {
     /// [`OutcomesOptions::resolve`] pins the documented default window and
     /// the request time, so the purity rule above holds with the window as
     /// an explicit input.
-    pub comparison_window: Option<(u64, DateTime<Utc>)>,
+    pub comparison_window: Option<(u64, Timestamp)>,
 }
 
 impl Default for OutcomesOptions {
@@ -964,7 +964,7 @@ impl OutcomesOptions {
     /// ([`DEFAULT_MERGED_CHANGE_WINDOW_DAYS`], the same window the
     /// merged-change fold publishes) ending at the request time.
     fn with_comparison_window(mut self) -> Self {
-        self.comparison_window = Some((DEFAULT_MERGED_CHANGE_WINDOW_DAYS, Utc::now()));
+        self.comparison_window = Some((DEFAULT_MERGED_CHANGE_WINDOW_DAYS, Timestamp::now()));
         self.reason_window = self.comparison_window;
         self
     }
@@ -1286,7 +1286,7 @@ pub const DEFAULT_MERGED_CHANGE_WINDOW_DAYS: u64 = 30;
 
 /// Largest window [`compute_cost_per_merged_change`] accepts: 36,525 days
 /// (100 years) — far past any real audit window. The bound exists so the
-/// `u64 → i64` conversion and the chrono subtraction can never wrap, panic,
+/// `u64 → i64` conversion and the timestamp subtraction can never wrap, panic,
 /// or push the cutoff out of representable range (12th-pass review): the
 /// REST layer rejects over-bound values with 400, and the engine errors
 /// here so ANY caller is safe.
@@ -1331,7 +1331,7 @@ pub struct CostPerMergedChange {
 pub fn compute_cost_per_merged_change(
     repo_root: &std::path::Path,
     window_days: u64,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> anyhow::Result<CostPerMergedChange> {
     let index_contents = std::fs::read_to_string(
         crate::paths::MissionPaths::new(repo_root, "_")
@@ -1351,7 +1351,7 @@ pub fn compute_cost_per_merged_change(
     // Bound the window BEFORE any arithmetic (12th-pass review): an
     // unbounded `window_days` wraps the `as i64` cast negative (a cutoff in
     // the future, silently windowing the wrong missions) or panics the
-    // chrono arithmetic — a read-authorized request could crash its own
+    // timestamp arithmetic — a read-authorized request could crash its own
     // handler. The conversions stay checked so the failure mode is always
     // an honest error, for this and every other caller.
     if window_days > MAX_MERGED_CHANGE_WINDOW_DAYS {
@@ -1365,12 +1365,13 @@ pub fn compute_cost_per_merged_change(
             "window_days {window_days} is out of range"
         ))
     })?;
-    let window = chrono::Duration::try_days(days).ok_or_else(|| {
-        crate::error::EngineError::InvalidState(format!(
-            "window_days {window_days} is out of range"
-        ))
-    })?;
-    let cutoff = now - window;
+    let cutoff = now
+        .checked_sub(time::SignedDuration::days(days))
+        .ok_or_else(|| {
+            crate::error::EngineError::InvalidState(format!(
+                "window_days {window_days} is out of range"
+            ))
+        })?;
     let repo = crate::git_ops::GitRepo::open(repo_root).ok();
 
     let mut closed_in_window: u64 = 0;
@@ -1479,7 +1480,7 @@ pub fn bucketize(latencies_ms: &[u64]) -> GrantLatency {
 pub fn compute_signal_consent_latency(repo_root: &std::path::Path) -> Option<GrantLatency> {
     use crate::signals::ledger::{SignalLedger, SignalRecordKind};
     let entries = SignalLedger::read_entries(repo_root).ok()?;
-    let mut received_ts: std::collections::BTreeMap<String, DateTime<Utc>> =
+    let mut received_ts: std::collections::BTreeMap<String, Timestamp> =
         std::collections::BTreeMap::new();
     let mut consented_seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let mut latencies_ms = Vec::new();
@@ -1497,7 +1498,7 @@ pub fn compute_signal_consent_latency(repo_root: &std::path::Path) -> Option<Gra
                 continue;
             }
             if let Some(rec_ts) = received_ts.get(signal_id) {
-                let delta = (entry.timestamp - *rec_ts).num_milliseconds();
+                let delta = (entry.timestamp - *rec_ts).whole_milliseconds();
                 if delta >= 0 {
                     latencies_ms.push(delta as u64);
                 }
@@ -1515,7 +1516,7 @@ mod tests {
     fn ev(seq: u64, mission_id: &str, ts_secs: i64, kind: EventKind) -> Event {
         Event {
             seq,
-            ts: DateTime::from_timestamp(ts_secs, 0).unwrap(),
+            ts: Timestamp::from_timestamp(ts_secs, 0).unwrap(),
             mission_id: mission_id.to_string(),
             kind,
         }
@@ -1524,7 +1525,7 @@ mod tests {
     fn ev_ms(seq: u64, mission_id: &str, ts_ms: i64, kind: EventKind) -> Event {
         Event {
             seq,
-            ts: DateTime::from_timestamp_millis(ts_ms).unwrap(),
+            ts: Timestamp::from_timestamp_millis(ts_ms).unwrap(),
             mission_id: mission_id.to_string(),
             kind,
         }
@@ -2086,7 +2087,7 @@ mod tests {
         }
 
         /// Write events.jsonl lines by hand (fixed timestamps) — seed_mission
-        /// stamps Utc::now(), which can't test pause-span subtraction.
+        /// stamps Timestamp::now(), which can't test pause-span subtraction.
         fn write_timed_log(repo_root: &std::path::Path, id: &str, events: Vec<Event>) {
             let paths = MissionPaths::new(repo_root, id);
             std::fs::create_dir_all(paths.mission_dir()).unwrap();
@@ -2100,7 +2101,7 @@ mod tests {
         fn timed(seq: u64, secs: i64, kind: EventKind) -> Event {
             Event {
                 seq,
-                ts: chrono::DateTime::from_timestamp(secs, 0).unwrap(),
+                ts: crate::timestamp::Timestamp::from_timestamp(secs, 0).unwrap(),
                 mission_id: "m-cost".into(),
                 kind,
             }
@@ -2373,7 +2374,7 @@ mod tests {
             let report = crate::comparison_metrics::compute_comparison_report(
                 root,
                 DEFAULT_MERGED_CHANGE_WINDOW_DAYS,
-                chrono::Utc::now(),
+                crate::timestamp::Timestamp::now(),
             )
             .unwrap();
             assert_eq!(
@@ -2667,14 +2668,14 @@ mod tests {
         }
 
         /// 12th-pass review: an unbounded `window_days` once wrapped the
-        /// `as i64` cast negative or panicked the chrono arithmetic — a
+        /// `as i64` cast negative or panicked the timestamp arithmetic — a
         /// read-authorized request could crash its handler. Over the
         /// documented maximum is now an honest error for ANY caller;
         /// the maximum itself still computes.
         #[test]
         fn window_days_bound_over_max_errors_instead_of_panicking() {
             let tmp = TempDir::new().unwrap();
-            let now = Utc::now();
+            let now = Timestamp::now();
             let err = compute_cost_per_merged_change(tmp.path(), u64::MAX, now)
                 .expect_err("u64::MAX must error, never wrap or panic");
             assert!(err.to_string().contains("exceeds the maximum"), "{err}");
@@ -2792,7 +2793,7 @@ mod tests {
             fn mk(seq: u64, mission_id: &str, secs: i64, kind: EventKind) -> Event {
                 Event {
                     seq,
-                    ts: chrono::DateTime::from_timestamp(secs, 0).unwrap(),
+                    ts: crate::timestamp::Timestamp::from_timestamp(secs, 0).unwrap(),
                     mission_id: mission_id.to_string(),
                     kind,
                 }
@@ -2951,7 +2952,7 @@ mod tests {
         fn ev_ms(seq: u64, mission_id: &str, ts_ms: i64, kind: EventKind) -> Event {
             Event {
                 seq,
-                ts: DateTime::from_timestamp_millis(ts_ms).unwrap(),
+                ts: Timestamp::from_timestamp_millis(ts_ms).unwrap(),
                 mission_id: mission_id.to_string(),
                 kind,
             }

@@ -12,8 +12,8 @@ use crate::gate_evaluation::{
 };
 use crate::git_ops::GitRepo;
 use crate::paths::MissionPaths;
+use crate::timestamp::Timestamp;
 use crate::types::{MissionState, MissionStatus, Plan, WorkerIsolation};
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -28,7 +28,7 @@ pub struct ReviewPacket {
     pub mission_id: String,
     /// The mission's status as folded from the log through `through_seq`.
     pub mission_status: MissionStatus,
-    pub observed_at: DateTime<Utc>,
+    pub observed_at: Timestamp,
     pub through_seq: u64,
     pub approved_plan: Option<Plan>,
     pub approval_seq: Option<u64>,
@@ -165,7 +165,7 @@ pub fn compute_review_packet(repo_root: &Path, mission_id: &str) -> Result<Revie
         &state,
         &events,
         repo.as_ref(),
-        Utc::now(),
+        Timestamp::now(),
     )?;
     // Delivery can remove the execution worktree. Git still proves the
     // committed diff, but cannot establish the missing working-tree bytes.
@@ -202,7 +202,7 @@ pub fn project(
     state: &MissionState,
     events: &[Event],
     repo: Option<&GitRepo>,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Result<ReviewPacket> {
     let approved = events.iter().rev().find_map(|e| match &e.kind {
         EventKind::PlanApproved { plan, .. } | EventKind::PlanRevised { plan, .. } => {
@@ -375,7 +375,7 @@ pub fn project(
             && !superseded
             && record.closed.is_none()
             && record.consumed.is_none()
-            && DateTime::parse_from_rfc3339(&p.deadline).is_ok_and(|d| d > now)
+            && Timestamp::parse_from_rfc3339(&p.deadline).is_ok_and(|d| d > now)
             && authority.as_ref().is_some_and(|a| {
                 Digest::of(&a.plan_bytes) == p.binding.plan_digest
                     && a.policy == record.requested.policy.mission_policy_digest
@@ -745,7 +745,7 @@ fn pending_decisions(
     packet: &mut ReviewPacket,
     state: &MissionState,
     events: &[Event],
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) {
     let mut seen = std::collections::BTreeSet::new();
     for event in events.iter().rev() {

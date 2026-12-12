@@ -296,7 +296,7 @@ pub struct Ticket {
     /// beads): present but NOT ready until the timestamp passes. Evaluated
     /// against the clock at listing/admission time — no scheduler machinery;
     /// `None` means ready now.
-    pub defer_until: Option<chrono::DateTime<chrono::Utc>>,
+    pub defer_until: Option<crate::timestamp::Timestamp>,
     /// Operator-declared lifecycle (`state:` frontmatter; see the module
     /// docs). `None` = the key is absent, so the `.status` sidecar governs
     /// exactly as before this schema existed (backcompat); `Some(Open)` = an
@@ -591,7 +591,7 @@ impl Ticket {
         let mut signal_proposal: Option<String> = None;
         let mut signal_candidates: Vec<String> = Vec::new();
         let mut traced_from_mission: Option<String> = None;
-        let mut defer_until: Option<chrono::DateTime<chrono::Utc>> = None;
+        let mut defer_until: Option<crate::timestamp::Timestamp> = None;
         let mut lifecycle: Option<TicketLifecycle> = None;
         let mut state_note: Option<String> = None;
 
@@ -807,7 +807,7 @@ impl Ticket {
     /// is never ready until explicit human consent; anything else — absent, or
     /// past — is ready. Callers supply the clock so the check is explicit at
     /// each listing / admission site (there is no scheduler flipping state).
-    pub fn is_ready_at(&self, now: chrono::DateTime<chrono::Utc>) -> bool {
+    pub fn is_ready_at(&self, now: crate::timestamp::Timestamp) -> bool {
         !self.is_unconsented_signal_proposal() && self.defer_until.is_none_or(|until| until <= now)
     }
 
@@ -1795,15 +1795,13 @@ fn parse_front_value(raw: &str) -> FrontValue {
 /// Parse a `defer-until` frontmatter value as RFC 3339. A malformed value is
 /// a hard [`EngineError::Config`] naming the ticket (a silently-dropped
 /// deferral would queue parked work), unlike the warn-and-default scalars.
-fn parse_defer_until(slug: &str, raw: &str) -> Result<chrono::DateTime<chrono::Utc>> {
-    chrono::DateTime::parse_from_rfc3339(raw)
-        .map(|ts| ts.with_timezone(&chrono::Utc))
-        .map_err(|e| {
-            EngineError::Config(format!(
-                "ticket {slug}: invalid defer-until '{raw}' (expected an RFC 3339 \
+fn parse_defer_until(slug: &str, raw: &str) -> Result<crate::timestamp::Timestamp> {
+    crate::timestamp::Timestamp::parse_from_rfc3339(raw).map_err(|e| {
+        EngineError::Config(format!(
+            "ticket {slug}: invalid defer-until '{raw}' (expected an RFC 3339 \
                  timestamp, e.g. 2026-08-01T09:00:00Z): {e}"
-            ))
-        })
+        ))
+    })
 }
 
 /// Strip a single pair of matching surrounding quotes, if present.

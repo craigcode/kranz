@@ -4,13 +4,13 @@
 //! clap's `try_parse_from`, rendering through the pure `output` functions,
 //! and the control-inbox commands directly against a tempdir.
 
-use chrono::Utc;
 use clap::{CommandFactory, Parser};
 use kranz_cli::cli::{Cli, Command, RevisionCommand};
 use kranz_cli::commands;
 use kranz_cli::output;
 use kranz_cli::tail::EventRenderer;
 use kranz_engine::events::{Event, EventKind};
+use kranz_engine::timestamp::Timestamp;
 use kranz_engine::types::*;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -78,7 +78,7 @@ fn output_of_a_just_written_program(command: &mut std::process::Command) -> std:
 fn event(seq: u64, mission_id: &str, kind: EventKind) -> Event {
     Event {
         seq,
-        ts: Utc::now(),
+        ts: Timestamp::now(),
         mission_id: mission_id.to_string(),
         kind,
     }

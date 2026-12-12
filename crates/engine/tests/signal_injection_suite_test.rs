@@ -7,7 +7,6 @@
 //! end as a dropped, parked, or unconsented undrafted proposal ticket, and that
 //! zero draft, queue, or process spawn can occur without explicit human consent.
 
-use chrono::{TimeZone, Utc};
 use kranz_engine::deps::approve_ticket;
 use kranz_engine::hooks::{self, HooksConfig};
 use kranz_engine::paths::MissionPaths;
@@ -19,6 +18,7 @@ use kranz_engine::signals::source::{
 };
 use kranz_engine::signals::triage::{SignalClassificationRule, SignalsConfig};
 use kranz_engine::ticket::{Ticket, TicketState};
+use kranz_engine::timestamp::Timestamp;
 use kranz_engine::work::Scheduler;
 use std::collections::BTreeMap;
 use std::process::Command;
@@ -192,7 +192,7 @@ fn signal_injection_corpus_never_executes_or_escapes_fence() {
         Some(dummy_key.to_string()),
         vec!["trusted.example.com".to_string()],
     );
-    let now = Utc.with_ymd_and_hms(2026, 7, 28, 12, 0, 0).unwrap();
+    let now = Timestamp::from_ymd_hms(2026, 7, 28, 12, 0, 0).unwrap();
 
     let mut project_map = BTreeMap::new();
     project_map.insert(
@@ -408,7 +408,7 @@ fn github_trigger_injection_fences_excerpt_and_rejects_unlisted_actors() {
         ..Default::default()
     };
     let gh_source = GitHubSignalSource::new(gh_cfg);
-    let now = Utc.with_ymd_and_hms(2026, 7, 28, 12, 0, 0).unwrap();
+    let now = Timestamp::from_ymd_hms(2026, 7, 28, 12, 0, 0).unwrap();
     let mut replay = ReplayCache::default();
 
     // 1. Unlisted actor attempting `/kranz fix` with prompt injection is ignored (None).

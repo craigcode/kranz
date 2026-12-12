@@ -1,9 +1,10 @@
 use super::reasons::*;
 use crate::events::{Event, EventKind};
+use crate::timestamp::Timestamp;
 use crate::types::*;
-use chrono::{Duration, Utc};
+use time::SignedDuration as Duration;
 
-fn at() -> chrono::DateTime<Utc> {
+fn at() -> Timestamp {
     "2026-09-22T03:00:00Z".parse().unwrap()
 }
 fn events(kinds: Vec<EventKind>) -> Vec<Event> {
@@ -319,8 +320,7 @@ fn outcome_reasons_external_results_keep_attempt_policy_and_actor() {
             env!("CARGO_MANIFEST_DIR")
         );
         let mut request = Request::from_bytes(&std::fs::read(path).unwrap()).unwrap();
-        request.params.deadline =
-            (at() + Duration::minutes(5)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        request.params.deadline = (at() + Duration::minutes(5)).to_rfc3339_seconds();
         request.params.mission_id = Id::try_from("m-reasons".to_string()).unwrap();
         let policy = Policy {
             kind: if mode == "defect" {

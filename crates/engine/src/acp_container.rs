@@ -43,7 +43,7 @@ pub(crate) struct OwnedContainer {
     removed: bool,
     resources: Option<crate::acp_worker::Resources>,
     observation_file: Option<std::fs::File>,
-    observation_started_at: chrono::DateTime<chrono::Utc>,
+    observation_started_at: crate::timestamp::Timestamp,
     resource_evidence: Option<crate::acp_resources::ResourceEvidence>,
 }
 
@@ -364,7 +364,7 @@ impl OwnedContainer {
             removed: false,
             resources,
             observation_file,
-            observation_started_at: chrono::Utc::now(),
+            observation_started_at: crate::timestamp::Timestamp::now(),
             resource_evidence: None,
         };
         let mut container = container.clone();
@@ -646,7 +646,7 @@ impl OwnedContainer {
             owner: self.owner.clone(),
             limits,
             observation_started_at: self.observation_started_at,
-            observation_finished_at: chrono::Utc::now(),
+            observation_finished_at: crate::timestamp::Timestamp::now(),
             state,
             sample,
             unavailable,

@@ -6,10 +6,10 @@
 //! repos with git's global/system config masked, skipping cleanly when git
 //! is missing.
 
-use chrono::{DateTime, Utc};
 use kranz_engine::events::{Event, EventKind};
 use kranz_engine::git_ops::GitRepo;
 use kranz_engine::outcomes::compute_cost_per_merged_change;
+use kranz_engine::timestamp::Timestamp;
 use kranz_engine::types::{MissionConfig, Role, RunResult, TokenUsage};
 use std::path::Path;
 use std::process::Command;
@@ -114,12 +114,12 @@ fn seed_mission_branch(
 const NOW_MS: i64 = 1_754_000_000_000;
 const DAY_MS: i64 = 86_400_000;
 
-fn now() -> DateTime<Utc> {
-    DateTime::from_timestamp_millis(NOW_MS).unwrap()
+fn now() -> Timestamp {
+    Timestamp::from_timestamp_millis(NOW_MS).unwrap()
 }
 
 /// Write a hand-built events.jsonl with EXPLICIT timestamps (the window
-/// boundary can't be tested with Utc::now() stamping).
+/// boundary can't be tested with Timestamp::now() stamping).
 fn write_timed_events(repo_root: &Path, mission_id: &str, events: Vec<Event>) {
     let dir = repo_root.join(".kranz").join("missions").join(mission_id);
     std::fs::create_dir_all(&dir).unwrap();
@@ -133,7 +133,7 @@ fn write_timed_events(repo_root: &Path, mission_id: &str, events: Vec<Event>) {
 fn ev(seq: u64, mission_id: &str, ts_ms: i64, kind: EventKind) -> Event {
     Event {
         seq,
-        ts: DateTime::from_timestamp_millis(ts_ms).unwrap(),
+        ts: Timestamp::from_timestamp_millis(ts_ms).unwrap(),
         mission_id: mission_id.to_string(),
         kind,
     }

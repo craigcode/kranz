@@ -339,12 +339,12 @@ pub fn score_distribution_report(samples: &[GateScoreSample]) -> GateScoreFlagsR
 mod tests {
     use super::*;
     use crate::gate::{GateKind, GateSurface, GateVerdict};
-    use chrono::DateTime;
+    use crate::timestamp::Timestamp;
 
     fn ev(seq: u64, mission_id: &str, ts_ms: i64, kind: EventKind) -> Event {
         Event {
             seq,
-            ts: DateTime::from_timestamp_millis(ts_ms).unwrap(),
+            ts: Timestamp::from_timestamp_millis(ts_ms).unwrap(),
             mission_id: mission_id.to_string(),
             kind,
         }

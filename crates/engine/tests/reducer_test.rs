@@ -1,9 +1,9 @@
 //! Integration tests for the pure event fold (plan §4.3/§4.4 semantics).
 
-use chrono::{DateTime, TimeZone, Utc};
 use kranz_engine::error::EngineError;
 use kranz_engine::events::{Event, EventKind};
 use kranz_engine::reducer::{apply, dry_run_revised_plan, fold, read_snapshot, write_snapshot};
+use kranz_engine::timestamp::Timestamp;
 use kranz_engine::types::*;
 use proptest::prelude::*;
 use serde_json::json;
@@ -11,15 +11,15 @@ use sha2::{Digest, Sha256};
 
 const MISSION: &str = "m-1";
 
-fn base_ts() -> DateTime<Utc> {
-    Utc.with_ymd_and_hms(2026, 1, 2, 3, 4, 5).unwrap()
+fn base_ts() -> Timestamp {
+    Timestamp::from_ymd_hms(2026, 1, 2, 3, 4, 5).unwrap()
 }
 
 /// Deterministic event constructor: ts = base + seq seconds.
 fn ev(seq: u64, kind: EventKind) -> Event {
     Event {
         seq,
-        ts: base_ts() + chrono::Duration::seconds(seq as i64),
+        ts: base_ts() + time::SignedDuration::seconds(seq as i64),
         mission_id: MISSION.to_string(),
         kind,
     }
@@ -4498,7 +4498,7 @@ fn gate_result_event_absent_from_pre_gate_logs_folds_clean() {
 fn gate_result_event_is_record_only_in_the_fold() {
     let gate_event = |seq: u64| Event {
         seq,
-        ts: base_ts() + chrono::Duration::seconds(seq as i64),
+        ts: base_ts() + time::SignedDuration::seconds(seq as i64),
         mission_id: MISSION.to_string(),
         kind: EventKind::GateResult {
             gate: "vacuous-filter".to_string(),
@@ -4744,7 +4744,7 @@ fn divergence_event_records_fold_and_resolution_is_idempotent() {
     };
     let noted = |seq: u64, diverged: bool| Event {
         seq,
-        ts: base_ts() + chrono::Duration::seconds(seq as i64),
+        ts: base_ts() + time::SignedDuration::seconds(seq as i64),
         mission_id: MISSION.to_string(),
         kind: EventKind::DivergenceNoted {
             unit: "f-1-1".to_string(),
@@ -4767,7 +4767,7 @@ fn divergence_event_records_fold_and_resolution_is_idempotent() {
     };
     let resolved = |seq: u64| Event {
         seq,
-        ts: base_ts() + chrono::Duration::seconds(seq as i64),
+        ts: base_ts() + time::SignedDuration::seconds(seq as i64),
         mission_id: MISSION.to_string(),
         kind: EventKind::DivergenceResolved {
             unit: "f-1-1".to_string(),
@@ -4874,7 +4874,7 @@ fn divergence_event_records_fold_and_resolution_is_idempotent() {
     let mut bad_unit = events;
     bad_unit.push(Event {
         seq: 10,
-        ts: base_ts() + chrono::Duration::seconds(10),
+        ts: base_ts() + time::SignedDuration::seconds(10),
         mission_id: MISSION.to_string(),
         kind: EventKind::DivergenceResolved {
             unit: "f-9-9".to_string(),
@@ -5146,7 +5146,7 @@ fn plan_approved_from_planning_still_applies() {
 fn milestone_tag_fields_pre_field_event_defaults_to_none_and_folds_complete() {
     let old_shape = json!({
         "seq": 4,
-        "ts": base_ts() + chrono::Duration::seconds(4),
+        "ts": base_ts() + time::SignedDuration::seconds(4),
         "missionId": MISSION,
         "type": "milestone.completed",
         "payload": {
@@ -5279,7 +5279,7 @@ fn command_result_minimal_event_folds_without_state_change() {
 
     let extra_json = serde_json::json!({
         "seq": 3,
-        "ts": base_ts() + chrono::Duration::seconds(3),
+        "ts": base_ts() + time::SignedDuration::seconds(3),
         "missionId": MISSION,
         "type": "contract.command.result",
         "payload": {

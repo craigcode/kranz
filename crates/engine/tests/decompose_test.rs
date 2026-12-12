@@ -89,7 +89,7 @@ fn write_events(repo_root: &Path, mission_id: &str, kinds: Vec<EventKind>) {
     for (i, kind) in kinds.into_iter().enumerate() {
         let event = Event {
             seq: (i + 1) as u64,
-            ts: chrono::Utc::now(),
+            ts: kranz_engine::timestamp::Timestamp::now(),
             mission_id: mission_id.to_string(),
             kind,
         };

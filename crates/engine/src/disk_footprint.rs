@@ -675,7 +675,7 @@ mod tests {
     fn ev(seq: u64, kind: crate::events::EventKind) -> crate::events::Event {
         crate::events::Event {
             seq,
-            ts: chrono::Utc::now(),
+            ts: crate::timestamp::Timestamp::now(),
             mission_id: "m-test".to_string(),
             kind,
         }

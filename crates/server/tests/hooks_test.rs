@@ -16,6 +16,7 @@ use kranz_engine::backend_mock::{mock_init, mock_result_text, mock_text, MockBac
 use kranz_engine::event_log::EventLog;
 use kranz_engine::paths::MissionPaths;
 use kranz_engine::ticket::{Ticket, TicketState};
+use kranz_engine::timestamp::Timestamp;
 use kranz_engine::types::MissionStatus;
 use kranz_server::MissionHost;
 use serde_json::{json, Value};
@@ -879,7 +880,7 @@ fn sentry_post_with_request_id(
     request_id: Option<&str>,
 ) -> Request<Body> {
     let text = body.to_string();
-    let ts = chrono::Utc::now().timestamp().to_string();
+    let ts = Timestamp::now().timestamp().to_string();
     let mut builder = Request::builder()
         .method("POST")
         .uri("/api/hooks/sentry")

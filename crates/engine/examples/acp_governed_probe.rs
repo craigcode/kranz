@@ -193,7 +193,7 @@ fn consume(root: &Path, authorized_digest: &str) -> Result<Preparation> {
     write_new(
         &root.join("attempt.json"),
         &json!({"authorizedPreparation":authorized_digest,
-        "startedAt":chrono::Utc::now(),"retries":0,"keychain":false}),
+        "startedAt":kranz_engine::timestamp::Timestamp::now(),"retries":0,"keychain":false}),
     )?;
     Ok(prepared)
 }
@@ -440,7 +440,10 @@ async fn run(root: &Path, prepared: Preparation) -> Result<serde_json::Value> {
                             worker_deadline.is_none() && worker_id.is_none(),
                             "second feature is not authorized"
                         );
-                        let elapsed = (chrono::Utc::now() - event.ts).to_std().unwrap_or_default();
+                        let elapsed = std::time::Duration::try_from(
+                            kranz_engine::timestamp::Timestamp::now() - event.ts,
+                        )
+                        .unwrap_or_default();
                         worker_deadline = Some(
                             tokio::time::Instant::now()
                                 + Duration::from_secs(prepared.worker_seconds)
@@ -847,7 +850,7 @@ mod tests {
     #[test]
     fn governed_permission_replay_checks_the_actual_resolution_time_and_effect() {
         use kranz_engine::live_permission::{digest, Proposal};
-        let at = chrono::Utc::now() - chrono::Duration::seconds(600);
+        let at = kranz_engine::timestamp::Timestamp::now() - time::SignedDuration::seconds(600);
         let action = json!({"kind":"execute","toolCallId":"fixed-tool","rawInput":{"command":tool_fixture::COMMAND}});
         let options = vec![json!({"optionId":"once","kind":"allow_once","name":"Once"})];
         let proposal = Proposal {
@@ -861,7 +864,7 @@ mod tests {
             action,
             options,
             observed_at: at,
-            deadline: at + chrono::Duration::seconds(300),
+            deadline: at + time::SignedDuration::seconds(300),
             prohibition: None,
         };
         let workspace = std::env::temp_dir();
@@ -870,19 +873,23 @@ mod tests {
             .is_err());
         let mut evidence = tool_fixture::Evidence::default();
         assert!(evidence
-            .authorize_at(&proposal, &workspace, at + chrono::Duration::seconds(1))
+            .authorize_at(&proposal, &workspace, at + time::SignedDuration::seconds(1))
             .is_ok());
         assert!(evidence
-            .authorize_at(&proposal, &workspace, at + chrono::Duration::seconds(2))
+            .authorize_at(&proposal, &workspace, at + time::SignedDuration::seconds(2))
             .is_err());
         assert!(tool_fixture::Evidence::default()
-            .authorize_at(&proposal, &workspace, at - chrono::Duration::seconds(1))
+            .authorize_at(&proposal, &workspace, at - time::SignedDuration::seconds(1))
             .is_err());
         let mut different = proposal.clone();
         different.action["rawInput"]["command"] = json!("echo unrelated > other.txt");
         different.action_digest = digest(&different.action).unwrap();
         assert!(tool_fixture::Evidence::default()
-            .authorize_at(&different, &workspace, at + chrono::Duration::seconds(1))
+            .authorize_at(
+                &different,
+                &workspace,
+                at + time::SignedDuration::seconds(1)
+            )
             .is_err());
     }
 }

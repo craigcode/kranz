@@ -1869,7 +1869,7 @@ fn load_rfc(fm: &Frontmatter, display: &str) -> Result<RfcMeta, String> {
     })?;
     let effective_at = match fm.scalar("effective-at", display)? {
         Some(raw) => {
-            let parsed = chrono::DateTime::parse_from_rfc3339(raw).map_err(|_| {
+            let parsed = crate::timestamp::Timestamp::parse_from_rfc3339(raw).map_err(|_| {
                 format!(
                     "{display}: field `effective-at` must be an RFC3339 timestamp, got \
                      `{raw}`"
@@ -1877,11 +1877,7 @@ fn load_rfc(fm: &Frontmatter, display: &str) -> Result<RfcMeta, String> {
             })?;
             // Normalized to UTC seconds so byte-identical instants digest
             // identically however they were authored (`+00:00` vs `Z`).
-            Some(
-                parsed
-                    .with_timezone(&chrono::Utc)
-                    .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-            )
+            Some(parsed.to_rfc3339_seconds())
         }
         None => None,
     };

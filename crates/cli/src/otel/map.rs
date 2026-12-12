@@ -3,8 +3,8 @@
 //! No OTLP or network types leak in here — this module is unit-testable in
 //! isolation.
 
-use chrono::{DateTime, Utc};
 use kranz_engine::events::{Event, EventKind};
+use kranz_engine::timestamp::Timestamp;
 use kranz_engine::types::TokenUsage;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -35,8 +35,8 @@ pub struct MissionSpan {
     pub span_id: [u8; 8],
     pub parent_span_id: Option<[u8; 8]>,
     pub name: String,
-    pub start: DateTime<Utc>,
-    pub end: DateTime<Utc>,
+    pub start: Timestamp,
+    pub end: Timestamp,
     pub attributes: Vec<(String, AttrValue)>,
     pub status: SpanStatus,
 }
@@ -84,7 +84,7 @@ fn tokens_attrs(tokens: &TokenUsage) -> [(String, AttrValue); 4] {
 /// Tracks a still-open (not-yet-closed) milestone span.
 struct OpenMilestone {
     open_seq: u64,
-    start: DateTime<Utc>,
+    start: Timestamp,
     title: String,
     fix_cycles: u32,
     validating: bool,
@@ -93,7 +93,7 @@ struct OpenMilestone {
 /// Tracks a still-open (not-yet-closed) run span.
 struct OpenRun {
     open_seq: u64,
-    start: DateTime<Utc>,
+    start: Timestamp,
     role: kranz_engine::types::Role,
     model: String,
     feature_id: Option<String>,
@@ -160,7 +160,7 @@ pub fn map_mission(events: &[Event]) -> Vec<MissionSpan> {
 
     let mut goal = String::new();
     let mut created_seq: Option<u64> = None;
-    let mut created_ts: Option<DateTime<Utc>> = None;
+    let mut created_ts: Option<Timestamp> = None;
 
     // milestone_id -> title, populated from plan.approved when present.
     let mut milestone_titles: HashMap<String, String> = HashMap::new();
@@ -438,7 +438,7 @@ fn finished_milestone_span(
     mission_id: &str,
     milestone_id: &str,
     open: &OpenMilestone,
-    end: DateTime<Utc>,
+    end: Timestamp,
     status: SpanStatus,
     created_seq: Option<u64>,
 ) -> MissionSpan {
@@ -482,8 +482,8 @@ fn finished_root_span(
     mission_id: &str,
     goal: &str,
     created_seq: u64,
-    start: DateTime<Utc>,
-    end: DateTime<Utc>,
+    start: Timestamp,
+    end: Timestamp,
     status: SpanStatus,
     status_str: &str,
     tokens: &TokenUsage,
@@ -576,11 +576,10 @@ mod tests {
         );
     }
 
-    use chrono::TimeZone;
     use kranz_engine::types::{MissionConfig, Role, RunResult, TokenUsage};
 
-    fn ts(secs: i64) -> DateTime<Utc> {
-        Utc.timestamp_opt(1_700_000_000 + secs, 0).unwrap()
+    fn ts(secs: i64) -> Timestamp {
+        Timestamp::from_timestamp(1_700_000_000 + secs, 0).unwrap()
     }
 
     fn ev(seq: u64, secs: i64, kind: EventKind) -> Event {

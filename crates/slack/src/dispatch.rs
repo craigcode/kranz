@@ -1261,6 +1261,7 @@ mod tests {
     use crate::config::NotifyFlags;
     use kranz_engine::paths::MissionPaths;
     use kranz_engine::queue;
+    use kranz_engine::timestamp::Timestamp;
     use tempfile::TempDir;
 
     fn test_cfg() -> SlackConfig {
@@ -1285,7 +1286,7 @@ mod tests {
         std::fs::create_dir_all(paths.mission_dir()).unwrap();
         let event = Event {
             seq: 1,
-            ts: chrono::Utc::now(),
+            ts: Timestamp::now(),
             mission_id: mission_id.to_string(),
             kind: EventKind::MissionCreated {
                 goal: goal.to_string(),
@@ -1425,7 +1426,7 @@ mod tests {
         let paths = MissionPaths::new(tmp.path(), "m-a");
         let event = Event {
             seq: 2,
-            ts: chrono::Utc::now(),
+            ts: Timestamp::now(),
             mission_id: "m-a".to_string(),
             kind: EventKind::PlanApproved {
                 plan: Plan {

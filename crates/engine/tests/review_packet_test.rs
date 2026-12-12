@@ -1,4 +1,4 @@
-use chrono::{Duration, Utc};
+use kranz_engine::timestamp::Timestamp;
 use kranz_engine::{
     event_log::EventLog,
     events::EventKind,
@@ -12,6 +12,7 @@ use kranz_engine::{
 };
 use serde_json::json;
 use std::path::Path;
+use time::SignedDuration as Duration;
 
 fn id(s: &str) -> Id {
     Id::try_from(s.to_string()).unwrap()
@@ -182,7 +183,7 @@ impl Fixture {
             prior_findings: &[],
             diagnostics: &[],
             source_log_range: None,
-            deadline: Utc::now() + Duration::minutes(5),
+            deadline: Timestamp::now() + Duration::minutes(5),
             limits: Limits {
                 wall_time_ms: 30000,
                 write_time_ms: 1000,
@@ -409,7 +410,7 @@ fn review_packet_missing_tampered_zero_assertions_error_and_expiry_never_pass() 
                 &state,
                 &events,
                 Some(&GitRepo::open(f.dir.path()).unwrap()),
-                Utc::now() + Duration::hours(1),
+                Timestamp::now() + Duration::hours(1),
             )
             .unwrap()
         } else {
@@ -448,7 +449,7 @@ fn review_packet_old_logs_are_explicit_and_never_read_worker_transcripts() {
         &state,
         &events[..1],
         None,
-        Utc::now(),
+        Timestamp::now(),
     )
     .unwrap();
     assert!(planning.approved_plan.is_none());

@@ -6,7 +6,7 @@
 //! All types serialize camelCase to match the plan document's JSON shapes.
 //! `plan.json`, `state.json`, and event payloads are built from these types.
 
-use chrono::{DateTime, Utc};
+use crate::timestamp::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -109,7 +109,7 @@ pub struct Mission {
     pub validation_contract: Vec<Assertion>,
     pub milestones: Vec<Milestone>,
     pub status: MissionStatus,
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
     /// e.g. "main"
     pub base_branch: String,
     /// Base-branch commit SHA pinned at plan approval; `None` until approved
@@ -571,9 +571,9 @@ pub struct WorkerRun {
     /// Hash of the model weights used for this run, when known (provenance).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub weight_hash: Option<String>,
-    pub started_at: DateTime<Utc>,
+    pub started_at: Timestamp,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub ended_at: Option<DateTime<Utc>>,
+    pub ended_at: Option<Timestamp>,
     pub tokens: TokenUsage,
     /// Cost as reported by the CLI result message when available, else estimated.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -912,7 +912,7 @@ pub struct WorkspacePin {
 #[serde(rename_all = "camelCase", default)]
 pub struct WorkspaceLifecycle {
     pub state: String,
-    pub ts: DateTime<Utc>,
+    pub ts: Timestamp,
 }
 
 /// A preview as provisioned by a remote workspace provider (ticket

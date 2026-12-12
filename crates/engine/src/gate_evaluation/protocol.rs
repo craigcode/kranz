@@ -415,7 +415,7 @@ impl Request {
                     }),
             "deadline must have UTC second precision",
         )?;
-        chrono::DateTime::parse_from_rfc3339(&self.params.deadline)
+        crate::timestamp::Timestamp::parse_from_rfc3339(&self.params.deadline)
             .map_err(|_| "invalid gate deadline".to_string())?;
         Ok(())
     }

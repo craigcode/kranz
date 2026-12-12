@@ -95,7 +95,7 @@
 //! hook install, if ever offered, must be an explicit operator action
 //! producing a reviewable diff — no such action exists today.
 
-use chrono::{DateTime, Utc};
+use crate::timestamp::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -457,7 +457,7 @@ pub struct RunHookStatus {
     pub version: u32,
     /// SHA-256 hex of the per-run capability token.
     pub token_hash: String,
-    pub registered_at: DateTime<Utc>,
+    pub registered_at: Timestamp,
     /// The latest accepted signal; `None` = registered but never heard
     /// from (hooks not fired, relay down, or a pre-hooks CLI).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -472,7 +472,7 @@ pub struct SignalRecord {
     /// Scrubbed + bounded human-readable detail (worker-reachable input).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
-    pub received_at: DateTime<Utc>,
+    pub received_at: Timestamp,
 }
 
 /// Mint a per-run capability token (uuid v4 simple hex, same idiom as the
@@ -497,7 +497,7 @@ pub fn register(
     mission_id: &str,
     run_id: &str,
     token: &str,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> std::io::Result<PathBuf> {
     if !crate::paths::MissionPaths::is_safe_id(mission_id)
         || !crate::paths::MissionPaths::is_safe_id(run_id)
@@ -552,7 +552,7 @@ pub fn record_signal(
     presented_token: &str,
     signal: HookSignal,
     detail: Option<&str>,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> std::result::Result<RunHookStatus, RecordRejection> {
     if !crate::paths::MissionPaths::is_safe_id(mission_id)
         || !crate::paths::MissionPaths::is_safe_id(run_id)
@@ -571,10 +571,7 @@ pub fn record_signal(
     if !bool::from(presented_hash.as_bytes().ct_eq(entry.token_hash.as_bytes())) {
         return Err(RecordRejection::TokenMismatch);
     }
-    let age = now
-        .signed_duration_since(entry.registered_at)
-        .to_std()
-        .unwrap_or(Duration::ZERO);
+    let age = std::time::Duration::try_from(now - entry.registered_at).unwrap_or(Duration::ZERO);
     if age > REGISTRATION_TTL {
         return Err(RecordRejection::Stale);
     }
@@ -599,7 +596,7 @@ pub fn record_signal(
 #[serde(rename_all = "camelCase")]
 pub struct RunHookStatusView {
     pub run_id: String,
-    pub registered_at: DateTime<Utc>,
+    pub registered_at: Timestamp,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub signal: Option<SignalRecord>,
 }
@@ -877,7 +874,7 @@ mod tests {
     #[test]
     fn hook_status_signal_projection_round_trip() {
         let repo = tempfile::tempdir().unwrap();
-        let now = Utc::now();
+        let now = Timestamp::now();
         register(repo.path(), "m-1", "r-1", "tok-1", now).unwrap();
 
         // The stored file carries no cleartext token.
@@ -929,7 +926,7 @@ mod tests {
     #[test]
     fn hook_status_signal_record_rejects_traversal_stale_and_wrong_token() {
         let repo = tempfile::tempdir().unwrap();
-        let now = Utc::now();
+        let now = Timestamp::now();
         register(repo.path(), "m-1", "r-1", "tok-1", now).unwrap();
 
         // Path traversal in either id is refused before any path is joined.
@@ -983,7 +980,7 @@ mod tests {
         );
 
         // Stale registration: older than the TTL rejects new signals.
-        let old = now - chrono::Duration::seconds(REGISTRATION_TTL.as_secs() as i64 + 60);
+        let old = now - time::SignedDuration::seconds(REGISTRATION_TTL.as_secs() as i64 + 60);
         register(repo.path(), "m-1", "r-old", "tok-1", old).unwrap();
         assert_eq!(
             record_signal(
@@ -1008,7 +1005,7 @@ mod tests {
     #[test]
     fn hook_status_signal_detail_is_scrubbed_and_bounded() {
         let repo = tempfile::tempdir().unwrap();
-        let now = Utc::now();
+        let now = Timestamp::now();
         register(repo.path(), "m-1", "r-1", "tok-1", now).unwrap();
         let long = "x".repeat(DETAIL_MAX_CHARS * 3);
         let entry = record_signal(

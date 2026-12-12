@@ -695,7 +695,7 @@ mod tests {
 
         let event = |seq: u64, kind: EventKind| Event {
             seq,
-            ts: chrono::Utc::now(),
+            ts: crate::timestamp::Timestamp::now(),
             mission_id: "m-legacy".to_string(),
             kind,
         };

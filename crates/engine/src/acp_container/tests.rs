@@ -1131,7 +1131,7 @@ async fn acp_containment_v1_create_uses_startup_budget_and_preserves_uncertain_s
             removed: false,
             resources: None,
             observation_file: None,
-            observation_started_at: chrono::Utc::now(),
+            observation_started_at: crate::timestamp::Timestamp::now(),
             resource_evidence: None,
         };
         let started = std::time::Instant::now();
@@ -1483,7 +1483,7 @@ async fn acp_containment_v1_resource_failures_survive_runner_completion_and_repl
         .enumerate()
         .map(|(i, kind)| Event {
             seq: i as u64 + 1,
-            ts: chrono::Utc::now(),
+            ts: crate::timestamp::Timestamp::now(),
             mission_id: "m-fixture".into(),
             kind,
         })

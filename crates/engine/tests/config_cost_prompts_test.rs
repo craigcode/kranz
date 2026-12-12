@@ -1,12 +1,12 @@
 //! Integration tests for config layering, cost estimation (including
 //! calibration from recorded actuals), and role prompts.
 
-use chrono::Utc;
 use kranz_engine::config;
 use kranz_engine::cost::{self, EstimateParams};
 use kranz_engine::error::EngineError;
 use kranz_engine::events::{Event, EventKind};
 use kranz_engine::prompts;
+use kranz_engine::timestamp::Timestamp;
 use kranz_engine::types::{
     Assertion, AssertionCheck, Feature, FeatureOrigin, FeatureStatus, Finding, MissionConfig, Plan,
     PlanFeature, PlanMilestone, Role, RunResult, TokenUsage,
@@ -339,7 +339,7 @@ fn write_events(repo: &Path, mission_id: &str, kinds: Vec<EventKind>) {
     for (i, kind) in kinds.into_iter().enumerate() {
         let event = Event {
             seq: (i + 1) as u64,
-            ts: Utc::now(),
+            ts: Timestamp::now(),
             mission_id: mission_id.to_string(),
             kind,
         };

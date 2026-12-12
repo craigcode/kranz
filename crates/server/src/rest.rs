@@ -19,6 +19,7 @@ use kranz_engine::paths::MissionPaths;
 use kranz_engine::preflight::PREFLIGHT_CLEAR_SUMMARY;
 use kranz_engine::reducer;
 use kranz_engine::report_render::render_plan_markdown;
+use kranz_engine::timestamp::Timestamp;
 use kranz_engine::types::{
     ControlCommand, GrantKind, MissionState, MissionStatus, RoleConfig, SandboxEnforce,
     WorkerIsolation,
@@ -121,7 +122,7 @@ pub(crate) async fn mission_outcomes(
     reads
         .run(move || {
             let mut options = kranz_engine::outcomes::OutcomesOptions::resolve(&server.repo_root);
-            options.reason_window = Some((days, chrono::Utc::now()));
+            options.reason_window = Some((days, Timestamp::now()));
             let outcomes =
                 kranz_engine::outcomes::compute_outcomes_with_options(&server.repo_root, &options)
                     .map_err(|e| ApiError::internal(e.to_string()))?;
@@ -202,7 +203,7 @@ pub(crate) async fn cost_per_merged_change(
             let report = kranz_engine::outcomes::compute_cost_per_merged_change(
                 &server.repo_root,
                 window_days,
-                chrono::Utc::now(),
+                Timestamp::now(),
             )
             .map_err(|e| ApiError::internal(e.to_string()))?;
             Ok(Json(report))
@@ -374,9 +375,8 @@ pub(crate) async fn post_standards_waiver(
     Json(body): Json<StandardsWaiverBody>,
 ) -> Result<Json<Value>, ApiError> {
     mission_paths(&server, &id)?;
-    let expires_at = chrono::DateTime::parse_from_rfc3339(&body.expires_at)
-        .map_err(|error| ApiError::bad_request(format!("expiresAt must be RFC 3339: {error}")))?
-        .with_timezone(&chrono::Utc);
+    let expires_at = Timestamp::parse_from_rfc3339(&body.expires_at)
+        .map_err(|error| ApiError::bad_request(format!("expiresAt must be RFC 3339: {error}")))?;
     let request = kranz_engine::standards_waiver::WaiverRequest {
         rule_id: body.rule_id,
         revision: body.revision,
@@ -387,7 +387,7 @@ pub(crate) async fn post_standards_waiver(
     let candidate_id = body.candidate_id.ok_or_else(|| {
         ApiError::conflict("refresh and review the current waiver candidate before approval")
     })?;
-    if request.reason.trim().is_empty() || request.expires_at <= chrono::Utc::now() {
+    if request.reason.trim().is_empty() || request.expires_at <= Timestamp::now() {
         return Err(ApiError::unprocessable(
             "a waiver requires a reason and a future expiry",
         ));
@@ -974,7 +974,7 @@ pub(crate) async fn post_hook_status(
                 &body.token,
                 body.signal,
                 body.detail.as_deref(),
-                chrono::Utc::now(),
+                Timestamp::now(),
             ) {
                 Ok(_) => Ok((StatusCode::ACCEPTED, Json(json!({ "recorded": true })))),
                 Err(RecordRejection::UnsafeId) | Err(RecordRejection::UnknownRun) => Err(
@@ -1219,7 +1219,7 @@ pub(crate) async fn post_permission_answer(
                 .get(&body.request_id)
                 .ok_or_else(|| ApiError::conflict("unknown live permission"))?;
             record
-                .validate_answer(&body.binding_digest, body.allow, chrono::Utc::now())
+                .validate_answer(&body.binding_digest, body.allow, Timestamp::now())
                 .map_err(|e| ApiError::conflict(e.to_string()))?;
             control::enqueue(
                 &paths,
@@ -1625,6 +1625,7 @@ mod tests {
     use kranz_engine::event_log::{EventLog, LockForce};
     use kranz_engine::events::EventKind;
     use kranz_engine::paths::MissionPaths;
+    use kranz_engine::timestamp::Timestamp;
     use kranz_engine::types::{
         Finding, GrantKind, MissionConfig, PinnedRule, Plan, PlanFeature, PlanMilestone,
         RuleCitation, StandardsPin, StandardsPinSource,
@@ -1895,7 +1896,7 @@ mod tests {
             "m-1",
             vec![created("terminal"), EventKind::MissionCompleted {}],
         );
-        kranz_engine::hook_status::register(tmp.path(), "m-1", "r-1", "tok-1", chrono::Utc::now())
+        kranz_engine::hook_status::register(tmp.path(), "m-1", "r-1", "tok-1", Timestamp::now())
             .unwrap();
         let events_before =
             std::fs::read(MissionPaths::new(tmp.path(), "m-1").events_file()).unwrap();
@@ -1953,7 +1954,7 @@ mod tests {
     async fn hook_status_signal_endpoint_rejects_untrusted_payloads() {
         let tmp = TempDir::new().unwrap();
         seed_mission(tmp.path(), "m-1", vec![created("x")]);
-        kranz_engine::hook_status::register(tmp.path(), "m-1", "r-1", "tok-1", chrono::Utc::now())
+        kranz_engine::hook_status::register(tmp.path(), "m-1", "r-1", "tok-1", Timestamp::now())
             .unwrap();
         let app = crate::router(tmp.path().to_path_buf(), None);
 
@@ -2063,7 +2064,7 @@ mod tests {
     async fn hook_status_signal_post_is_exempt_from_the_mutation_token_gate() {
         let tmp = TempDir::new().unwrap();
         seed_mission(tmp.path(), "m-1", vec![created("x")]);
-        kranz_engine::hook_status::register(tmp.path(), "m-1", "r-1", "tok-1", chrono::Utc::now())
+        kranz_engine::hook_status::register(tmp.path(), "m-1", "r-1", "tok-1", Timestamp::now())
             .unwrap();
         let app = crate::router_with_token(
             tmp.path().to_path_buf(),
@@ -2109,7 +2110,7 @@ mod tests {
     async fn hook_status_signal_server_writes_nothing_into_the_tracked_tree() {
         let tmp = TempDir::new().unwrap();
         seed_mission(tmp.path(), "m-1", vec![created("x")]);
-        kranz_engine::hook_status::register(tmp.path(), "m-1", "r-1", "tok-1", chrono::Utc::now())
+        kranz_engine::hook_status::register(tmp.path(), "m-1", "r-1", "tok-1", Timestamp::now())
             .unwrap();
         let app = crate::router(tmp.path().to_path_buf(), None);
         let response = app
@@ -2200,7 +2201,7 @@ mod tests {
             serde_json::from_value(body["outcomeReasons"].clone()).unwrap();
         assert_eq!(
             report.through.unwrap() - report.from.unwrap(),
-            chrono::Duration::days(7)
+            time::SignedDuration::days(7)
         );
         let options = kranz_engine::outcomes::OutcomesOptions {
             reason_window: Some((7, report.through.unwrap())),
@@ -2811,7 +2812,7 @@ mod tests {
     }
 
     /// 12th-pass review: an unbounded `windowDays` once reached the engine's
-    /// `as i64` cast / chrono arithmetic and could wrap or panic the handler
+    /// `as i64` cast / timestamp arithmetic and could wrap or panic the handler
     /// — a read-authorized request crashing its own endpoint. Over the
     /// documented maximum is a 400 now; the bound itself still computes.
     #[tokio::test]

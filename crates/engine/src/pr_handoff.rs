@@ -536,8 +536,8 @@ fn floor_char_boundary(s: &str, index: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::timestamp::Timestamp;
     use crate::types::{Assertion, AssertionCheck, MissionStatus};
-    use chrono::Utc;
 
     fn sample_mission(status: MissionStatus) -> Mission {
         Mission {
@@ -555,7 +555,7 @@ mod tests {
             }],
             milestones: vec![],
             status,
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
             base_branch: "main".into(),
             base_sha: Some("abc".into()),
             mission_branch: "kranz/mission-m-test".into(),

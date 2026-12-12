@@ -219,7 +219,7 @@ impl DenialSink {
             port,
         });
         let line = serde_json::json!({
-            "ts": chrono::Utc::now().to_rfc3339(),
+            "ts": crate::timestamp::Timestamp::now().to_rfc3339(),
             "host": host,
             "port": port,
         });

@@ -631,6 +631,7 @@ async fn post_outbound(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kranz_engine::timestamp::Timestamp;
     use tempfile::TempDir;
 
     fn test_cfg() -> SlackConfig {
@@ -653,7 +654,7 @@ mod tests {
         std::fs::create_dir_all(paths.mission_dir()).unwrap();
         let event = Event {
             seq: 1,
-            ts: chrono::Utc::now(),
+            ts: Timestamp::now(),
             mission_id: mission_id.to_string(),
             kind: EventKind::MissionCreated {
                 goal: goal.to_string(),

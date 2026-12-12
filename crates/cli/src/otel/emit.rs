@@ -6,7 +6,7 @@
 //! dependency-free and unit-testable without a network.
 
 use anyhow::Result;
-use chrono::{DateTime, Utc};
+use kranz_engine::timestamp::Timestamp;
 use opentelemetry::trace::{SpanContext, SpanId, SpanKind, Status, TraceFlags, TraceId};
 use opentelemetry::{InstrumentationScope, KeyValue, Value};
 use opentelemetry_otlp::{Protocol, SpanExporter as OtlpSpanExporter, WithExportConfig};
@@ -70,7 +70,7 @@ pub fn to_span_data(span: &MissionSpan) -> SpanData {
     }
 }
 
-fn to_system_time(ts: DateTime<Utc>) -> std::time::SystemTime {
+fn to_system_time(ts: Timestamp) -> std::time::SystemTime {
     std::time::SystemTime::UNIX_EPOCH
         + std::time::Duration::from_nanos(ts.timestamp_nanos_opt().unwrap_or(0).max(0) as u64)
 }
@@ -111,10 +111,9 @@ pub fn kranz_resource() -> Resource {
 mod tests {
     use super::*;
     use crate::otel::map::{span_id, trace_id};
-    use chrono::TimeZone;
 
-    fn ts(secs: i64) -> DateTime<Utc> {
-        Utc.timestamp_opt(1_700_000_000 + secs, 0).unwrap()
+    fn ts(secs: i64) -> Timestamp {
+        Timestamp::from_timestamp(1_700_000_000 + secs, 0).unwrap()
     }
 
     fn sample_span() -> MissionSpan {

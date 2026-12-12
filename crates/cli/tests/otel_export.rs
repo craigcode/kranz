@@ -8,9 +8,9 @@
 use axum::body::Bytes;
 use axum::routing::post;
 use axum::Router;
-use chrono::{TimeZone, Utc};
 use kranz_cli::otel::map::{span_id, trace_id, AttrValue, MissionSpan, SpanStatus};
 use kranz_cli::otel::{build_exporter, export_spans};
+use kranz_engine::timestamp::Timestamp;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -34,7 +34,7 @@ async fn handle_traces(
 }
 
 fn sample_spans() -> Vec<MissionSpan> {
-    let ts = |secs: i64| Utc.timestamp_opt(1_700_000_000 + secs, 0).unwrap();
+    let ts = |secs: i64| Timestamp::from_timestamp(1_700_000_000 + secs, 0).unwrap();
     vec![MissionSpan {
         trace_id: trace_id("m-otel-export"),
         span_id: span_id("m-otel-export", 1),
