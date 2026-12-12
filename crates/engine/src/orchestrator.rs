@@ -17069,6 +17069,21 @@ pub(crate) mod tests {
         );
     }
 
+    // Discovery is covered by the synchronous routing test. Seed the real
+    // backend here so a failed version probe can't send a validator to the
+    // streaming orchestrator mock, which never produces EOF.
+    #[cfg(unix)]
+    async fn validate_with_droid_stub(engine: &mut MissionEngine, stub_path: PathBuf) {
+        engine.seed_kind_backend_for_test(
+            BackendKind::Droid,
+            Arc::new(crate::backend_droid::DroidBackend::new(stub_path)),
+        );
+        tokio::time::timeout(Duration::from_secs(60), engine.validation_round(0))
+            .await
+            .expect("droid stub validation timed out")
+            .expect("validation round must complete through the stub droid backend");
+    }
+
     /// The stub droid's ValidatorReport findings (>=1, per the fixture) fold
     /// into the run loop through the normal machinery: `validation.finding`
     /// events, an orchestrator conversion turn, and a `fixfeature.created`
@@ -17095,12 +17110,7 @@ pub(crate) mod tests {
             .milestones
             .push(codex_scrutiny_milestone());
 
-        let env_guard = DroidStubEnvGuard::engage(&stub_path);
-        engine
-            .validation_round(0)
-            .await
-            .expect("validation round must complete through the stub droid backend");
-        drop(env_guard);
+        validate_with_droid_stub(&mut engine, stub_path).await;
 
         let events = EventLog::read_events(&engine.paths.events_file()).expect("read events.jsonl");
 
@@ -17178,12 +17188,7 @@ pub(crate) mod tests {
             .milestones
             .push(codex_scrutiny_milestone());
 
-        let env_guard = DroidStubEnvGuard::engage(&stub_path);
-        engine
-            .validation_round(0)
-            .await
-            .expect("validation round must complete through the stub droid backend");
-        drop(env_guard);
+        validate_with_droid_stub(&mut engine, stub_path).await;
 
         let events = EventLog::read_events(&engine.paths.events_file()).expect("read events.jsonl");
         let (usage, cost_usd) = events
@@ -17232,12 +17237,7 @@ pub(crate) mod tests {
             .milestones
             .push(codex_scrutiny_milestone());
 
-        let env_guard = DroidStubEnvGuard::engage(&stub_path);
-        engine
-            .validation_round(0)
-            .await
-            .expect("validation round must complete via the same-backend droid retry");
-        drop(env_guard);
+        validate_with_droid_stub(&mut engine, stub_path).await;
 
         let events = EventLog::read_events(&engine.paths.events_file()).expect("read events.jsonl");
 
