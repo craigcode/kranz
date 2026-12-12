@@ -2,7 +2,7 @@
 title: Mission pipeline & event-sourced core
 owner: agent
 freshness: check-on-touch
-last_verified: 2026-12-10
+last_verified: 2026-12-12
 verified_against:
   - crates/engine/src/git_ops.rs
   - crates/engine/src/contract_standard_gates.rs
@@ -37,6 +37,11 @@ verified_against:
   - crates/engine/src/digest.rs
   - crates/engine/src/findings.rs
   - crates/engine/src/queue.rs
+  - crates/engine/src/draft.rs
+  - crates/engine/src/ticket.rs
+  - crates/engine/src/signals/ledger.rs
+  - crates/server/src/rest.rs
+  - crates/server/src/ws.rs
   - crates/cli/src/exec.rs
   - crates/cli/src/main.rs
   - crates/engine/src/backend_claude.rs
@@ -51,6 +56,10 @@ verified_against:
   - crates/engine/src/build_output.rs
   - crates/engine/src/config.rs
 ---
+
+Rechecked 2026-12-12 (UTC) against ticket reservation and signal consent,
+the locked resume path, final checkout verification and publication. The
+pipeline below follows the validated commit from the gate to the handoff.
 
 Rechecked 2026-12-10 (UTC) against the tree-size walk change in
 `disk_footprint.rs`: pending child directories are now held as names
@@ -336,10 +345,11 @@ without claiming current check freshness. See [review packets](../../review-pack
   Lines without `v` retain legacy numeric parsing and the unprefixed hash;
   valid old records can be continued without rewriting their bytes. A missing,
   changed, or unsupported version cannot turn a v2 seal into a legacy seal.
-- **No silent rollback.** Truncating the log at a line boundary leaves it
-  internally valid, so `resume` calls `event_log::check_no_rollback` BEFORE the
-  fold: the log may not end below the seq that `state.json` or the out-of-repo
-  high-water mark last recorded. Both guards exist because three gate decisions
+- **No silent rollback.** Truncating the log at a line boundary can leave it
+  internally valid. `read_events_checked` rejects a log ending below the seq
+  recorded in `state.json` or the out-of-repo high-water mark. REST and
+  WebSocket reads check the full history before applying a cursor. These
+  checks matter because three gate decisions
   read the log back mid-run, so a forged append or a rollback is a live consent
   bypass, not just an audit problem (the 2026-09-01 adversarial audit).
 - **Durability asymmetry.** Lifecycle events are write+flush+fsync per append;
@@ -398,6 +408,11 @@ Conceptual stages and where they live:
 - **Draft / review plan** — `create` emits `mission.created` (Planning);
   `approve_plan` validates, pins `base_sha` at approval, commits `plan.json` +
   `plan.md` to the mission branch, and emits `plan.approved` (Approved).
+  CLI and hosted ticket drafts reserve the slug and mission link under a
+  shared file lock before starting the planner. A cancelled draft restores
+  the prior state only if it still owns the reservation and is unqueued.
+  Signal tickets require a matching consent receipt in the verified ledger
+  at draft and queue admission. Headless `exec` also checks signal consent.
 - **Queue** — approval *enqueues* rather than starting; the
   [queue](../../../crates/engine/src/queue.rs) is per-repo, priority-ordered
   files under `.kranz/queue/`, since missions share one working tree and at most
@@ -413,12 +428,12 @@ Conceptual stages and where they live:
   [finalization.rs](../../../crates/engine/src/orchestrator/finalization.rs)
   verify completion eligibility, write the report, and emit `mission.completed`.
 - **Gated merge / land** — [`merge::merge_mission`](../../../crates/engine/src/merge.rs)
-  refuses a dirty tracked tree, secret-scans the diff, runs the gate suite, then
-  merges `--no-ff` into the base branch. It never pushes. The one push path,
-  `kranz exec --push` in [exec.rs](../../../crates/cli/src/exec.rs), opens its
-  handle through the now-hardened `GitRepo::open`, so a `pre-push` hook or
-  `core.sshCommand` planted in the delivered tree cannot run with the CLI's
-  ambient environment.
+  refuses a dirty tracked tree, scans the mission's commit history for
+  secrets, creates a merge commit in a detached worktree and runs the gates
+  there. It fast-forwards the local base to that tested commit. The separate
+  `kranz exec --push` path in [exec.rs](../../../crates/cli/src/exec.rs)
+  requires a matching validated tip and pushes the scanned object ID through
+  the hardened Git handle.
 
 ## The run loop (orchestrator.rs `run_loop`)
 
@@ -477,10 +492,14 @@ With approved reviewer requirements, milestone closure (including a model's
 skip), the final gate, and mission completion all require successful compatible
 review evidence from the latest relevant validation round. New work, changed
 review context, or validator tamper invalidates that evidence; a revision that
-only changes pending work preserves unaffected completed-prefix reviews. Final
-gates and lesson preparation must preserve a clean reviewed checkout. Detected
-drift starts a new durable validation epoch and blocks completion until review
-runs again. Missions without an approved requirement retain their legacy path.
+only changes pending work preserves unaffected completed-prefix reviews.
+
+Every mission must preserve a clean candidate through final gates and lesson
+preparation. Checkout drift blocks completion. With reviewer independence
+enabled, drift also starts a new validation epoch. The engine may add one
+direct child commit limited to the report, mission index and recorded lesson
+paths. After external checks it rechecks the candidate and branch before
+recording the validated tip and emitting `mission.completed`.
 
 Every execution turn receives a freshly rendered durable-state digest,
 including the current repair cap, used cycles and remaining rounds per
@@ -524,10 +543,10 @@ Empty pool ⇒ the sequential path is byte-identical (regression-tested).
 
 ## Resumability
 
-`MissionEngine::resume` reads the log, refuses a rollback
-(`check_no_rollback`, above) before anything else, `fold`s it back to
-`MissionState`, re-acquires the single-writer lock, recovers the last orchestrator sdk session
-id for `--resume`, reaps per-feature crash-leaked worktrees/branches, and
+`MissionEngine::resume` uses a first checked read and fold for lock settings.
+It acquires the single-writer lock, checks and folds the log again to recover
+the latest `MissionState`, recovers the last orchestrator SDK session
+ID for `--resume`, reaps per-feature crash-leaked worktrees/branches, and
 re-snapshots. The integration worktree is retained, including its index and
 uncommitted repair files. Setup verifies that the path is a registered worktree
 of this repository on the expected mission branch before reusing it; an

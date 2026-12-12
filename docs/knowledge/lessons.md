@@ -2,7 +2,7 @@
 title: Lessons — curated index
 owner: mixed
 freshness: check-on-touch
-last_verified: 2026-12-10
+last_verified: 2026-12-12
 verified_against:
   - .kranz/lessons/index.md
   - crates/engine/src/lessons.rs
@@ -10,6 +10,10 @@ verified_against:
   - AGENTS.md
   - docs/knowledge/decisions/inviolable-invariants.md
 ---
+
+Rechecked 2026-12-12 (UTC) against the updated publication rule in the
+invariants note and the workspace and anti-vacuity rules in `AGENTS.md`.
+The checklist below records the verified tip and the command's exit status.
 
 Rechecked 2026-12-10 (UTC) against `inviolable-invariants.md`'s recheck line for the tree-size walk change (pending child directories now held as names rather than open handles, bounding handles by tree depth, and `complete: false` extended to cover a directory that could not be opened or listed). No lesson entry here changed.
 
@@ -210,21 +214,23 @@ Some lessons recur enough that they are now standing rules, enforced in
 [inviolable invariants](decisions/inviolable-invariants.md) note rather than
 left to per-mission capture:
 
-- **Full-workspace gate.** The final gate is `cargo test --workspace` (never a
-  single `-p <crate>`), plus `clippy --workspace --all-targets -D warnings` and
-  `fmt --all --check`. Run `cargo fmt` before finishing.
+- **Full-workspace gate.** Run `cargo test --workspace`,
+  `cargo clippy --workspace --all-targets -- -D warnings`,
+  `cargo fmt --all --check` and `cargo build --workspace`. Run
+  `cargo fmt --all` before finishing.
 - **Bare exit codes.** Judge gate commands by their exit status; do not pipe the
   final gate command (piping can mask a non-zero exit).
-- **Anti-vacuity.** A contract command that asserts test coverage must guard
-  against zero matched tests:
-  `... 2>&1 | grep -qE 'test result: ok\. [1-9]'`.
+- **Anti-vacuity.** Capture and print the test output, check Cargo's exit
+  status, then require a nonzero count for the intended tests. Follow the
+  [contract recipe](validation/gates.md#anti-vacuity-test-contract).
 - **Contract-file additivity.** A revision may not weaken or drop an existing
   validation assertion; completed milestones are frozen.
 - **Separate human review from validator inputs.** Human packets require the
   existing read capability and stay out of committed reports and fresh
   validator inputs. Decision controls still recheck identity and freshness.
-- **kranz never pushes by default.** The explicit cloud handoff can push only
-  a completed `kranz/*` branch; see the invariants note.
+- **kranz never pushes by default.** The explicit cloud handoff scans the
+  completed mission's history and can push only the validated commit to its
+  `kranz/*` branch. See the invariants note.
 - **Own preflight helpers.** A host CLI timeout does not remove its daemon
   container. Bound the guest lifetime, delete only owned full IDs, and require
   confirmed absence; retain recovery intent when creation or cleanup is uncertain.

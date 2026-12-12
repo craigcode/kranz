@@ -2,7 +2,7 @@
 title: Mission gates and deterministic safety nets
 owner: agent
 freshness: check-on-touch
-last_verified: 2026-12-10
+last_verified: 2026-12-12
 verified_against:
   - crates/engine/src/build_output.rs
   - crates/engine/src/config.rs
@@ -65,6 +65,7 @@ verified_against:
   - crates/engine/src/runner.rs
   - crates/engine/src/judgement.rs
   - crates/cli/src/commands.rs
+  - crates/cli/src/exec.rs
   - crates/engine/src/knowledge.rs
   - crates/engine/src/test_capability.rs
   - .github/workflows/ci.yml
@@ -81,6 +82,11 @@ verified_against:
   - crates/engine/src/pack.rs
   - docs/pack-contract.md
 ---
+
+Rechecked 2026-12-12 (UTC) against the final and external gate paths,
+contract output capture, container cleanup and Git history scanning.
+The sections below distinguish local repair feedback from the checks
+required before publication.
 
 Rechecked 2026-12-10 (UTC) against the tree-size walk change in
 `disk_footprint.rs`: the walk now holds pending child directories as names
@@ -305,8 +311,11 @@ Existing stage consumption remains authoritative. See [review packets](../../rev
 ## Explicit external evaluator checks
 
 The schema-5 evaluator runner is shared by explicit library calls and mission stages.
-`load_for_config` admits tracked external evaluators on supported contained hosts; legacy
-command gates and standards remain unchanged. A tracked repo-relative `packDir`
+`load_for_config` admits tracked external evaluators on supported contained hosts.
+The mission's external checks run contract commands under the resolved contract
+shell and per-assertion time limit. After each command, the snapshot must still
+match the candidate before the engine accepts the observation.
+A tracked repo-relative `packDir`
 is read via `pack::load_for_config_at_ref` at the mission's pinned `base_sha`
 for run start, worker/validator prompt registration and the final gate's own
 pack gates (feature f-2-1), so a mission-branch edit to the pack cannot
@@ -559,16 +568,17 @@ the check with double quotes only.
 
 When a contract `command` assertion does not pass — at a validation round
 (due or not-yet-due) or at the final gate — the engine keeps a fuller tail of
-that run's stdout and stderr than the 1500-char-per-stream capture it already
-has. The fuller tail is scrubbed and then bounded to 64 KiB per stream,
-keeping the end (scrub-then-bound, so a secret can never straddle the cut
-and leak half of itself), and written to an uncommitted file at
+that run's stdout and stderr. The runner scrubs bounded records before taking
+either the 1500-character summary or the 64 KiB tail for each stream. It
+discards overlong records while tracking redaction context across records.
+The fuller tail goes to an uncommitted file at
 `runs/contract-output/<milestone>-<stage>-<assertion>-<n>.log`
 (`command_output.rs`) under the mission directory. The file's header records
-the exit code or signal, whether the run timed out (and the limit and its
-source), the duration, and a note when the command printed nothing on either
-stream. `<n>` starts at 1 and increments so a re-run of the same assertion at
-the same stage never overwrites an earlier round's evidence.
+the exit code or signal, whether the run timed out, the time limit, the
+duration, bytes read and truncation per stream. The engine checks actual
+byte counts before reporting that a command printed nothing. `<n>` starts
+at 1 and increments so a re-run of the same assertion at the same stage
+never overwrites an earlier round's evidence.
 
 This is runtime state, not a repo artefact: `runs/` is gitignored and never
 committed (see [Tracked vs runtime files](../operations/tracked-vs-runtime.md)).
@@ -580,11 +590,8 @@ session spawns so the deny always has something to cover. Under
 same limit that applies to every other authority file kranz denies by
 default.
 
-The finding text itself keeps its existing 1500-char-per-stream tail
-unchanged, so the event log and anything shown to the validator reveal
-nothing beyond what a finding already carried; the fuller artefact is purely
-an on-disk debugging aid for a human or the final-gate judgement, named in
-the finding's evidence but not inlined into it.
+Findings keep the shorter scrubbed summary and reference the fuller
+artefact by path. The fuller output stays on disk.
 
 The engine-written finding gains a `commandOutcome` object (`types.rs`):
 `exitCode`, `signal`, `timedOut`, `couldNotStart`, `limitSecs`,
@@ -633,12 +640,13 @@ later milestone, run as advisory in a validation round) or `final-gate` (the
 final gate's run of every assertion regardless of due-at). The final-gate
 result is recorded against the mission's last milestone.
 
-The tails are the engine's existing per-stream captures (up to 1500 chars
-each), scrubbed and then bounded to 4096 bytes, keeping the end. A timed-out
-run has empty tails.
+The event uses the scrubbed summaries, bounded again to 4096 bytes per
+stream. Truncation flags include loss during capture or summary creation
+as well as the final byte limit. A timed-out run has empty tails.
 
 Validation-round results exist only when the functional validator runs. The
-approval lint and external-gate checks are not recorded.
+approval lint and external-gate checks do not emit `contract.command.result`.
+External checks record their own `orchestrator.decision` evidence.
 
 `failureDigest` appears only on a non-pass. It is a sha256 over the outcome
 label, exit code, signal, start error and the normalised tails, where
@@ -691,8 +699,10 @@ Two mechanisms, because printing alone is not enough:
   libtest's capture where stdout does not, and each lane prints the ledger
   after the suite, so a green run still shows what it did not exercise.
 
-Container gate launches and timeout cleanup use the same allowlisted host
-runtime context. The worker's sanitized environment crosses only through
+Container gates create a labelled container and start it by verified full ID.
+A guard supervises removal on exit, timeout or cancellation. Launch and
+cleanup use the same allowlisted host runtime context. The worker's
+sanitized environment crosses only through
 explicit container flags, so a contract's `DOCKER_HOST` cannot redirect the
 host runtime. Explicit empty proxy variables also prevent Docker's client
 configuration from injecting proxy credentials into the payload.
@@ -716,7 +726,8 @@ creating scratch files or seeding caches. Mutable tools/services remain
 unqualified, and pair diagnostics never replace required execution receipts. See [critical assertion controls](../../contract-controls.md).
 
 `final_gate()` in [finalization.rs](../../../crates/engine/src/orchestrator/finalization.rs)
-(feature f-2-2) counts `commits_between(base, "HEAD")` filtered by
+(feature f-2-2) captures the checkout once and counts
+`commits_between(base, &reviewed_checkout.head)` filtered by
 `!contract_sweep::is_meta_commit_with_paths` — a meta exemption requires both
 an engine subject and permitted mission-artifact paths. A worker cannot hide
 source changes merely by using a `[kranz]` subject (see
@@ -725,7 +736,7 @@ non-meta feature commits landed, it emits `MissionFailed` ("Refusing to
 COMPLETE on an empty deliverable diff") and returns `Failed`. If non-meta
 commits exist but cancel out — a commit immediately reverted, or an
 `--allow-empty` commit with an ordinary subject — a second check (feature
-f-1-1) diffs the two trees directly via `changed_paths(base, "HEAD")`,
+f-1-1) diffs the same two trees via `changed_paths(base, &reviewed_checkout.head)`,
 excludes mission-record paths with the same `is_mission_record_path`, and
 fails the mission the same way if what remains is also empty. Both checks run
 FIRST, before any contract assertion — a green contract can never override an
@@ -736,7 +747,7 @@ empty deliverable ([AGENTS.md](../../../AGENTS.md) rule 8).
 Once all milestones complete, `final_gate()` runs the mission's
 `validation_contract`:
 
-- **`command` assertions** are engine-run via `run_shell_command_sandboxed` in
+- **`command` assertions** are engine-run via `run_contract_command_timed` in
   `active_root()` with the sanitized `contract_command_env(base_sha)`, which exports
   `KRANZ_BASE_SHA` set to the sha pinned at approval (never the live base
   branch). When enforcement is enabled, the resolved worker sandbox also wraps
@@ -875,17 +886,21 @@ as the untrusted claim they are (the 2026-09-01 adversarial audit).
 `merge_mission` in [merge.rs](../../../crates/engine/src/merge.rs) sequences,
 in order, refusing early and leaving base untouched on any failure:
 
-1. `is_clean_tracked()` — refuse a dirty tracked tree (`RefusedDirtyTree`); no
-   gates run.
-2. Pin the live base and mission tip SHAs. **Secret scan** —
-   `scan_unified_diff(diff_full(base_sha, mission_tip_sha))` filtered against
-   the allowlist read from the pinned live base;
-   `SecretScanFailed` on any unwaived finding.
+1. `is_clean_tracked_strict()` refuses a dirty tracked tree
+   (`RefusedDirtyTree`) before any gate runs.
+2. Pin the live base and mission tip SHAs. If a validated tip was supplied,
+   the mission tip must match it. Changes to the base's gate suite
+   or secret allowlist since approval require acceptance of the current
+   policy digest. Scan every commit in `base_sha..mission_tip_sha` using
+   the allowlist from the pinned live base. An unwaived finding returns
+   `SecretScanFailed`.
 3. Parse the tracked `.kranz/merge-gates.json` from the pinned live base. A
    missing, invalid, empty, or conditional-only suite fails closed before any
    command; the mission branch cannot weaken the policy judging itself.
 4. Merge the pinned mission SHA into the pinned live base in a detached scratch
    worktree. A conflict is aborted and the primary checkout remains untouched.
+   Cleanup removes only the scratch worktree created by this merge. Inspect
+   any leftovers manually before removal.
 5. `run_gate_suite` ([merge_gate.rs](../../../crates/engine/src/merge_gate.rs))
    runs applicable repo-defined commands against that exact integration commit
    in order, with a 600-second process-tree timeout and sanitized environment.
@@ -902,8 +917,8 @@ the six dashboard gates when `apps/dashboard` changed. Other repositories
 define their own language/toolchain commands; see
 [docs/merge-gates.md](../../merge-gates.md).
 
-The engine **never pushes** ([AGENTS.md](../../../AGENTS.md) rule 4); a human
-runs `git push`. A non-blocking `StaleBaseWarning` fires when the pinned base
+The merge path **never pushes** ([AGENTS.md](../../../AGENTS.md) rule 4).
+A non-blocking `StaleBaseWarning` fires when the pinned base
 trails ≥1 merge commit already on the live base.
 
 ## Reviewer independence
@@ -917,9 +932,10 @@ closure (including a skip), final gates, and mission completion, each required
 role must also have a successful compatible run in the latest relevant
 validation round. Later work, changed review context, or tamper invalidates that
 evidence. A pending-only plan revision preserves unaffected completed-prefix
-reviews. Final gates and lesson preparation must leave the clean reviewed
-checkout unchanged; detected drift records a fresh validation epoch and blocks
-until the required reviews run again. Existing validator containment remains
+reviews. All missions must preserve the clean checkout through final gates
+and lesson preparation. The engine checks after each final contract command
+and blocks on drift. With reviewer independence enabled, drift starts a fresh
+validation epoch and requires review again. Existing validator containment remains
 mandatory. See [config composition](../../config-composition.md#reviewer-independence-reviewerindependence)
 and [the gate](../../../crates/engine/src/reviewer_independence.rs).
 
@@ -939,27 +955,33 @@ entropy-gated pass ≥4.0 bits/char; no external deps).
   a redaction is never mistaken for tampering. Worker messages also pass
   through `scrub_and_truncate`
   ([runner.rs](../../../crates/engine/src/runner.rs)).
-- **Feature-range scan:** after every worker run, before the judgement turn,
-  the engine scans the feature's own commit range via `GitRepo::secret_scan_range`
+- **Feature-range scan:** before judgement the engine checks the feature
   ([git_ops.rs](../../../crates/engine/src/git_ops.rs)), with the allowlist read
   from the mission's approval-pinned `base_sha` (so an allowlist edit inside
   the mission waives nothing):
-  - **Sequential:** `feature_base_sha..HEAD`, the net diff of the whole
-    feature, stable across respawns. A finding respawns the worker with
+  - **Sequential:** `secret_scan_feature_diff` checks the net diff of
+    `feature_base_sha..HEAD`, stable across respawns. A finding respawns the
+    worker with
     engine-written guidance naming fingerprint, rule and path:line, within
     `max_respawns` and without a model judgement turn. On exhaustion the
     feature fails with the findings in its reason and the milestone blocks
     with cause `secret-scan`.
-  - **Parallel:** in the worktree, `start_sha..HEAD`. A finding fails the
-    feature and its branch is never merged. There is no respawn in this path.
+  - **Parallel:** `secret_scan_range` checks the history of `start_sha..HEAD`
+    in the worktree. A finding fails the feature and its branch is never
+    merged. There is no respawn in this path.
   - **Dispatch pool:** findings are noted on the candidate's line, record-only;
     the pool still parks for human judgement regardless.
   - An unreadable range is never a silent pass: on the sequential and
     parallel paths it fails the feature; for a dispatch-pool candidate it is
     noted on the candidate's line (record-only).
-- **Merge pre-gate:** step 2 above.
+- **Merge and publication:** step 2 above and the explicit `exec --push`
+  handoff scan commit messages and added lines throughout the range.
+  Deleting a secret in a follow-up commit can clear local repair feedback
+  while the original commit still blocks publication. History scans refuse
+  shallow repositories.
 - **`kranz scan`** ([commands.rs](../../../crates/cli/src/commands.rs) `cmd_scan`):
-  `kranz scan --range main..HEAD` (or `--staged`, or default `HEAD`); prints
+  `kranz scan --range main..HEAD` scans the commit history. The staged
+  and default `HEAD` modes scan diffs. The command prints
   findings and exits `2`, else "secret scan passed" exit `0`. CI runs it in a
   dedicated `pull_request_target` workflow as the `secret-scan` job; repository
   contents stay read-only (the token can only report commit statuses), the

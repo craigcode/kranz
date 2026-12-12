@@ -2,7 +2,7 @@
 title: Glossary
 owner: mixed
 freshness: check-on-touch
-last_verified: 2026-12-10
+last_verified: 2026-12-12
 verified_against:
   - crates/engine/src/build_output.rs
   - crates/engine/src/git_ops.rs
@@ -22,6 +22,8 @@ verified_against:
   - crates/engine/src/reviewer_independence.rs
   - crates/engine/src/types.rs
   - crates/engine/src/orchestrator.rs
+  - crates/engine/src/orchestrator/finalization.rs
+  - crates/cli/src/exec.rs
   - crates/engine/src/config.rs
   - crates/engine/src/planning.rs
   - crates/engine/src/control.rs
@@ -30,6 +32,10 @@ verified_against:
   - crates/slack/src/format.rs
   - AGENTS.md
 ---
+
+Rechecked 2026-12-12 (UTC) against `event_log.rs`, `git_ops.rs` and
+finalization. The glossary now distinguishes the validated tip from the
+approval-time base and describes rollback checks on event reads.
 
 Rechecked 2026-12-10 (UTC) against the build-output-dirs hardening in
 `build_output.rs`, `config.rs` and `git_ops.rs` (backslash refusal in
@@ -218,6 +224,9 @@ Project vocabulary. Terms link to the note that explains them in depth.
   [config composition](../config-composition.md#reviewer-independence-reviewerindependence).
 - **base_sha** — the base branch tip pinned at approval. All contract/final-gate
   diffs are taken against it; it is never re-resolved later.
+- **Validated tip** — the mission branch commit the engine records just before
+  completion, after checking the candidate and any permitted report commit.
+  The explicit cloud handoff requires the branch to match this commit.
 - **Plan identity** — the full sha256 over a plan's canonical JSON, shared by
   dashboard previews and Slack cards. Approval submits the displayed identity,
   so a stale preview cannot commit a replacement plan. The shared implementation
@@ -228,7 +237,8 @@ Project vocabulary. Terms link to the note that explains them in depth.
   `fold(events)` == `MissionState`; `state.json` is only a cache. Every line a
   keyed writer produces carries `h` (a sha256 chain over the previous `h` and
   the event's canonical bytes) and `m` (an HMAC of `h` under the authority
-  key).
+  key). Checked readers compare the log's last sequence number with the
+  snapshot and external high-water mark to detect rollback.
 - **Authority key** — a per-repository 32-byte key kept OUTSIDE the repo, at
   `<global kranz dir>/keys/<repo fingerprint>.key`. It signs control files and
   MACs event-log lines. The sandbox denies sessions both read and write of the

@@ -2,7 +2,7 @@
 title: Inviolable invariants
 owner: agent
 freshness: check-on-touch
-last_verified: 2026-12-10
+last_verified: 2026-12-12
 verified_against:
   - crates/engine/src/build_output.rs
   - crates/engine/src/config.rs
@@ -49,6 +49,11 @@ verified_against:
   - crates/engine/src/reducer.rs
   - crates/engine/src/events.rs
 ---
+
+Rechecked 2026-12-12 (UTC) against the final checkout checks, event-log
+rollback protection and the Git publication path. Every mission must
+preserve the candidate through validation. The explicit cloud handoff
+scans the history and pushes the verified object ID.
 
 Rechecked 2026-12-10 (UTC) by an agent under the human-note rule in `CONVENTIONS.md`, against new comments and test-only additions in `crates/engine/src/sandbox.rs`: `bubblewrap_args` now carries a comment explaining why a read-write rebind of a writable root that is an ancestor of the operator's Cargo cache cannot leave that cache writable, backed by new tests (including a Linux live-bubblewrap test and a HOME/TMPDIR contract-home variant) that settle this by proof rather than code reading. No invariant changed.
 
@@ -271,13 +276,14 @@ ship unreviewed work; a piped gate once masked a build failure and shipped a
 broken push (AGENTS.md rule 2, rule 4).
 
 The **sole** exception is the explicit, ref-restricted `kranz exec --push
-<REMOTE>` cloud handoff: `push_mission_branch` is the one and only push path,
-and its sole non-test caller is [exec.rs](../../../crates/cli/src/exec.rs)
-`cmd_exec`, gated to a `MissionStatus::Complete` run. The guard in
-[git_ops.rs](../../../crates/engine/src/git_ops.rs) `push_mission_branch`
-refuses anything that is not a `kranz/*` ref, and rejects a `:`, leading `-`,
-or whitespace (no `--force`, no `src:dst` refspec, no `main`, no merge) **before
-any git process runs**. The remote must also be a plain, already-configured
+<REMOTE>` cloud handoff. [exec.rs](../../../crates/cli/src/exec.rs)
+requires a completed mission and a branch tip matching the validated commit
+in the checked event log. It scans all commits since the pinned base, including
+messages and changes later reverted. [git_ops.rs](../../../crates/engine/src/git_ops.rs)
+`push_mission_branch_at` checks the tip again and builds a single non-forcing
+refspec from that exact object ID to the named `kranz/*` branch. It rejects
+caller-supplied refspecs, flags, whitespace and branches outside that namespace.
+The remote must also be a plain, already-configured
 name; flag-shaped values and arbitrary URLs cannot become Git options. The handle it runs on is hardened like every other
 (below), so the tree the worker just wrote cannot answer the push with a
 `pre-push` hook or a planted `core.sshCommand`.
@@ -419,7 +425,12 @@ fails the mission if that net diff, once mission-record paths
 commit immediately reverted, or an `--allow-empty` commit, both land a
 non-meta commit while changing nothing. Either check terminates the mission
 `Failed` with an explicit reason, and a green contract can never override
-them — both run first. WHY: a run that produced nothing must fail honestly,
+them — both run first. Both checks use the same captured commit. Final gates
+and lesson preparation must preserve the clean checkout even without a
+reviewer independence policy. Before sealing, the engine accepts that commit
+or a single direct child limited to its report, mission index and recorded
+lesson paths. The mission branch must still point at the accepted commit.
+WHY: a run that produced nothing must fail honestly,
 never COMPLETE on an empty diff (AGENTS.md rule 8). Do not defeat this gate.
 
 ## Worktree isolation: the primary checkout stays byte-untouched
@@ -500,11 +511,11 @@ untouched (AGENTS.md rules 1–3).
   why `base_sha` is `Option` (types.rs).
 - **Sandbox fails closed**: a requested `enforce` the platform cannot honor
   refuses to run rather than run unsandboxed;
-  [sandbox.rs](../../../crates/engine/src/sandbox.rs) `fs+net` on macOS runs
-  loopback-only Seatbelt egress + the filtering egress proxy
-  ([egress_proxy.rs](../../../crates/engine/src/egress_proxy.rs)), and
-  `--unshare-net` on Linux (bwrap cannot reach a host proxy), rather than
-  fake a hostname egress allowlist. A proxy that cannot start fails the run
+  [sandbox.rs](../../../crates/engine/src/sandbox.rs) limits `fs+net` TCP
+  on macOS to the port bound by the session's filtering egress proxy
+  ([egress_proxy.rs](../../../crates/engine/src/egress_proxy.rs)). Engine
+  gates without a proxy stay offline. Linux bubblewrap uses `--unshare-net`
+  because it cannot reach the host proxy. A proxy that cannot start fails the run
   before the session spawns. The container provider extends the same rule to
   the mounts themselves: a runtime that accepts a bind mount and shares
   nothing would leave the declared write set silently absent, so a host
