@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { api } from '../lib/api';
 import { repoHashFor } from '../lib/routes';
 import type { RepoActivity, RepoSummary } from '../lib/types';
@@ -16,17 +16,22 @@ export function ProjectPicker() {
   const [search, setSearch] = useState('');
   const [error, setError] = useState<string | null>(null);
 
-  const load = useCallback(() => {
-    setError(null);
+  const [attempt, setAttempt] = useState(0);
+  useEffect(() => {
+    let cancelled = false;
     api
       .repos()
-      .then(setRepos)
+      .then((rows) => { if (!cancelled) setRepos(rows); })
       .catch((reason: unknown) => {
-        setError(reason instanceof Error ? reason.message : String(reason));
+        if (!cancelled) setError(reason instanceof Error ? reason.message : String(reason));
       });
-  }, []);
+    return () => { cancelled = true; };
+  }, [attempt]);
 
-  useEffect(load, [load]);
+  const retry = () => {
+    setError(null);
+    setAttempt((n) => n + 1);
+  };
 
   const groups = useMemo(() => {
     const query = search.trim().toLocaleLowerCase();
@@ -72,7 +77,7 @@ export function ProjectPicker() {
         {error !== null && (
           <div className="picker-error" role="alert">
             Could not load projects: {error}{' '}
-            <button type="button" className="btn-small" onClick={load}>
+            <button type="button" className="btn-small" onClick={retry}>
               retry
             </button>
           </div>

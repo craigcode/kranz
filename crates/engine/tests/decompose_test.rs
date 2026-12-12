@@ -3,7 +3,7 @@
 //! and the order-of-execution proof that decomposed tickets run under the
 //! EXISTING claim/deps machinery — no new orchestration. Drain scenarios
 //! mirror the harness conventions of `work.rs`'s own drain tests
-//! (`drain_queue_with_probe` + scripted `run_mission` + handwritten events).
+//! (`drain_queue_with_probes` + scripted `run_mission` + handwritten events).
 
 use kranz_engine::backend_mock::{mock_result_error, MockScript};
 use kranz_engine::decompose::{drive_decompose, write_dag, PlannedNode};
@@ -12,7 +12,7 @@ use kranz_engine::events::{Event, EventKind};
 use kranz_engine::queue;
 use kranz_engine::ticket::{Ticket, TicketState};
 use kranz_engine::types::MissionConfig;
-use kranz_engine::work::drain_queue_with_probe;
+use kranz_engine::work::drain_queue_with_probes;
 use kranz_engine::{backend_readiness, MockBackend};
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -295,9 +295,11 @@ async fn a_blocked_node_cannot_queue_before_its_blocker_completes_then_runs_afte
     let ran_order: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let ran_clone = ran_order.clone();
     let repo_path = root.clone();
-    let report = drain_queue_with_probe(
+    let report = drain_queue_with_probes(
         &root,
         false,
+        None,
+        |_| kranz_engine::disk_preflight::DiskPreflight::Sufficient,
         move |mission_id| {
             let ran = ran_clone.clone();
             let repo_path = repo_path.clone();
@@ -364,9 +366,11 @@ async fn a_failed_blocker_skips_dependents_with_a_recorded_warning() {
     let ran: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let ran_clone = ran.clone();
     let repo_path = root.clone();
-    let report = drain_queue_with_probe(
+    let report = drain_queue_with_probes(
         &root,
         false,
+        None,
+        |_| kranz_engine::disk_preflight::DiskPreflight::Sufficient,
         move |mission_id| {
             let ran = ran_clone.clone();
             let repo_path = repo_path.clone();

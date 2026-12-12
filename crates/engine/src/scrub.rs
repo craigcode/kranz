@@ -698,6 +698,20 @@ pub fn scrub_with_findings(text: &str, location: &str) -> SecretScan {
     }
 }
 
+/// An output buffer may discard a record only at a boundary where the
+/// next line cannot complete an assignment or authorization header. Blank
+/// lines and separators alone can continue a prefix from a previous line.
+/// PEM blocks have separate state in the stream reader.
+pub(crate) fn safe_output_boundary(line: &[u8]) -> bool {
+    static PREFIX: OnceLock<Regex> = OnceLock::new();
+    let text = String::from_utf8_lossy(line);
+    let trimmed = text.trim_end();
+    !trimmed.is_empty() && !PREFIX.get_or_init(|| {
+        Regex::new(r#"(?i)(?:key|secret|token|password|passwd|credential|auth|bearer|basic|[=:])["']?$"#)
+            .expect("output credential continuation")
+    }).is_match(trimmed)
+}
+
 pub fn scrub(text: &str) -> String {
     scrub_impl(text)
 }

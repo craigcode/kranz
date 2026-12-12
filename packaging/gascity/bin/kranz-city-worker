@@ -126,9 +126,36 @@ if ! mkdir "$LOCK" 2>/dev/null; then
         exit 0
     fi
 fi
-printf '%s %s\n' "$$" "$(pid_start_token "$$")" > "$LOCK/holder.tmp.$$" 2>/dev/null &&
-    mv -f "$LOCK/holder.tmp.$$" "$LOCK/holder" 2>/dev/null || true
-trap 'rm -f "$LOCK/holder" 2>/dev/null; rmdir "$LOCK" 2>/dev/null' EXIT INT TERM
+HOLDER="$$ $(pid_start_token "$$")"
+if ! printf '%s\n' "$HOLDER" > "$LOCK/holder.tmp.$$" ||
+    ! mv -f "$LOCK/holder.tmp.$$" "$LOCK/holder"; then
+    rm -f "$LOCK/holder.tmp.$$"
+    rmdir "$LOCK" 2>/dev/null
+    echo "kranz-city-worker: cannot record lock ownership; exiting" >&2
+    exit 1
+fi
+IDLE_PID=""
+cleanup_worker() {
+    if [ -n "$IDLE_PID" ]; then
+        kill "$IDLE_PID" 2>/dev/null || true
+    fi
+    # Never remove a successor's lock, even if our holder file was replaced.
+    if [ "$(cat "$LOCK/holder" 2>/dev/null)" = "$HOLDER" ]; then
+        rm -f "$LOCK/holder" 2>/dev/null
+        rmdir "$LOCK" 2>/dev/null
+    fi
+}
+trap 'cleanup_worker' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# A foreground sleep can defer signal traps for the entire idle interval.
+idle_wait() {
+    sleep 15 &
+    IDLE_PID=$!
+    wait "$IDLE_PID"
+    IDLE_PID=""
+}
 
 write_native_rigs() {
     # $1 = destination file. One raw path per line; consumers always use
@@ -168,6 +195,7 @@ mission_status() {
 native_terminal_return() {
     RIG_LIST=$(mktemp "$WORK_ROOT/.kranz-rigs.XXXXXX") || return 1
     write_native_rigs "$RIG_LIST" || { rm -f "$RIG_LIST"; return 1; }
+    RESULT=1
     while IFS= read -r RIG_DIR; do
         [ -d "$RIG_DIR/.git" ] || continue
         for SOURCE in "$RIG_DIR"/.kranz/missions/*/enqueue-source.json; do
@@ -189,17 +217,18 @@ native_terminal_return() {
             esac
             jq -n --arg rig "$RIG_DIR" --arg missionId "$MID" --arg beadId "$ID" \
                 '{rigDir:$rig, missionId:$missionId, beadId:$beadId}'
-            rm -f "$RIG_LIST"
-            return 0
+            RESULT=$?
+            break 2
         done
     done < "$RIG_LIST"
     rm -f "$RIG_LIST"
-    return 1
+    return "$RESULT"
 }
 
 native_queue_front() {
     RIG_LIST=$(mktemp "$WORK_ROOT/.kranz-rigs.XXXXXX") || return 1
     write_native_rigs "$RIG_LIST" || { rm -f "$RIG_LIST"; return 1; }
+    RESULT=1
     while IFS= read -r RIG_DIR; do
         [ -d "$RIG_DIR/.git" ] || continue
         for ENTRY in "$RIG_DIR"/.kranz/queue/*.json; do
@@ -220,12 +249,12 @@ native_queue_front() {
                 [ "$SOURCE_MID" = "$MID" ] && [ -n "$ID" ] || break
             jq -n --arg rig "$RIG_DIR" --arg missionId "$MID" --arg beadId "$ID" \
                 '{rigDir:$rig, missionId:$missionId, beadId:$beadId}'
-            rm -f "$RIG_LIST"
-            return 0
+            RESULT=$?
+            break 2
         done
     done < "$RIG_LIST"
     rm -f "$RIG_LIST"
-    return 1
+    return "$RESULT"
 }
 
 drain_native_one() {
@@ -247,7 +276,7 @@ drain_native_one() {
             in_progress) : ;;
             "")
                 echo "kranz-city-worker: bead $ID state unreadable; native mission $MID left queued" >&2
-                return 0
+                return 75
                 ;;
             *)
                 echo "kranz-city-worker: bead $ID is '$STATUS'; abandoning stale native mission $MID"
@@ -289,7 +318,7 @@ if [ "$NATIVE_QUEUE" = "1" ]; then
         drain_native_one
         CODE=$?
         if [ "$CODE" -ne 0 ]; then
-            sleep 15
+            idle_wait
         fi
     done
 fi
@@ -314,7 +343,11 @@ for MARKER in "$SPOOL"/*.inflight "$SPOOL"/*.deferred; do
     esac
     BASE="${MARKER%.inflight}"
     BASE="${BASE%.deferred}"
-    ID=$(jq -r '.id // empty' < "$BASE.json" 2>/dev/null) || ID=""
+    case $MARKER in
+        *.deferred) RECEIPT="$BASE.json.deferred" ;;
+        *) RECEIPT="$BASE.json" ;;
+    esac
+    ID=$(jq -r '.id // empty' < "$RECEIPT" 2>/dev/null) || ID=""
     if [ -z "$ID" ]; then
         echo "kranz-city-worker: recovery entry $BASE is unreadable; left in place" >&2
         continue
@@ -355,8 +388,10 @@ defer_entry() {
 }
 
 drain_one() {
-    ENV_FILE=$(ls "$SPOOL"/*.json 2>/dev/null | sort | head -1)
-    [ -n "$ENV_FILE" ] || return 1
+    # The shell expands the sorted glob without splitting filenames.
+    set -- "$SPOOL"/*.json
+    ENV_FILE=$1
+    [ -f "$ENV_FILE" ] || return 1
     MFILE="${ENV_FILE%.json}.md"
     # Parse the record as DATA (see the header): jq, never source.
     ID=$(jq -r '.id // empty' < "$ENV_FILE") || ID=""
@@ -366,7 +401,7 @@ drain_one() {
         # An unreadable record is an operator problem, not a reason to
         # destroy a brief: log, skip past it this pass, leave it in place.
         echo "kranz-city-worker: $ENV_FILE is not a parseable spool record; left in place" >&2
-        sleep 15
+        idle_wait
         return 0
     fi
     # Ownership guard: only an in_progress bead is ours to run. A CONCRETE
@@ -379,7 +414,7 @@ drain_one() {
         in_progress) : ;;
         "")
             echo "kranz-city-worker: bead $ID state unreadable; entry left for a later pass" >&2
-            sleep 15
+            idle_wait
             return 0
             ;;
         *)
@@ -418,5 +453,5 @@ fi
 
 echo "kranz-city-worker: watching $SPOOL"
 while :; do
-    drain_one || sleep 15
+    drain_one || idle_wait
 done

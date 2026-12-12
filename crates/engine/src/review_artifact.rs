@@ -497,13 +497,13 @@ mod tests {
         git(root, &["add", "-A"]);
         git(root, &["commit", "-q", "-m", "review"]);
 
-        // What `git diff --name-only` reports for that commit: the
-        // destination only. The fixture asserts it, so the test cannot pass
-        // for the wrong reason if git's rename behaviour changes.
         let changed = repo.changed_paths(&base, "HEAD").unwrap();
-        assert_eq!(changed, vec!["reviews/api.md".to_string()]);
+        assert_eq!(changed, ["docs/spec.md", "reviews/api.md"]);
 
-        let findings = deliverable_findings(&repo, &base, "HEAD", &changed, &contract).unwrap();
+        // Preserve the independent immutable-source check even when a
+        // caller supplies only the destination (legacy rename detection).
+        let findings =
+            deliverable_findings(&repo, &base, "HEAD", &changed[1..], &contract).unwrap();
         assert!(
             findings
                 .iter()

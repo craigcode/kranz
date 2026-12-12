@@ -27,7 +27,7 @@ use kranz_engine::orchestrator::{MissionEngine, PlanRequest};
 use kranz_engine::paths::MissionPaths;
 use kranz_engine::reducer;
 use kranz_engine::trace_export;
-use kranz_engine::types::{ControlCommand, MissionConfig, MissionState, MissionStatus};
+use kranz_engine::types::{ControlCommand, GrantKind, MissionConfig, MissionState, MissionStatus};
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1633,13 +1633,13 @@ pub fn cmd_permission_answer(
 
 /// Enqueue an ApproveGrant control command. Returns the queued file path.
 pub fn cmd_approve_grant(repo: &Path, mission_id: &str, command: &str) -> Result<PathBuf> {
-    let paths = require_pending_grant(repo, mission_id, command)?;
+    let (paths, kind, seq) = require_pending_grant(repo, mission_id, command)?;
     Ok(control::enqueue(
         &paths,
         &ControlCommand::ApproveGrant {
             command: command.to_string(),
-            grant_kind: None,
-            request_seq: None,
+            grant_kind: Some(kind),
+            request_seq: Some(seq),
         },
     )?)
 }
@@ -1651,14 +1651,14 @@ pub fn cmd_deny_grant(
     command: &str,
     reason: &str,
 ) -> Result<PathBuf> {
-    let paths = require_pending_grant(repo, mission_id, command)?;
+    let (paths, kind, seq) = require_pending_grant(repo, mission_id, command)?;
     Ok(control::enqueue(
         &paths,
         &ControlCommand::DenyGrant {
             command: command.to_string(),
             reason: reason.to_string(),
-            grant_kind: None,
-            request_seq: None,
+            grant_kind: Some(kind),
+            request_seq: Some(seq),
         },
     )?)
 }
@@ -1776,11 +1776,22 @@ fn require_pending_revision(repo: &Path, mission_id: &str, revision: u32) -> Res
 /// Resolve the mission and confirm a grant request for exactly `command` is
 /// parked, so the enqueued approve/deny can't silently target a different (or
 /// absent) request than the operator saw.
-fn require_pending_grant(repo: &Path, mission_id: &str, command: &str) -> Result<MissionPaths> {
+fn require_pending_grant(
+    repo: &Path,
+    mission_id: &str,
+    command: &str,
+) -> Result<(MissionPaths, GrantKind, u64)> {
     let mission_id = control::resolve_active_mission(repo, Some(mission_id))?;
     let state = load_state(repo, &mission_id)?;
     match state.pending_grant_request {
-        Some(pending) if pending.command == command => Ok(MissionPaths::new(repo, &mission_id)),
+        Some(pending) if pending.command == command => {
+            // A replacement can have the same text. The writer must check the
+            // identity read here again when it drains the control directory.
+            let seq = pending
+                .request_seq
+                .ok_or_else(|| anyhow!("mission {mission_id} has no grant request sequence"))?;
+            Ok((MissionPaths::new(repo, &mission_id), pending.kind, seq))
+        }
         Some(pending) => bail!(
             "mission {mission_id} is awaiting a grant for `{}`, not `{command}`",
             pending.command
@@ -1852,21 +1863,21 @@ pub fn cmd_scan(repo: &Path, staged: bool, range: Option<&str>) -> Result<i32> {
         bail!("choose either --staged or --range, not both");
     }
     let git = kranz_engine::git_ops::GitRepo::open(repo)?;
-    let diff = if staged {
-        git.diff_staged()?
-    } else if let Some(range) = range {
-        git.diff_range(range)?
+    let hits = if staged {
+        kranz_engine::scrub::scan_unified_diff(&git.diff_staged()?)
+    } else if let Some((from, to)) = range
+        .and_then(|r| r.split_once(".."))
+        .filter(|(from, to)| !from.is_empty() && !to.is_empty() && !to.starts_with('.'))
+    {
+        git.scan_commit_history(from, to)?
     } else {
-        git.diff_range("HEAD")?
+        kranz_engine::scrub::scan_unified_diff(&git.diff_range(range.unwrap_or("HEAD"))?)
     };
     let allowed = std::fs::read_to_string(repo.join(kranz_engine::scrub::SECRET_ALLOWLIST_PATH))
         .ok()
         .map(|text| kranz_engine::scrub::read_allowlist_text(&text))
         .unwrap_or_default();
-    let findings = kranz_engine::scrub::filter_allowed(
-        kranz_engine::scrub::scan_unified_diff(&diff),
-        &allowed,
-    );
+    let findings = kranz_engine::scrub::filter_allowed(hits, &allowed);
     if findings.is_empty() {
         println!("secret scan passed");
         Ok(0)

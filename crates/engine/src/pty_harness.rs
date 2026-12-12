@@ -35,8 +35,8 @@
 //! only the target tree is wrapped, and the harness never widens what the
 //! wrap allows. The wrapped child leads a new session (`setsid` +
 //! `TIOCSCTTY`), so the end-of-script SIGKILL reaches the whole group, and
-//! the container arm's named teardown runs on a killed client exactly as in
-//! the bounded runner.
+//! the same ownership guard as the bounded runner checks guest removal
+//! even if the runtime client exited independently.
 //!
 //! ## Script format
 //!
@@ -249,7 +249,7 @@ pub(crate) async fn run_pty_assertions(
         };
         // The same final env + wrap the bounded runner computes per command;
         // a wrap failure fails CLOSED as evidence (the session did not run).
-        let (wrapped, env) =
+        let (mut wrapped, mut env) =
             match crate::command_exec::prepare_gate_command(&script.command, env, sandbox) {
                 Ok(prepared) => prepared,
                 Err(error) => {
@@ -257,6 +257,18 @@ pub(crate) async fn run_pty_assertions(
                         "- [{}] pty-script `{}` → FAIL\n\
                      gate sandbox wrap failed closed (the pty session did not run): {error}\n",
                         assertion.id, script.command
+                    ));
+                    continue;
+                }
+            };
+        // This guard outlives the blocking client's cancellation guard.
+        let lease =
+            match crate::command_exec::GateLease::prepare(&mut wrapped, &mut env, sandbox).await {
+                Ok(lease) => lease,
+                Err(error) => {
+                    rendered.push_str(&format!(
+                        "- [{}] pty-script → FAIL (container setup failed: {error})\n",
+                        assertion.id
                     ));
                     continue;
                 }
@@ -269,7 +281,7 @@ pub(crate) async fn run_pty_assertions(
             cancelled: Arc::clone(&cancelled),
             completed: completion,
         };
-        let outcome = tokio::task::spawn_blocking(move || {
+        let mut outcome = tokio::task::spawn_blocking(move || {
             let _completed = completed;
             imp::run_session(&script, &wrapped, &root, &env, cancelled)
         })
@@ -284,6 +296,10 @@ pub(crate) async fn run_pty_assertions(
             note: Some(format!("pty driver task failed: {join_error}")),
         });
         drop(cancel_on_drop);
+        if let Err(error) = lease.finish().await {
+            outcome.verdict = PtyVerdict::Fail;
+            outcome.note = Some(format!("gate container cleanup unconfirmed: {error}"));
+        }
         let (line, artifact, skip) = fold_outcome(assertion, &command, &outcome, runs_dir);
         rendered.push_str(&line);
         if let Some(artifact) = artifact {
@@ -646,12 +662,15 @@ mod imp {
 
         // Termination: a target still running at script end gets the group
         // SIGKILL (session leader's pgid IS its pid); an already-exited
-        // target is only reaped. The container arm's named teardown runs
-        // exactly when the bounded runner would run it — the client was
-        // killed before an exit code arrived.
+        // target is only reaped. The outer lease checks the guest in both cases.
         let exited = child.try_wait().ok().flatten();
         let note = match exited {
-            Some(status) => Some(format!("target exited ({status})")),
+            Some(status) => {
+                if wrapped.container_name.is_some() && !status.success() {
+                    failed = true;
+                }
+                Some(format!("target exited ({status})"))
+            }
             None => {
                 // The child is unreaped here, so its pid is ours to walk
                 // from: the group and every descendant, whatever session it
@@ -687,16 +706,6 @@ mod imp {
                         "pty target did not reap within 10s of SIGKILL despite a drained \
                          pty; dropping the handle (the killed target may remain \
                          unreaped until the engine exits)"
-                    );
-                }
-                if let Some((program, args)) = &wrapped.timeout_teardown {
-                    // Best-effort, bounded — the same 30s teardown bound
-                    // the bounded runner applies to a killed container
-                    // client; a teardown failure is ignored.
-                    let _ = crate::command_exec::run_with_timeout(
-                        program,
-                        args,
-                        Duration::from_secs(30),
                     );
                 }
                 Some("target terminated by harness (script complete)".to_string())

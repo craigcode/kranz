@@ -554,7 +554,7 @@ pub async fn cmd_draft(
         println!("ticket '{slug}' traced from mission {mission_id}");
     }
     let ticket = load_ticket(&repo, slug)?;
-    ticket.ensure_signal_consented()?;
+    ticket.ensure_draftable(&repo)?;
     let cfg = config_for_ticket(load_config(&repo, dangerously_allow_all)?, &ticket);
     let backend = build_backend(&cfg)?;
 

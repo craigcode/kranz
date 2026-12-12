@@ -4,7 +4,7 @@
 # stubs, while the production dispatch/worker/run-bead scripts run unchanged.
 set -eu
 
-BIN_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/../bin" && pwd)
+BIN_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")/../bin" && pwd)
 SANDBOX=$(mktemp -d "${TMPDIR:-/tmp}/kranz-native-queue.XXXXXX")
 cleanup() {
     rm -rf "$SANDBOX"
@@ -222,6 +222,16 @@ GC_CITY="$CITY" KRANZ_RIG_DIR="$RIG_DIR" KRANZ_NATIVE_QUEUE=1 KRANZ_CLAIM_TTL=1 
     fail queued-ttl "queue entry preserved" "queue entry removed"
 echo "NATIVE-RECLAIM: PASS (durable queue ownership survives City TTL)"
 
+# A transient City outage must tell the supervisor to back off.
+: > "$STATUS_FILE"
+STATUS_CODE=0
+GC_CITY="$CITY" KRANZ_RIG_DIR="$RIG_DIR" KRANZ_NATIVE_QUEUE=1 \
+    "$BIN_DIR/kranz-city-worker" --once >/dev/null 2>&1 || STATUS_CODE=$?
+[ "$STATUS_CODE" -eq 75 ] || fail unreadable-bead "retry status 75" "$STATUS_CODE"
+[ ! -s "$WORK_COUNT" ] || fail unreadable-bead "no work" "$(cat "$WORK_COUNT")"
+printf '%s\n' in_progress > "$STATUS_FILE"
+echo "NATIVE-UNREADABLE: PASS (unconfirmed City state backs off)"
+
 # The first City close fails after the mission completed. The runnable queue
 # entry must still be consumed exactly once, while a return-only receipt keeps
 # the missing City transition recoverable.
@@ -366,4 +376,71 @@ else
     echo "NATIVE-TRACKED: SKIP (git not available)"
 fi
 
+# The rollback worker renames the receipt as well as the brief. Reconcile
+# that actual receipt only after a confirmed terminal City transition.
+SPOOL="$SANDBOX/spool"
+mkdir "$SPOOL"
+printf '%s\n' '{"id":"rig-1"}' > "$SPOOL/entry.json.deferred"
+: > "$SPOOL/entry.deferred"
+printf '%s\n' in_progress > "$STATUS_FILE"
+GC_CITY="$CITY" KRANZ_NATIVE_QUEUE=0 KRANZ_SPOOL="$SPOOL" \
+    "$BIN_DIR/kranz-city-worker" --once >/dev/null 2>&1
+[ -f "$SPOOL/entry.json.deferred" ] || fail deferred "preserved receipt" "missing"
+printf '%s\n' closed > "$STATUS_FILE"
+GC_CITY="$CITY" KRANZ_NATIVE_QUEUE=0 KRANZ_SPOOL="$SPOOL" \
+    "$BIN_DIR/kranz-city-worker" --once >/dev/null 2>&1
+[ ! -e "$SPOOL/entry.deferred" ] && [ ! -e "$SPOOL/entry.json.deferred" ] ||
+    fail deferred "swept terminal entry" "receipt remains"
+echo "WORKER-DEFERRED: PASS (terminal receipt reconciled)"
+
+# Signal real idle workers with bounded waits. Starting them through an
+# asynchronous shell list would cause SIGINT to be inherited as ignored.
+cat > "$STUB_BIN/sleep" <<'SLEEP_STUB'
+#!/bin/sh
+: > "$IDLE_MARKER"
+exec /bin/sleep "$@"
+SLEEP_STUB
+chmod +x "$STUB_BIN/sleep"
+GC_CITY="$CITY" KRANZ_RIG_DIR="$RIG_DIR" KRANZ_SPOOL="$SPOOL" \
+    python3 - "$BIN_DIR/kranz-city-worker" <<'PY'
+import os
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+spool = Path(os.environ["KRANZ_SPOOL"])
+idle = spool / ".idle"
+native_lock = Path(os.environ["GC_CITY"]) / ".gc/.kranz-worker-lock"
+for native, sig, replaced in [(0, signal.SIGINT, False), (1, signal.SIGTERM, False), (1, signal.SIGTERM, True)]:
+    lock = native_lock if native else spool / ".worker-lock"
+    env = dict(os.environ, KRANZ_NATIVE_QUEUE=str(native), IDLE_MARKER=str(idle))
+    worker = subprocess.Popen([sys.argv[1]], env=env)
+    try:
+        deadline = time.monotonic() + 5
+        while not idle.exists():
+            if worker.poll() is not None or time.monotonic() > deadline:
+                raise RuntimeError("worker did not reach idle wait")
+            time.sleep(0.02)
+        idle.unlink()
+        holder = lock / "holder"
+        if not holder.read_text().startswith(f"{worker.pid} "):
+            raise RuntimeError("worker did not own its lock")
+        if replaced:
+            holder.write_text("123 replacement\n")
+        worker.send_signal(sig)
+        if worker.wait(timeout=5) != 128 + sig:
+            raise RuntimeError("unexpected worker shutdown status")
+        if replaced:
+            if holder.read_text().strip() != "123 replacement":
+                raise RuntimeError("replacement holder changed")
+        elif lock.exists():
+            raise RuntimeError("lock remained after worker exit")
+    finally:
+        if worker.poll() is None:
+            worker.kill()
+            worker.wait()
+PY
+echo "WORKER-SHUTDOWN: PASS (idle loops exit and only release their own lock)"
 echo "KRANZ-NATIVE-QUEUE: PASS"

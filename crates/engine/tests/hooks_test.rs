@@ -673,3 +673,43 @@ fn ghook_module_source_has_no_git_mutation_paths() {
         );
     }
 }
+
+#[test]
+fn concurrent_ci_deliveries_share_one_reservation_and_fail_closed_on_io_error() {
+    let tmp = TempDir::new().unwrap();
+    let cfg = HooksConfig {
+        ci_drafts_per_hour: 1,
+        ..cfg_with_secret()
+    };
+    let trigger = hooks::parse_trigger(
+        "workflow_run",
+        &workflow_run_payload("completed", "failure", "main"),
+        &cfg,
+    )
+    .unwrap();
+    let barrier = std::sync::Barrier::new(8);
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for id in 1..=8 {
+            let mut event = trigger.clone();
+            event.dedup_id = id.to_string();
+            let (barrier, repo, cfg) = (&barrier, tmp.path(), &cfg);
+            handles.push(scope.spawn(move || {
+                barrier.wait();
+                hooks::reserve_trigger_ticket(repo, &event, cfg).unwrap()
+            }));
+        }
+        let winners = handles
+            .into_iter()
+            .filter_map(|h| h.join().unwrap())
+            .collect::<Vec<_>>();
+        assert!(matches!(winners.as_slice(), [TriggerDraft::Drafted { .. }]));
+    });
+    assert_eq!(trigger_tickets_in(tmp.path()).len(), 1);
+
+    let bad = TempDir::new().unwrap();
+    std::fs::create_dir(bad.path().join(".kranz")).unwrap();
+    std::fs::write(Ticket::tickets_dir(bad.path()), "not a directory").unwrap();
+    assert!(!hooks::ci_draft_allowed(bad.path(), &trigger, &cfg));
+    assert!(hooks::reserve_trigger_ticket(bad.path(), &trigger, &cfg).is_err());
+}

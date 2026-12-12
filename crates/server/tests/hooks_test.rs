@@ -812,7 +812,7 @@ fn init_sentry_repo(secret: Option<&str>) -> (TempDir, PathBuf) {
             kranz.join("config.json"),
             json!({
                 "signals": {
-                    "projectMap": { "hello": "hello" },
+                    "projectMap": { "hello": kranz_server::MultiRepoHost::single(root.clone()).unwrap().default_repo().unwrap() },
                     "dedupeWindowSecs": 3600,
                     "rules": [{
                         "name": "prod-errors",
@@ -835,7 +835,7 @@ fn init_sentry_repo(secret: Option<&str>) -> (TempDir, PathBuf) {
 /// Builds a Sentry webhook payload with a unique per-call marker field (ignored
 /// by the adapter) so each POSTed body is distinct. The Sentry replay cache keys
 /// on the signed raw body, so byte-identical bodies from separate calls would
-/// otherwise collide as replays against the server's process-wide replay cache.
+/// otherwise collide as replays against the repository's replay cache.
 fn sentry_payload() -> Value {
     static CALL_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let call_id = CALL_COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1191,4 +1191,62 @@ async fn sentry_hook_proposes_unconsented_ticket_and_requires_explicit_consent_t
     let ticket = Ticket::load(&Ticket::md_path(&root, &slug)).unwrap();
     assert!(!ticket.is_unconsented_signal_proposal());
     assert_eq!(ticket.traced_from_mission.as_deref(), Some("m-seed01"));
+}
+
+#[tokio::test]
+async fn sentry_project_mapping_is_checked_before_storage_and_replay_is_repo_scoped() {
+    isolate_git_env();
+    let (_a, alpha) = init_repo();
+    let (_b, beta) = init_repo();
+    let shared = json!({
+        "signals": {
+            "projectMap": {"hello": "beta"},
+            "sentry": {"secret": SECRET}
+        }
+    });
+    for root in [&alpha, &beta] {
+        std::fs::create_dir_all(root.join(".kranz")).unwrap();
+        std::fs::write(root.join(".kranz/config.json"), shared.to_string()).unwrap();
+    }
+    let catalog = kranz_server::MultiRepoHost::from_config(
+        serde_json::from_value(json!({
+            "defaultRepo":"beta",
+            "repos":[{"id":"alpha","root":alpha},{"id":"beta","root":beta}]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let app = kranz_server::router_with_multi_repo_host_and_addr(
+        Arc::new(catalog),
+        None,
+        kranz_server::MutationAuthority::new("tok").unwrap(),
+        None,
+        true,
+        false,
+    );
+    let body = sentry_payload();
+    let post = |url: &str| {
+        let mut req = sentry_post(Some(SECRET), "issue", &body);
+        *req.uri_mut() = url.parse().unwrap();
+        app.clone().oneshot(req)
+    };
+    assert_eq!(
+        post("/api/repos/alpha/hooks/sentry")
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert!(!alpha.join(".kranz/signals").exists());
+    assert!(Ticket::list(&alpha).is_empty());
+    assert!(post("/api/repos/beta/hooks/sentry")
+        .await
+        .unwrap()
+        .status()
+        .is_success());
+    assert_eq!(Ticket::list(&beta).len(), 1);
+    assert_eq!(
+        post("/api/hooks/sentry").await.unwrap().status(),
+        StatusCode::CONFLICT
+    );
 }

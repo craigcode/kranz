@@ -25,9 +25,6 @@ export function WorkspacePanel() {
   const missionId = useKranzStore((s) => s.missionId);
   const state = useKranzStore((s) => s.state);
   const events = useKranzStore((s) => s.events);
-  const [summary, setSummary] = useState<WorkspaceSummary | null>(null);
-  const [error, setError] = useState<string | null>(null);
-
   const preflightSeq = useMemo(() => {
     for (let i = events.length - 1; i >= 0; i--) {
       const event = events[i];
@@ -57,10 +54,23 @@ export function WorkspacePanel() {
       ].join(':')
     : '';
 
+  if (state === null || missionId === null) {
+    return (
+      <section className="panel">
+        <div className="section-label">Workspace</div>
+        <div className="dim panel-empty">—</div>
+      </section>
+    );
+  }
+
+  return <WorkspaceDetails key={JSON.stringify([missionId, workspaceKey, preflightSeq])} missionId={missionId} />;
+}
+
+function WorkspaceDetails({ missionId }: { missionId: string }) {
+  const [summary, setSummary] = useState<WorkspaceSummary | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
   useEffect(() => {
-    setSummary(null);
-    setError(null);
-    if (missionId === null) return;
     let cancelled = false;
     void api
       .workspace(missionId)
@@ -71,16 +81,7 @@ export function WorkspacePanel() {
     return () => {
       cancelled = true;
     };
-  }, [missionId, workspaceKey, preflightSeq]);
-
-  if (state === null) {
-    return (
-      <section className="panel">
-        <div className="section-label">Workspace</div>
-        <div className="dim panel-empty">—</div>
-      </section>
-    );
-  }
+  }, [missionId]);
 
   return (
     <section className="panel panel-workspace">

@@ -505,6 +505,7 @@ async fn main() -> Result<()> {
         env,
         sandbox: config.container.as_ref().map(|container| {
             kranz_engine::sandbox::ResolvedSandbox {
+                seatbelt_proxy_port: None,
                 backend: kranz_engine::sandbox::SandboxBackend::Container,
                 inputs: kranz_engine::sandbox::SandboxInputs {
                     enforce: kranz_engine::types::SandboxEnforce::FsNet,

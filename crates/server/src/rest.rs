@@ -11,7 +11,7 @@ use axum::response::IntoResponse;
 use axum::{Extension, Json};
 use kranz_engine::contract_lint::ContractLintReport;
 use kranz_engine::cost;
-use kranz_engine::event_log::{read_events_checked, EventLog};
+use kranz_engine::event_log::{read_events_after_checked, read_events_checked, EventLog};
 use kranz_engine::events::{Event, EventKind};
 use kranz_engine::merged::merged_bit;
 use kranz_engine::orchestrator::mission_worktree_path;
@@ -685,7 +685,7 @@ pub(crate) async fn mission_events(
                     ApiError::bad_request(format!("invalid 'since' value: '{raw}'"))
                 })?,
             };
-            Ok(Json(EventLog::read_events_after(&events_path, since)?))
+            Ok(Json(read_events_after_checked(&paths, since)?))
         })
         .await
 }
@@ -1356,11 +1356,11 @@ fn require_pending_revision(
 /// Confirm a grant request for exactly `command` is parked, so the enqueued
 /// approve/deny can't target a different (or absent) request than the operator
 /// saw. Same active-mission preconditions as the revision gate. When the
-/// caller provides `kind`/`request_seq` (the dashboard/Slack echo what the
-/// operator was shown), both must match the parked request or the decision is
+/// caller provides `kind`/`request_seq`, both must match the parked request
+/// the operator was shown or the decision is
 /// refused as superseded — a stale approval can't silently apply to a later
 /// request that happens to share the same command text. Omitted fields keep
-/// the legacy command-only behaviour for older clients (CLI, Even G2).
+/// the legacy command-only behaviour for older clients.
 fn require_pending_grant(
     server: &ServerState,
     id: &str,

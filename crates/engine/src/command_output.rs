@@ -3,7 +3,7 @@
 //! [`crate::command_result::bound_tail`] keeps a short (4 KiB) scrubbed tail
 //! inline in the event log so every run is diffable without touching disk.
 //! That's too little to debug a real failure from. This module writes the
-//! fuller [`crate::command_exec::ARTEFACT_TAIL_BYTES`]-bounded raw tail
+//! fuller [`crate::command_exec::ARTEFACT_TAIL_BYTES`]-bounded scrubbed tail
 //! (`stdout_long_tail` / `stderr_long_tail` on
 //! [`crate::command_exec::ContractCommandRun`]) to an
 //! uncommitted file under `<runs_dir>/contract-output/`, scrubbed the same
@@ -40,7 +40,8 @@ pub(crate) fn command_outcome(
     limit_source: &str,
     artefact_ref: Option<String>,
 ) -> CommandOutcome {
-    let printed_nothing = run.stdout_long_tail.is_empty()
+    let printed_nothing = run.capture.iter().all(|s| s.bytes_read == 0)
+        && run.stdout_long_tail.is_empty()
         && run.stderr_long_tail.is_empty()
         && !run.timed_out
         && run.could_not_start.is_none();
@@ -211,6 +212,10 @@ fn render_content(
         out.push_str(&format!("could not start: {start_error}\n"));
     }
     out.push_str(&format!("duration: {}ms\n", run.duration.as_millis()));
+    out.push_str(&format!(
+        "bytes read: stdout {}, stderr {}\n",
+        run.capture[0].bytes_read, run.capture[1].bytes_read
+    ));
 
     let (stdout, stdout_truncated) = scrub_and_bound(&run.stdout_long_tail);
     let (stderr, stderr_truncated) = scrub_and_bound(&run.stderr_long_tail);
@@ -218,18 +223,31 @@ fn render_content(
     out.push_str(&format!(
         "\n--- stdout (last {} bytes kept; truncated: {}) ---\n",
         stdout.len(),
-        if stdout_truncated { "yes" } else { "no" }
+        if stdout_truncated || run.capture[0].truncated {
+            "yes"
+        } else {
+            "no"
+        }
     ));
     out.push_str(&stdout);
     out.push_str(&format!(
         "\n\n--- stderr (last {} bytes kept; truncated: {}) ---\n",
         stderr.len(),
-        if stderr_truncated { "yes" } else { "no" }
+        if stderr_truncated || run.capture[1].truncated {
+            "yes"
+        } else {
+            "no"
+        }
     ));
     out.push_str(&stderr);
     out.push('\n');
 
-    if stdout.is_empty() && stderr.is_empty() && !run.timed_out && run.could_not_start.is_none() {
+    if run.capture.iter().all(|s| s.bytes_read == 0)
+        && stdout.is_empty()
+        && stderr.is_empty()
+        && !run.timed_out
+        && run.could_not_start.is_none()
+    {
         out.push_str(
             "\nnote: the command printed nothing on stdout or stderr; it may have captured \
              its own output in a variable or run a quiet grep.\n",
@@ -253,6 +271,7 @@ mod tests {
             could_not_start: None,
             stdout_tail: String::new(),
             stderr_tail: String::new(),
+            capture: Default::default(),
             stdout_long_tail: String::new(),
             stderr_long_tail: String::new(),
             duration: Duration::from_millis(250),
@@ -274,6 +293,84 @@ mod tests {
         let contents = std::fs::read_to_string(tmp.path().join(&path["runs/".len()..])).unwrap();
         assert!(contents.contains("FAILED-TEST-LINE"));
         assert!(contents.contains("exit code: 7"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failed_output_real_pipes_scrub_before_both_cuts_and_preserve_counts() {
+        let temp = tempfile::tempdir().unwrap();
+        let shell = crate::contract_shell::HostShell {
+            kind: crate::contract_shell::ShellKind::Sh,
+            program: "/bin/sh".into(),
+        };
+        let secret = ["sk-ant-api03-", &"Z".repeat(40)].concat();
+        let stdout = format!("{secret} {} stdout-end\n", ".".repeat(1500 - 35));
+        let stderr = format!(
+            "{secret} {}\nstderr-end\n",
+            ".".repeat(ARTEFACT_TAIL_BYTES - 35)
+        );
+        std::fs::write(temp.path().join("out"), &stdout).unwrap();
+        std::fs::write(temp.path().join("err"), &stderr).unwrap();
+        let run = crate::command_exec::run_contract_command_timed(
+            temp.path(),
+            "/bin/cat out; /bin/cat err >&2; exit 1",
+            Duration::from_secs(10),
+            &Default::default(),
+            &crate::command_exec::GateSandbox::Disabled,
+            &shell,
+        )
+        .await;
+        assert_eq!(run.code, Some(1));
+        assert_eq!(run.capture[0].bytes_read, stdout.len() as u64);
+        assert_eq!(run.capture[1].bytes_read, stderr.len() as u64);
+        let result = crate::command_result::from_run("a", CommandStage::Validation, &run);
+        assert!(result.stderr_truncated);
+        assert!(result.stdout_tail.contains("[REDACTED]"));
+        assert!(result.stderr_tail.contains("stderr-end"));
+        let saved = render_content("a", CommandStage::Validation, "m", &run, 10);
+        assert!(saved.contains("truncated: yes"));
+        for text in [run.output, serde_json::to_string(&result).unwrap(), saved] {
+            assert!(!text.contains("ZZZZZZZZ"));
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failed_output_preserves_redaction_context_across_discarded_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let shell = crate::contract_shell::HostShell {
+            kind: crate::contract_shell::ShellKind::Sh,
+            program: "/bin/sh".into(),
+        };
+        let padding = ".".repeat(ARTEFACT_TAIL_BYTES + 8100);
+        let label = ["PRIVATE", "KEY"].join(" ");
+        let stdout = format!(
+            "{padding}-----BEGIN {label}-----\nprivate-body-sentinel\n-----END {label}-----\n\
+             {padding} {}:\nassignment-sentinel\nstdout-end\n",
+            "password"
+        );
+        let stderr = format!(
+            "Authorization: Bearer\n{}credential-body-sentinel\nstderr-end\n",
+            "\n".repeat(2 * ARTEFACT_TAIL_BYTES)
+        );
+        std::fs::write(dir.path().join("out"), stdout).unwrap();
+        std::fs::write(dir.path().join("err"), stderr).unwrap();
+        let run = crate::command_exec::run_contract_command_timed(
+            dir.path(),
+            "/bin/cat out; /bin/cat err >&2; exit 1",
+            Duration::from_secs(10),
+            &Default::default(),
+            &crate::command_exec::GateSandbox::Disabled,
+            &shell,
+        )
+        .await;
+        assert_eq!(run.code, Some(1));
+        assert!(run.capture.iter().all(|c| c.truncated));
+        let saved = render_content("a", CommandStage::Validation, "m", &run, 10);
+        for output in [&run.output, &saved] {
+            assert!(output.contains("stdout-end") && output.contains("stderr-end"));
+            assert!(!output.contains("sentinel"));
+        }
     }
 
     #[test]

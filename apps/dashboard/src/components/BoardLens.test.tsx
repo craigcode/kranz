@@ -149,6 +149,7 @@ const INITIAL_STORE = useKranzStore.getState();
 
 beforeEach(() => {
   cleanup();
+  vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null);
   window.location.hash = '#/board';
   Object.defineProperty(document, 'hidden', { configurable: true, value: false });
   useKranzStore.setState(
@@ -168,8 +169,8 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
-  vi.useRealTimers();
   vi.restoreAllMocks();
+  vi.useRealTimers();
 });
 
 describe('BoardLens — slice 3 list, counts, escaping, and polling', () => {
@@ -786,6 +787,9 @@ describe('trajectory act in place — slice 6 reusing existing panels', () => {
   it('advances nowMs during list refreshes even when zero missions are running (KRZ-H9)', async () => {
     vi.useFakeTimers();
     vi.setSystemTime(NOW_MS);
+    // Test the list clock alone. Each poll redraws the canvas synchronously.
+    // Rendering 6,000 intervening animation frames obscures that behaviour.
+    vi.spyOn(window, 'requestAnimationFrame').mockReturnValue(1);
 
     vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(
       () =>
@@ -853,10 +857,15 @@ describe('trajectory act in place — slice 6 reusing existing panels', () => {
       }),
     ];
 
-    // Advance 100s across 10 list-poll ticks with zero running missions -> nowMs advances, craft finishes lift
+    // Commit the transition at the first poll before advancing past its end.
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(100_000);
+      await vi.advanceTimersByTimeAsync(10_000);
     });
+    expect(loadMissionsSpy).toHaveBeenCalledTimes(2);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(90_000);
+    });
+    expect(loadMissionsSpy).toHaveBeenCalledTimes(11);
     expect(
       container.querySelector('.trajectory-board-chip[data-craft-key="mission-m-landed-fresh"]'),
     ).toBeNull();

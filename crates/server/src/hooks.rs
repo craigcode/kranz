@@ -20,20 +20,14 @@ use axum::Json;
 use kranz_engine::error::EngineError;
 use kranz_engine::git_ops::GitRepo;
 use kranz_engine::hooks::{self, HooksConfig, Trigger, TriggerDraft};
-use kranz_engine::signals::proposal::{ingest_verified_signal, IngestResult};
+use kranz_engine::signals::proposal::{ingest_verified_signal_for_repo, IngestResult};
 use kranz_engine::signals::sentry::SentrySignalSource;
-use kranz_engine::signals::source::{DropReason, ReplayCache};
+use kranz_engine::signals::source::DropReason;
 use kranz_engine::signals::triage::SignalsConfig;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
-
-static SENTRY_REPLAY_CACHE: OnceLock<Mutex<ReplayCache>> = OnceLock::new();
-
-fn sentry_replay_cache() -> &'static Mutex<ReplayCache> {
-    SENTRY_REPLAY_CACHE.get_or_init(|| Mutex::new(ReplayCache::default()))
-}
+use std::sync::Arc;
 
 /// `POST /api/hooks/github` — see module docs. Always answers a JSON body;
 /// refusals are honest status codes (401 bad signature, 403 wrong repo or
@@ -135,10 +129,7 @@ pub(crate) async fn github_hook(
     let blocking_trigger = trigger.clone();
     let blocking_cfg = cfg.clone();
     let draft_outcome = tokio::task::spawn_blocking(move || {
-        if !hooks::ci_draft_allowed(&blocking_root, &blocking_trigger, &blocking_cfg) {
-            return Ok(None);
-        }
-        hooks::draft_trigger_ticket(&blocking_root, &blocking_trigger).map(Some)
+        hooks::reserve_trigger_ticket(&blocking_root, &blocking_trigger, &blocking_cfg)
     })
     .await
     .map_err(|error| ApiError::internal(format!("draft task failed: {error}")))??;
@@ -278,6 +269,7 @@ fn decision_trigger(trigger: &Trigger, outcome: &str, detail: &str) {
 /// Never drafts, queues, or executes a mission automatically; produces at most
 /// an undrafted proposal ticket with `signal-proposal: unconsented`.
 pub(crate) async fn sentry_hook(
+    axum::Extension(context): axum::Extension<Arc<crate::RepoContext>>,
     State(server): State<Arc<ServerState>>,
     headers: HeaderMap,
     body: Bytes,
@@ -306,14 +298,16 @@ pub(crate) async fn sentry_hook(
         }
     }
 
-    // Ledger verification, fsync and the process-wide locks are blocking
+    // Ledger verification, fsync and the repository locks are blocking
     // work; keep them off the async workers that serve health, approvals and
     // WebSockets.
     let result = tokio::task::spawn_blocking(move || {
-        let mut cache = sentry_replay_cache()
+        let mut cache = context
+            .sentry_replay
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        ingest_verified_signal(
+        ingest_verified_signal_for_repo(
+            context.id(),
             &repo_root,
             &source,
             &header_map,
@@ -344,6 +338,7 @@ pub(crate) async fn sentry_hook(
                 | DropReason::MissingTimestamp
                 | DropReason::InvalidTimestamp
                 | DropReason::TimestampSkew => Err(ApiError::unauthorized(reason.as_str())),
+                DropReason::RepositoryMismatch => Err(ApiError::forbidden(reason.as_str())),
                 DropReason::ReplayedDelivery => Err(ApiError::conflict(reason.as_str())),
                 DropReason::BodyTooLarge | DropReason::MalformedPayload => {
                     Err(ApiError::bad_request(reason.as_str()))

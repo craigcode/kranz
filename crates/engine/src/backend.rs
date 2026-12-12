@@ -119,8 +119,8 @@ pub struct SessionSpec {
 
 /// Normalized events surfaced from a session's output stream.
 ///
-/// `raw` always carries the full original stream-json line for transcript
-/// fidelity; the variants extract only what the engine acts on.
+/// `raw` carries the original stream-json frame for transcript fidelity.
+/// A null raw value on subsequent blocks refers to the preceding frame.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", tag = "kind")]
 pub enum AgentEvent {

@@ -256,7 +256,7 @@ fn multi_block_assistant_message_yields_multiple_events_in_order() {
     let events = parse_stream_line(&line);
     // thinking -> Other, "before tools" -> Text, "" skipped, 3 tool_use.
     assert_eq!(events.len(), 5, "events were {events:?}");
-    assert!(matches!(&events[0], AgentEvent::Other { .. }));
+    assert!(matches!(&events[0], AgentEvent::Other {raw} if raw["message"]["id"]=="msg_multi"));
     match &events[1] {
         AgentEvent::Text { text, .. } => assert_eq!(text, "before tools"),
         other => panic!("expected Text, got {other:?}"),
@@ -279,9 +279,41 @@ fn multi_block_assistant_message_yields_multiple_events_in_order() {
         AgentEvent::ToolUse { tool, summary, raw } => {
             assert_eq!(tool, "MyCustomTool");
             assert_eq!(summary, r#"{"key":"value"}"#, "compact input JSON");
-            assert_eq!(raw["message"]["id"], "msg_multi", "raw carries full line");
+            assert!(raw.is_null(), "continuation must reuse the first raw frame");
         }
         other => panic!("expected ToolUse, got {other:?}"),
+    }
+}
+
+#[test]
+fn multi_block_frames_are_scrubbed_and_written_once() {
+    use kranz_engine::runner::{LogTarget, RunSink};
+    for (kind, block) in [
+        ("assistant", json!({"type":"text","text":"one"})),
+        ("user", json!({"type":"tool_result","content":"one"})),
+    ] {
+        let line = json!({"type":kind, "message":{"content":vec![block;512]},
+            "metadata":format!("sk-ant-{}", "X".repeat(128))})
+        .to_string();
+        let events = parse_stream_line(&line);
+        assert_eq!(events.len(), 512);
+        let mut transcript = Vec::new();
+        let mut log = LogTarget::Buffer(Vec::new());
+        let mut sink = RunSink {
+            log: &mut log,
+            transcript: &mut transcript,
+        };
+        for event in &events {
+            sink.handle("run", event).unwrap();
+        }
+        let saved = String::from_utf8(transcript).unwrap();
+        assert_eq!(saved.lines().count(), 1);
+        assert!(saved.len() <= line.len() + 1);
+        assert!(saved.contains("[REDACTED]"));
+        let LogTarget::Buffer(events) = log else {
+            unreachable!()
+        };
+        assert_eq!(events.len(), 512);
     }
 }
 
@@ -1350,6 +1382,7 @@ mod sandbox_wrap {
             validator_read_deny_roots: vec![],
         };
         let resolved = ResolvedSandbox {
+            seatbelt_proxy_port: None,
             backend: SandboxBackend::Seatbelt,
             inputs,
             container: None,
@@ -1450,6 +1483,7 @@ mod sandbox_wrap {
             validator_read_deny_roots: vec![],
         };
         let resolved = ResolvedSandbox {
+            seatbelt_proxy_port: None,
             backend: SandboxBackend::Seatbelt,
             inputs,
             container: None,

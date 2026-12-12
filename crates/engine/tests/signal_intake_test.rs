@@ -220,6 +220,12 @@ fn slice_2_ledger_mac_high_water_scrubbing_and_rollback_detection() {
         SignalLedger::record_received(repo_root, "sentry", None, &oversized, None).unwrap_err();
     assert!(err.to_string().contains("256 KiB"));
 
+    let expands = format!("[{}]", vec![r#"{"cookie":0}"#; 13_000].join(","));
+    assert!(expands.len() < MAX_RAW_SIGNAL_BYTES);
+    let err = SignalLedger::record_received(repo_root, "sentry", None, expands.as_bytes(), None)
+        .unwrap_err();
+    assert!(err.to_string().contains("scrubbed signal"));
+
     // Record a Dropped entry (seq 2).
     let e2 = SignalLedger::record_dropped(repo_root, "sentry", "invalid_signature", None).unwrap();
     assert_eq!(e2.seq, 2);
@@ -296,7 +302,14 @@ fn slice_3_4_5_7_8_end_to_end_sentry_signal_triage_proposal_consent_and_metrics(
     let mut replay = ReplayCache::default();
 
     let mut project_map = BTreeMap::new();
-    project_map.insert("kranz".to_string(), "kranz".to_string());
+    project_map.insert(
+        "kranz".to_string(),
+        repo_root
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned(),
+    );
     let cfg = SignalsConfig {
         project_map,
         dedupe_window_secs: 3600,
@@ -659,4 +672,101 @@ async fn slice_9_write_back_idempotency_and_crash_recovery() {
     assert!(get_count.load(Ordering::SeqCst) >= 1);
 
     server_handle.abort();
+}
+
+#[tokio::test]
+async fn failed_consent_append_does_not_admit_a_proposal_and_retry_is_idempotent() {
+    use kranz_engine::deps::approve_reviewed_ticket;
+    use kranz_engine::queue::{self, enqueue, QueueEntry};
+    use kranz_engine::ticket::TicketState;
+    use kranz_engine::work::drain_queue_with_probe;
+
+    let tmp = init_test_repo();
+    let repo = tmp.path();
+    let slug = "signal-sample";
+    let entry = QueueEntry {
+        mission_id: "m-sample".into(),
+        ticket_slug: Some(slug.into()),
+        priority: 1,
+        seq: 0,
+    };
+    // Simulate a stale queued item that predates the admission check.
+    enqueue(repo, entry.clone()).unwrap();
+    std::fs::create_dir_all(Ticket::tickets_dir(repo)).unwrap();
+    let md = Ticket::md_path(repo, slug);
+    std::fs::write(&md, "---\nsignal: sig-sample\nsignal-proposal: unconsented\n---\n# Sample\n\n## Goal\nFix sample\n").unwrap();
+    let ledger = SignalLedger::ledger_path(repo);
+    std::fs::create_dir_all(&ledger).unwrap();
+    assert!(consent_signal_proposal(repo, slug, "operator:first", None, None).is_err());
+    assert!(Ticket::load(&md).unwrap().is_unconsented_signal_proposal());
+    std::fs::remove_dir(&ledger).unwrap();
+
+    // Even a legacy projection written before a failed append cannot authorize work.
+    Ticket::mark_signal_consented(repo, slug).unwrap();
+    assert!(Ticket::load(&md)
+        .unwrap()
+        .ensure_recorded_signal_consent(repo)
+        .is_err());
+    assert!(Scheduler::find_due_tickets(repo, Utc::now()).is_empty());
+    assert!(enqueue(repo, entry.clone()).is_err());
+
+    Ticket::record_mission(repo, slug, &entry.mission_id).unwrap();
+    Ticket::write_state(repo, slug, TicketState::Queued, None).unwrap();
+    let drain = || {
+        drain_queue_with_probe(
+            repo,
+            true,
+            |_| async { panic!("unverified signal reached execution") },
+            |_, _| panic!("unverified signal reached readiness"),
+        )
+    };
+    // A ledger I/O error must leave the work queued for recovery.
+    std::fs::create_dir(&ledger).unwrap();
+    assert!(drain().await.is_err());
+    assert!(queue::contains(repo, &entry.mission_id));
+    assert_eq!(Ticket::read_state(repo, slug), TicketState::Queued);
+    std::fs::remove_dir(&ledger).unwrap();
+
+    // Likewise if the Parked status cannot be written.
+    let status = md.with_extension("status");
+    let saved = std::fs::read(&status).unwrap();
+    std::fs::remove_file(&status).unwrap();
+    std::fs::create_dir(&status).unwrap();
+    assert!(
+        drain().await.is_err(),
+        "parking must surface a failed status write"
+    );
+    assert!(queue::contains(repo, &entry.mission_id));
+    std::fs::remove_dir(&status).unwrap();
+    std::fs::write(&status, saved).unwrap();
+
+    let report = drain().await.unwrap();
+    assert_eq!(report.parked, ["m-sample"]);
+    assert!(report.skipped.is_empty());
+    assert!(!queue::contains(repo, &entry.mission_id));
+    assert_eq!(Ticket::read_state(repo, slug), TicketState::Parked);
+    assert!(std::fs::read_to_string(&status)
+        .unwrap()
+        .contains("signal consent required"));
+    assert!(approve_reviewed_ticket(repo, slug, Some(&entry.mission_id), true).is_err());
+
+    consent_signal_proposal(repo, slug, "operator:first", None, None).unwrap();
+    let second = consent_signal_proposal(repo, slug, "operator:second", None, None).unwrap();
+    assert_eq!(second.actor, "operator:first");
+    let records = SignalLedger::read_entries(repo).unwrap();
+    assert_eq!(
+        records
+            .iter()
+            .filter(|e| matches!(e.record, SignalRecordKind::Consented { .. }))
+            .count(),
+        1
+    );
+    Ticket::load(&md)
+        .unwrap()
+        .ensure_recorded_signal_consent(repo)
+        .unwrap();
+    let approved = approve_reviewed_ticket(repo, slug, Some(&entry.mission_id), false).unwrap();
+    assert_eq!(approved.mission_id, entry.mission_id);
+    assert!(queue::contains(repo, &entry.mission_id));
+    assert_eq!(Ticket::read_state(repo, slug), TicketState::Queued);
 }

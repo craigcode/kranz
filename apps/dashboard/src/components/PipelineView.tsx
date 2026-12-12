@@ -4,7 +4,7 @@
 // selected. Every ticket is a row; every mission with no originating ticket
 // ("kranz new") is also a row, so nothing in progress is hidden.
 
-import { lazy, Suspense, useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useKranzStore } from '../lib/store';
 import { RunQueueButton } from './RunQueueButton';
 import { api } from '../lib/api';
@@ -13,7 +13,7 @@ import { visible } from '../lib/presentation';
 import { buildRows, type Row } from '../lib/pipelineRows';
 import { pipelineStage, primaryAction, parseEstimateFromPlanMd } from '../lib/pipelineStage';
 import { LENSES, filterLensRows, landedCount, type Lens } from '../lib/lensFilter';
-import { missionHash, repoHash, ticketHash } from '../lib/routes';
+import { missionHash, repoHash, repoIdFromHash, ticketHash } from '../lib/routes';
 import { OutcomesPanel } from './OutcomesPanel';
 import { FlightSurgeonPanel } from './FlightSurgeonPanel';
 import { SignalsPanel } from './SignalsPanel';
@@ -28,8 +28,6 @@ function ReviewablePlan({ missionId }: { missionId: string }) {
 
   useEffect(() => {
     let cancelled = false;
-    setMarkdown(null);
-    setError(null);
     api
       .planMd(missionId)
       .then((res) => {
@@ -132,7 +130,7 @@ export function ReviewableTicketRow({
           </a>
         )}
       </div>
-      {r.missionId !== undefined && <ReviewablePlan missionId={r.missionId} />}
+      {r.missionId !== undefined && <ReviewablePlan key={r.missionId} missionId={r.missionId} />}
     </>
   );
 }
@@ -146,9 +144,6 @@ function DeliveredReport({ missionId }: { missionId: string }) {
 
   useEffect(() => {
     let cancelled = false;
-    setReport(null);
-    setDiffStat(null);
-    setError(null);
     Promise.all([api.reportMd(missionId), api.diffStat(missionId)])
       .then(([reportRes, diffRes]) => {
         if (cancelled) return;
@@ -227,6 +222,9 @@ function DeleteMissionControl({ missionId }: { missionId: string }) {
  *  seeded with the finished mission's report as context, then routes to the
  *  new ticket's row. */
 function IterateControl({ missionId, className }: { missionId: string; className: string }) {
+  const repoId = useKranzStore((s) => s.repoId);
+  const pending = useRef<AbortController | null>(null);
+  useLayoutEffect(() => () => pending.current?.abort(), [repoId, missionId]);
   const [open, setOpen] = useState(false);
   const [direction, setDirection] = useState('');
   const [submitting, setSubmitting] = useState(false);
@@ -234,14 +232,22 @@ function IterateControl({ missionId, className }: { missionId: string; className
 
   const submit = async () => {
     const trimmed = direction.trim();
-    if (trimmed === '') return;
+    const route = window.location.hash;
+    if (trimmed === '' || repoIdFromHash(route) !== repoId || pending.current) return;
+    const controller = new AbortController();
+    pending.current = controller;
+    const scope = { repoId, signal: controller.signal };
+    const cancel = () => controller.abort();
+    const current = () => !scope.signal.aborted && route === window.location.hash;
+    window.addEventListener('hashchange', cancel);
     setSubmitting(true);
     setError(null);
     try {
       const report = await api
-        .reportMd(missionId)
+        .reportMd(missionId, scope)
         .then((res) => res.markdown)
         .catch(() => '');
+      if (!current()) return;
       const context =
         report !== ''
           ? `Follow-up on ${missionId}:\n\n${trimmed}\n\n---\n\n${report}`
@@ -251,10 +257,13 @@ function IterateControl({ missionId, className }: { missionId: string; className
         title: trimmed,
         goal: trimmed,
         context,
-      });
-      window.location.hash = ticketHash(created.slug);
+      }, scope);
+      if (current()) window.location.hash = ticketHash(created.slug);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      if (current()) setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      window.removeEventListener('hashchange', cancel);
+      pending.current = null;
       setSubmitting(false);
     }
   };
@@ -398,7 +407,7 @@ export function PipelineView({
     }
 
     if (stage === 'landed' && row.missionId !== undefined) {
-      return <IterateControl missionId={row.missionId} className="pipeline-primary-action" />;
+      return <IterateControl key={row.missionId} missionId={row.missionId} className="pipeline-primary-action" />;
     }
 
     if (stage === 'failed') {
@@ -446,7 +455,7 @@ export function PipelineView({
     }
 
     if (stage === 'delivered' && row.missionId !== undefined) {
-      return <IterateControl missionId={row.missionId} className="pipeline-secondary-action" />;
+      return <IterateControl key={row.missionId} missionId={row.missionId} className="pipeline-secondary-action" />;
     }
 
     return null;
@@ -515,10 +524,10 @@ export function PipelineView({
           {renderCleanup(r, stage)}
         </div>
         {stage === 'reviewable' && r.missionId !== undefined && (
-          <ReviewablePlan missionId={r.missionId} />
+          <ReviewablePlan key={r.missionId} missionId={r.missionId} />
         )}
         {stage === 'delivered' && r.missionId !== undefined && (
-          <DeliveredReport missionId={r.missionId} />
+          <DeliveredReport key={r.missionId} missionId={r.missionId} />
         )}
       </li>
     );

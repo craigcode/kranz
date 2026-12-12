@@ -1,4 +1,4 @@
-import type { KranzApi, MissionState, MissionSummary, RepoSummary } from './contracts'
+import type { GrantDecision, KranzApi, MissionState, MissionSummary, RepoSummary } from './contracts'
 
 const TOKEN_KEY = 'kranz-even-g2-mutation-token'
 
@@ -122,15 +122,13 @@ export class HttpKranzApi implements KranzApi {
     return this.json(`${await this.repoPrefix()}/missions/${encodeURIComponent(id)}/state`)
   }
 
-  async approveGrant(id: string, command: string): Promise<void> {
-    return this.post(`${await this.repoPrefix()}/missions/${encodeURIComponent(id)}/grant/approve`, {
-      command,
-    })
+  async approveGrant(id: string, grant: GrantDecision): Promise<void> {
+    return this.post(`${await this.repoPrefix()}/missions/${encodeURIComponent(id)}/grant/approve`, grant)
   }
 
-  async denyGrant(id: string, command: string, reason: string): Promise<void> {
+  async denyGrant(id: string, grant: GrantDecision, reason: string): Promise<void> {
     return this.post(`${await this.repoPrefix()}/missions/${encodeURIComponent(id)}/grant/deny`, {
-      command,
+      ...grant,
       reason,
     })
   }

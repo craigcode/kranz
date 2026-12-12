@@ -328,7 +328,6 @@ pub fn consent_signal_proposal(
                 "invalid traced-from-mission id '{traced}'"
             )));
         }
-        Ticket::seed_traced_from_mission(repo_root, &ticket.slug, traced)?;
         SignalLedger::append(
             repo_root,
             SignalRecordKind::Linked {
@@ -338,11 +337,11 @@ pub fn consent_signal_proposal(
                 actor: actor.to_string(),
             },
         )?;
+        Ticket::seed_traced_from_mission(repo_root, &ticket.slug, traced)?;
         confirmed_link = Some(traced.to_string());
     }
 
-    Ticket::mark_signal_consented(repo_root, &ticket.slug)?;
-    SignalLedger::append(
+    let receipt = SignalLedger::append(
         repo_root,
         SignalRecordKind::Consented {
             signal_id: signal_id.clone(),
@@ -351,6 +350,12 @@ pub fn consent_signal_proposal(
             mission_id: mission_id.map(str::to_string),
         },
     )?;
+
+    let actor = receipt
+        .record
+        .consent_actor(&signal_id, &ticket.slug)
+        .ok_or_else(|| EngineError::InvalidState("invalid signal consent receipt".into()))?;
+    Ticket::mark_signal_consented(repo_root, &ticket.slug)?;
 
     Ok(ConsentResult {
         signal_id,
@@ -387,12 +392,41 @@ fn resolve_signal_ticket(repo_root: &Path, slug_or_signal_id: &str) -> Result<Ti
 /// Full deterministic intake pipeline for a monitoring [`SignalSource`]:
 /// 1. Verify signature, size cap, timestamp skew, and replay cache. A failure
 ///    is returned as `Dropped` and never written to the ledger.
-/// 2. Persist scrubbed raw payload and `Received` ledger record.
-/// 3. Normalise and validate fields against strict allowlists.
+/// 2. Normalise and match the project against the receiving repository.
+/// 3. Persist scrubbed raw payload and `Received` ledger record.
 /// 4. Triage deterministically (`Proposed`, `Parked`, or `NotACodeChange`).
 /// 5. If `Proposed`, write/update an undrafted proposal ticket with
 ///    `signal-proposal: unconsented`. Never drafts, queues, or spawns a process.
 pub fn ingest_verified_signal<S: SignalSource>(
+    repo_root: &Path,
+    source: &S,
+    headers: &BTreeMap<String, String>,
+    body: &[u8],
+    config: &SignalsConfig,
+    now: DateTime<Utc>,
+    replay_cache: &mut ReplayCache,
+) -> Result<IngestResult> {
+    let repo_id = repo_root
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    ingest_verified_signal_for_repo(
+        repo_id,
+        repo_root,
+        source,
+        headers,
+        body,
+        config,
+        now,
+        replay_cache,
+    )
+}
+
+/// The hosting catalog can assign an id different from the checkout's
+/// directory name. Only the id assigned to this authenticated route counts.
+#[allow(clippy::too_many_arguments)]
+pub fn ingest_verified_signal_for_repo<S: SignalSource>(
+    repo_id: &str,
     repo_root: &Path,
     source: &S,
     headers: &BTreeMap<String, String>,
@@ -424,6 +458,18 @@ pub fn ingest_verified_signal<S: SignalSource>(
             });
         }
     };
+
+    // Unknown projects follow the documented park path. Known projects
+    // must never leave even a raw payload in a different repository.
+    if config
+        .project_map
+        .get(&normalised.project)
+        .is_some_and(|target| target.is_empty() || target != repo_id)
+    {
+        return Ok(IngestResult::Dropped {
+            reason: DropReason::RepositoryMismatch,
+        });
+    }
 
     let (received_entry, _raw_sha) = SignalLedger::record_received(
         repo_root,

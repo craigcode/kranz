@@ -11,28 +11,29 @@
 // `question.answered` and the reducer routes it into the mission's
 // user-message consult.
 
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import { api } from '../lib/api';
 import { pendingQuestions } from '../lib/pendingAsks';
 import { visible } from '../lib/presentation';
 import { useKranzStore } from '../lib/store';
-import type { PendingQuestion } from '../lib/types';
+import type { MissionState, PendingQuestion } from '../lib/types';
 
 export function QuestionRequestPanel({ onActed }: { onActed?: () => void } = {}) {
   const state = useKranzStore((s) => s.state);
   const missionId = useKranzStore((s) => s.missionId);
+  if (!state) return null;
+  return <Questions key={missionId} state={state} onActed={onActed} />;
+}
+
+function Questions({ state, onActed }: { state: MissionState; onActed?: () => void }) {
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [freeText, setFreeText] = useState<Record<string, string>>({});
 
-  useEffect(() => {
-    setFreeText({});
-  }, [missionId]);
-
-  const mission = state?.mission ?? null;
+  const mission = state.mission;
   const questions = pendingQuestions(state);
 
-  if (mission === null || questions.length === 0) return null;
+  if (questions.length === 0) return null;
 
   const answer = async (question: PendingQuestion, text: string, option?: number) => {
     setBusy(question.questionId);

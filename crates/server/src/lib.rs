@@ -554,6 +554,7 @@ fn repo_context_router(
         bind_is_loopback,
     });
     repo_api_routes(gate)
+        .layer(axum::Extension(context))
         .layer(axum::Extension(reads))
         .with_state(state)
 }

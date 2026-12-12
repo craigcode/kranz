@@ -14,6 +14,10 @@ function defaultExpiry(): string {
 
 export function StandardsPanel() {
   const missionId = useKranzStore((state) => state.missionId);
+  return missionId === null ? null : <MissionStandards key={missionId} missionId={missionId} />;
+}
+
+function MissionStandards({ missionId }: { missionId: string }) {
   const lastSeq = useKranzStore((state) => state.state?.lastSeq ?? 0);
   const [view, setView] = useState<MissionStandardsView | null>(null);
   const [selected, setSelected] = useState<StandardsWaiverCandidate | null>(null);
@@ -23,33 +27,21 @@ export function StandardsPanel() {
   const [error, setError] = useState<string | null>(null);
   const [recorded, setRecorded] = useState<string | null>(null);
 
-  const refresh = useCallback(async () => {
-    if (missionId === null) return;
-    const next = await api.standards(missionId);
-    setView(next);
-  }, [missionId]);
-
+  const [refreshCount, setRefreshCount] = useState(0);
   useEffect(() => {
-    setView(null);
-    setSelected(null);
-    setError(null);
-    setRecorded(null);
-    setReason('');
-    setExpires(defaultExpiry());
-    void refresh().catch(() => setView({}));
-  }, [refresh]);
-
-  useEffect(() => {
-    if (lastSeq === 0) return;
-    void refresh().catch(() => undefined);
-  }, [lastSeq, refresh]);
+    let cancelled = false;
+    void api.standards(missionId)
+      .then((next) => { if (!cancelled) setView(next); })
+      .catch(() => { /* Retain the latest complete projection. */ });
+    return () => { cancelled = true; };
+  }, [missionId, lastSeq, refreshCount]);
 
   const rows = view?.coverage?.rules ?? [];
   const counts = new Map<string, number>();
   for (const row of rows) counts.set(row.disposition, (counts.get(row.disposition) ?? 0) + 1);
 
   const approveWaiver = useCallback(async () => {
-    if (missionId === null || selected === null) return;
+    if (selected === null) return;
     if (reason.trim() === '' || expires === '') {
       setError('Reason and expiry are required.');
       return;
@@ -70,13 +62,13 @@ export function StandardsPanel() {
       );
       setSelected(null);
       setReason('');
-      await refresh();
+      setRefreshCount((count) => count + 1);
     } catch (cause: unknown) {
       setError(cause instanceof ApiError ? cause.message : String(cause));
     } finally {
       setSubmitting(false);
     }
-  }, [expires, missionId, reason, refresh, selected]);
+  }, [expires, missionId, reason, selected]);
 
   if (view === null || (view.manifest === undefined && view.coverage === undefined)) return null;
 

@@ -218,6 +218,7 @@ impl Fixture {
             env: Default::default(),
             hook_status: None,
             sandbox: Some(crate::sandbox::ResolvedSandbox {
+                seatbelt_proxy_port: None,
                 backend: crate::sandbox::SandboxBackend::Container,
                 inputs: crate::sandbox::SandboxInputs {
                     enforce: SandboxEnforce::FsNet,

@@ -142,6 +142,9 @@ pub fn platform_support(enforce: crate::types::SandboxEnforce, target_os: &str) 
 /// A resolved, enforced sandbox for one session.
 #[derive(Debug, Clone)]
 pub struct ResolvedSandbox {
+    /// Assigned only after binding this run's listener. Never infer grants
+    /// from environment variables supplied to a child.
+    pub seatbelt_proxy_port: Option<u16>,
     pub backend: SandboxBackend,
     pub inputs: SandboxInputs,
     /// Container runtime + image; `Some` iff `backend == Container`.
@@ -289,6 +292,7 @@ fn resolve_for_session_target(
         ),
         SandboxDecision::Enforce(backend) => (
             Some(ResolvedSandbox {
+                seatbelt_proxy_port: None,
                 backend,
                 inputs: build_inputs(role_sandbox, session_cwd, mission_dir),
                 container: None,
@@ -390,6 +394,7 @@ fn resolve_container_target(
     }
     (
         Some(ResolvedSandbox {
+            seatbelt_proxy_port: None,
             backend: SandboxBackend::Container,
             inputs,
             container: Some(crate::sandbox_container::ContainerSpec {
@@ -656,6 +661,7 @@ fn resolve_validator_containment_target(
         }
         SandboxDecision::Enforce(backend_kind) => Ok(ValidatorContainment {
             sandbox: Some(ResolvedSandbox {
+                seatbelt_proxy_port: None,
                 backend: backend_kind,
                 inputs: SandboxInputs {
                     // The fs tier: write containment with network intact
@@ -1869,30 +1875,41 @@ pub(crate) struct ValidatorReadDenyEntry {
 /// adversarial audit, L1). When the validator snapshot lies outside
 /// `<root>/.kranz`, `<root>/.kranz` is denied along with the rest of the
 /// real checkout.
-pub(crate) fn validator_read_deny_entries(inputs: &SandboxInputs) -> Vec<ValidatorReadDenyEntry> {
+pub(crate) fn validator_read_deny_entries(
+    inputs: &SandboxInputs,
+) -> crate::error::Result<Vec<ValidatorReadDenyEntry>> {
+    let refusal = |path: &Path, error: std::io::Error| {
+        crate::error::EngineError::Backend(format!(
+            "cannot construct mandatory validator read restrictions for {}: {error}",
+            path.display()
+        ))
+    };
     let mut entries = std::collections::BTreeSet::new();
     let session_cwd = absolutize(&inputs.session_cwd);
     for root in &inputs.validator_read_deny_roots {
-        let Ok(read_dir) = std::fs::read_dir(root) else {
-            continue;
-        };
+        // The roots are the active and primary checkouts. Neither is
+        // optional, even if one disappears between resolution and spawn.
+        let read_dir = std::fs::read_dir(root).map_err(|e| refusal(root, e))?;
         let kranz_carved_out = session_cwd.starts_with(absolutize(&root.join(".kranz")));
-        for entry in read_dir.flatten() {
+        for entry in read_dir {
+            let entry = entry.map_err(|e| refusal(root, e))?;
             let name = entry.file_name();
-            let name_str = name.to_string_lossy();
-            if name_str == ".git" || (name_str == ".kranz" && kranz_carved_out) {
+            if name == ".git" || (name == ".kranz" && kranz_carved_out) {
                 continue;
             }
             let path = entry.path();
-            let Ok(metadata) = std::fs::metadata(&path) else {
-                continue;
-            };
+            let metadata = std::fs::metadata(&path).map_err(|e| refusal(&path, e))?;
             let is_dir = metadata.is_dir();
+            let canonical = std::fs::canonicalize(&path).map_err(|e| refusal(&path, e))?;
+            if path.to_str().is_none() || canonical.to_str().is_none() {
+                return Err(crate::error::EngineError::Backend(
+                    "cannot represent a mandatory validator read restriction as UTF-8".into(),
+                ));
+            }
             entries.insert(ValidatorReadDenyEntry {
                 path: path.clone(),
                 is_dir,
             });
-            let canonical = absolutize(&path);
             if canonical != path {
                 entries.insert(ValidatorReadDenyEntry {
                     path: canonical,
@@ -1901,7 +1918,7 @@ pub(crate) fn validator_read_deny_entries(inputs: &SandboxInputs) -> Vec<Validat
             }
         }
     }
-    entries.into_iter().collect()
+    Ok(entries.into_iter().collect())
 }
 
 /// Default Anthropic egress plus mission-configured additions, trimmed and
@@ -1929,7 +1946,7 @@ pub fn effective_egress(configured: &[String]) -> Vec<String> {
 /// root and the mission dir sits under it). `fs` allows network — the profile wraps the agent
 /// binary itself, so denying egress bricks Anthropic/API sessions; write
 /// containment is the fs-tier promise. `fs+net` restricts outbound TCP to
-/// loopback: Seatbelt rejects hostname egress rules (`host must be * or
+/// the bound proxy port only (offline when absent). Seatbelt rejects hostname egress rules (`host must be * or
 /// localhost`), so the per-host allowlist is enforced by the run's egress
 /// proxy (`crate::egress_proxy`) — the only reachable way out. The
 /// operator's real Cargo registry/git caches carry an explicit write deny
@@ -1954,6 +1971,15 @@ pub fn effective_egress(configured: &[String]) -> Vec<String> {
 /// also keeps `/dev/null` writable: shells, Git, and agent tool runners use
 /// it for ordinary redirects even outside validator sessions.
 pub fn generate_profile(inputs: &SandboxInputs) -> String {
+    // The infallible preview API must never yield partial permissions.
+    // Live sessions use the fallible builder for a diagnostic before spawn.
+    try_generate_profile(inputs, None).unwrap_or_else(|_| "(version 1)\n(deny default)\n".into())
+}
+
+pub(crate) fn try_generate_profile(
+    inputs: &SandboxInputs,
+    proxy_port: Option<u16>,
+) -> crate::error::Result<String> {
     let write_paths = write_allowlist(inputs);
 
     let mut profile = String::new();
@@ -2008,7 +2034,7 @@ pub fn generate_profile(inputs: &SandboxInputs) -> String {
     // under the snapshot (probed 2026-08-04). The root's directory LISTING
     // stays visible (names, never contents) — the same posture the bwrap
     // side is limited to anyway.
-    let validator_denies = validator_read_deny_entries(inputs);
+    let validator_denies = validator_read_deny_entries(inputs)?;
     if !validator_denies.is_empty() {
         let mut subpaths = std::collections::BTreeSet::new();
         let mut literals = std::collections::BTreeSet::new();
@@ -2038,11 +2064,13 @@ pub fn generate_profile(inputs: &SandboxInputs) -> String {
     profile.push('\n');
     match inputs.enforce {
         crate::types::SandboxEnforce::FsNet => {
-            // Loopback-only egress: the session's proxy hops (CONNECT to
-            // 127.0.0.1) are legal, and every non-localhost destination is
-            // denied here at the kernel boundary — the egress proxy is the
-            // only way out and applies the hostname allowlist.
-            profile.push_str("(allow network-outbound (remote tcp \"localhost:*\"))\n");
+            // Gates have no proxy. A run may only connect to the port
+            // already bound by its own proxy, never another session's.
+            if let Some(port) = proxy_port.filter(|port| *port != 0) {
+                profile.push_str(&format!(
+                    "(allow network-outbound (remote tcp \"localhost:{port}\"))\n"
+                ));
+            }
         }
         // `fs` (and Off) must allow network: this profile wraps the agent
         // binary, so `deny network*` bricks API egress. Egress restriction
@@ -2298,7 +2326,7 @@ pub fn generate_profile(inputs: &SandboxInputs) -> String {
         profile.push_str(")\n");
     }
 
-    profile
+    Ok(profile)
 }
 
 /// What a host path is, for [`control_socket_masks`]: its link-resolved form
@@ -2710,7 +2738,7 @@ pub fn bubblewrap_args(
     // denied entry — the carve-outs (`.git`, `.kranz`) were never in the
     // set, so the snapshot and the shared git dir stay as their binds left
     // them.
-    for entry in validator_read_deny_entries(inputs) {
+    for entry in validator_read_deny_entries(inputs)? {
         let display = entry.path.display().to_string();
         if entry.is_dir {
             out.push("--tmpfs".to_string());
@@ -4396,13 +4424,15 @@ mod tests {
         inputs.enforce = crate::types::SandboxEnforce::FsNet;
         inputs.egress = vec!["crates.io:443".into(), "api.anthropic.com:443".into()];
 
-        let profile = generate_profile(&inputs);
+        let profile = try_generate_profile(&inputs, Some(42001)).unwrap();
+        assert!(!generate_profile(&inputs).contains("(remote tcp"));
+        assert!(!profile.contains("localhost:*"));
 
         // Seatbelt rejects hostname egress rules, so the profile cuts outbound
         // TCP to loopback only; the per-host allowlist (including the
         // configured entries above) is the egress proxy's job, not the SBPL's.
         assert!(!profile.contains("(allow network*)"));
-        assert!(profile.contains("(allow network-outbound (remote tcp \"localhost:*\"))"));
+        assert!(profile.contains("(allow network-outbound (remote tcp \"localhost:42001\"))"));
         assert!(
             !profile.contains("crates.io") && !profile.contains("anthropic.com"),
             "no per-host egress rules in the profile:\n{profile}"
@@ -5420,8 +5450,8 @@ mod tests {
         assert_eq!(resolved.backend, SandboxBackend::Seatbelt);
         let profile = generate_profile(&resolved.inputs);
         assert!(
-            profile.contains("(allow network-outbound (remote tcp \"localhost:*\"))"),
-            "fs+net profile must restrict egress to loopback so only the egress proxy is reachable:\n{profile}"
+            !profile.contains("(remote tcp"),
+            "fs+net profile must stay offline until the proxy is bound:\n{profile}"
         );
     }
 
@@ -5833,9 +5863,37 @@ mod tests {
         let mut inputs = inputs(session.path(), mission.path(), tmp.path(), vec![]);
         inputs.enforce = crate::types::SandboxEnforce::FsNet;
 
-        // The fs+net profile (loopback-only egress) must be ACCEPTED by
+        // The fs+net profile (single-port loopback) must be ACCEPTED by
         // sandbox-exec — unlike the hostname-rule shape Seatbelt rejects with
         // "host must be * or localhost" — or fs+net sessions could not run.
+        let listeners = [(); 3].map(|_| std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap());
+        let ports = listeners
+            .each_ref()
+            .map(|listener| listener.local_addr().unwrap().port());
+        for assigned in &ports[..2] {
+            let profile = try_generate_profile(&inputs, Some(*assigned)).unwrap();
+            for port in ports {
+                let probe = Command::new("sandbox-exec")
+                    .args([
+                        "-p",
+                        &profile,
+                        "/usr/bin/nc",
+                        "-z",
+                        "-w",
+                        "1",
+                        "127.0.0.1",
+                        &port.to_string(),
+                    ])
+                    .output()
+                    .unwrap();
+                assert_eq!(
+                    probe.status.success(),
+                    *assigned == port,
+                    "proxy port {assigned}, destination {port}: {}",
+                    String::from_utf8_lossy(&probe.stderr)
+                );
+            }
+        }
         let profile = generate_profile(&inputs);
         let profile_dir = tempfile::tempdir().unwrap();
         let profile_path = write_profile_file(profile_dir.path(), &profile).unwrap();
@@ -6425,6 +6483,27 @@ mod tests {
         }
     }
 
+    #[test]
+    fn validator_containment_refuses_incomplete_masks() {
+        let (_dir, root, snapshot, mission) = validator_containment_fixture();
+        let scratch = tempfile::tempdir().unwrap();
+        let mut inputs = validator_containment_inputs(&root, &snapshot, &mission, scratch.path());
+        let assert_refused = |inputs: &SandboxInputs| {
+            assert!(try_generate_profile(inputs, None).is_err());
+            assert!(!generate_profile(inputs).contains("(allow"));
+            assert!(bubblewrap_args(inputs, Path::new("/bin/sh"), &[]).is_err());
+        };
+        inputs.validator_read_deny_roots.push(root.join("missing"));
+        assert_refused(&inputs);
+        inputs.validator_read_deny_roots.pop();
+        #[cfg(unix)]
+        {
+            // A symlink loop makes metadata fail after listing succeeds.
+            std::os::unix::fs::symlink("loop", root.join("loop")).unwrap();
+            assert_refused(&inputs);
+        }
+    }
+
     /// The read-deny set covers the whole source tree — dirs classified as
     /// dirs, files as files, raw AND canonical forms — and NEVER names the
     /// `.git`/`.kranz` carve-outs.
@@ -6433,7 +6512,7 @@ mod tests {
         let (_dir, root, snapshot, mission) = validator_containment_fixture();
         let scratch = tempfile::tempdir().unwrap();
         let inputs = validator_containment_inputs(&root, &snapshot, &mission, scratch.path());
-        let entries = validator_read_deny_entries(&inputs);
+        let entries = validator_read_deny_entries(&inputs).unwrap();
 
         for base in [root.clone(), absolutize(&root)] {
             let src = base.join("src");
@@ -7544,7 +7623,7 @@ mod tests {
             egress: Vec::new(),
             validator_read_deny_roots: vec![root.clone()],
         };
-        let inside_entries = validator_read_deny_entries(&inside_inputs);
+        let inside_entries = validator_read_deny_entries(&inside_inputs).unwrap();
         assert!(
             !inside_entries.iter().any(|e| e.path == root.join(".kranz")),
             ".kranz must stay carved out when session_cwd is inside <root>/.kranz"
@@ -7559,7 +7638,7 @@ mod tests {
             egress: Vec::new(),
             validator_read_deny_roots: vec![root.clone()],
         };
-        let outside_entries = validator_read_deny_entries(&outside_inputs);
+        let outside_entries = validator_read_deny_entries(&outside_inputs).unwrap();
         assert!(
             outside_entries.contains(&ValidatorReadDenyEntry {
                 path: root.join(".kranz"),

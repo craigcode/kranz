@@ -98,6 +98,45 @@ impl DockerEvaluator {
         self.pinned_endpoint = Some(endpoint.to_string());
     }
 
+    // Freeze the selected daemon before create. A local socket is pinned
+    // directly. For a remote context preserve the named context's TLS/SSH
+    // material and never follow a later change of the default context.
+    async fn freeze_context(&mut self) -> Result<(), String> {
+        let explicit = self
+            .env
+            .get("DOCKER_HOST")
+            .filter(|s| !s.is_empty())
+            .cloned();
+        let endpoint = if let Some(host) =
+            explicit.filter(|_| self.env.get("DOCKER_CONTEXT").is_none_or(String::is_empty))
+        {
+            host
+        } else {
+            let inspect = self.control(&["context".into(), "inspect".into()]).await?;
+            let error = "cannot pin the Docker context";
+            if inspect.code != Some(0) {
+                return Err(error.into());
+            }
+            let data: serde_json::Value =
+                serde_json::from_slice(&inspect.stdout).map_err(|_| error)?;
+            let selected = data.get(0).ok_or(error)?;
+            let name = selected["Name"]
+                .as_str()
+                .filter(|v| !v.is_empty())
+                .ok_or(error)?;
+            self.env.insert("DOCKER_CONTEXT".into(), name.into());
+            selected["Endpoints"]["docker"]["Host"]
+                .as_str()
+                .filter(|v| !v.is_empty())
+                .ok_or(error)?
+                .to_owned()
+        };
+        if endpoint.starts_with("unix:///") {
+            self.pin_local_endpoint(&endpoint);
+        }
+        Ok(())
+    }
+
     pub(crate) fn pinned_endpoint(&self) -> Option<&str> {
         self.pinned_endpoint.as_deref()
     }
@@ -481,7 +520,7 @@ async fn remove_owned_gate_container(
         }
         for id in ids {
             if expected_id.is_some_and(|expected| expected != id) {
-                return Err("evaluator container ID differs from creation receipt".into());
+                return Err("container ID differs from creation receipt".into());
             }
             let _ = client.control(&["rm".into(), "--force".into(), id]).await?;
         }
@@ -500,7 +539,7 @@ async fn remove_owned_gate_container(
     .map_err(|_| "container cleanup could not be confirmed".to_string())?
 }
 
-struct ContainerGuard {
+pub(crate) struct ContainerGuard {
     client: DockerEvaluator,
     owner: String,
     name: String,
@@ -509,7 +548,99 @@ struct ContainerGuard {
     creation_finished: bool,
 }
 impl ContainerGuard {
-    async fn remove(&mut self) -> Result<(), String> {
+    /// Native agent clients can disappear independently of their daemon
+    /// guest. Create first and start only by the confirmed immutable ID.
+    /// Cancellation during create can leave a stopped container, never a
+    /// running worker. The same guard owns explicit and Drop cleanup.
+    pub(crate) async fn prepare_native(
+        inputs: &crate::sandbox::SandboxInputs,
+        spec: &crate::sandbox_container::ContainerSpec,
+        args: Vec<String>,
+    ) -> Result<(Self, tokio::process::Command), String> {
+        let (guard, args) = Self::prepare_owned(inputs, spec, args, None).await?;
+        let command = guard.client.attached_command(&args);
+        Ok((guard, command))
+    }
+
+    pub(crate) fn launch_context(&self) -> (&Path, &HashMap<String, String>) {
+        (&self.client.program, &self.client.env)
+    }
+
+    pub(crate) async fn prepare_owned(
+        inputs: &crate::sandbox::SandboxInputs,
+        spec: &crate::sandbox_container::ContainerSpec,
+        mut args: Vec<String>,
+        payload: Option<&HashMap<String, String>>,
+    ) -> Result<(Self, Vec<String>), String> {
+        let program = crate::acp_container::trusted_control_program(inputs, spec.runtime.binary())
+            .map_err(|e| e.to_string())?;
+        let mut client = DockerEvaluator {
+            program,
+            env: spec.runtime.client_env(),
+            pinned_endpoint: None,
+        };
+        if spec.runtime == crate::sandbox_container::ContainerRuntime::Docker {
+            client.freeze_context().await?;
+        }
+        let owner = uuid::Uuid::new_v4().simple().to_string();
+        let name = spec
+            .name
+            .clone()
+            .unwrap_or_else(|| format!("kranz-agent-{owner}"));
+        if args.first().map(String::as_str) != Some("run") {
+            return Err("invalid container launch plan".into());
+        }
+        args[0] = "create".into();
+        args.splice(
+            1..1,
+            ["--label".into(), format!("{GATE_OWNER_LABEL}={owner}")],
+        );
+        if spec.name.is_none() {
+            args.splice(1..1, ["--name".into(), name.clone()]);
+        }
+        let mut guard = Self {
+            client,
+            owner,
+            name,
+            id: None,
+            armed: true,
+            creation_finished: false,
+        };
+        let mut create_client = guard.client.clone();
+        if let Some(payload) = payload {
+            crate::sandbox_container::add_gate_payload(&mut create_client.env, payload);
+        }
+        let create = create_client
+            .bounded_control(&args, Duration::from_secs(90), &AtomicBool::new(false))
+            .await?;
+        let id = std::str::from_utf8(&create.stdout)
+            .map_err(|_| "invalid container ID")?
+            .trim()
+            .to_owned();
+        if create.code != Some(0) || !full_id(&id) {
+            return Err("could not create the container".into());
+        }
+        guard.id = Some(id.clone());
+        guard.creation_finished = true;
+        if owned_gate_ids(&guard.client, &guard.owner)
+            .await?
+            .as_slice()
+            != std::slice::from_ref(&id)
+        {
+            return Err("container ownership could not be confirmed".into());
+        }
+        Ok((
+            guard,
+            vec![
+                "start".into(),
+                "--attach".into(),
+                "--interactive".into(),
+                id,
+            ],
+        ))
+    }
+
+    pub(crate) async fn remove(&mut self) -> Result<(), String> {
         remove_owned_gate_container(
             &self.client,
             &self.owner,

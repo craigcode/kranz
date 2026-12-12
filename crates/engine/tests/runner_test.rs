@@ -2263,6 +2263,7 @@ fn fs_net_sandbox(
     dir: &std::path::Path,
 ) -> ResolvedSandbox {
     ResolvedSandbox {
+        seatbelt_proxy_port: None,
         backend,
         inputs: SandboxInputs {
             enforce: SandboxEnforce::FsNet,

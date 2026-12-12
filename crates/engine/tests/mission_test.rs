@@ -5941,6 +5941,21 @@ async fn harness_fault_product_finding_beside_passing_command_creates_fix_featur
 
 #[tokio::test(flavor = "multi_thread")]
 async fn harness_fault_trigger1_cannot_start_blocks_milestone_without_fix_features() {
+    assert_command_fault_blocks(json!([{
+        "subject": "a-1",
+        "severity": "major",
+        "evidence": "could not run the assertion command",
+        "suggestedFix": ""
+    }]))
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn command_fault_blocks_even_when_validator_reports_no_findings() {
+    assert_command_fault_blocks(json!([])).await;
+}
+
+async fn assert_command_fault_blocks(finding: serde_json::Value) {
     if !setup() {
         return;
     }
@@ -5962,13 +5977,6 @@ async fn harness_fault_trigger1_cannot_start_blocks_milestone_without_fix_featur
         timeout_secs: None,
         pty_script: None,
     }];
-
-    let finding = json!([{
-        "subject": "a-1",
-        "severity": "major",
-        "evidence": "could not run the assertion command",
-        "suggestedFix": ""
-    }]);
 
     // The harness fault is detected and the round blocks BEFORE the
     // conversion turn is ever reached (orchestrator.rs: the
@@ -14113,6 +14121,16 @@ async fn feature_range_scan_respawn_after_rewording_completes() {
         engine.state().mission.milestones[0].features[0].status,
         FeatureStatus::Complete
     );
+
+    // Local repair clears the work-in-progress finding, but the original
+    // commit is still reachable. Merge and publication must refuse it.
+    let mission = &engine.state().mission;
+    let git = GitRepo::open(&root).unwrap();
+    let tip = git.branch_tip(&mission.mission_branch).unwrap();
+    assert!(git
+        .secret_scan_range_refusal(mission.base_sha.as_deref().unwrap(), &tip)
+        .unwrap()
+        .is_some());
 
     let fingerprint = leaked_secret_fingerprint();
     let specs: Vec<_> = backend

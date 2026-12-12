@@ -637,21 +637,18 @@ impl MissionEngine {
         let paths = MissionPaths::new(&repo_root, mission_id);
         write_kranz_gitignore(&paths)?;
 
-        let events = EventLog::read_events(&paths.events_file())?;
-        // Rollback check BEFORE the fold (audit 2026-09-01 H6). Truncating
-        // `events.jsonl` at a line boundary leaves a perfectly valid log:
-        // contiguous seqs, matching mission ids, intact hash chain. What it
-        // does is roll the mission back past a `grant.denied`, a
-        // `milestone.failed`, or a `validation.finding` — and resume used to
-        // fold the shortened file as truth and then OVERWRITE `state.json`
-        // with the result, destroying the only other copy of the high-water
-        // mark. `state.json` is repo-writable too, so this is a detector, not
-        // a boundary: an attacker who truncates the log must now also match
-        // the snapshot, and the honest name for that is "harder", not
-        // "impossible".
-        crate::event_log::check_no_rollback(&paths, &events)?;
-        let state = reducer::fold(&events)?;
+        // Use the pre-lock read only for acquisition settings. Another
+        // owner may finish between this read and the writer handoff.
+        let state = reducer::fold(&crate::event_log::read_events_checked(&paths)?)?;
+        let log = EventLog::acquire(
+            &paths,
+            mission_id,
+            Duration::from_millis(state.config.event_stream_throttle_ms),
+            force,
+        )?;
 
+        let events = crate::event_log::read_events_checked(&paths)?;
+        let state = reducer::fold(&events)?;
         // The most recent orchestrator session's sdk id (events are in seq
         // order, so the last matching worker.spawned wins).
         let orch_session_id = events.iter().rev().find_map(|e| match &e.kind {
@@ -662,13 +659,6 @@ impl MissionEngine {
             } => Some(sdk_session_id.clone()),
             _ => None,
         });
-
-        let log = EventLog::acquire(
-            &paths,
-            mission_id,
-            Duration::from_millis(state.config.event_stream_throttle_ms),
-            force,
-        )?;
 
         // Reap per-feature worktrees/branches orphaned by a crash mid parallel
         // batch (M3). Any `kranz/wt/<mission>/*` worktree or branch exists only
@@ -4425,13 +4415,12 @@ impl MissionEngine {
             // only scans the engine's dirty-tree checkpoint commit), and the
             // only other whole-range scan runs at merge or push — long after
             // this judgement turn. Scan the feature's NET diff from its
-            // stable recorded base (so a later rewording commit clears an
-            // earlier finding, same as merge) against the allowlist pinned
-            // at plan approval (never the mission's own in-range edits to
-            // it). This is a deterministic engine decision, not a model
-            // judgement turn.
+            // stable recorded base against the approval-pinned allowlist.
+            // A follow-up commit can clear this local feedback check.
+            // Merge, PR handoff and push still refuse the original commit
+            // if the finding remains anywhere in the published history.
             let base_sha = self.state.mission.base_sha.clone();
-            match self.active_repo().secret_scan_range(
+            match self.active_repo().secret_scan_feature_diff(
                 base_sha.as_deref(),
                 &feature_base_sha,
                 "HEAD",
@@ -4471,7 +4460,8 @@ impl MissionEngine {
                              judged against the secret allowlist pinned at plan approval:\n\
                              {rendered}\n\
                              Remove or reword each flagged line in a NEW commit. Editing \
-                             .kranz/secret-allowlist inside the mission waives nothing.",
+                             .kranz/secret-allowlist inside the mission waives nothing. \
+                             Delivery still requires separate review of the original history.",
                             findings.len()
                         ));
                         continue;
@@ -7386,32 +7376,6 @@ impl MissionEngine {
             })?;
         }
 
-        if findings.is_empty() {
-            if !self.check_completion_review(Some(&milestone_id))? {
-                return Ok(());
-            }
-            if !box_future(|| self.external_completion_checks(Some(mi))).await? {
-                return Ok(());
-            }
-            let (tag, tag_commit, retagged_from, stale_tag) =
-                self.tag_milestone(&milestone_id).event_fields();
-            // Structured human questions (ticket
-            // structured-human-question-events): asks scoped to this
-            // milestone are moot once it completes — clear them out of the
-            // pending-decision projection.
-            self.clear_open_questions("milestone completed", |q| {
-                q.milestone_id.as_deref() == Some(milestone_id.as_str())
-            })?;
-            self.emit(EventKind::MilestoneCompleted {
-                milestone_id,
-                tag,
-                tag_commit,
-                retagged_from,
-                stale_tag,
-            })?;
-            return Ok(());
-        }
-
         // Harness-fault triggers (feature f-1-2): a failing DUE command
         // assertion that could not start, was shell-rejected, or fails with
         // the same failure digest after a fix cycle meant to address it is
@@ -7454,6 +7418,32 @@ impl MissionEngine {
                 })?;
                 return Ok(());
             }
+        }
+
+        if findings.is_empty() {
+            if !self.check_completion_review(Some(&milestone_id))? {
+                return Ok(());
+            }
+            if !box_future(|| self.external_completion_checks(Some(mi))).await? {
+                return Ok(());
+            }
+            let (tag, tag_commit, retagged_from, stale_tag) =
+                self.tag_milestone(&milestone_id).event_fields();
+            // Structured human questions (ticket
+            // structured-human-question-events): asks scoped to this
+            // milestone are moot once it completes — clear them out of the
+            // pending-decision projection.
+            self.clear_open_questions("milestone completed", |q| {
+                q.milestone_id.as_deref() == Some(milestone_id.as_str())
+            })?;
+            self.emit(EventKind::MilestoneCompleted {
+                milestone_id,
+                tag,
+                tag_commit,
+                retagged_from,
+                stale_tag,
+            })?;
+            return Ok(());
         }
 
         // The conversion turn runs even with the fix-cycle cap exhausted:

@@ -843,6 +843,8 @@ jobs:
       - run: python3 scripts/check-desktop-backports.py
       - run: cargo audit --deny warnings
         working-directory: apps/dashboard/src-tauri
+      - run: cargo audit --deny warnings --file security-tests/Cargo.lock
+        working-directory: apps/dashboard/src-tauri
       - run: cargo audit --deny unsound
 
   tauri-linux-security:

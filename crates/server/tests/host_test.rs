@@ -1525,9 +1525,7 @@ async fn grant_routes_accept_matching_superseded_grant_fields() {
     ));
 }
 
-/// A legacy body naming only `command` (no `kind`/`requestSeq`) keeps
-/// today's behaviour: it still queues, so the CLI and the Even G2 client
-/// keep working.
+/// Preserve compatibility with older clients that sent only `command`.
 #[tokio::test]
 async fn grant_routes_legacy_body_without_superseded_grant_fields_still_queues() {
     let tmp = tempfile::tempdir().unwrap();
@@ -2127,7 +2125,9 @@ async fn queue_drain_route_runs_a_queued_mission_to_complete() {
         worker_pass(),
         orch_run,
     ]));
-    let app = hosted_app(&root, backend);
+    let host = kranz_server::MissionHost::with_backend(root.clone(), backend)
+        .with_disk_probe(|_| kranz_engine::disk_preflight::DiskPreflight::Sufficient);
+    let app = kranz_server::router_with_host(host, None, authority(TOKEN));
 
     let (status, body) = post_json(
         &app,

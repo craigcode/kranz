@@ -456,10 +456,14 @@ impl ContainerEgressBoundary {
     /// Stop the authenticated proxy and verify that every Docker/filesystem
     /// resource has gone away. A cleanup failure fails the run visibly; Drop
     /// retries once more as a best-effort fallback.
-    pub async fn shutdown(mut self) -> Result<Vec<EgressDenial>> {
+    pub async fn shutdown(self) -> Result<Vec<EgressDenial>> {
+        Ok(self.shutdown_with_counts().await?.0)
+    }
+
+    pub(crate) async fn shutdown_with_counts(mut self) -> Result<(Vec<EgressDenial>, u64)> {
         let denials = match self.inner.proxy.take() {
-            Some(proxy) => proxy.shutdown().await,
-            None => Vec::new(),
+            Some(proxy) => proxy.shutdown_with_counts().await,
+            None => (Vec::new(), 0),
         };
         self.cleanup_resources()?;
         self.inner.active = false;
@@ -1121,6 +1125,7 @@ mod tests {
             max_turns: None,
             env: HashMap::new(),
             sandbox: Some(ResolvedSandbox {
+                seatbelt_proxy_port: None,
                 backend: SandboxBackend::Container,
                 inputs: SandboxInputs {
                     enforce: SandboxEnforce::FsNet,

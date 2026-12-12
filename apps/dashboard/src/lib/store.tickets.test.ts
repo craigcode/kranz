@@ -163,6 +163,25 @@ describe('approveTicket', () => {
 });
 
 describe('draftTicket', () => {
+  it('refreshes the lists without replacing a newer mission connection', async () => {
+    let finish!: (value: { missionId: string }) => void;
+    vi.mocked(api.draftTicket).mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    vi.mocked(api.tickets).mockResolvedValueOnce([makeSummary('a')]);
+    vi.mocked(api.missions).mockResolvedValueOnce([makeMission('m-new'), makeMission('m-draft')]);
+
+    const pending = useKranzStore.getState().draftTicket('a');
+    useKranzStore.getState().connectMission('m-new');
+    finish({ missionId: 'm-draft' });
+    await pending;
+
+    expect(useKranzStore.getState().missionId).toBe('m-new');
+    expect(useKranzStore.getState().draftingSlug).toBeNull();
+    expect(useKranzStore.getState().ticketBusySlug).toBeNull();
+    expect(api.events).toHaveBeenCalledOnce();
+    expect(api.tickets).toHaveBeenCalledOnce();
+    expect(api.missions).toHaveBeenCalledOnce();
+  });
+
   it('connects the returned missionId and reloads tickets and missions', async () => {
     vi.mocked(api.draftTicket).mockResolvedValueOnce({ missionId: 'm-42' });
     const rows = [makeSummary('a')];

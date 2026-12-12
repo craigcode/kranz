@@ -34,6 +34,8 @@ pub enum PrHandoff {
         command: String,
         title: String,
         body: String,
+        #[serde(default)]
+        repository: String,
         remote: String,
         branch: String,
         base: String,
@@ -74,9 +76,9 @@ pub fn assess(repo_root: &Path, inputs: &PrHandoffInputs<'_>) -> PrHandoff {
 
     let repo = match GitRepo::open(repo_root) {
         Ok(r) => r,
-        Err(e) => {
+        Err(_) => {
             return PrHandoff::Unavailable {
-                reason: format!("cannot open git repo: {e}"),
+                reason: "could not open the Git repository".into(),
             };
         }
     };
@@ -89,20 +91,17 @@ pub fn assess(repo_root: &Path, inputs: &PrHandoffInputs<'_>) -> PrHandoff {
                 reason: format!("no git remote named {remote:?}"),
             };
         }
-        Err(e) => {
+        Err(_) => {
             return PrHandoff::Unavailable {
-                reason: format!("could not read remote {remote:?}: {e}"),
+                reason: "could not read the configured remote".into(),
             };
         }
     };
-    if !looks_like_github_remote(&remote_url) {
+    let Some(repository) = github_repository(&remote_url) else {
         return PrHandoff::Unavailable {
-            reason: format!(
-                "remote {remote:?} ({remote_url}) does not look like GitHub; \
-                 PR handoff uses `gh`"
-            ),
+            reason: "cannot establish the configured GitHub repository".into(),
         };
-    }
+    };
 
     if !inputs.probe_remote {
         // No network: point the operator at the dashboard Delivered panel,
@@ -114,21 +113,36 @@ pub fn assess(repo_root: &Path, inputs: &PrHandoffInputs<'_>) -> PrHandoff {
         };
     }
 
-    let on_remote = match repo.remote_has_branch(remote, branch) {
-        Ok(v) => v,
-        Err(e) => {
-            return PrHandoff::Unavailable {
-                reason: format!("could not probe remote branch {branch:?}: {e}"),
-            };
-        }
-    };
-
-    if !on_remote {
-        return PrHandoff::NeedsPush {
-            command: format!("git push {remote} {branch}"),
-            remote: remote.to_string(),
-            branch: branch.clone(),
+    // Publishing a PR requires identity, not just an advertised name.
+    // Do not include git diagnostics here: they can contain the full URL.
+    let paths = crate::paths::MissionPaths::new(repo_root, &inputs.mission.id);
+    let Some(tip) = crate::event_log::read_events_checked(&paths)
+        .ok()
+        .and_then(|events| crate::merge::validated_tip(&events))
+    else {
+        return PrHandoff::Unavailable {
+            reason: "mission has no verifiable completion seal".into(),
         };
+    };
+    if repo.branch_tip(branch).ok().as_deref() != Some(tip.as_str()) {
+        return PrHandoff::Unavailable {
+            reason: "mission branch differs from the validated commit".into(),
+        };
+    }
+    let Some(base) = inputs.mission.base_sha.as_deref() else {
+        return PrHandoff::Unavailable {
+            reason: "missing mission base".into(),
+        };
+    };
+    if !matches!(repo.secret_scan_range_refusal(base, &tip), Ok(None)) {
+        return PrHandoff::Unavailable {
+            reason: "mission history did not pass the secret scan".into(),
+        };
+    }
+    if let Some(stop) =
+        remote_branch_decision(repo.remote_branch_tip(remote, branch), remote, branch, &tip)
+    {
+        return stop;
     }
 
     if which_gh().is_none() {
@@ -139,14 +153,42 @@ pub fn assess(repo_root: &Path, inputs: &PrHandoffInputs<'_>) -> PrHandoff {
 
     let (title, body) = build_title_body(inputs);
     let base = &inputs.mission.base_branch;
-    let command = format_gh_pr_create_command(base, branch, &title, &body);
+    let command = format_gh_pr_create_command(&repository, base, branch, &title, &body);
     PrHandoff::ReadyToCreate {
         command,
         title,
         body,
+        repository,
         remote: remote.to_string(),
         branch: branch.clone(),
         base: base.clone(),
+    }
+}
+
+/// Only an exact match can proceed to the GitHub CLI.
+fn remote_branch_decision(
+    advertised: Result<Option<String>>,
+    remote: &str,
+    branch: &str,
+    tip: &str,
+) -> Option<PrHandoff> {
+    match advertised {
+        Ok(Some(sha)) if sha == tip => None,
+        Ok(None) => Some(PrHandoff::NeedsPush {
+            command: format!(
+                "git push --no-follow-tags --no-recurse-submodules {} {}",
+                shell_arg(remote),
+                shell_arg(&format!("{tip}:refs/heads/{branch}"))
+            ),
+            remote: remote.to_string(),
+            branch: branch.to_string(),
+        }),
+        Ok(Some(_)) => Some(PrHandoff::Unavailable {
+            reason: "remote branch differs from the validated commit".into(),
+        }),
+        Err(_) => Some(PrHandoff::Unavailable {
+            reason: "could not verify the remote branch".into(),
+        }),
     }
 }
 
@@ -258,6 +300,8 @@ fn create_pull_request_with(
     let PrHandoff::ReadyToCreate {
         title,
         body,
+        repository,
+        remote,
         branch,
         base,
         ..
@@ -270,14 +314,25 @@ fn create_pull_request_with(
     // `gh` runs git in this repository. Repository-scope config that names a
     // program or redirects the remote is refused first, exactly as it is
     // before a push.
-    GitRepo::open(repo_root)?.refuse_network_on_armed_local_config()?;
+    let repo = GitRepo::open(repo_root)?;
+    repo.refuse_network_on_armed_local_config()?;
+    let current = repo
+        .remote_url(remote)?
+        .as_deref()
+        .and_then(github_repository);
+    if current.as_ref() != Some(repository) {
+        return Err(EngineError::Config(
+            "the PR repository changed after verification".into(),
+        ));
+    }
 
     // Title/body via flags — never shell-interpolated. No `git` argv here.
     let mut command = Command::new(gh);
     command
         .current_dir(repo_root)
         .args([
-            "pr", "create", "--base", base, "--head", branch, "--title", title, "--body", body,
+            "pr", "create", "--repo", repository, "--base", base, "--head", branch, "--title",
+            title, "--body", body,
         ])
         .env_clear()
         .env("GH_PROMPT_DISABLED", "1")
@@ -291,18 +346,17 @@ fn create_pull_request_with(
             command.env(name, value);
         }
     }
-    let (status, stdout, stderr) = run_bounded(command, timeout)?;
+    let (status, stdout, _) = run_bounded(command, timeout)?;
     if !status.success() {
         return Err(EngineError::Backend(format!(
-            "gh pr create failed ({status}): {}",
-            stderr.trim()
+            "gh pr create failed ({status})"
         )));
     }
     let url = stdout.trim().to_string();
     if !url.starts_with("https://") && !url.starts_with("http://") {
-        return Err(EngineError::Backend(format!(
-            "gh pr create returned unexpected non-HTTP URL: {url:?}"
-        )));
+        return Err(EngineError::Backend(
+            "gh pr create returned an invalid URL".into(),
+        ));
     }
     Ok(url)
 }
@@ -364,9 +418,43 @@ fn run_bounded(
     ))
 }
 
-fn looks_like_github_remote(url: &str) -> bool {
-    let lower = url.to_ascii_lowercase();
-    lower.contains("github.com") || lower.contains("github.")
+// Pin gh to the repository we probed. Its default may be an upstream
+// fork or an unrelated host. Trust enterprise hosts only via operator
+// configuration, never a substring of an arbitrary remote URL.
+fn github_repository(url: &str) -> Option<String> {
+    let (host, path) = if let Some(rest) = url.strip_prefix("git@") {
+        rest.split_once(':')?
+    } else {
+        url.strip_prefix("https://")
+            .or_else(|| url.strip_prefix("ssh://git@"))?
+            .split_once('/')?
+    };
+    if host != "github.com" && std::env::var("GH_HOST").ok().as_deref() != Some(host) {
+        return None;
+    }
+    if !host.split('.').all(|label| {
+        !label.is_empty()
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'-')
+    }) {
+        return None;
+    }
+    let path = path.trim_end_matches('/');
+    let path = path.strip_suffix(".git").unwrap_or(path);
+    let (owner, repo) = path.split_once('/')?;
+    for part in [owner, repo] {
+        if matches!(part, "" | "." | "..")
+            || !part
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'))
+        {
+            return None;
+        }
+    }
+    Some(format!("{host}/{owner}/{repo}"))
 }
 
 fn which_gh() -> Option<PathBuf> {
@@ -447,7 +535,23 @@ fn build_title_body(inputs: &PrHandoffInputs<'_>) -> (String, String) {
     (title, body)
 }
 
-fn format_gh_pr_create_command(base: &str, head: &str, title: &str, body: &str) -> String {
+// The preview is for a POSIX shell, or PowerShell on Windows. Keep
+// substitution characters literal, including Markdown code spans.
+fn shell_arg(text: &str) -> String {
+    #[cfg(windows)]
+    let escaped = text.replace('\'', "''");
+    #[cfg(not(windows))]
+    let escaped = text.replace('\'', "'\\''");
+    format!("'{escaped}'")
+}
+
+fn format_gh_pr_create_command(
+    repository: &str,
+    base: &str,
+    head: &str,
+    title: &str,
+    body: &str,
+) -> String {
     // Prefilled copyable command; body truncated for shell pasteability.
     let end = floor_char_boundary(body, 400);
     let body_short = if body.len() > end {
@@ -455,7 +559,14 @@ fn format_gh_pr_create_command(base: &str, head: &str, title: &str, body: &str) 
     } else {
         body.to_string()
     };
-    format!("gh pr create --base {base} --head {head} --title {title:?} --body {body_short:?}")
+    format!(
+        "gh pr create --repo {} --base {} --head {} --title {} --body {}",
+        shell_arg(repository),
+        shell_arg(base),
+        shell_arg(head),
+        shell_arg(title),
+        shell_arg(&body_short)
+    )
 }
 
 fn floor_char_boundary(s: &str, index: usize) -> usize {
@@ -598,6 +709,117 @@ mod tests {
     }
 
     #[test]
+    fn stale_remote_cannot_create_a_pr_or_trigger_a_push_preview() {
+        let tip = "a".repeat(40);
+        let handoff =
+            |advertised| remote_branch_decision(Ok(advertised), "origin", "kranz/review", &tip);
+        assert!(handoff(Some(tip.clone())).is_none());
+        assert!(matches!(
+            handoff(Some("b".repeat(40))),
+            Some(PrHandoff::Unavailable { .. })
+        ));
+        let Some(PrHandoff::NeedsPush { command, .. }) = handoff(None) else {
+            panic!("a missing branch should offer a manual push");
+        };
+        assert!(command.ends_with(&format!("'{tip}:refs/heads/kranz/review'")));
+    }
+
+    #[test]
+    fn pr_repository_is_an_exact_host_and_path() {
+        for url in [
+            "git@github.com:o/r.git",
+            "ssh://git@github.com/o/r",
+            "https://github.com/o/r.git/",
+        ] {
+            assert_eq!(github_repository(url).as_deref(), Some("github.com/o/r"));
+        }
+        for url in [
+            "https://example.invalid/github.com/o/r",
+            "https://user@github.com/o/r",
+            "https://github.com/o/r?key=value",
+            "https://github.com/o/../r",
+        ] {
+            assert!(github_repository(url).is_none());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gh_refuses_a_changed_repository_before_launch() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(git_repo(dir.path()));
+        assert!(Command::new("git")
+            .current_dir(dir.path())
+            .args(["remote", "add", "origin", "https://github.com/other/r.git"])
+            .status()
+            .unwrap()
+            .success());
+        let err = create_pull_request_with(
+            &dir.path().join("absent-gh"),
+            dir.path(),
+            &ready(),
+            GH_TIMEOUT,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("repository changed"), "{err}");
+    }
+
+    #[test]
+    fn pr_preview_uses_literal_shell_arguments() {
+        let command = format_gh_pr_create_command(
+            "github.com/o/r",
+            "main",
+            "kranz/$topic",
+            "A's report",
+            "$title",
+        );
+        assert!(command.contains("--repo 'github.com/o/r'"));
+        assert!(command.contains("--head 'kranz/$topic'"));
+        assert!(command.ends_with("--body '$title'"));
+        #[cfg(unix)]
+        assert!(command.contains(r"--title 'A'\''s report'"));
+        #[cfg(windows)]
+        assert!(command.contains("--title 'A''s report'"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unavailable_handoff_does_not_serialize_remote_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        if !git_repo(dir.path()) {
+            return;
+        }
+        let credentials = ["user", "sentinel"].join(":");
+        assert!(std::process::Command::new("git")
+            .current_dir(dir.path())
+            .args([
+                "remote",
+                "add",
+                "origin",
+                &format!("https://{credentials}@example.invalid/project?key=sentinel")
+            ])
+            .status()
+            .unwrap()
+            .success());
+        let m = sample_mission(MissionStatus::Complete);
+        let handoff = assess(
+            dir.path(),
+            &PrHandoffInputs {
+                mission: &m,
+                report_md: None,
+                plan_md: None,
+                remote: "origin",
+                probe_remote: true,
+            },
+        );
+        assert!(matches!(handoff, PrHandoff::Unavailable { .. }));
+        assert!(!serde_json::to_string(&handoff)
+            .unwrap()
+            .contains("sentinel"));
+    }
+
+    #[test]
     fn body_states_merge_gates_pending() {
         let m = sample_mission(MissionStatus::Complete);
         let (title, body) = build_title_body(&PrHandoffInputs {
@@ -619,6 +841,7 @@ mod tests {
             command: String::new(),
             title: "t".into(),
             body: "b".into(),
+            repository: "github.com/o/r".into(),
             remote: "origin".into(),
             branch: "kranz/mission-m-test".into(),
             base: "main".into(),
@@ -656,11 +879,17 @@ mod tests {
         if !git_repo(dir.path()) {
             return;
         }
+        assert!(Command::new("git")
+            .current_dir(dir.path())
+            .args(["remote", "add", "origin", "https://github.com/o/r.git"])
+            .status()
+            .unwrap()
+            .success());
         let seen = dir.path().join("env.txt");
         let gh = stub_gh(
             dir.path(),
             &format!(
-                "env > '{}'\necho https://github.com/o/r/pull/1",
+                "test \"$3\" = --repo && test \"$4\" = github.com/o/r || exit 1\nenv > '{}'\necho https://github.com/o/r/pull/1",
                 seen.display()
             ),
         );
@@ -758,7 +987,7 @@ mod tests {
             );
         }
         // The copyable human command is allowed as a string template only:
-        assert!(code.contains("git push {remote} {branch}"));
+        assert!(code.contains("git push --no-follow-tags --no-recurse-submodules"));
     }
 
     #[test]

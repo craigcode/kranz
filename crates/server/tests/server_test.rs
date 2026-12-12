@@ -535,6 +535,23 @@ async fn rollback_read_state_route_refuses_truncated_log() {
 }
 
 #[tokio::test]
+async fn rollback_after_subscription_closes_websocket_and_refuses_filtered_history() {
+    let (_tmp, _repo_root, paths, app) = fixture();
+    let addr = spawn_server(app.clone()).await;
+    let mut ws = connect_allowed_ws(&format!("ws://{addr}/api/missions/{MISSION_ID}/ws")).await;
+    assert_eq!(next_frame(&mut ws).await["seq"], 7);
+    truncate_log(&paths, 3);
+
+    let (status, _) = get_json(&app, &format!("/api/missions/{MISSION_ID}/events?since=7")).await;
+    assert!(!status.is_success());
+    let next = tokio::time::timeout(WAIT, ws.next()).await.unwrap();
+    assert!(
+        matches!(next, None | Some(Ok(WsMessage::Close(_)))),
+        "{next:?}"
+    );
+}
+
+#[tokio::test]
 async fn events_since_filters_by_seq() {
     let (_tmp, _repo_root, _paths, app) = fixture();
 

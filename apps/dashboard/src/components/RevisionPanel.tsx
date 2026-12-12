@@ -5,34 +5,30 @@ import { api } from '../lib/api';
 import { isRevisableStatus, pendingRevision as selectPendingRevision } from '../lib/pendingAsks';
 import { visible } from '../lib/presentation';
 import { useKranzStore } from '../lib/store';
+import type { MissionState } from '../lib/types';
 
 export function RevisionPanel({ onActed }: { onActed?: () => void } = {}) {
   const state = useKranzStore((s) => s.state);
-  const storeMissionId = useKranzStore((s) => s.missionId);
+  if (!state || !isRevisableStatus(state.mission.status)) return null;
+  const revision = selectPendingRevision(state)?.revision;
+  return <RevisionControls key={`${state.mission.id}:${revision ?? 'new'}`} state={state} onActed={onActed} />;
+}
+
+function RevisionControls({ state, onActed }: { state: MissionState; onActed?: () => void }) {
   const [instructions, setInstructions] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [decisionBusy, setDecisionBusy] = useState<'approve' | 'reject' | null>(null);
   const [diff, setDiff] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  const mission = state?.mission ?? null;
+  const mission = state.mission;
   const pending = selectPendingRevision(state);
-  const missionId = mission?.id ?? null;
+  const missionId = mission.id;
   const pendingRevisionNum = pending?.revision ?? null;
 
   useEffect(() => {
-    setInstructions('');
-  }, [storeMissionId]);
-
-  useEffect(() => {
-    if (missionId === null || pendingRevisionNum === null) {
-      setDiff(null);
-      setError(null);
-      return;
-    }
+    if (pendingRevisionNum === null) return;
     let cancelled = false;
-    setDiff(null);
-    setError(null);
     api
       .revisionDiff(missionId)
       .then((res) => {
@@ -45,8 +41,6 @@ export function RevisionPanel({ onActed }: { onActed?: () => void } = {}) {
       cancelled = true;
     };
   }, [missionId, pendingRevisionNum]);
-
-  if (mission === null || !isRevisableStatus(mission.status)) return null;
 
   const requestRevision = async () => {
     const trimmed = instructions.trim();

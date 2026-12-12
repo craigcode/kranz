@@ -21,7 +21,7 @@
 //!
 //! Platform coverage:
 //!
-//! - macOS Seatbelt: the `fs+net` SBPL restricts outbound TCP to loopback, so
+//! - macOS Seatbelt: the `fs+net` SBPL restricts outbound TCP to the bound listener, so
 //!   the proxy is the ONLY way out — a hard boundary. (Seatbelt accepts only
 //!   `*`/`localhost` network hosts, which is why per-host filtering lives
 //!   here instead of in the profile.)
@@ -39,11 +39,11 @@
 //!
 //! Failure posture: a proxy that cannot bind or open its denial file fails
 //! the run CLOSED — the session never launches without its enforcement, the
-//! same discipline as `resolve_sandbox_or_refuse`. A denied host always
-//! produces a denial record, never a silent timeout.
+//! same discipline as `resolve_sandbox_or_refuse`. Retain the first
+//! MAX_DENIALS per run and count every subsequent denial in omittedCount.
 //!
 //! Denial correlation is mission-level: each run's proxy appends to the
-//! shared mission file (one line per denied CONNECT, fsynced), and
+//! shared mission file (one line per retained denial, fsynced), and
 //! `RunOutcome.denied_egress` carries exactly the records this run's proxy
 //! wrote (kept in memory alongside the file, so concurrent M3 runs never
 //! cross-attribute). The authenticated container relay also prevents another
@@ -77,6 +77,10 @@ pub struct EgressDenial {
     pub host: String,
     pub port: u16,
 }
+
+/// Per-session budgets for concurrent tunnels and per-denial audit I/O.
+const MAX_TUNNELS: usize = 64;
+const MAX_DENIALS: usize = 256;
 
 /// Max bytes of CONNECT request head read before the connection is refused.
 const MAX_HEAD_BYTES: usize = 8192;
@@ -193,17 +197,27 @@ fn parse_connect_request(head: &str) -> Option<ConnectTarget> {
 // Denial sink: shared mission JSONL (fsynced) + exact in-memory records
 // ---------------------------------------------------------------------------
 
-struct DenialSink {
-    file: tokio::sync::Mutex<tokio::fs::File>,
-    records: Mutex<Vec<EgressDenial>>,
+struct DenialSink(tokio::sync::Mutex<DenialAudit>);
+
+struct DenialAudit {
+    file: tokio::fs::File,
+    records: Vec<EgressDenial>,
+    omitted: u64,
 }
 
 impl DenialSink {
-    /// Append `{"ts","host","port"}` to the mission JSONL and fsync it, then
-    /// keep the in-memory copy the run reads back at shutdown. Host/port only
-    /// — never request headers or credentials. A write failure loses audit
-    /// but must not change the denial outcome; the caller logs and continues.
+    /// Reserve before I/O so write failures cannot produce unbounded
+    /// retries or erase policy signals from the run event. Host/port only.
     async fn record(&self, host: &str, port: u16) -> std::io::Result<()> {
+        let mut audit = self.0.lock().await;
+        if audit.records.len() >= MAX_DENIALS {
+            audit.omitted = audit.omitted.saturating_add(1);
+            return Ok(());
+        }
+        audit.records.push(EgressDenial {
+            host: host.to_string(),
+            port,
+        });
         let line = serde_json::json!({
             "ts": chrono::Utc::now().to_rfc3339(),
             "host": host,
@@ -211,19 +225,8 @@ impl DenialSink {
         });
         let mut bytes = line.to_string().into_bytes();
         bytes.push(b'\n');
-        {
-            let mut file = self.file.lock().await;
-            file.write_all(&bytes).await?;
-            file.sync_data().await?;
-        }
-        self.records
-            .lock()
-            .expect("denial records lock")
-            .push(EgressDenial {
-                host: host.to_string(),
-                port,
-            });
-        Ok(())
+        audit.file.write_all(&bytes).await?;
+        audit.file.sync_data().await
     }
 }
 
@@ -300,7 +303,7 @@ impl EgressProxy {
         denial_file: PathBuf,
         relay_authority: Option<String>,
     ) -> Result<EgressProxy> {
-        let entries = parse_allowlist(&allowlist)?;
+        let entries: Arc<[AllowEntry]> = parse_allowlist(&allowlist)?.into();
         let listener = TcpListener::bind(addr).await.map_err(|e| {
             EngineError::Backend(format!("egress proxy failed to bind {addr}: {e}"))
         })?;
@@ -324,10 +327,11 @@ impl EgressProxy {
                     denial_file.display()
                 ))
             })?;
-        let sink = Arc::new(DenialSink {
-            file: tokio::sync::Mutex::new(file),
-            records: Mutex::new(Vec::new()),
-        });
+        let sink = Arc::new(DenialSink(tokio::sync::Mutex::new(DenialAudit {
+            file,
+            records: Vec::new(),
+            omitted: 0,
+        })));
         let conn_tasks = Arc::new(Mutex::new(tokio::task::JoinSet::new()));
         let accept_task = {
             let sink = Arc::clone(&sink);
@@ -336,14 +340,17 @@ impl EgressProxy {
                 loop {
                     match listener.accept().await {
                         Ok((stream, _peer)) => {
-                            let sink = Arc::clone(&sink);
-                            let entries = entries.clone();
-                            let relay_authority = relay_authority.clone();
                             let mut tasks = conn_tasks.lock().expect("conn tasks lock");
-                            tasks.spawn(handle_connection(stream, entries, sink, relay_authority));
-                            // Reap finished tunnels so the set cannot grow
-                            // unboundedly over a long session.
                             while tasks.try_join_next().is_some() {}
+                            if tasks.len() >= MAX_TUNNELS {
+                                continue;
+                            }
+                            tasks.spawn(handle_connection(
+                                stream,
+                                entries.clone(),
+                                Arc::clone(&sink),
+                                relay_authority.clone(),
+                            ));
                         }
                         Err(e) => {
                             tracing::warn!(error = %e, "egress proxy accept failed; stopping accept loop");
@@ -379,26 +386,41 @@ impl EgressProxy {
     /// denials THIS proxy recorded (first-seen order). Called once the run's
     /// session stream has closed, so the returned vec is complete for the run.
     pub async fn shutdown(self) -> Vec<EgressDenial> {
+        self.shutdown_with_counts().await.0
+    }
+
+    pub(crate) async fn shutdown_with_counts(mut self) -> (Vec<EgressDenial>, u64) {
         self.accept_task.abort();
-        self.conn_tasks.lock().expect("conn tasks lock").abort_all();
-        let records = std::mem::take(&mut *self.sink.records.lock().expect("denial records lock"));
+        let _ = (&mut self.accept_task).await;
+        let mut tasks = std::mem::take(&mut *self.conn_tasks.lock().expect("conn tasks lock"));
+        tasks.shutdown().await;
+        let mut audit = self.sink.0.lock().await;
+        let omitted = audit.omitted;
+        let records = std::mem::take(&mut audit.records);
         tracing::info!(
             addr = %self.addr,
             denials = records.len(),
+            omitted,
             "egress proxy shut down"
         );
-        records
+        (records, omitted)
     }
 }
 
 async fn handle_connection(
     stream: TcpStream,
-    allowlist: Vec<AllowEntry>,
+    allowlist: Arc<[AllowEntry]>,
     sink: Arc<DenialSink>,
     relay_authority: Option<String>,
 ) {
-    if let Err(e) =
-        handle_connection_inner(stream, &allowlist, &sink, relay_authority.as_deref()).await
+    if let Err(e) = handle_connection_inner(
+        stream,
+        &allowlist,
+        &sink,
+        relay_authority.as_deref(),
+        HEAD_TIMEOUT,
+    )
+    .await
     {
         tracing::debug!(error = %e, "egress proxy connection closed with an error");
     }
@@ -409,7 +431,31 @@ async fn handle_connection_inner(
     allowlist: &[AllowEntry],
     sink: &DenialSink,
     relay_authority: Option<&str>,
+    timeout: std::time::Duration,
 ) -> std::io::Result<()> {
+    // The deadline includes DNS, upstream connection and handshake.
+    // Established tunnels have the session lifetime, without this limit.
+    let handshake = establish_tunnel(stream, allowlist, sink, relay_authority);
+    let tunnel = tokio::time::timeout(timeout, handshake)
+        .await
+        .map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "egress proxy: CONNECT timed out",
+            )
+        })??;
+    if let Some((mut client, mut upstream)) = tunnel {
+        tokio::io::copy_bidirectional(&mut client, &mut upstream).await?;
+    }
+    Ok(())
+}
+
+async fn establish_tunnel(
+    stream: TcpStream,
+    allowlist: &[AllowEntry],
+    sink: &DenialSink,
+    relay_authority: Option<&str>,
+) -> std::io::Result<Option<(TcpStream, TcpStream)>> {
     let mut reader = BufReader::new(stream);
     let head = read_request_head(&mut reader).await?;
     let Some(target) = parse_connect_request(&head) else {
@@ -419,7 +465,7 @@ async fn handle_connection_inner(
             b"kranz egress proxy: expected 'CONNECT host:port HTTP/1.x'\r\n",
         )
         .await?;
-        return Ok(());
+        return Ok(None);
     };
     if let Some(authority) = relay_authority {
         let authorized = proxy_authorization(&head)
@@ -432,7 +478,7 @@ async fn handle_connection_inner(
                 b"kranz egress proxy: relay authorization required\r\n",
             )
             .await?;
-            return Ok(());
+            return Ok(None);
         }
     }
     let matching_entries: Vec<&AllowEntry> = allowlist
@@ -440,7 +486,6 @@ async fn handle_connection_inner(
         .filter(|entry| entry.matches(&target.host, target.port))
         .collect();
     if matching_entries.is_empty() {
-        tracing::info!(host = %target.host, port = target.port, "egress denied");
         if let Err(e) = sink.record(&target.host, target.port).await {
             tracing::warn!(error = %e, host = %target.host, "egress denial record write failed (audit lost; denial stands)");
         }
@@ -449,7 +494,7 @@ async fn handle_connection_inner(
             target.host, target.port
         );
         write_response(reader.get_mut(), "403 Forbidden", body.as_bytes()).await?;
-        return Ok(());
+        return Ok(None);
     }
     let resolved_addrs: Vec<SocketAddr> =
         match tokio::net::lookup_host((target.host.as_str(), target.port)).await {
@@ -465,7 +510,7 @@ async fn handle_connection_inner(
                         target.host, target.port
                     );
                     write_response(reader.get_mut(), "502 Bad Gateway", body.as_bytes()).await?;
-                    return Ok(());
+                    return Ok(None);
                 }
             }
         };
@@ -474,11 +519,6 @@ async fn handle_connection_inner(
         .filter(|addr| is_resolved_ip_allowed_for_entries(addr.ip(), &matching_entries))
         .collect();
     if allowed_addrs.is_empty() {
-        tracing::info!(
-            host = %target.host,
-            port = target.port,
-            "egress denied (resolved to restricted IP)"
-        );
         if let Err(e) = sink.record(&target.host, target.port).await {
             tracing::warn!(error = %e, host = %target.host, "egress denial record write failed (audit lost; denial stands)");
         }
@@ -487,7 +527,7 @@ async fn handle_connection_inner(
             target.host, target.port
         );
         write_response(reader.get_mut(), "403 Forbidden", body.as_bytes()).await?;
-        return Ok(());
+        return Ok(None);
     }
     let mut upstream = match TcpStream::connect(&allowed_addrs[..]).await {
         Ok(upstream) => upstream,
@@ -497,7 +537,7 @@ async fn handle_connection_inner(
                 target.host, target.port
             );
             write_response(reader.get_mut(), "502 Bad Gateway", body.as_bytes()).await?;
-            return Ok(());
+            return Ok(None);
         }
     };
     reader
@@ -507,12 +547,11 @@ async fn handle_connection_inner(
     // Any bytes the client pipelined past the header block must reach the
     // target before the raw tunnel starts (into_inner discards the buffer).
     let leftover = reader.buffer().to_vec();
-    let mut client = reader.into_inner();
+    let client = reader.into_inner();
     if !leftover.is_empty() {
         upstream.write_all(&leftover).await?;
     }
-    tokio::io::copy_bidirectional(&mut client, &mut upstream).await?;
-    Ok(())
+    Ok(Some((client, upstream)))
 }
 
 fn is_resolved_ip_allowed_for_entries(
@@ -555,8 +594,8 @@ fn proxy_authorization(head: &str) -> Option<&str> {
     })
 }
 
-/// Read lines until the CRLF terminator, bounded by [`MAX_HEAD_BYTES`] and
-/// [`HEAD_TIMEOUT`]. Returns the whole head (request line + headers).
+/// Read lines until the CRLF terminator, bounded by [`MAX_HEAD_BYTES`].
+/// The caller applies one [`HEAD_TIMEOUT`] to the entire handshake.
 async fn read_request_head(reader: &mut BufReader<TcpStream>) -> std::io::Result<String> {
     let mut head = String::new();
     loop {
@@ -567,14 +606,7 @@ async fn read_request_head(reader: &mut BufReader<TcpStream>) -> std::io::Result
         // budget is enough to trip that check.
         let budget = (MAX_HEAD_BYTES + 1).saturating_sub(head.len()) as u64;
         let mut limited = (&mut *reader).take(budget);
-        let read = tokio::time::timeout(HEAD_TIMEOUT, limited.read_line(&mut line))
-            .await
-            .map_err(|_| {
-                std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "egress proxy: CONNECT header read timed out",
-                )
-            })??;
+        let read = limited.read_line(&mut line).await?;
         if read == 0 {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::UnexpectedEof,
@@ -654,9 +686,13 @@ impl SessionEgress {
     }
 
     pub async fn shutdown(self) -> Result<Vec<EgressDenial>> {
+        Ok(self.shutdown_with_counts().await?.0)
+    }
+
+    pub(crate) async fn shutdown_with_counts(self) -> Result<(Vec<EgressDenial>, u64)> {
         match self {
-            SessionEgress::Proxy(proxy) => Ok(proxy.shutdown().await),
-            SessionEgress::Container(boundary) => boundary.shutdown().await,
+            SessionEgress::Proxy(proxy) => Ok(proxy.shutdown_with_counts().await),
+            SessionEgress::Container(boundary) => boundary.shutdown_with_counts().await,
         }
     }
 }
@@ -673,7 +709,7 @@ async fn maybe_start_for_session_with(
         Box<dyn std::future::Future<Output = Result<EgressProxy>> + Send>,
     >,
 ) -> Result<Option<EgressProxy>> {
-    let Some(sandbox) = &spec.sandbox else {
+    let Some(sandbox) = &mut spec.sandbox else {
         return Ok(None);
     };
     if sandbox.inputs.enforce != SandboxEnforce::FsNet {
@@ -695,6 +731,7 @@ async fn maybe_start_for_session_with(
             "egress proxy failed to start for an fs+net session; refusing to run without enforcement: {e}"
         ))
     })?;
+    sandbox.seatbelt_proxy_port = Some(proxy.port());
     let url = format!("http://{}:{}", route_host, proxy.port());
     spec.env.insert(HTTPS_PROXY_ENV.to_string(), url.clone());
     spec.env.insert(HTTP_PROXY_ENV.to_string(), url);
@@ -736,6 +773,7 @@ mod tests {
             max_turns: None,
             env: std::collections::HashMap::new(),
             sandbox: Some(crate::sandbox::ResolvedSandbox {
+                seatbelt_proxy_port: None,
                 backend,
                 inputs: crate::sandbox::SandboxInputs {
                     enforce: SandboxEnforce::FsNet,
@@ -1134,6 +1172,62 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn egress_proxy_header_lines_share_one_deadline() {
+        use std::time::Duration;
+        let dir = tempfile::tempdir().unwrap();
+        let proxy = EgressProxy::start(vec![], dir.path().join("audit"))
+            .await
+            .unwrap();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (stream, _) = listener.accept().await.unwrap();
+        let writer = tokio::spawn(async move {
+            for _ in 0..20 {
+                if client.write_all(b"X-Test: ok\r\n").await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        });
+        let result =
+            handle_connection_inner(stream, &[], &proxy.sink, None, Duration::from_millis(100))
+                .await;
+        writer.abort();
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+        assert!(proxy.shutdown().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn egress_proxy_bounds_live_tunnels_and_denial_audit() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("denials.jsonl");
+        let proxy = EgressProxy::start(vec![], file.clone()).await.unwrap();
+        let mut held = Vec::new();
+        for _ in 0..MAX_TUNNELS {
+            held.push(TcpStream::connect(proxy.addr()).await.unwrap());
+        }
+        let mut extra = TcpStream::connect(proxy.addr()).await.unwrap();
+        let closed = tokio::time::timeout(std::time::Duration::from_secs(3), extra.read_u8())
+            .await
+            .unwrap();
+        assert!(closed.is_err());
+        assert_eq!(proxy.conn_tasks.lock().unwrap().len(), MAX_TUNNELS);
+        drop(held);
+        for _ in 0..MAX_DENIALS + 3 {
+            proxy.sink.record("denied.example", 443).await.unwrap();
+        }
+        let (records, omitted) = proxy.shutdown_with_counts().await;
+        assert_eq!(records.len(), MAX_DENIALS);
+        assert_eq!(omitted, 3);
+        assert_eq!(
+            std::fs::read_to_string(file).unwrap().lines().count(),
+            MAX_DENIALS
+        );
+    }
+
     // -- Runner seam ---------------------------------------------------------
 
     #[tokio::test]
@@ -1146,6 +1240,10 @@ mod tests {
             .await
             .unwrap()
             .expect("seatbelt fs+net spawns a proxy");
+        assert_eq!(
+            spec.sandbox.as_ref().unwrap().seatbelt_proxy_port,
+            Some(proxy.port())
+        );
         let expected = format!("http://127.0.0.1:{}", proxy.port());
         assert_eq!(
             spec.env.get(HTTPS_PROXY_ENV).map(String::as_str),

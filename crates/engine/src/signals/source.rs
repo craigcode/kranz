@@ -34,6 +34,7 @@ pub enum DropReason {
     InvalidTimestamp,
     TimestampSkew,
     ReplayedDelivery,
+    RepositoryMismatch,
     MalformedPayload,
     UnsupportedEvent,
 }
@@ -49,6 +50,7 @@ impl DropReason {
             DropReason::InvalidTimestamp => "invalid_timestamp",
             DropReason::TimestampSkew => "timestamp_skew",
             DropReason::ReplayedDelivery => "replayed_delivery",
+            DropReason::RepositoryMismatch => "repository_mismatch",
             DropReason::MalformedPayload => "malformed_payload",
             DropReason::UnsupportedEvent => "unsupported_event",
         }
@@ -523,9 +525,9 @@ impl GitHubSignalSource {
             body,
             None,
         );
-        let drafted = hooks::draft_trigger_ticket(repo_root, &trigger)
+        let drafted = hooks::reserve_trigger_ticket(repo_root, &trigger, &self.config)
             .map_err(|_| DropReason::MalformedPayload)?;
-        Ok(Some((trigger, drafted)))
+        Ok(drafted.map(|draft| (trigger, draft)))
     }
 }
 

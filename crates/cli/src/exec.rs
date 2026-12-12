@@ -199,6 +199,8 @@ fn read_mission_file(path: &Path) -> Result<Ticket> {
 /// mission is created, so a bad `--push` target is refused before any spend.
 pub async fn cmd_exec(repo: PathBuf, file: PathBuf, options: ExecOptions) -> Result<i32> {
     let ticket = read_mission_file(&file)?;
+    // Headless execution bypasses the normal ticket draft and approval path.
+    ticket.ensure_recorded_signal_consent(&repo)?;
     let cfg = load_config(&repo, options.dangerously_allow_all)?;
 
     let allow_unvalidated = options.allow_unvalidated
@@ -527,9 +529,12 @@ async fn run_and_reconcile(
         // Scan everything the mission added before it leaves the machine:
         // worker-authored commits are not covered by the checkpoint scan and
         // a pushed branch never reaches the local merge scan.
-        match kranz_engine::git_ops::GitRepo::open(&repo)
-            .and_then(|r| push_scanned(&r, remote, &branch, base_sha.as_deref()))
-        {
+        match kranz_engine::git_ops::GitRepo::open(&repo).and_then(|r| {
+            let paths = kranz_engine::paths::MissionPaths::new(&repo, &mission_id);
+            let events = kranz_engine::event_log::read_events_checked(&paths)?;
+            let sealed = kranz_engine::merge::validated_tip(&events);
+            push_scanned(&r, remote, &branch, base_sha.as_deref(), sealed.as_deref())
+        }) {
             Ok(()) => {
                 pushed = true;
                 eprintln!("kranz exec: pushed {branch} to {remote}");
@@ -575,6 +580,7 @@ fn push_scanned(
     remote: &str,
     branch: &str,
     base_sha: Option<&str>,
+    sealed: Option<&str>,
 ) -> kranz_engine::error::Result<()> {
     use kranz_engine::error::EngineError;
     let base_sha = base_sha.ok_or_else(|| {
@@ -583,12 +589,17 @@ fn push_scanned(
         ))
     })?;
     let tip = repo.branch_tip(branch)?;
+    if sealed != Some(&tip) {
+        return Err(EngineError::Git(
+            "mission branch has no matching validated tip".into(),
+        ));
+    }
     if let Some(refusal) = repo.secret_scan_range_refusal(base_sha, &tip)? {
         return Err(EngineError::Git(format!(
             "refusing to push {branch}: {refusal}"
         )));
     }
-    repo.push_mission_branch(remote, branch)
+    repo.push_mission_branch_at(remote, branch, &tip)
 }
 
 #[cfg(test)]
@@ -651,13 +662,19 @@ mod tests {
         git(repo, &["commit", "-q", "-m", "worker commit"]);
 
         let handle = kranz_engine::git_ops::GitRepo::open(repo).unwrap();
-        let err = push_scanned(&handle, "origin", "kranz/mission-m1", Some(&base))
-            .unwrap_err()
-            .to_string();
+        let err = push_scanned(
+            &handle,
+            "origin",
+            "kranz/mission-m1",
+            Some(&base),
+            Some(&handle.head_sha().unwrap()),
+        )
+        .unwrap_err()
+        .to_string();
         assert!(err.contains("secret scan"), "{err}");
         assert!(err.contains("anthropic-api-key"), "{err}");
 
-        let err = push_scanned(&handle, "origin", "kranz/mission-m1", None)
+        let err = push_scanned(&handle, "origin", "kranz/mission-m1", None, None)
             .unwrap_err()
             .to_string();
         assert!(err.contains("no pinned base"), "{err}");
@@ -716,6 +733,35 @@ mod tests {
             dangerously_allow_all: false,
             allow_unvalidated: false,
             grant_wait_secs: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn exec_refuses_signal_files_without_verified_consent_before_preflight() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path();
+        let file = repo.join("signal-sample.md");
+        // A config error would expose a check delayed until after preflight.
+        std::fs::create_dir(repo.join(".kranz")).unwrap();
+        std::fs::write(repo.join(".kranz/config.json"), "invalid").unwrap();
+        for (marker, expected) in [
+            ("unconsented", "unconsented signal proposal"),
+            ("consented", "no verified consent receipt"),
+        ] {
+            std::fs::write(
+                &file,
+                format!("---\nsignal: sig-sample\nsignal-proposal: {marker}\n---\n## Goal\nFix sample\n"),
+            )
+            .unwrap();
+            let err = cmd_exec(
+                repo.to_owned(),
+                file.clone(),
+                push_preflight_options("origin"),
+            )
+            .await
+            .unwrap_err();
+            assert!(err.to_string().contains(expected), "{err}");
+            assert!(!repo.join(".kranz/missions").exists());
         }
     }
 

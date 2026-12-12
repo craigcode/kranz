@@ -1,10 +1,10 @@
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import { hasAmbiguous, sizeNote, visible } from '../lib/presentation';
 import { api } from '../lib/api';
 import { pendingPermissions } from '../lib/pendingAsks';
 import { useKranzStore } from '../lib/store';
 import { useNow } from '../lib/useNow';
-import type { LivePermission } from '../lib/types';
+import type { LivePermission, MissionState } from '../lib/types';
 
 function PermissionCard({ record, expired, onDismiss, onActed }: {
   record: LivePermission;
@@ -70,14 +70,14 @@ function PermissionCard({ record, expired, onDismiss, onActed }: {
 export function PermissionRequestPanel({ onActed }: { onActed?: () => void } = {}) {
   const state = useKranzStore((s) => s.state);
   const missionId = useKranzStore((s) => s.missionId);
+  if (!state) return null;
+  return <MissionPermissions key={missionId} state={state} onActed={onActed} />;
+}
+
+function MissionPermissions({ state, onActed }: { state: MissionState; onActed?: () => void }) {
   const now = useNow();
   const [retainedIds, setRetainedIds] = useState<string[]>([]);
   const [dismissed, setDismissed] = useState<Set<string>>(new Set());
-
-  useEffect(() => {
-    setRetainedIds([]);
-    setDismissed(new Set());
-  }, [missionId]);
 
   const live = pendingPermissions(state, now);
 
@@ -87,15 +87,10 @@ export function PermissionRequestPanel({ onActed }: { onActed?: () => void } = {
     return Date.parse(record.request.proposal.deadline) <= now;
   };
 
-  useEffect(() => {
-    setRetainedIds((prev) => {
-      const missing = live
-        .map((r) => r.request.proposal.id)
-        .filter((id) => !prev.includes(id));
-      return missing.length ? [...prev, ...missing] : prev;
-    });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [live]);
+  // Keep seen IDs so a card can show expiry until it is dismissed.
+  const liveIds = new Set(live.map((r) => r.request.proposal.id));
+  const missing = [...liveIds].filter((id) => !retainedIds.includes(id));
+  if (missing.length) setRetainedIds([...retainedIds, ...missing]);
 
   const permissions = state?.permissions;
   const dismiss = (id: string) => setDismissed((prev) => {
@@ -103,8 +98,6 @@ export function PermissionRequestPanel({ onActed }: { onActed?: () => void } = {
     next.add(id);
     return next;
   });
-
-  const liveIds = new Set(live.map((r) => r.request.proposal.id));
 
   return <>{retainedIds
     .filter((id) => !dismissed.has(id))

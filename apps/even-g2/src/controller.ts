@@ -1,8 +1,10 @@
 import type {
   DecisionAction,
+  GrantDecision,
   KranzApi,
   MissionCard,
   MissionState,
+  PendingGrantRequest,
   PendingQuestion,
 } from './contracts'
 
@@ -38,6 +40,11 @@ function fits(value: string, max: number): boolean {
   return value.trim().length > 0 && value.length <= max && /^[\x20-\x7e]+$/.test(value)
 }
 
+function hasGrantIdentity(grant: PendingGrantRequest): grant is PendingGrantRequest & GrantDecision {
+  return grant.kind !== undefined && grant.requestSeq !== undefined &&
+    Number.isSafeInteger(grant.requestSeq) && grant.requestSeq > 0
+}
+
 function decisionUnavailable(card: MissionCard): string | undefined {
   if (!fits(card.summary.repoDisplayName ?? card.summary.repoId ?? 'repository', 28)
       || !fits(card.summary.id, 20)) return 'Repository or mission identity needs a larger screen.'
@@ -50,7 +57,9 @@ function decisionUnavailable(card: MissionCard): string | undefined {
     return undefined
   }
   const grant = card.state?.pendingGrantRequest
-  if (grant && !fits(grant.command, 56)) return 'This grant cannot be fully reviewed here.'
+  if (grant && (!hasGrantIdentity(grant) || !fits(grant.command, 56))) {
+    return 'This grant cannot be fully reviewed here.'
+  }
   return undefined
 }
 
@@ -71,10 +80,11 @@ export function actionsFor(card: MissionCard): DecisionAction[] {
     }))
   }
   const grant = card.state?.pendingGrantRequest
-  if (grant) {
+  if (grant && hasGrantIdentity(grant)) {
+    const decision = { command: grant.command, kind: grant.kind, requestSeq: grant.requestSeq }
     return [
-      { kind: 'grant-approve', label: 'Approve grant', command: grant.command },
-      { kind: 'grant-deny', label: 'Deny grant', command: grant.command },
+      { kind: 'grant-approve', label: 'Approve grant', grant: decision },
+      { kind: 'grant-deny', label: 'Deny grant', grant: decision },
     ]
   }
   return []
@@ -328,11 +338,11 @@ export class KranzGlassesController {
           action.option,
         )
       } else if (action.kind === 'grant-approve') {
-        await this.api.approveGrant(card.summary.id, action.command)
+        await this.api.approveGrant(card.summary.id, action.grant)
       } else {
         await this.api.denyGrant(
           card.summary.id,
-          action.command,
+          action.grant,
           'Denied from Even G2 Mission Control',
         )
       }

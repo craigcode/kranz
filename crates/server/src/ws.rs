@@ -19,7 +19,7 @@ use axum::extract::{Path as UrlPath, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Extension;
-use kranz_engine::event_log::{read_events_checked, EventLog};
+use kranz_engine::event_log::{read_events_after_checked, read_events_checked};
 use kranz_engine::events::{Event, EventKind};
 use kranz_engine::paths::MissionPaths;
 use kranz_engine::reducer;
@@ -92,8 +92,6 @@ async fn session(
     since: Option<u64>,
     read_work: crate::read_work::ReadWork,
 ) {
-    let events_path = paths.events_file();
-
     // Initial fold. On a corrupt/unreadable (or rolled-back) log: close
     // cleanly, never panic.
     let initial_paths = paths.clone();
@@ -136,9 +134,9 @@ async fn session(
     loop {
         tokio::select! {
             _ = ticker.tick() => {
-                let read_path = events_path.clone();
+                let read_paths = paths.clone();
                 let new_events = match read_work.run(move || {
-                    Ok(EventLog::read_events_after(&read_path, last_seq)?)
+                    Ok(read_events_after_checked(&read_paths, last_seq)?)
                 }).await {
                     Ok(events) => events,
                     // A busy reader pool is temporary. Keep the validated state

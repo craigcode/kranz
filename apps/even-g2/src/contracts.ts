@@ -21,7 +21,10 @@ export interface PendingGrantRequest {
   milestoneId: string
   kind?: 'command' | 'touch-path' | 'worker-deny' | 'egress'
   command: string
+  requestSeq?: number
 }
+
+export type GrantDecision = Required<Pick<PendingGrantRequest, 'command' | 'kind' | 'requestSeq'>>
 
 export interface PendingQuestion {
   questionId: string
@@ -46,8 +49,8 @@ export interface MissionState {
 export interface KranzApi {
   listMissions(): Promise<MissionSummary[]>
   missionState(id: string): Promise<MissionState>
-  approveGrant(id: string, command: string): Promise<void>
-  denyGrant(id: string, command: string, reason: string): Promise<void>
+  approveGrant(id: string, grant: GrantDecision): Promise<void>
+  denyGrant(id: string, grant: GrantDecision, reason: string): Promise<void>
   answerQuestion(id: string, questionId: string, answer: string, option: number): Promise<void>
 }
 
@@ -61,7 +64,7 @@ export type DecisionAction =
   | {
       kind: 'grant-approve' | 'grant-deny'
       label: string
-      command: string
+      grant: GrantDecision
     }
   | {
       kind: 'question-answer'

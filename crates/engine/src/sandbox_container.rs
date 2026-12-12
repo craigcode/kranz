@@ -54,7 +54,7 @@
 //! Engine-run gates (ticket container-gate-wrapper): the same `run --rm -i
 //! --read-only` shape also executes validation/final/merge gate commands
 //! inside the mission container — see [`container_gate_run_args`] for the
-//! gate-specific deltas (named container for timeout teardown, the gate's
+//! gate-specific deltas (named container with verified cleanup, the gate's
 //! sanitized env forwarded via `-e`, and a toolchain posture that mounts the
 //! rustup toolchain + npm cache read-only but NEVER the real Cargo root:
 //! the gate's `CARGO_HOME` is a seeded cache-only home precisely because the
@@ -1556,6 +1556,35 @@ const GATE_FORWARD_ENV_SKIP: &[&str] = &[
     "NPM_CONFIG_CACHE",
 ];
 
+/// Only managed, noncredential settings may be literal arguments. Every
+/// passthrough gets an inert name in the cleared runtime process so a guest
+/// DOCKER_HOST, LD_PRELOAD, etc. cannot configure the client. Docker's
+/// name-only `-e` copies the value into the guest without putting it on
+/// argv or writing a plaintext file to disk.
+const GATE_VALUE_PREFIX: &str = "KRANZ_GATE_VALUE_";
+
+fn gate_payload_variable(key: &str) -> bool {
+    !GATE_FORWARD_ENV_SKIP.contains(&key)
+        && !matches!(
+            key,
+            "PATH" | "CARGO_HOME" | "KRANZ_BASE_SHA" | "TERM" | "LANG" | "LC_ALL" | "TZ" | "USER"
+        )
+}
+
+/// Attach the payload only to the create invocation, after freezing the
+/// operator's runtime environment for start, inspection, and cleanup.
+#[cfg(any(target_os = "macos", target_os = "linux", all(unix, test)))]
+pub(crate) fn add_gate_payload(
+    client: &mut std::collections::HashMap<String, String>,
+    payload: &std::collections::HashMap<String, String>,
+) {
+    for (key, value) in payload {
+        if gate_payload_variable(key) {
+            client.insert(format!("{GATE_VALUE_PREFIX}{key}"), value.clone());
+        }
+    }
+}
+
 /// Build the `<runtime> run` argv for ONE engine-run gate command (ticket
 /// container-gate-wrapper): the same read-only-root + declared-mount shape
 /// an agent session gets, with four gate-specific deltas.
@@ -1564,10 +1593,9 @@ const GATE_FORWARD_ENV_SKIP: &[&str] = &[
 ///   user-authored shell lines needing real shell semantics — the same
 ///   trust decision the host gate makes in `command_exec::shell_argv`), not
 ///   an agent binary.
-/// - `--name <container_name>`: the bounded core's timeout SIGKILL reaches
-///   the runtime CLIENT's process group, not the in-container tree (the
-///   daemon owns those processes), so the caller force-removes the named
-///   container on the timeout path. `--rm` still reaps every normal exit.
+/// - `--name <container_name>` identifies each command for operators. The
+///   caller splits this plan into create and start, verifies the ownership
+///   label and full ID, then confirms removal on exit or cancellation.
 /// - The gate's COMPLETE sanitized env crosses via `-e` flags — `docker run`
 ///   forwards no client env into the container, and contract commands need
 ///   `KRANZ_BASE_SHA`, the cache-only `CARGO_HOME`, and PATH. The env the
@@ -1619,17 +1647,36 @@ pub(crate) fn try_container_gate_run_args(
     push_network(&mut out, inputs, None);
     let mut forwarded: Vec<(&String, &String)> = env.iter().collect();
     forwarded.sort_by_key(|(key, _)| *key);
+    let mut setup = String::new();
     for (key, value) in forwarded {
         if GATE_FORWARD_ENV_SKIP.contains(&key.as_str()) {
             continue;
         }
         out.push("-e".to_string());
-        out.push(format!("{key}={value}"));
+        if gate_payload_variable(key) {
+            // Names become shell identifiers. Values are never parsed as code.
+            if key.starts_with(GATE_VALUE_PREFIX)
+                || key.is_empty()
+                || !key.bytes().enumerate().all(|(i, b)| {
+                    b == b'_' || b.is_ascii_alphabetic() || (i > 0 && b.is_ascii_digit())
+                })
+            {
+                return Err("invalid container gate environment variable name".into());
+            }
+            let alias = format!("{GATE_VALUE_PREFIX}{key}");
+            out.push(alias.clone());
+            setup.push_str(&format!(
+                "export {key}=\"${{{alias}?}}\" || exit 125; unset {alias}\n"
+            ));
+        } else {
+            out.push(format!("{key}={value}"));
+        }
     }
     out.push(spec.image.clone());
     out.push("sh".to_string());
     out.push("-c".to_string());
-    out.push(command.to_string());
+    setup.push_str(command);
+    out.push(setup);
     Ok(out)
 }
 
@@ -2581,7 +2628,8 @@ mod tests {
             "the gate container must carry the caller-chosen name: {args:?}"
         );
         assert!(
-            joined.ends_with(&format!("{DEFAULT_IMAGE} sh -c cargo test --workspace")),
+            joined.contains(&format!("{DEFAULT_IMAGE} sh -c "))
+                && joined.ends_with("cargo test --workspace"),
             "image then sh -c payload: {args:?}"
         );
 
@@ -2591,7 +2639,7 @@ mod tests {
                 .position(|w| w[0] == "-e" && w[1] == needle)
                 .unwrap_or_else(|| panic!("missing -e {needle}: {args:?}"))
         };
-        assert!(index_of("AAA_FIRST=1") < index_of("ZZZ_BASE=deadbeef"));
+        assert!(index_of("KRANZ_GATE_VALUE_AAA_FIRST") < index_of("KRANZ_GATE_VALUE_ZZZ_BASE"));
         index_of("CARGO_HOME=/scratch/cache-only");
         index_of("PATH=/usr/bin:/bin");
         // …minus the keys the builder emits itself (no caller-valued
@@ -2607,6 +2655,51 @@ mod tests {
                 "builder-owned env key must not be forwarded with the caller value: {skipped}\n{args:?}"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn container_gate_payload_uses_name_only_arguments_and_literal_guest_values() {
+        let payload = "synthetic sentinel ' \"\n$((1+1))";
+        let env = std::collections::HashMap::from([("CREDENTIAL".into(), payload.into())]);
+        let args = try_container_gate_run_args(
+            &inputs(SandboxEnforce::Fs),
+            &spec(),
+            "test -z \"$KRANZ_GATE_VALUE_CREDENTIAL\" && printf '%s' \"$CREDENTIAL\"",
+            &env,
+            "gate",
+        )
+        .unwrap();
+        assert!(!args.join(" ").contains("synthetic sentinel"));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["-e", "KRANZ_GATE_VALUE_CREDENTIAL"]));
+        let mut client = ContainerRuntime::Docker.client_env();
+        add_gate_payload(&mut client, &env);
+        // Emulate Docker passing only the requested environment key.
+        let output = std::process::Command::new("/bin/sh")
+            .env_clear()
+            .env(
+                "KRANZ_GATE_VALUE_CREDENTIAL",
+                &client["KRANZ_GATE_VALUE_CREDENTIAL"],
+            )
+            .arg("-c")
+            .arg(args.last().unwrap())
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, payload.as_bytes());
+        assert!(output.stderr.is_empty());
+        let invalid = std::collections::HashMap::from([("bad name".into(), payload.into())]);
+        let refusal = try_container_gate_run_args(
+            &inputs(SandboxEnforce::Fs),
+            &spec(),
+            "true",
+            &invalid,
+            "gate",
+        )
+        .unwrap_err();
+        assert!(!refusal.contains("synthetic sentinel"));
     }
 
     /// The gate toolchain posture (ticket container-gate-wrapper): the real

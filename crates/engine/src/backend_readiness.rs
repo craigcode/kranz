@@ -7,7 +7,7 @@
 use crate::config;
 use crate::error::Result;
 use crate::paths::MissionPaths;
-use crate::types::{BackendKind, MissionConfig, MissionState, Role, SandboxEnforce};
+use crate::types::{BackendKind, MissionConfig, Role, SandboxEnforce};
 use serde::{Deserialize, Serialize};
 use std::io::Read;
 use std::net::{TcpStream, ToSocketAddrs};
@@ -124,13 +124,16 @@ pub fn probe_mission(repo_root: &Path, mission_id: &str) -> Result<ReadinessRepo
 
 fn load_mission_config(repo_root: &Path, mission_id: &str) -> Result<MissionConfig> {
     let paths = MissionPaths::new(repo_root, mission_id);
-    if paths.state_file().is_file() {
-        let text = std::fs::read_to_string(paths.state_file())?;
-        if let Ok(state) = serde_json::from_str::<MissionState>(&text) {
-            return Ok(state.config);
-        }
+    // A snapshot is a disposable projection. It must never select a host
+    // executable, even on a read-only status request.
+    let trusted = config::load(repo_root)?;
+    if !paths.events_file().try_exists()? && !paths.state_file().try_exists()? {
+        return Ok(trusted);
     }
-    config::load(repo_root)
+    let events = crate::event_log::read_events_checked(&paths)?;
+    let mut cfg = crate::reducer::fold(&events)?.config;
+    cfg.claude_binary = trusted.claude_binary;
+    Ok(cfg)
 }
 
 /// Pure-ish probe against an already-loaded config (tests inject stubs via
@@ -140,7 +143,9 @@ pub fn probe_config(mission_id: &str, repo_root: &Path, cfg: &MissionConfig) -> 
     let mut warnings = Vec::new();
 
     // Config validation first — invalid model / sandbox mismatch parks.
-    if let Err(e) = config::validate(cfg) {
+    if let Err(e) =
+        config::validate(cfg).and_then(|_| config::validate_claude_binary(cfg, repo_root))
+    {
         let detail = e.to_string();
         let status = ReadinessStatus::Unsupported;
         roles.push(RoleReadiness {
@@ -584,6 +589,50 @@ fn worst_status(statuses: impl Iterator<Item = ReadinessStatus>) -> ReadinessSta
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn readiness_uses_the_operator_binary_even_with_persisted_overrides() {
+        use crate::event_log::{EventLog, LockForce};
+        use crate::events::EventKind;
+        let dir = tempfile::tempdir().unwrap();
+        let paths = MissionPaths::new(dir.path(), "m-ready");
+        let mut log = EventLog::acquire(&paths, "m-ready", Duration::ZERO, LockForce::No).unwrap();
+        let mut cfg = config::load(dir.path()).unwrap();
+        let expected = cfg.claude_binary.take();
+        cfg.claude_binary = Some(dir.path().join("untrusted").display().to_string());
+        log.append(EventKind::MissionCreated {
+            goal: "readiness".into(),
+            base_branch: "main".into(),
+            mission_branch: "kranz/m-ready".into(),
+            config: cfg,
+        })
+        .unwrap();
+        drop(log);
+        let mut cached =
+            crate::reducer::fold(&crate::event_log::read_events_checked(&paths).unwrap()).unwrap();
+        cached.config.claude_binary = Some(dir.path().join("cached").display().to_string());
+        crate::reducer::write_snapshot(&cached, &paths.state_file()).unwrap();
+        let resolved = load_mission_config(dir.path(), "m-ready").unwrap();
+        assert_eq!(resolved.claude_binary, expected);
+    }
+
+    #[test]
+    fn cached_snapshot_is_never_an_executable_authority() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = MissionPaths::new(dir.path(), "m-cache");
+        let snapshot = paths.state_file();
+        std::fs::create_dir_all(snapshot.parent().unwrap()).unwrap();
+        std::fs::write(snapshot, "{}").unwrap();
+        assert!(load_mission_config(dir.path(), "m-cache").is_err());
+
+        let cfg = MissionConfig {
+            claude_binary: Some(dir.path().join("local").display().to_string()),
+            ..Default::default()
+        };
+        let report = probe_config("m-cache", dir.path(), &cfg);
+        assert_eq!(report.overall, ReadinessStatus::Unsupported);
+        assert_eq!(report.roles[0].role, "config");
+    }
+
     use super::*;
     use crate::types::MissionConfig;
 

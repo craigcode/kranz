@@ -97,6 +97,9 @@ pub fn load_host_config(path: &Path) -> Result<HostConfig> {
 /// ever resolve this entry by its validated id.
 #[derive(Clone)]
 pub struct RepoContext {
+    /// Aliases of a repository share replay protection, independent of the
+    /// other catalog entries even when they share the signing secret.
+    pub(crate) sentry_replay: Arc<Mutex<kranz_engine::signals::source::ReplayCache>>,
     config: RepoConfig,
     host: Option<Arc<MissionHost>>,
     unavailable_reason: Option<String>,
@@ -265,6 +268,7 @@ impl MultiRepoHost {
         let root = host.repo_root().clone();
         let id = fallback_repo_id(&root);
         let context = Arc::new(RepoContext {
+            sentry_replay: Default::default(),
             config: RepoConfig {
                 id: id.clone(),
                 root,
@@ -370,6 +374,7 @@ impl MultiRepoHost {
             repos.insert(
                 repo.id.clone(),
                 Arc::new(RepoContext {
+                    sentry_replay: Default::default(),
                     config: repo.clone(),
                     host,
                     unavailable_reason,
@@ -516,6 +521,7 @@ impl MultiRepoHost {
             repos.insert(
                 id.clone(),
                 Arc::new(RepoContext {
+                    sentry_replay: Default::default(),
                     config: RepoConfig {
                         id: id.clone(),
                         root,

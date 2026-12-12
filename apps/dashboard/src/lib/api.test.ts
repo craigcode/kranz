@@ -212,6 +212,26 @@ describe('401 token gate', () => {
     expect(vi.mocked(fetch).mock.calls[1][0]).toBe('/api/repos/alpha/missions');
   });
 
+  it('pins both iterate requests and stops a cancelled mutation at the token gate', async () => {
+    const controller = new AbortController();
+    const scope = { repoId: 'alpha', signal: controller.signal };
+    window.location.hash = '#/r/beta';
+    vi.mocked(fetch)
+      .mockResolvedValueOnce(jsonResponse({ markdown: 'Alpha report' }))
+      .mockResolvedValueOnce(unauthorizedResponse());
+    vi.mocked(awaitToken).mockImplementationOnce(async () => {
+      controller.abort();
+    });
+    await api.reportMd('m-1', scope);
+    await expect(api.createTicket({ slug: 'iterate', title: 'Follow up' }, scope))
+      .rejects.toMatchObject({ name: 'AbortError' });
+    expect(awaitToken).toHaveBeenCalledWith(scope.signal);
+    expect(vi.mocked(fetch).mock.calls.map(([url]) => url)).toEqual([
+      '/api/repos/alpha/missions/m-1/report.md',
+      '/api/repos/alpha/tickets',
+    ]);
+  });
+
   it('getJson with tokenGate:false rejects the 401 without parking on the gate', async () => {
     vi.mocked(fetch).mockResolvedValueOnce(unauthorizedResponse());
 

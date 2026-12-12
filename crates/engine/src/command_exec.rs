@@ -51,8 +51,8 @@
 //!
 //! Network posture: the profile's, mirroring sessions — `fs` keeps full
 //! egress (write containment is the fs-tier promise), `fs+net` cuts outbound
-//! TCP to loopback. Sessions escape loopback through the filtering egress
-//! proxy (`crate::egress_proxy`); engine-run gates are NOT wired through it —
+//! TCP to a session's assigned filtering proxy port. Engine-run gates have
+//! no proxy and stay offline —
 //! it is session infrastructure, and standalone merge gates run with no
 //! engine alive to host one — so an `fs+net` gate is offline-by-cache: the
 //! stage-1 seeded cache-only Cargo home is its registry, and
@@ -70,9 +70,9 @@
 //! authority files /dev/null-masked) and executes it through the same
 //! bounded core, so timeout/tree-kill/drain discipline is identical. The
 //! deltas from the session argv: the payload is `sh -c <command>`, the
-//! container is NAMED so the timeout path can force-remove it (the bounded
-//! core's group SIGKILL reaches the runtime client, not the in-container
-//! tree — the daemon owns those processes), the gate's sanitized env crosses
+//! container is created with a per-command label and started by verified
+//! full ID. A guard removes that ID on exit, timeout or cancellation. The
+//! gate's sanitized env crosses
 //! via `-e` flags (a runtime client forwards no env), and the real Cargo
 //! root is NEVER mounted (a credential directory; the gate's cache-only
 //! `CARGO_HOME` under the rw scratch is forwarded instead — only the
@@ -145,11 +145,11 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 /// Tail kept from a failed contract command's output.
 const COMMAND_OUTPUT_TAIL: usize = 1500;
 
-/// Raw (unscrubbed, non-truncated-to-chars) per-stream tail kept for the
+/// Scrubbed per-stream tail kept for the
 /// contract-output artefact — much longer than [`COMMAND_OUTPUT_TAIL`] so a
 /// failing test's panic is still visible. Only the contract path
 /// (`run_contract_command_timed`) requests this; every other caller of the
-/// bounded runner keeps today's `COMMAND_OUTPUT_TAIL * 4`-byte bound.
+/// bounded runner requests only the short output.
 pub(crate) const ARTEFACT_TAIL_BYTES: usize = 64 * 1024;
 
 /// Hard cap on one contract `command` assertion at the final gate.
@@ -478,9 +478,8 @@ pub(crate) async fn run_bounded_argv(
 /// [`run_bounded_argv`]'s core, additionally reporting whether the run ended
 /// in a timeout — used by [`run_contract_command_timed`] to produce a typed
 /// [`ContractCommandRun`]. `want_artefact_tail` requests the much larger
-/// [`ARTEFACT_TAIL_BYTES`] raw per-stream tail alongside the usual
-/// `COMMAND_OUTPUT_TAIL`-bounded one; every caller except the contract path
-/// passes `false` and keeps today's memory bound.
+/// [`ARTEFACT_TAIL_BYTES`] scrubbed per-stream tail alongside the short
+/// summary. Both are derived from the same bounded record buffer.
 async fn run_bounded_argv_core(
     cwd: &std::path::Path,
     program: &std::path::Path,
@@ -567,21 +566,12 @@ pub(crate) enum GateSandbox {
 }
 
 /// The `(program, args)` a resolved gate sandbox produces for one command,
-/// plus the best-effort teardown the runner issues when the command did not
-/// exit on its own.
+/// before any daemon-owned container is created.
 pub(crate) struct WrappedCommand {
     pub program: std::path::PathBuf,
     pub args: Vec<String>,
-    /// `<runtime> rm -f <name>` for the container arm: the bounded core's
-    /// timeout SIGKILL reaches the runtime CLIENT's process group, but the
-    /// in-container tree belongs to the daemon and can outlive the client
-    /// (a parked `sleep 300` gate would otherwise run on, holding the rw
-    /// mounts, until its command exits naturally). Force-removing the named
-    /// container kills that tree. `None` for the process-sandbox arms —
-    /// there the group SIGKILL IS the tree kill. Best-effort: a teardown
-    /// failure (the runtime already reaped the container, an unsupported
-    /// `rm -f`) is ignored, and `--rm` still reaps every normal exit.
-    pub timeout_teardown: Option<(std::path::PathBuf, Vec<String>)>,
+    /// Human-facing identifier only. Cleanup always uses a verified full ID.
+    pub container_name: Option<String>,
     /// The cmd.exe raw command-tail (`/S /C "<command>"`) for the uncontained
     /// Windows [`GateSandbox::Disabled`] arm, handed to the child unencoded
     /// instead of `args`. Always `None` off Windows and for every other arm
@@ -622,7 +612,7 @@ impl GateSandbox {
                         command.into(),
                     ],
                 )?,
-                timeout_teardown: None,
+                container_name: None,
                 raw_tail: None,
                 #[cfg(windows)]
                 _appcontainer_context: None,
@@ -687,7 +677,7 @@ impl GateSandbox {
                 Ok(WrappedCommand {
                     program,
                     args,
-                    timeout_teardown: None,
+                    container_name: None,
                     raw_tail,
                     #[cfg(windows)]
                     _appcontainer_context: None,
@@ -702,7 +692,7 @@ impl GateSandbox {
                 Ok(WrappedCommand {
                     program,
                     args,
-                    timeout_teardown: None,
+                    container_name: None,
                     raw_tail: None,
                     #[cfg(windows)]
                     _appcontainer_context: None,
@@ -717,7 +707,7 @@ impl GateSandbox {
                 Ok(WrappedCommand {
                     program: std::path::PathBuf::from("bwrap"),
                     args,
-                    timeout_teardown: None,
+                    container_name: None,
                     raw_tail: None,
                     #[cfg(windows)]
                     _appcontainer_context: None,
@@ -743,7 +733,7 @@ impl GateSandbox {
                     Ok(WrappedCommand {
                         program: prepared.program,
                         args: prepared.args,
-                        timeout_teardown: None,
+                        container_name: None,
                         raw_tail: None,
                         _appcontainer_context: Some(context.clone()),
                     })
@@ -761,16 +751,14 @@ impl GateSandbox {
                 // commands from one resolution must not collide on the name,
                 // and the teardown below targets exactly this container.
                 let name = format!("kranz-gate-{}", uuid::Uuid::new_v4().simple());
-                let args = crate::sandbox_container::container_gate_run_args(
+                let args = crate::sandbox_container::try_container_gate_run_args(
                     inputs, spec, command, env, &name,
-                );
+                )
+                .map_err(crate::error::EngineError::Backend)?;
                 Ok(WrappedCommand {
                     program: std::path::PathBuf::from(spec.runtime.binary()),
                     args,
-                    timeout_teardown: Some((
-                        std::path::PathBuf::from(spec.runtime.binary()),
-                        vec!["rm".to_string(), "-f".to_string(), name],
-                    )),
+                    container_name: Some(name),
                     raw_tail: None,
                     #[cfg(windows)]
                     _appcontainer_context: None,
@@ -809,7 +797,7 @@ impl GateSandbox {
             (GateSandbox::Disabled, ShellKind::Sh) => Ok(WrappedCommand {
                 program: shell.program.clone(),
                 args: vec!["-c".to_string(), command.to_string()],
-                timeout_teardown: None,
+                container_name: None,
                 raw_tail: None,
                 #[cfg(windows)]
                 _appcontainer_context: None,
@@ -827,7 +815,7 @@ impl GateSandbox {
                 Ok(WrappedCommand {
                     program: prepared.program,
                     args: prepared.args,
-                    timeout_teardown: None,
+                    container_name: None,
                     raw_tail: None,
                     _appcontainer_context: Some(context.clone()),
                 })
@@ -1312,7 +1300,7 @@ fn resolve_gate_sandbox_target(
 /// The env a sandboxed gate actually runs with: the caller's contract/gate
 /// env, plus — under `fs+net` ONLY — `CARGO_NET_OFFLINE=true`. The wrapped
 /// gate's network posture is the profile's (`fs`: full egress; `fs+net`:
-/// loopback-only), and engine-run gates are not wired through the egress
+/// offline), and engine-run gates are not wired through the egress
 /// proxy (session infrastructure — see the module doc), so an `fs+net` gate
 /// is offline-by-cache: the explicit offline flag turns a missing crate into
 /// a clear cargo error instead of a kernel-denied socket.
@@ -1341,8 +1329,109 @@ pub(crate) fn prepare_gate_command(
     sandbox: &GateSandbox,
 ) -> crate::error::Result<(WrappedCommand, HashMap<String, String>)> {
     let env = gate_env_for_sandbox(env, sandbox);
-    let wrapped = sandbox.wrap_shell(command, &env)?;
+    let mut wrapped = sandbox.wrap_shell(command, &env)?;
+    if matches!(sandbox, GateSandbox::Container { .. }) {
+        wrapped.args.insert(1, "-t".into());
+    }
     Ok((wrapped, env))
+}
+
+/// Keep the daemon lifetime outside the client future. ContainerGuard's
+/// Drop joins cleanup on cancellation, including during create or remove.
+#[derive(Default)]
+pub(crate) struct GateLease {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    guard: Option<Box<crate::gate_evaluation::subprocess::ContainerGuard>>,
+}
+
+impl GateLease {
+    pub(crate) async fn prepare(
+        wrapped: &mut WrappedCommand,
+        env: &mut HashMap<String, String>,
+        sandbox: &GateSandbox,
+    ) -> Result<Self, String> {
+        let GateSandbox::Container { inputs, spec } = sandbox else {
+            return Ok(Self::default());
+        };
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            let mut spec = spec.clone();
+            spec.name = wrapped.container_name.clone();
+            let (guard, args) = Box::pin(
+                crate::gate_evaluation::subprocess::ContainerGuard::prepare_owned(
+                    inputs,
+                    &spec,
+                    std::mem::take(&mut wrapped.args),
+                    Some(env),
+                ),
+            )
+            .await?;
+            let (program, client) = guard.launch_context();
+            wrapped.program = program.to_owned();
+            wrapped.args = args;
+            env.clone_from(client);
+            Ok(Self {
+                guard: Some(Box::new(guard)),
+            })
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            let _ = (wrapped.container_name.as_ref(), env, inputs, spec);
+            Err("container gate supervision is unavailable on this host".into())
+        }
+    }
+
+    pub(crate) async fn finish(self) -> Result<(), String> {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if let Some(mut guard) = self.guard {
+            Box::pin(guard.remove()).await?;
+        }
+        Ok(())
+    }
+}
+
+async fn run_wrapped_gate(
+    cwd: &std::path::Path,
+    mut wrapped: WrappedCommand,
+    mut env: HashMap<String, String>,
+    sandbox: &GateSandbox,
+    timeout: Duration,
+    artefact: bool,
+) -> BoundedOutcome {
+    let started = tokio::time::Instant::now();
+    let lease =
+        match tokio::time::timeout(timeout, GateLease::prepare(&mut wrapped, &mut env, sandbox))
+            .await
+        {
+            Ok(Ok(lease)) => lease,
+            Ok(Err(error)) => {
+                return BoundedOutcome::CouldNotStart(format!(
+                    "gate container setup failed: {error}"
+                ))
+            }
+            Err(_) => return BoundedOutcome::TimedOut("gate container setup timed out".into()),
+        };
+    let outcome = run_bounded_argv_core(
+        cwd,
+        &wrapped.program,
+        &wrapped.args,
+        timeout.saturating_sub(started.elapsed()),
+        &env,
+        wrapped.raw_tail.as_deref(),
+        artefact,
+    )
+    .await;
+    if let Err(error) = lease.finish().await {
+        return BoundedOutcome::Failed(format!("gate container cleanup unconfirmed: {error}"));
+    }
+    // Setup spends part of the budget. Report the configured limit even
+    // when the command itself received a fractional second less.
+    match outcome {
+        BoundedOutcome::TimedOut(_) => {
+            BoundedOutcome::TimedOut(format!("timed out after {timeout:?}"))
+        }
+        other => other,
+    }
 }
 
 /// The pre-wrap contract-command runner under a resolved gate sandbox:
@@ -1354,10 +1443,7 @@ pub(crate) fn prepare_gate_command(
 /// leads the SAME new process group
 /// ([`configure_bounded_child`]) — so the bounded core's timeout SIGKILL
 /// reaches the whole tree, sandbox-exec/bwrap/the runtime client and every
-/// descendant alike. The container arm additionally force-removes its NAMED
-/// container when a run produced no exit code ([`WrappedCommand::timeout_teardown`]):
-/// the group SIGKILL stops the runtime client, but the in-container tree
-/// belongs to the daemon and would otherwise outlive the killed client.
+/// descendant alike. The daemon-side guest has its own [`GateLease`].
 pub(crate) async fn run_shell_command_sandboxed(
     cwd: &std::path::Path,
     command: &str,
@@ -1392,36 +1478,9 @@ pub(crate) async fn run_shell_command_sandboxed_with_code(
             )
         }
     };
-    // The host runtime needs its own context/connection settings. The payload
-    // already received only the sanitized gate env as explicit container flags.
-    let client_env = match sandbox {
-        GateSandbox::Container { spec, .. } => spec.runtime.client_env(),
-        _ => env,
-    };
-    let (code, output) = run_bounded_argv(
-        cwd,
-        &wrapped.program,
-        &wrapped.args,
-        timeout,
-        &client_env,
-        wrapped.raw_tail.as_deref(),
-    )
-    .await;
-    if code.is_none() {
-        if let Some((program, args)) = wrapped.timeout_teardown {
-            // Reuse the exact client context that started this container.
-            let _ = run_bounded_argv(
-                cwd,
-                &program,
-                &args,
-                Duration::from_secs(30),
-                &client_env,
-                None,
-            )
-            .await;
-        }
-    }
-    (code, output)
+    run_wrapped_gate(cwd, wrapped, env, sandbox, timeout, false)
+        .await
+        .into_code_output()
 }
 
 /// Synchronous bounded runner for an already-resolved gate posture and its
@@ -1550,14 +1609,11 @@ pub(crate) struct ContractCommandRun {
     pub could_not_start: Option<String>,
     pub stdout_tail: String,
     pub stderr_tail: String,
-    /// The last [`ARTEFACT_TAIL_BYTES`] raw (unscrubbed) bytes of stdout, as
-    /// lossy UTF-8 — empty when the run never completed (timeout, spawn/wrap
-    /// failure). Read by the contract-output artefact writer (not yet wired
-    /// up in this change) rather than by anything here.
-    #[allow(dead_code)]
+    /// Scrubbed artefact tails. Capture metadata remains independent of
+    /// post-redaction size, including when an entire record was omitted.
+    pub capture: [OutputCapture; 2],
     pub stdout_long_tail: String,
     /// [`Self::stdout_long_tail`]'s stderr counterpart.
-    #[allow(dead_code)]
     pub stderr_long_tail: String,
     pub duration: std::time::Duration,
 }
@@ -1595,27 +1651,19 @@ pub(crate) async fn run_contract_command_timed(
                 could_not_start: Some(message),
                 stdout_tail: String::new(),
                 stderr_tail: String::new(),
+                capture: Default::default(),
                 stdout_long_tail: String::new(),
                 stderr_long_tail: String::new(),
                 duration: started.elapsed(),
             };
         }
     };
-    let client_env = match sandbox {
-        GateSandbox::Container { spec, .. } => spec.runtime.client_env(),
-        _ => env,
-    };
-    let outcome = run_bounded_argv_core(
-        cwd,
-        &wrapped.program,
-        &wrapped.args,
-        timeout,
-        &client_env,
-        wrapped.raw_tail.as_deref(),
-        true,
-    )
-    .await;
+    let outcome = run_wrapped_gate(cwd, wrapped, env, sandbox, timeout, true).await;
     let timed_out = outcome.timed_out();
+    let capture = match &outcome {
+        BoundedOutcome::Completed { capture, .. } => *capture,
+        _ => Default::default(),
+    };
     let (signal, stdout_tail, stderr_tail, stdout_long_tail, stderr_long_tail, could_not_start) =
         match &outcome {
             BoundedOutcome::Completed {
@@ -1651,19 +1699,6 @@ pub(crate) async fn run_contract_command_timed(
             ),
         };
     let (code, output) = outcome.into_code_output();
-    if code.is_none() {
-        if let Some((program, args)) = wrapped.timeout_teardown {
-            let _ = run_bounded_argv(
-                cwd,
-                &program,
-                &args,
-                Duration::from_secs(30),
-                &client_env,
-                None,
-            )
-            .await;
-        }
-    }
     ContractCommandRun {
         code,
         output,
@@ -1674,6 +1709,7 @@ pub(crate) async fn run_contract_command_timed(
         stderr_tail,
         stdout_long_tail,
         stderr_long_tail,
+        capture,
         duration: started.elapsed(),
     }
 }
@@ -1747,6 +1783,7 @@ pub(crate) fn run_contract_command_timed_blocking(
                         could_not_start: Some(message),
                         stdout_tail: String::new(),
                         stderr_tail: String::new(),
+                        capture: Default::default(),
                         stdout_long_tail: String::new(),
                         stderr_long_tail: String::new(),
                         duration: Duration::ZERO,
@@ -1767,6 +1804,7 @@ pub(crate) fn run_contract_command_timed_blocking(
                 could_not_start: Some(message),
                 stdout_tail: String::new(),
                 stderr_tail: String::new(),
+                capture: Default::default(),
                 stdout_long_tail: String::new(),
                 stderr_long_tail: String::new(),
                 duration: Duration::ZERO,
@@ -1955,7 +1993,7 @@ async fn run_control_command_bounded(
         Ok(status) => status,
         Err(error) => return (None, format!("control reap failed: {error}")),
     };
-    let ((stdout, _), (stderr, _)) = match drained {
+    let ((stdout, _, _), (stderr, _, _)) = match drained {
         Ok(output) => output,
         Err(error) => return (None, error),
     };
@@ -2029,6 +2067,7 @@ enum BoundedOutcome {
         stdout: String,
         stderr: String,
         output: String,
+        capture: [OutputCapture; 2],
         /// Empty unless the caller requested `want_artefact_tail`.
         stdout_long_tail: String,
         stderr_long_tail: String,
@@ -2163,7 +2202,10 @@ async fn run_command_bounded_core(
             let _ = child.0.wait().await;
             BoundedOutcome::Failed(error)
         }
-        Ok(Ok(((stdout, stdout_long_tail), (stderr, stderr_long_tail)))) => {
+        Ok(Ok((
+            (stdout, stdout_long_tail, out_capture),
+            (stderr, stderr_long_tail, err_capture),
+        ))) => {
             #[cfg(unix)]
             crate::backend_claude::kill_unreaped_group(&child.0);
             let status = match child.0.wait().await {
@@ -2185,64 +2227,114 @@ async fn run_command_bounded_core(
                 output: tail_chars(combined.trim_end(), COMMAND_OUTPUT_TAIL),
                 stdout_long_tail,
                 stderr_long_tail,
+                capture: [out_capture, err_capture],
             }
         }
     }
 }
 
-/// Drains `reader` to EOF, keeping the last `COMMAND_OUTPUT_TAIL` chars
-/// (today's bound, always computed) and, when `long_max_bytes` is `Some`,
-/// also the last `long_max_bytes` RAW bytes as lossy UTF-8 — the contract
-/// path's artefact tail. Both are maintained as bounded sliding buffers over
-/// the single read loop, so memory stays bounded however much the child
-/// prints regardless of which tails are requested.
+#[derive(Default, Clone, Copy)]
+pub(crate) struct OutputCapture {
+    pub bytes_read: u64,
+    pub truncated: bool,
+    pub summary_truncated: bool,
+}
+
+/// Retain bounded complete records, including context for the beginning of
+/// the eventual tail. Never pass a raw suffix of an overlong record to the
+/// scrubber. PEM bodies stay hidden even if their header has aged out.
 async fn read_stream_tail<R>(
     mut reader: R,
     long_max_bytes: Option<usize>,
-) -> std::io::Result<(String, String)>
+) -> std::io::Result<(String, String, OutputCapture)>
 where
     R: AsyncRead + Unpin,
 {
-    let short_max_bytes = COMMAND_OUTPUT_TAIL * 4;
-    let mut short_tail = Vec::with_capacity(short_max_bytes);
-    let mut long_tail: Vec<u8> = Vec::with_capacity(long_max_bytes.unwrap_or(0));
-    // Heap-allocated: an inline array would sit in every command future's
-    // state across the await (stdout + stderr), bloating the hosted stack.
+    let mut capture = OutputCapture::default();
+    let mut records = std::collections::VecDeque::<u8>::new();
+    let mut line = Vec::new();
+    let mut overlong = false;
+    let mut missing_context = false;
+    let mut in_key = false;
     let mut chunk = vec![0u8; 8192];
+    let budget = 2 * ARTEFACT_TAIL_BYTES;
     loop {
         let read = reader.read(&mut chunk).await?;
+        capture.bytes_read = capture.bytes_read.saturating_add(read as u64);
+        for part in chunk[..read]
+            .split_inclusive(|&b| b == b'\n')
+            .chain((read == 0).then_some(&[][..]))
+        {
+            line.extend_from_slice(part);
+            if line.len() > ARTEFACT_TAIL_BYTES {
+                capture.truncated = true;
+                overlong = true;
+                // Keep looking for a PEM start even in a discarded record.
+                // Overlap includes a marker split across two read windows.
+                // If the label itself is unbounded, fail closed until END.
+                if String::from_utf8_lossy(&line).contains("-----BEGIN ") {
+                    in_key = true;
+                }
+                line.drain(..line.len() - 32);
+            }
+            if read != 0 && !part.ends_with(b"\n") {
+                continue;
+            }
+            let text = String::from_utf8_lossy(&line);
+            let start = text.rfind("-----BEGIN ");
+            if start.is_some() && text.contains("PRIVATE KEY-----") {
+                in_key = true;
+                records.extend(b"[REDACTED]\n");
+            }
+            if in_key {
+                if text.rfind("-----END ") > start && text.contains("PRIVATE KEY-----") {
+                    in_key = false;
+                }
+            } else if overlong || missing_context {
+                missing_context = !crate::scrub::safe_output_boundary(&line);
+            } else {
+                records.extend(line.iter().copied());
+            }
+            line.clear();
+            overlong = false;
+            if records.len() > budget {
+                // Drop through a complete record that cannot supply the
+                // key name or authorization scheme for the retained value.
+                let excess = records.len() - ARTEFACT_TAIL_BYTES;
+                let mut remove = 0;
+                let mut safe = false;
+                for record in records.make_contiguous().split_inclusive(|&b| b == b'\n') {
+                    remove += record.len();
+                    if remove >= excess && crate::scrub::safe_output_boundary(record) {
+                        safe = true;
+                        break;
+                    }
+                }
+                missing_context |= !safe;
+                records.drain(..remove);
+                capture.truncated = true;
+            }
+        }
         if read == 0 {
             break;
         }
-        push_bounded_tail(&mut short_tail, &chunk[..read], short_max_bytes);
-        if let Some(max) = long_max_bytes {
-            push_bounded_tail(&mut long_tail, &chunk[..read], max);
-        }
     }
-    let short = tail_chars(&String::from_utf8_lossy(&short_tail), COMMAND_OUTPUT_TAIL);
-    let long = if long_max_bytes.is_some() {
-        String::from_utf8_lossy(&long_tail).into_owned()
+    // Scrub across complete records before either cut. Keep the short
+    // summary and the larger artefact derived from the same safe buffer.
+    let text = crate::scrub::scrub(&String::from_utf8_lossy(records.make_contiguous()));
+    let short = tail_chars(&text, COMMAND_OUTPUT_TAIL);
+    capture.summary_truncated = capture.truncated || short.len() != text.len();
+    let long = if let Some(max) = long_max_bytes {
+        let mut start = text.len().saturating_sub(max);
+        while !text.is_char_boundary(start) {
+            start += 1;
+        }
+        capture.truncated |= start != 0;
+        text[start..].to_string()
     } else {
         String::new()
     };
-    Ok((short, long))
-}
-
-/// Appends `data` to `tail`, keeping only the last `max_bytes` bytes —
-/// the sliding-tail discipline shared by the short and long per-stream
-/// buffers.
-fn push_bounded_tail(tail: &mut Vec<u8>, data: &[u8], max_bytes: usize) {
-    let read = data.len();
-    if read >= max_bytes {
-        tail.clear();
-        tail.extend_from_slice(&data[read - max_bytes..]);
-        return;
-    }
-    let excess = tail.len().saturating_add(read).saturating_sub(max_bytes);
-    if excess > 0 {
-        tail.drain(..excess);
-    }
-    tail.extend_from_slice(data);
+    Ok((short, long, capture))
 }
 
 /// Execute one repository-owned merge gate with the same process-tree timeout
@@ -4833,10 +4925,51 @@ esac
         std::fs::create_dir(&home).unwrap();
         std::fs::create_dir(&scratch).unwrap();
         let stub = fixture.path().join("docker");
-        std::fs::write(&stub, format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$HOME\" \"$DOCKER_HOST\" \"${{GH_TOKEN-unset}}\" > '{}/'$1.env\nprintf '%s\\n' \"$@\" > '{}/'$1.args\nif [ \"$1\" = run ]; then sleep 30; fi\n",
-            fixture.path().display(), fixture.path().display(),
-        )).unwrap();
+        std::fs::write(
+            &stub,
+            r#"#!/bin/sh
+set -eu
+cd '@FIXTURE@'
+if [ "$1" = context ]; then
+    test -z "${KRANZ_GATE_VALUE_WORKER_SENTINEL-}"
+    echo '[{"Name":"fixture","Endpoints":{"docker":{"Host":"unix:///operator-context.sock"}}}]'
+    exit 0
+fi
+test "$DOCKER_HOST" = unix:///operator-context.sock
+test -z "${DOCKER_CONTEXT-}"
+if [ "$1" != create ]; then test -z "${KRANZ_GATE_VALUE_WORKER_SENTINEL-}"; fi
+printf '%s\n' "$HOME" "$DOCKER_HOST" "${GH_TOKEN-unset}" > "$1.env"
+printf '%s\n' "$@" > "$1.args"
+id=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+case "$1" in
+create)
+    test "$KRANZ_GATE_VALUE_WORKER_SENTINEL" = allowed
+    for arg in "$@"; do
+        case "$arg" in com.kranz.gate-owner=*) echo "$arg" > label ;; esac
+    done
+    echo "$id" > owned
+    echo "$id" ;;
+container)
+    case "$*" in *"label=$(cat label)"*) ;; *) exit 9 ;; esac
+    if test -e owned; then cat owned; fi ;;
+start)
+    test "$4" = "$id"
+    touch started
+    if test -e mismatch; then
+        echo bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb > owned
+    fi
+    if test -e disconnect; then exit 125; fi
+    sleep 30 ;;
+rm)
+    test "$2" = --force
+    test "$3" = "$id"
+    mv owned removed ;;
+*) exit 3 ;;
+esac
+"#
+            .replace("@FIXTURE@", fixture.path().to_str().unwrap()),
+        )
+        .unwrap();
         std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o700)).unwrap();
         let path = format!(
             "{}:{}",
@@ -4846,7 +4979,8 @@ esac
         let _guard = crate::agent_env::EnvTestGuard::engage(&[
             ("PATH", &path),
             ("HOME", home.to_str().unwrap()),
-            ("DOCKER_HOST", "unix:///operator-context.sock"),
+            ("DOCKER_HOST", ""),
+            ("DOCKER_CONTEXT", "fixture"),
             ("GH_TOKEN", "host-secret"),
         ]);
         let sandbox = GateSandbox::Container {
@@ -4888,16 +5022,76 @@ esac
             code, None,
             "the fixture must exercise timeout cleanup: {output}"
         );
-        for action in ["run", "rm"] {
+        for action in ["create", "start", "rm"] {
             assert_eq!(
                 std::fs::read_to_string(fixture.path().join(format!("{action}.env"))).unwrap(),
                 format!("{}\nunix:///operator-context.sock\nunset\n", home.display())
             );
         }
-        let args = std::fs::read_to_string(fixture.path().join("run.args")).unwrap();
-        assert!(args.contains("WORKER_SENTINEL=allowed"));
-        assert!(args.contains("DOCKER_HOST=unix:///worker-request.sock"));
+        let args = std::fs::read_to_string(fixture.path().join("create.args")).unwrap();
+        assert!(args.contains("KRANZ_GATE_VALUE_WORKER_SENTINEL"));
+        assert!(args.contains("KRANZ_GATE_VALUE_DOCKER_HOST"));
+        assert!(!args.contains("allowed"));
+        assert!(!args.contains("unix:///worker-request.sock"));
         assert!(!args.contains("host-secret"));
+        let owned = fixture.path().join("owned");
+        assert!(!owned.exists());
+        std::fs::remove_file(fixture.path().join("started")).unwrap();
+        let shell = crate::contract_shell::HostShell {
+            kind: crate::contract_shell::ShellKind::Sh,
+            program: "/bin/sh".into(),
+        };
+        let run = || {
+            run_contract_command_timed(
+                &scratch,
+                "true",
+                Duration::from_secs(20),
+                &env,
+                &sandbox,
+                &shell,
+            )
+        };
+        let mut pending = Box::pin(run());
+        tokio::time::timeout(Duration::from_secs(10),async {
+            loop {
+                tokio::select! {
+                    _ = &mut pending => panic!("fixture exited before cancellation"),
+                    _ = tokio::time::sleep(Duration::from_millis(20)) => if fixture.path().join("started").exists() {break}
+                }
+            }
+        }).await.unwrap();
+        assert!(owned.exists());
+        drop(pending);
+        assert!(
+            !owned.exists(),
+            "cancellation must synchronously disarm the guest"
+        );
+
+        std::fs::write(fixture.path().join("disconnect"), "").unwrap();
+        assert_eq!(run().await.code, Some(125));
+        assert!(!owned.exists(), "client disconnect must remove the guest");
+
+        let (mut interactive, mut client) =
+            prepare_gate_command("test -t 0", &env, &sandbox).unwrap();
+        assert!(interactive.args.contains(&"-t".into()));
+        let lease = GateLease::prepare(&mut interactive, &mut client, &sandbox)
+            .await
+            .unwrap();
+        assert_eq!(client["DOCKER_HOST"], "unix:///operator-context.sock");
+        assert!(!client.contains_key("KRANZ_GATE_VALUE_WORKER_SENTINEL"));
+        lease.finish().await.unwrap();
+        assert!(!owned.exists());
+
+        std::fs::remove_file(fixture.path().join("rm.args")).unwrap();
+        std::fs::write(fixture.path().join("mismatch"), "").unwrap();
+        let failure = run().await;
+        assert_eq!(failure.code, None);
+        assert!(failure.output.contains("cleanup unconfirmed"));
+        assert!(owned.exists());
+        assert!(
+            !fixture.path().join("rm.args").exists(),
+            "do not attempt removal of a different ID"
+        );
     }
 
     /// The ticket's core test gate: a contract command run under
@@ -5689,13 +5883,10 @@ esac
     /// The container arm's per-command wrap shape (ticket
     /// container-gate-wrapper): the runtime binary is the program, the argv
     /// names a UNIQUE per-command container (`kranz-gate-*`) and carries the
-    /// command as the image's `sh -c` payload, and the timeout teardown is
-    /// `<runtime> rm -f <name>` targeting exactly that container (the
-    /// bounded core's group SIGKILL stops the runtime client; the teardown
-    /// stops the daemon-owned in-container tree). The process-sandbox arms
-    /// have NO teardown — the group kill IS the tree kill there.
-    #[test]
-    fn container_gate_wrap_shell_shape_names_the_container_and_teardown() {
+    /// command as the image's `sh -c` payload. The lease subsequently
+    /// verifies ownership and uses the full ID for start and teardown.
+    #[tokio::test]
+    async fn container_gate_wrap_shell_shape_names_the_container_and_teardown() {
         let inputs = crate::sandbox::SandboxInputs {
             enforce: crate::types::SandboxEnforce::Fs,
             session_cwd: std::path::PathBuf::from("/nonexistent"),
@@ -5705,7 +5896,7 @@ esac
             egress: Vec::new(),
             validator_read_deny_roots: Vec::new(),
         };
-        let container = GateSandbox::Container {
+        let mut container = GateSandbox::Container {
             inputs: Box::new(inputs),
             spec: crate::sandbox_container::ContainerSpec {
                 runtime: crate::sandbox_container::ContainerRuntime::Docker,
@@ -5739,14 +5930,7 @@ esac
             "container names are per command, never per resolve — parallel \
              gate commands from one resolution must not collide"
         );
-        assert_eq!(
-            one.timeout_teardown,
-            Some((
-                std::path::PathBuf::from("docker"),
-                vec!["rm".to_string(), "-f".to_string(), name_one]
-            )),
-            "the teardown force-removes exactly this command's container"
-        );
+        assert_eq!(one.container_name.as_deref(), Some(name_one.as_str()));
         assert!(
             one.args.ends_with(&[
                 crate::sandbox_container::DEFAULT_IMAGE.to_string(),
@@ -5758,6 +5942,26 @@ esac
             one.args
         );
 
+        if let GateSandbox::Container { inputs, .. } = &mut container {
+            inputs.session_cwd = "/invalid,mount".into();
+        }
+        assert!(container.wrap_shell("true", &env).is_err());
+        let shell = crate::contract_shell::HostShell {
+            kind: crate::contract_shell::ShellKind::Sh,
+            program: "/bin/sh".into(),
+        };
+        let run = run_contract_command_timed(
+            std::path::Path::new("/"),
+            "true",
+            Duration::from_secs(1),
+            &env,
+            &container,
+            &shell,
+        )
+        .await;
+        assert!(run.could_not_start.unwrap().contains("wrap failed closed"));
+        assert!(run.code.is_none());
+
         // The process-sandbox arms and Disabled carry no teardown.
         let seatbelt = GateSandbox::Seatbelt {
             enforce: crate::types::SandboxEnforce::Fs,
@@ -5766,12 +5970,12 @@ esac
         assert!(seatbelt
             .wrap_shell("true", &env)
             .unwrap()
-            .timeout_teardown
+            .container_name
             .is_none());
         assert!(GateSandbox::Disabled
             .wrap_shell("true", &env)
             .unwrap()
-            .timeout_teardown
+            .container_name
             .is_none());
     }
 
@@ -5861,6 +6065,36 @@ esac
             "provider:container with a runtime must resolve to the container wrap"
         );
         let env = crate::agent_env::contract_command_env(scratch.path(), Some("deadbeef"), &[]);
+
+        // A host PTY alone does not make a terminal inside the guest.
+        // The guest prints this marker only after both descriptors pass.
+        let interactive = crate::types::Assertion {
+            id: "tty".into(),
+            statement: "guest has a terminal".into(),
+            check: crate::types::AssertionCheck::PtyScript,
+            command: None,
+            milestone: None,
+            negative_control: None,
+            timeout_secs: None,
+            pty_script: Some(crate::types::PtyScript {
+                command: "test -t 0 && test -t 1 && echo GUEST-TERMINAL".into(),
+                timeout_secs: Some(30),
+                steps: vec![crate::types::PtyStep::Expect {
+                    pattern: "GUEST-TERMINAL".into(),
+                    regex: false,
+                    timeout_ms: Some(25000),
+                }],
+            }),
+        };
+        let tty = crate::pty_harness::run_pty_assertions(
+            &[interactive],
+            repo.path(),
+            &env,
+            &sandbox,
+            &mission.join("runs"),
+        )
+        .await;
+        assert!(tty.artifacts.first().is_some_and(|a| a.pass), "{tty:?}");
 
         // Reads/writes on the mount set work: the gate cwd write lands on
         // the host, the scratch (HOME) is writable, and the contract env

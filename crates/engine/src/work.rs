@@ -81,8 +81,8 @@ impl Scheduler {
         Ticket::list(repo_root)
             .into_iter()
             .filter(|t| {
-                !t.is_unconsented_signal_proposal()
-                    && t.is_ready_at(now)
+                t.is_ready_at(now)
+                    && t.ensure_recorded_signal_consent(repo_root).is_ok()
                     && Ticket::read_state(repo_root, &t.slug) == TicketState::New
                     && deps::unsatisfied_blockers(repo_root, &t.slug)
                         .map(|b| b.is_empty())
@@ -170,8 +170,8 @@ pub fn reconcile_ticket_for_mission(
 pub struct DrainReport {
     pub ran: Vec<String>,
     pub skipped: Vec<String>,
-    /// Claimed then parked because backend readiness failed hard (ticket
-    /// marked [`TicketState::Parked`] with a readiness note when linked).
+    /// Claimed then parked because an admission or readiness check failed
+    /// (ticket marked [`TicketState::Parked`] with the reason when linked).
     pub parked: Vec<String>,
     /// `once` stopped the drain while the repo was busy with another mission
     /// (nothing here was claimed or run). Callers that restore their own git
@@ -232,10 +232,11 @@ where
     R: Fn(String) -> Fut,
     Fut: Future<Output = Result<i32>>,
 {
-    drain_queue_with_probe_expected(
+    drain_queue_with_probes(
         repo_root,
         once,
         expected,
+        crate::disk_preflight::check,
         run_mission,
         backend_readiness::probe_mission,
     )
@@ -257,13 +258,25 @@ where
     Fut: Future<Output = Result<i32>>,
     P: Fn(&Path, &str) -> crate::error::Result<backend_readiness::ReadinessReport>,
 {
-    drain_queue_with_probe_expected(repo_root, once, None, run_mission, probe).await
+    drain_queue_with_probes(
+        repo_root,
+        once,
+        None,
+        crate::disk_preflight::check,
+        run_mission,
+        probe,
+    )
+    .await
 }
 
-async fn drain_queue_with_probe_expected<R, Fut, P>(
+/// The test seam shared with the dependency-order integration fixtures.
+/// Production drain entry points always measure the real repository volume.
+#[doc(hidden)]
+pub async fn drain_queue_with_probes<R, Fut, P>(
     repo_root: &Path,
     once: bool,
     expected: Option<&str>,
+    disk_check: fn(&Path) -> crate::disk_preflight::DiskPreflight,
     run_mission: R,
     probe: P,
 ) -> Result<DrainReport>
@@ -305,15 +318,27 @@ where
                     .or_else(|| Ticket::slug_for_mission(repo_root, &mission_id));
 
                 if let Some(slug) = &ticket_slug {
-                    if let Ok(ticket) = Ticket::load(&Ticket::md_path(repo_root, slug)) {
-                        if ticket.is_unconsented_signal_proposal() {
-                            queue::finish_claim(claim);
-                            report.skipped.push(mission_id);
-                            if once {
-                                return Ok(report);
-                            }
-                            continue;
+                    if let Err(error) = Ticket::check_linked_consent(repo_root, slug) {
+                        if !matches!(error, crate::error::EngineError::InvalidState(_)) {
+                            // Preserve the queued work on ledger I/O or integrity errors.
+                            queue::release_claim(claim);
+                            return Err(error.into());
                         }
+                        tracing::warn!(mission = %mission_id, %error, "parking claimed mission: signal consent required");
+                        let stop = settle_parked_claim(
+                            repo_root,
+                            claim,
+                            Some(slug),
+                            format!(
+                                "parked (signal consent required): run `kranz signal consent {slug}` \
+                                 then `kranz ticket queue {slug}`"
+                            ),
+                        )?;
+                        report.parked.push(mission_id);
+                        if once || stop {
+                            return Ok(report);
+                        }
+                        continue;
                     }
                 }
 
@@ -389,11 +414,18 @@ where
                         }
                     },
                     Err(e) => {
-                        tracing::warn!(
-                            mission = %mission_id,
-                            error = %e,
-                            "backend readiness probe failed; proceeding"
-                        );
+                        tracing::warn!(mission = %mission_id, error = %e, "cannot verify backend readiness");
+                        let stop = settle_parked_claim(
+                            repo_root,
+                            claim,
+                            ticket_slug.as_deref(),
+                            "parked (backend readiness could not be verified)".to_string(),
+                        )?;
+                        report.parked.push(mission_id);
+                        if once || stop {
+                            return Ok(report);
+                        }
+                        continue;
                     }
                 }
 
@@ -405,7 +437,7 @@ where
                 if let crate::disk_preflight::DiskPreflight::Insufficient {
                     free_bytes,
                     estimate_bytes,
-                } = crate::disk_preflight::check(repo_root)
+                } = disk_check(repo_root)
                 {
                     let reason = format!(
                         "insufficient disk for the mission build ladder: {} free < {} estimated \
@@ -476,8 +508,10 @@ fn settle_parked_claim(
     note: String,
 ) -> Result<bool> {
     if let Some(slug) = ticket_slug {
-        queue::finish_claim(claim);
+        // Keep the claim live until the recovery state is durable. On a
+        // write error Claim::drop puts the entry back in the queue.
         Ticket::write_state(repo_root, slug, TicketState::Parked, Some(note))?;
+        queue::finish_claim(claim);
         Ok(false)
     } else {
         queue::release_claim(claim);
@@ -706,6 +740,40 @@ mod tests {
         assert_eq!(Ticket::read_state(repo, "my-ticket"), TicketState::Running);
     }
 
+    fn ample_disk(_: &Path) -> crate::disk_preflight::DiskPreflight {
+        crate::disk_preflight::DiskPreflight::Sufficient
+    }
+
+    #[tokio::test]
+    async fn disk_refusal_parks_without_starting_the_claim() {
+        let tmp = tempfile::tempdir().unwrap();
+        queue::enqueue(
+            tmp.path(),
+            QueueEntry {
+                mission_id: "m-space".into(),
+                ticket_slug: None,
+                priority: 2,
+                seq: 0,
+            },
+        )
+        .unwrap();
+        let report = drain_queue_with_probes(
+            tmp.path(),
+            true,
+            None,
+            |_| crate::disk_preflight::DiskPreflight::Insufficient {
+                free_bytes: 1,
+                estimate_bytes: 2,
+            },
+            |_| async { panic!("cannot run below the disk estimate") },
+            always_proceed,
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.parked, ["m-space"]);
+        assert!(report.ran.is_empty());
+    }
+
     fn proceed_report(mission_id: &str) -> backend_readiness::ReadinessReport {
         backend_readiness::ReadinessReport {
             mission_id: mission_id.to_string(),
@@ -769,9 +837,11 @@ mod tests {
 
         let ran = Arc::new(AtomicUsize::new(0));
         let ran_clone = ran.clone();
-        let report = drain_queue_with_probe(
+        let report = drain_queue_with_probes(
             repo,
             false,
+            None,
+            ample_disk,
             move |mission_id| {
                 let ran = ran_clone.clone();
                 async move {
@@ -834,9 +904,11 @@ mod tests {
 
         let ran = Arc::new(AtomicUsize::new(0));
         let ran_clone = ran.clone();
-        let report = drain_queue_with_probe(
+        let report = drain_queue_with_probes(
             repo,
             false,
+            None,
+            ample_disk,
             move |_mission_id| {
                 let ran = ran_clone.clone();
                 async move {
@@ -880,9 +952,11 @@ mod tests {
 
         let ran = Arc::new(AtomicUsize::new(0));
         let ran_clone = ran.clone();
-        let report = drain_queue_with_probe(
+        let report = drain_queue_with_probes(
             repo,
             true,
+            None,
+            ample_disk,
             move |_mission_id| {
                 let ran = ran_clone.clone();
                 async move {
@@ -924,10 +998,11 @@ mod tests {
 
         let ran = Arc::new(AtomicUsize::new(0));
         let ran_clone = ran.clone();
-        let report = drain_queue_with_probe_expected(
+        let report = drain_queue_with_probes(
             repo,
             true,
             Some("mission-expected"),
+            ample_disk,
             move |_mission_id| {
                 let ran = ran_clone.clone();
                 async move {
@@ -975,9 +1050,11 @@ mod tests {
             let first_runs = first_runs.clone();
             let release_first = release_first.clone();
             tokio::spawn(async move {
-                drain_queue_with_probe(
+                drain_queue_with_probes(
                     &first_repo,
                     true,
+                    None,
+                    ample_disk,
                     move |mission_id| {
                         let first_runs = first_runs.clone();
                         let release_first = release_first.clone();
@@ -1008,9 +1085,11 @@ mod tests {
 
         let second_runs = Arc::new(AtomicUsize::new(0));
         let second_runs_clone = second_runs.clone();
-        let second = drain_queue_with_probe(
+        let second = drain_queue_with_probes(
             repo,
             true,
+            None,
+            ample_disk,
             move |_mission_id| {
                 let second_runs = second_runs_clone.clone();
                 async move {
@@ -1066,9 +1145,11 @@ mod tests {
         let ran = Arc::new(AtomicUsize::new(0));
         let ran_clone = ran.clone();
         let repo_path = repo.to_path_buf();
-        let report = drain_queue_with_probe(
+        let report = drain_queue_with_probes(
             repo,
             false,
+            None,
+            ample_disk,
             move |mission_id| {
                 let ran = ran_clone.clone();
                 let repo_path = repo_path.clone();
@@ -1148,9 +1229,11 @@ mod tests {
         .unwrap();
 
         let repo_path = repo.to_path_buf();
-        let report = drain_queue_with_probe(
+        let report = drain_queue_with_probes(
             repo,
             false,
+            None,
+            ample_disk,
             move |mission_id| {
                 let repo_path = repo_path.clone();
                 async move {
@@ -1205,9 +1288,11 @@ mod tests {
 
         let ran = Arc::new(AtomicUsize::new(0));
         let ran_clone = ran.clone();
-        let report = drain_queue_with_probe(
+        let report = drain_queue_with_probes(
             repo,
             false,
+            None,
+            ample_disk,
             move |_mission_id| {
                 let ran = ran_clone.clone();
                 async move {
@@ -1242,9 +1327,11 @@ mod tests {
         )
         .unwrap();
 
-        let report = drain_queue_with_probe(
+        let report = drain_queue_with_probes(
             repo,
             false,
+            None,
+            ample_disk,
             |_mission_id| async { panic!("parked ticketless mission must not run") },
             |_repo, id| Ok(park_report(id)),
         )
@@ -1310,9 +1397,11 @@ mod tests {
         let ran = Arc::new(AtomicUsize::new(0));
         let ran_clone = ran.clone();
         let repo_path = repo.to_path_buf();
-        let report = drain_queue_with_probe(
+        let report = drain_queue_with_probes(
             repo,
             false,
+            None,
+            ample_disk,
             move |mission_id| {
                 let ran = ran_clone.clone();
                 let repo_path = repo_path.clone();
@@ -1384,9 +1473,11 @@ mod tests {
         .unwrap();
 
         let repo_path = repo.to_path_buf();
-        let report = drain_queue_with_probe(
+        let report = drain_queue_with_probes(
             repo,
             false,
+            None,
+            ample_disk,
             move |mission_id| {
                 let repo_path = repo_path.clone();
                 async move {

@@ -18,8 +18,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use subtle::ConstantTimeEq as _;
 
 /// Hard cap on one incoming signal HTTP body before buffering or persistence.
@@ -36,10 +35,7 @@ pub const DEFAULT_SOURCE_RATE_LIMIT_PER_MIN: usize = 120;
 
 const LEDGER_DOMAIN_PREFIX: &str = "kranz.signal-ledger.v1\n";
 const LEDGER_SEAL_ID: &str = "__signal_ledger__";
-const LOCK_STALE: Duration = Duration::from_secs(15);
 const LOCK_WAIT: Duration = Duration::from_secs(10);
-
-static IN_PROCESS_LEDGER_LOCK: Mutex<()> = Mutex::new(());
 
 /// High-level triage outcome recorded in the ledger.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -154,6 +150,22 @@ pub enum SignalRecordKind {
     },
 }
 
+impl SignalRecordKind {
+    pub(crate) fn consent_actor(&self, signal: &str, slug: &str) -> Option<&str> {
+        match self {
+            Self::Consented {
+                signal_id,
+                ticket_slug,
+                actor,
+                ..
+            } if signal_id == signal && ticket_slug == slug && !actor.trim().is_empty() => {
+                Some(actor)
+            }
+            _ => None,
+        }
+    }
+}
+
 /// One sealed entry in `.kranz/signals/ledger.jsonl`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -177,72 +189,88 @@ struct SealedLedgerLine {
 /// Scrub sensitive headers, cookies, DSNs, and secret tokens from raw payload
 /// bytes before persistence under `.kranz/signals/raw/<sha256>`.
 pub fn scrub_raw_signal_payload(raw: &[u8]) -> Vec<u8> {
-    let text = String::from_utf8_lossy(raw);
-    let scrubbed = crate::scrub::scrub(&text);
-    let mut out = String::with_capacity(scrubbed.len());
-    for (idx, line) in scrubbed.split('\n').enumerate() {
-        if idx > 0 {
-            out.push('\n');
-        }
-        let cleaned = scrub_sensitive_line(&scrub_dsn_credentials(line));
-        out.push_str(&cleaned);
-    }
-    out.into_bytes()
+    let Ok(mut payload) = serde_json::from_slice(raw) else {
+        // Malformed data has no trustworthy field boundaries.
+        return br#"{"omitted":"invalid JSON"}"#.to_vec();
+    };
+    scrub_sensitive_fields(&mut payload);
+    // Preserve the general scrubber's token and contextual assignment checks.
+    crate::scrub::scrub(&payload.to_string()).into_bytes()
 }
 
-fn scrub_sensitive_line(line: &str) -> String {
-    let lower = line.trim_start().to_ascii_lowercase();
-    for header in [
-        "authorization:",
-        "cookie:",
-        "set-cookie:",
-        "x-sentry-auth:",
-        "x-api-key:",
-        "api-key:",
-    ] {
-        if lower.starts_with(header) {
-            if let Some((prefix, _)) = line.split_once(':') {
-                return format!("{prefix}: [REDACTED]");
+fn sensitive_field(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "cookie"
+            | "cookies"
+            | "set-cookie"
+            | "authorization"
+            | "proxy-authorization"
+            | "x-sentry-auth"
+            | "x-api-key"
+            | "api-key"
+            | "dsn"
+    )
+}
+
+fn scrub_sensitive_fields(value: &mut serde_json::Value) {
+    use serde_json::Value;
+    const REDACTED: &str = "[REDACTED]";
+    match value {
+        Value::Object(map) => {
+            // Some SDKs represent headers as {name, value} or {key, value}.
+            if map.iter().any(|(k, v)| {
+                (k.eq_ignore_ascii_case("name") || k.eq_ignore_ascii_case("key"))
+                    && v.as_str().is_some_and(sensitive_field)
+            }) {
+                *value = Value::from(REDACTED);
+                return;
             }
-        }
-    }
-    // Also scrub JSON fields naming cookies or auth headers.
-    let mut current = line.to_string();
-    for key in [
-        "\"cookie\"",
-        "\"cookies\"",
-        "\"authorization\"",
-        "\"x-sentry-auth\"",
-        "\"dsn\"",
-    ] {
-        let mut search_from = 0;
-        while let Some(rel_pos) = current[search_from..].to_ascii_lowercase().find(key) {
-            let pos = search_from + rel_pos;
-            let after_key = &current[pos + key.len()..];
-            let mut next_search = pos + key.len();
-            if let Some(colon) = after_key.find(':') {
-                let value_part = &after_key[colon + 1..];
-                let trimmed = value_part.trim_start();
-                if let Some(rest) = trimmed.strip_prefix('"') {
-                    if let Some(end_quote) = rest.find('"') {
-                        let start_idx =
-                            pos + key.len() + colon + 1 + (value_part.len() - trimmed.len()) + 1;
-                        let end_idx = start_idx + end_quote;
-                        current.replace_range(start_idx..end_idx, "[REDACTED]");
-                        next_search = start_idx + "[REDACTED]".len() + 1;
-                    }
+            for (key, field) in map {
+                if sensitive_field(key) {
+                    *field = Value::from(REDACTED);
+                } else {
+                    scrub_sensitive_fields(field);
                 }
             }
-            search_from = next_search.min(current.len());
         }
+        Value::Array(items) => {
+            // Header pairs may carry a list of values.
+            if items
+                .first()
+                .and_then(Value::as_str)
+                .is_some_and(sensitive_field)
+            {
+                *value = Value::from(REDACTED);
+            } else {
+                for item in items {
+                    scrub_sensitive_fields(item);
+                }
+            }
+        }
+        Value::String(text) => {
+            if text.lines().any(|line| {
+                line.split_once(':')
+                    .is_some_and(|(name, _)| sensitive_field(name))
+            }) {
+                *text = REDACTED.into();
+            } else {
+                *text = scrub_dsn_credentials(text);
+            }
+        }
+        _ => {}
     }
-    current
 }
 
 fn scrub_dsn_credentials(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
     let mut rest = line;
-    while let Some(scheme_idx) = rest.find("https://").or_else(|| rest.find("http://")) {
+    while let Some(scheme_idx) = rest
+        .find("https://")
+        .into_iter()
+        .chain(rest.find("http://"))
+        .min()
+    {
         let scheme_len = if rest[scheme_idx..].starts_with("https://") {
             8
         } else {
@@ -254,7 +282,7 @@ fn scrub_dsn_credentials(line: &str) -> String {
             .find(['/', '"', '\'', ' ', '\t', '\r', '\n', ')', '>'])
             .unwrap_or(after_scheme.len());
         let authority = &after_scheme[..authority_end];
-        if let Some((_userinfo, host)) = authority.split_once('@') {
+        if let Some((_userinfo, host)) = authority.rsplit_once('@') {
             out.push_str("[REDACTED]@");
             out.push_str(host);
         } else {
@@ -264,76 +292,6 @@ fn scrub_dsn_credentials(line: &str) -> String {
     }
     out.push_str(rest);
     out
-}
-
-/// Cross-process + in-process lock over `.kranz/signals/ledger.lock`.
-struct LedgerLock {
-    lock_path: PathBuf,
-    token: String,
-    _guard: std::sync::MutexGuard<'static, ()>,
-}
-
-impl LedgerLock {
-    fn acquire(repo_root: &Path, signals_dir: &Dir) -> Result<Self> {
-        let guard = IN_PROCESS_LEDGER_LOCK
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        let lock_path = SignalLedger::signals_dir(repo_root).join("ledger.lock");
-        let token = format!(
-            "{}:{}",
-            std::process::id(),
-            uuid::Uuid::new_v4().as_simple()
-        );
-        let deadline = Instant::now() + LOCK_WAIT;
-        loop {
-            let mut opts = OpenOptions::new();
-            opts.write(true).create_new(true).follow(FollowSymlinks::No);
-            #[cfg(unix)]
-            {
-                use cap_fs_ext::OpenOptionsExt as _;
-                opts.mode(0o600);
-            }
-            match signals_dir.open_with("ledger.lock", &opts) {
-                Ok(mut file) => {
-                    let _ = file.write_all(token.as_bytes());
-                    let _ = file.sync_data();
-                    return Ok(Self {
-                        lock_path,
-                        token,
-                        _guard: guard,
-                    });
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    if let Ok(meta) = signals_dir.symlink_metadata("ledger.lock") {
-                        if let Ok(modified) = meta.modified() {
-                            if modified.into_std().elapsed().unwrap_or_default() > LOCK_STALE {
-                                let _ = signals_dir.remove_file("ledger.lock");
-                                continue;
-                            }
-                        }
-                    }
-                    if Instant::now() >= deadline {
-                        return Err(EngineError::LockHeld(format!(
-                            "signal ledger lock held at {}",
-                            lock_path.display()
-                        )));
-                    }
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                Err(e) => return Err(e.into()),
-            }
-        }
-    }
-}
-
-impl Drop for LedgerLock {
-    fn drop(&mut self) {
-        if let Ok(current) = std::fs::read_to_string(&self.lock_path) {
-            if current == self.token {
-                let _ = std::fs::remove_file(&self.lock_path);
-            }
-        }
-    }
 }
 
 /// Repo-level signal ledger handle (`<repo>/.kranz/signals/`).
@@ -391,7 +349,7 @@ impl SignalLedger {
             )));
         }
         let (signals_dir, raw_dir) = Self::open_signals_dirs(repo_root, true)?;
-        let _lock = LedgerLock::acquire(repo_root, &signals_dir)?;
+        let _lock = crate::paths::acquire_runtime_lock(&signals_dir, "ledger.lock", LOCK_WAIT)?;
 
         let existing = Self::read_entries_unlocked(repo_root, &signals_dir, &raw_dir)?;
         let now = Utc::now();
@@ -413,6 +371,13 @@ impl SignalLedger {
         }
 
         let scrubbed = scrub_raw_signal_payload(raw_payload);
+        // Replacing short values with a marker can expand the document.
+        // Never append a reference our own bounded raw reader would reject.
+        if scrubbed.len() > MAX_RAW_SIGNAL_BYTES {
+            return Err(EngineError::InvalidState(
+                "scrubbed signal exceeds 256 KiB cap".into(),
+            ));
+        }
         let raw_sha256 = crate::standards_waiver::sha256_hex(&scrubbed);
 
         Self::store_raw_unlocked(repo_root, &raw_dir, &raw_sha256, &scrubbed)?;
@@ -458,8 +423,24 @@ impl SignalLedger {
     /// `.kranz/signals/ledger.lock`.
     pub fn append(repo_root: &Path, record: SignalRecordKind) -> Result<SignalLedgerEntry> {
         let (signals_dir, raw_dir) = Self::open_signals_dirs(repo_root, true)?;
-        let _lock = LedgerLock::acquire(repo_root, &signals_dir)?;
+        let _lock = crate::paths::acquire_runtime_lock(&signals_dir, "ledger.lock", LOCK_WAIT)?;
         let existing = Self::read_entries_unlocked(repo_root, &signals_dir, &raw_dir)?;
+        // Consent is a single durable decision per signal and ticket. A
+        // retry after a projection failure must reuse the original actor.
+        let prior = match &record {
+            SignalRecordKind::Consented {
+                signal_id,
+                ticket_slug,
+                ..
+            } => existing
+                .iter()
+                .find(|entry| entry.record.consent_actor(signal_id, ticket_slug).is_some()),
+            SignalRecordKind::Linked { .. } => existing.iter().find(|entry| entry.record == record),
+            _ => None,
+        };
+        if let Some(receipt) = prior {
+            return Ok(receipt.clone());
+        }
         Self::append_unlocked(repo_root, &signals_dir, existing.as_slice(), record)
     }
 
@@ -479,7 +460,7 @@ impl SignalLedger {
             }
             Err(e) => return Err(e),
         };
-        let _lock = LedgerLock::acquire(repo_root, &signals_dir)?;
+        let _lock = crate::paths::acquire_runtime_lock(&signals_dir, "ledger.lock", LOCK_WAIT)?;
         Self::read_entries_unlocked(repo_root, &signals_dir, &raw_dir)
     }
 
@@ -710,7 +691,10 @@ impl SignalLedger {
                     sealed.entry.seq
                 )));
             }
-            if floor.is_some_and(|f| sealed.entry.seq >= f) && sealed.m.is_none() {
+            if sealed.m.is_none()
+                && (floor.is_some_and(|f| sealed.entry.seq >= f)
+                    || matches!(sealed.entry.record, SignalRecordKind::Consented { .. }))
+            {
                 return Err(EngineError::LogCorruption(format!(
                     "signal ledger missing MAC at seq {} (seal floor {:?})",
                     sealed.entry.seq, floor
@@ -813,4 +797,57 @@ fn seal_ledger_entry(
         m: mac,
     };
     Ok((serde_json::to_string(&sealed)?, hash))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stalled_ledger_writer_keeps_lock_until_close() {
+        const CHILD: &str = "KRANZ_LEDGER_LOCK_TEST_DIR";
+        let acquire = |dir: &Dir| {
+            crate::paths::acquire_runtime_lock(dir, "ledger.lock", Duration::from_millis(50))
+        };
+        if let Some(path) = std::env::var_os(CHILD) {
+            let dir = Dir::open_ambient_dir(path, ambient_authority()).unwrap();
+            assert!(matches!(acquire(&dir), Err(EngineError::LockHeld(_))));
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let dir = Dir::open_ambient_dir(temp.path(), ambient_authority()).unwrap();
+        let held = acquire(&dir).unwrap();
+        held.set_modified(std::time::SystemTime::now() - Duration::from_secs(60))
+            .unwrap();
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "signals::ledger::tests::stalled_ledger_writer_keeps_lock_until_close",
+            ])
+            .env(CHILD, temp.path())
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
+        drop(held);
+        acquire(&dir).unwrap();
+    }
+
+    #[test]
+    fn nested_cookie_values_and_headers_do_not_reach_raw_store() {
+        let payload = br#"{
+            "request":{"Coo\u006bies":{"sid":"private-map"}, "headers":[
+                ["Set-Cookie",["private-array"]], {"name":"AUTHORIZATION","value":"private-pair"},
+                {"key":"x-api-key","value":"private-key"},["Content-Type","text/plain"]
+            ]},
+            "cookie":"x=\"private-escaped\"", "nested":[{"dsn":"private-dsn"}],
+            "text":"Cookie: private-text"
+        }"#;
+        let clean = String::from_utf8(scrub_raw_signal_payload(payload)).unwrap();
+        serde_json::from_str::<serde_json::Value>(&clean).unwrap();
+        assert!(clean.contains("text/plain"));
+        assert!(!clean.contains("private-"), "{clean}");
+        let invalid = scrub_raw_signal_payload(br#"{"cookies":{"sid":"private-truncated"#);
+        assert!(!String::from_utf8(invalid).unwrap().contains("private-"));
+    }
 }

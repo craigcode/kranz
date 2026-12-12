@@ -91,8 +91,8 @@ fn plan_dispatch(repo_root: &Path, mission_id: &str) -> Option<crate::format::Pl
     // "Running" is read from the mission's own log, not from the repo busy
     // probe: a hosted planning engine holds the mission's log lock while it
     // waits for approval, and that probe would call it busy.
-    let started = kranz_engine::event_log::EventLog::read_events(
-        &kranz_engine::paths::MissionPaths::new(repo_root, mission_id).events_file(),
+    let started = kranz_engine::event_log::read_events_checked(
+        &kranz_engine::paths::MissionPaths::new(repo_root, mission_id),
     )
     .ok()
     .and_then(|events| kranz_engine::reducer::fold(&events).ok())

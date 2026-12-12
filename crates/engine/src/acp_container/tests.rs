@@ -38,6 +38,7 @@ fn spec(root: &Path, name: &str, mode: &str) -> SessionSpec {
         max_turns: None,
         env: HashMap::from([("FIXTURE_MODE".into(), mode.into())]),
         sandbox: Some(ResolvedSandbox {
+            seatbelt_proxy_port: None,
             backend: SandboxBackend::Container,
             inputs: SandboxInputs {
                 enforce: SandboxEnforce::FsNet,

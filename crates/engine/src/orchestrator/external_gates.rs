@@ -81,6 +81,7 @@ impl MissionEngine {
         let content = Digest::of(&serde_json::to_vec(&snapshot.identity)?);
         let contract = self.state.mission.validation_contract.clone();
         let command_run = driver::id("checks");
+        let shell = self.contract_shell(&root, &sandbox);
         let mut observed = Vec::new();
         let mut required = Vec::new();
         let checks_result = async {
@@ -94,20 +95,30 @@ impl MissionEngine {
                     .as_deref()
                     .ok_or_else(|| driver::invalid("command assertion has no command"))?;
                 let check_id = Id::try_from(format!("contract-{i}")).map_err(driver::invalid)?;
-                let (exit_code, output) =
-                    crate::command_exec::run_shell_command_sandboxed_with_code(
-                        &root,
-                        command,
-                        std::time::Duration::from_secs(300),
-                        &env,
-                        &sandbox,
-                    )
-                    .await;
+                let limit = crate::contract_timeout::resolve(assertion, &self.state.config);
+                let run = crate::command_exec::run_contract_command_timed(
+                    &root,
+                    command,
+                    limit.duration(),
+                    &env,
+                    &sandbox,
+                    &shell,
+                )
+                .await;
+                let exit_code = if run.timed_out || run.could_not_start.is_some() {
+                    None
+                } else {
+                    run.code
+                };
+                let output = run.output;
                 let event = self.emit_event(EventKind::OrchestratorDecision {
                     summary: format!("external gate check {}: exit {exit_code:?}", assertion.id),
                     detail: Some(crate::scrub::scrub_and_truncate(&output, 8192)),
                     consumed_user_messages: Some(0),
                 })?;
+                snapshot
+                    .verify_candidate(self.active_repo(), &self.state.mission.id)
+                    .map_err(driver::invalid)?;
                 observed.push(ObservedCheck {
                     check_id: check_id.clone(),
                     run_id: command_run.clone(),

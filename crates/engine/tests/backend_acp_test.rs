@@ -80,6 +80,7 @@ async fn acp_containment_v1_uncertified_sandbox_is_refused_before_peer_spawn() {
     ] {
         let mut spec = spec(dir.path(), "uncertified-containment", true, &[]);
         spec.sandbox = Some(ResolvedSandbox {
+            seatbelt_proxy_port: None,
             backend,
             inputs: SandboxInputs {
                 enforce: SandboxEnforce::FsNet,

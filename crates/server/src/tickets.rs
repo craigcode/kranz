@@ -494,12 +494,6 @@ fn project_signals_json(
                 TicketState::Done | TicketState::Superseded | TicketState::Wontfix
             ) {
                 status = "closed".to_string();
-            } else if status == "proposed" {
-                if let Ok(t) = Ticket::load(&Ticket::md_path(repo_root, slug)) {
-                    if !t.is_unconsented_signal_proposal() {
-                        status = "consented".to_string();
-                    }
-                }
             }
         }
         signals.push(json!({

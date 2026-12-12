@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, cleanup, fireEvent, waitFor } from '@testing-library/react';
+import { act, render, screen, cleanup, fireEvent, waitFor } from '@testing-library/react';
 import { PipelineView } from './PipelineView';
 import { useKranzStore } from '../lib/store';
 import type { MissionSummary, TicketSummary } from '../lib/types';
@@ -53,6 +53,7 @@ const INITIAL_STORE_STATE = useKranzStore.getState();
 
 beforeEach(() => {
   cleanup();
+  history.replaceState(null, '', '#/');
   vi.mocked(api.tickets).mockReset();
   vi.mocked(api.repos).mockReset();
   vi.mocked(api.missions).mockReset();
@@ -313,6 +314,50 @@ describe('PipelineView', () => {
     expect(api.diffStat).toHaveBeenCalledWith('m-delivered');
     expect(await screen.findByText('Shipped the widget.')).toBeTruthy();
     expect(screen.getByText('2 files changed, 10 insertions(+)')).toBeTruthy();
+  });
+
+  async function beginIteration() {
+    history.replaceState(null, '', '#/r/alpha');
+    useKranzStore.getState().selectRepo('alpha');
+    vi.mocked(api.tickets).mockResolvedValue([]);
+    vi.mocked(api.missions).mockResolvedValue([
+      makeMission({ id: 'm-landed', status: 'complete', merged: true }),
+    ]);
+    const view = render(<PipelineView initialLens="all" />);
+    const row = (await screen.findByText('m-landed')).closest('li')!;
+    fireEvent.click(row.querySelector('.pipeline-primary-action')!);
+    fireEvent.change(row.querySelector('.pipeline-iterate-input')!, { target: { value: 'Follow up' } });
+    fireEvent.click(row.querySelector('.pipeline-iterate-submit')!);
+    return view;
+  }
+
+  it.each(['navigate', 'unmount', 'return'])('drops an obsolete report before creating a ticket (%s)', async (mode) => {
+    let finish!: (value: { markdown: string }) => void;
+    vi.mocked(api.reportMd).mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    const view = await beginIteration();
+    expect(api.reportMd).toHaveBeenCalledWith('m-landed', expect.objectContaining({ repoId: 'alpha' }));
+    if (mode !== 'unmount') history.replaceState(null, '', '#/r/beta');
+    if (mode !== 'navigate') view.unmount();
+    if (mode === 'return') {
+      history.replaceState(null, '', '#/r/alpha');
+      render(<PipelineView initialLens="all" />);
+    }
+    await act(async () => { finish({ markdown: 'Alpha report' }); });
+    expect(api.createTicket).not.toHaveBeenCalled();
+  });
+
+  it('does not redirect a different repository after a delayed ticket response', async () => {
+    let finish!: (value: TicketSummary) => void;
+    vi.mocked(api.reportMd).mockResolvedValue({ markdown: 'Alpha report' });
+    vi.mocked(api.createTicket).mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    await beginIteration();
+    await waitFor(() => expect(api.createTicket).toHaveBeenCalledOnce());
+    const scope = vi.mocked(api.createTicket).mock.calls[0][1];
+    expect(scope).toBe(vi.mocked(api.reportMd).mock.calls[0][1]);
+    window.location.hash = '#/r/beta';
+    await waitFor(() => expect(scope?.signal?.aborted).toBe(true));
+    await act(async () => { finish(makeTicket()); });
+    expect(window.location.hash).toBe('#/r/beta');
   });
 
   it('creates a follow-up ticket seeded with the report when Iterate is used', async () => {

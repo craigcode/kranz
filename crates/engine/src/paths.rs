@@ -430,6 +430,74 @@ pub(crate) fn open_real_subdir(
     open_child_dir_nofollow(dir, name, full_path, create)
 }
 
+/// Hold a repository runtime lock until the returned handle is dropped.
+/// Leave the inode in place so every waiter contends for the same lock.
+/// A delayed writer cannot lose ownership to a timeout, and the OS releases
+/// the lock when its process exits.
+pub(crate) fn acquire_runtime_lock(
+    dir: &Dir,
+    name: &str,
+    wait: std::time::Duration,
+) -> Result<std::fs::File> {
+    use cap_fs_ext::OpenOptionsFollowExt as _;
+    use cap_primitives::fs::FollowSymlinks;
+
+    let mut opts = cap_std::fs::OpenOptions::new();
+    opts.create(true).write(true).follow(FollowSymlinks::No);
+    #[cfg(unix)]
+    {
+        use cap_fs_ext::{OpenOptionsExt as _, OpenOptionsSyncExt as _};
+        opts.mode(0o600).nonblock(true);
+    }
+    #[cfg(windows)]
+    {
+        use cap_std::fs::OpenOptionsExt as _;
+        opts.share_mode(0);
+    }
+    let start = std::time::Instant::now();
+    loop {
+        match dir.open_with(name, &opts) {
+            Ok(handle) => {
+                let file = handle.into_std();
+                if !file.metadata()?.is_file() {
+                    return Err(EngineError::InvalidState(format!(
+                        "invalid lock file {name}"
+                    )));
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::fd::AsRawFd;
+                    // SAFETY: the descriptor belongs to file, which remains live throughout.
+                    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0
+                    {
+                        return Ok(file);
+                    }
+                    let err = std::io::Error::last_os_error();
+                    if !matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) {
+                        return Err(err.into());
+                    }
+                }
+                #[cfg(windows)]
+                return Ok(file);
+                #[cfg(not(any(unix, windows)))]
+                return Err(EngineError::InvalidState(
+                    "runtime locks unsupported".into(),
+                ));
+            }
+            // Concurrent first opens can race the capability library's
+            // create/no-follow checks. Retry only if the file now exists.
+            Err(e) if e.kind() == ErrorKind::NotFound && dir.symlink_metadata(name).is_ok() => {}
+            #[cfg(windows)]
+            Err(e) if e.raw_os_error() == Some(32) => {} // ERROR_SHARING_VIOLATION
+            Err(e) => return Err(e.into()),
+        }
+        if start.elapsed() >= wait {
+            return Err(EngineError::LockHeld(format!("runtime lock held: {name}")));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 /// Locate the FIRST (outermost) `.kranz` component whose suffix has a
 /// recognized runtime layout. The outermost match is never less strict than
 /// an inner one: everything below the chosen `.kranz`, including any nested

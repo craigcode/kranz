@@ -1013,6 +1013,78 @@ fn push_mission_branch_attempts_push_and_surfaces_git_error() {
 }
 
 #[test]
+fn transport_errors_omit_remote_urls_and_raw_git_diagnostics() {
+    if !setup() {
+        return;
+    }
+    let (dir, repo, _) = seeded_repo();
+    let sentinel = "synthetic-private-remote-sentinel";
+    let missing = dir.path().join(format!("{sentinel}.git"));
+    raw_git(
+        dir.path(),
+        &["remote", "add", "origin", missing.to_str().unwrap()],
+    );
+    let branch = "kranz/private-branch";
+    repo.create_branch(branch, None).unwrap();
+
+    // Confirm that the local transport actually puts the sentinel on stderr.
+    // The path does not exist, so no external host or repository is involved.
+    let raw = Command::new("git")
+        .args(["ls-remote", "--heads", "origin", branch])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(!raw.status.success());
+    assert!(String::from_utf8_lossy(&raw.stderr).contains(sentinel));
+    for (operation, error) in [
+        (
+            "ls-remote",
+            repo.preflight_push_remote("origin").unwrap_err(),
+        ),
+        (
+            "ls-remote",
+            repo.remote_has_branch("origin", branch).unwrap_err(),
+        ),
+        (
+            "push",
+            repo.push_mission_branch("origin", branch).unwrap_err(),
+        ),
+    ] {
+        let EngineError::Git(message) = error else {
+            panic!("expected Git transport failure");
+        };
+        assert!(
+            message.starts_with(&format!("git {operation} for remote origin failed (")),
+            "{message}"
+        );
+        assert!(!message.contains(sentinel));
+        assert!(!message.contains(branch));
+        assert!(!message.contains("fatal:"));
+    }
+
+    // Even a refused setting can contain a URL in its key.
+    let url = format!("https://{sentinel}@example.invalid");
+    assert!(!repo
+        .validate_push_remote(&url)
+        .unwrap_err()
+        .to_string()
+        .contains(sentinel));
+    raw_git(
+        dir.path(),
+        &["config", &format!("credential.{url}.username"), "test"],
+    );
+    let refused = repo
+        .preflight_push_remote("origin")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        refused.contains("credential.[redacted].username"),
+        "{refused}"
+    );
+    assert!(!refused.contains(sentinel));
+}
+
+#[test]
 fn ensure_identity_keeps_existing_identity() {
     if !setup() {
         return;
@@ -1698,6 +1770,53 @@ fn range_scan_refuses_a_secret_and_ignores_a_self_added_waiver() {
             .is_some(),
         "a waiver added inside the scanned range must not count"
     );
+}
+
+#[test]
+fn delivery_scans_intermediate_commits_and_commit_messages() {
+    if !setup() {
+        return;
+    }
+    let (dir, repo, base) = seeded_repo();
+    let sentinel = format!("sk-ant-api03-{}", "A".repeat(24));
+    write(&dir, "transient", &sentinel);
+    raw_git(dir.path(), &["add", "transient"]);
+    raw_git(dir.path(), &["commit", "-qm", "temporary"]);
+    raw_git(dir.path(), &["rm", "transient"]);
+    raw_git(dir.path(), &["commit", "-qm", "remove temporary file"]);
+    let clean = repo.head_sha().unwrap();
+    assert!(repo.diff_full(&base, &clean).unwrap().is_empty());
+    assert!(repo
+        .secret_scan_range_refusal(&base, &clean)
+        .unwrap()
+        .is_some());
+    raw_git(dir.path(), &["commit", "--allow-empty", "-qm", &sentinel]);
+    assert!(repo
+        .secret_scan_range_refusal(&clean, "HEAD")
+        .unwrap()
+        .is_some());
+}
+
+#[test]
+fn mission_publication_rejects_moved_source_before_push() {
+    if !setup() {
+        return;
+    }
+    let (dir, repo, base) = seeded_repo();
+    let remote = tempfile::tempdir().unwrap();
+    raw_git(remote.path(), &["init", "--bare"]);
+    raw_git(
+        dir.path(),
+        &["remote", "add", "origin", remote.path().to_str().unwrap()],
+    );
+    let branch = "kranz/verified";
+    raw_git(dir.path(), &["checkout", "-b", branch]);
+    raw_git(dir.path(), &["commit", "--allow-empty", "-qm", "moved"]);
+    let err = repo
+        .push_mission_branch_at("origin", branch, &base)
+        .unwrap_err();
+    assert!(err.to_string().contains("moved after verification"));
+    assert!(!repo.remote_has_branch("origin", branch).unwrap());
 }
 
 #[test]

@@ -62,8 +62,8 @@ and confirmation frames.
 
 For physical glasses, enable Developer Mode and point the Even Hub QR loader
 at `http://<development-mac-ip>:5174`. The phone and development Mac must be on
-the same network, and the Even App must be 2.2.9 or newer (the floor declared
-by SDK 0.0.14). The WebView still calls same-origin `/api`; Vite performs the
+the same network, and the Even App must be 2.2.10 or newer (the floor declared
+by SDK 0.0.16). The WebView still calls same-origin `/api`; Vite performs the
 trusted loopback proxy to Kranz.
 
 ## Interaction
@@ -75,10 +75,13 @@ trusted loopback proxy to Kranz.
 
 Every mutation requires a review screen followed by a separate confirmation
 tap. Input is ignored while a screen is drawing or a request is in flight.
-The selected request is fetched again before sending; changed requests need
-a fresh review. `QUEUED` means the server accepted the decision into its inbox,
-not that the mission has resumed. A server rejection is shown without retrying or silently treating the
-decision as accepted.
+The client fetches the selected request again before sending. Changed requests
+need a fresh review. Grant decisions include the reviewed kind and event
+sequence so the server can reject a replacement even when its text is identical.
+For legacy grants missing that identity, the client directs you to the dashboard
+or Slack. `QUEUED` means the server accepted the decision into its inbox. The
+mission may still be paused. A server rejection appears on the display and the
+client does not retry it.
 
 ## Packaging boundary
 

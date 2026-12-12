@@ -8,7 +8,7 @@ Merging the client or packing an `.ehpk` does not close it. Track the result in
 ## Bring to the session
 
 - Charged, paired G2 glasses, R1 ring and your phone; record all firmware and
-  phone OS versions. The pinned SDK 0.0.14 declares Even App 2.2.9 as its floor.
+  phone OS versions. The pinned SDK 0.0.16 declares Even App 2.2.10 as its floor.
 - Even Hub Developer Mode enabled for the same account as the phone app.
   Follow the vendor's [setup guide](https://hub.evenrealities.com/docs/get-started/quickstart/index).
 - The Mac and phone on the same private, trusted Wi-Fi with device-to-device

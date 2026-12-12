@@ -92,6 +92,8 @@ use crate::inbound::{route, Action, ThreadLookup};
 use crate::threads::{AffinityMap, RepoMissionId, ThreadMap};
 use anyhow::{Context, Result};
 use futures_util::{SinkExt, StreamExt};
+use kranz_engine::event_log::read_events_checked;
+#[cfg(test)]
 use kranz_engine::event_log::EventLog;
 use kranz_engine::paths::MissionPaths;
 use kranz_engine::reducer;
@@ -1110,7 +1112,7 @@ pub(crate) fn mission_status(repo_root: &Path, mission_id: &str) -> Result<Missi
     if !events_path.is_file() {
         anyhow::bail!("unknown mission `{mission_id}`");
     }
-    let events = EventLog::read_events(&events_path)?;
+    let events = read_events_checked(&paths)?;
     let state = reducer::fold(&events)?;
     Ok(state.mission.status)
 }
@@ -1264,7 +1266,7 @@ pub(crate) fn build_status_reply(repo_root: &Path, mission_id: Option<&str>) -> 
     if !events_path.is_file() {
         return Err(anyhow::anyhow!("unknown mission `{mission_id}`"));
     }
-    let events = EventLog::read_events(&events_path)?;
+    let events = read_events_checked(&paths)?;
     let state = reducer::fold(&events)?;
     let mut body = render_status_body(&state);
     body.push_str(&hook_status_lines(repo_root, &mission_id));
@@ -1620,7 +1622,7 @@ fn mission_projections(repo_root: &Path) -> Vec<MissionProjection> {
                     base_branch: String::new(),
                 };
             }
-            match EventLog::read_events(&paths.events_file()).and_then(|e| reducer::fold(&e)) {
+            match read_events_checked(&paths).and_then(|e| reducer::fold(&e)) {
                 Ok(state) => MissionProjection {
                     id,
                     status: MissionStageStatus::Known(state.mission.status),
@@ -2560,7 +2562,7 @@ fn enqueue_question_control(
 }
 
 fn read_mission_state(paths: &MissionPaths) -> Result<MissionState> {
-    let events = EventLog::read_events(&paths.events_file())?;
+    let events = read_events_checked(paths)?;
     Ok(reducer::fold(&events)?)
 }
 
@@ -2610,11 +2612,12 @@ pub(crate) fn build_home_view(repo_root: &Path, dashboard_url: Option<&str>) -> 
     // Active missions: fold each log, keep the non-terminal ones.
     let mut missions = Vec::new();
     for id in MissionPaths::list_missions(repo_root) {
-        let events_path = MissionPaths::new(repo_root, &id).events_file();
+        let paths = MissionPaths::new(repo_root, &id);
+        let events_path = paths.events_file();
         if !events_path.is_file() {
             continue;
         }
-        let state = match EventLog::read_events(&events_path).and_then(|e| reducer::fold(&e)) {
+        let state = match read_events_checked(&paths).and_then(|e| reducer::fold(&e)) {
             Ok(s) => s,
             Err(e) => {
                 tracing::warn!(mission = %id, error = %e, "skipping mission in home view (fold failed)");
@@ -3516,6 +3519,17 @@ mod tests {
             text.contains("Planning"),
             "status pill reflects the folded state"
         );
+    }
+
+    #[test]
+    fn slack_status_refuses_rollback_below_snapshot() {
+        let tmp = TempDir::new().unwrap();
+        seed_mission(tmp.path(), "m-truncated", "Status");
+        let paths = MissionPaths::new(tmp.path(), "m-truncated");
+        let mut state = reducer::fold(&read_events_checked(&paths).unwrap()).unwrap();
+        state.last_seq = 99;
+        reducer::write_snapshot(&state, &paths.state_file()).unwrap();
+        assert!(build_status_reply(tmp.path(), Some("m-truncated")).is_err());
     }
 
     /// The hook-status lane's Slack surface: a projected "needs input"

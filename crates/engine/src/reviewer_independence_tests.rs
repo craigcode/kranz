@@ -523,7 +523,12 @@ async fn reviewer_independence_steered_skip_and_replayed_completion_cannot_bypas
         Some(MissionStatus::Blocked)
     );
     assert_eq!(
-        resumed.complete_mission(None).await.unwrap(),
+        resumed
+            .complete_mission(
+                &validator_integrity::CheckoutFingerprint::capture(resumed.active_repo()).unwrap()
+            )
+            .await
+            .unwrap(),
         MissionStatus::Blocked
     );
     assert_eq!(mock.started_specs().len(), 1, "no completion-model turn");
@@ -670,6 +675,57 @@ async fn reviewer_independence_legacy_no_policy_skip_keeps_existing_completion_b
         engine.final_gate().await.unwrap(),
         Some(MissionStatus::Complete)
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn default_policy_blocks_final_command_mutation() {
+    for commit in [false, true] {
+        let mut approved = plan();
+        let mut command = "printf 'changed by final gate\\n' > delivered.txt".to_string();
+        if commit {
+            command.push_str(" && git add delivered.txt && git -c user.name=test -c user.email=test@invalid -c commit.gpgSign=false commit -m 'final gate edit'");
+        }
+        approved.validation_contract.push(Assertion {
+            id: "a1".into(),
+            statement: "exercise a mutating gate".into(),
+            check: AssertionCheck::Command,
+            command: Some(command),
+            milestone: None,
+            negative_control: None,
+            timeout_secs: None,
+            pty_script: None,
+        });
+        let mut restore = approved.validation_contract.last().unwrap().clone();
+        restore.id = "a2".into();
+        restore.command = Some("printf 'a real deliverable\\n' > delivered.txt".into());
+        approved.validation_contract.push(restore);
+        let scripts = vec![MockScript::single_shot_json(&serde_json::json!({
+            "findings": [], "summary": "independent review before final gate"
+        }))];
+        let Some((_dir, _mock, mut engine)) = engine_with_plan(
+            MissionConfig {
+                reviewer_independence: Default::default(),
+                ..policy_cfg()
+            },
+            scripts,
+            approved,
+        ) else {
+            return;
+        };
+        deliver_feature(&mut engine, BackendKind::Codex, "gpt-5");
+        engine.validation_round(0).await.unwrap();
+        assert_eq!(
+            engine.final_gate().await.unwrap(),
+            Some(MissionStatus::Blocked)
+        );
+        assert_eq!(
+            std::fs::read_to_string(engine.paths.repo_root.join("delivered.txt")).unwrap(),
+            "changed by final gate\n"
+        );
+        let events = EventLog::read_events(&engine.paths.events_file()).unwrap();
+        assert!(crate::merge::validated_tip(&events).is_none());
+    }
 }
 
 #[cfg(unix)]
