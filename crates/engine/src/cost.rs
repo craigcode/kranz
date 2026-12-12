@@ -1201,7 +1201,7 @@ mod tests {
                 .enumerate()
                 .map(|(i, kind)| Event {
                     seq: (i + 1) as u64,
-                    ts: chrono::Utc::now(),
+                    ts: crate::timestamp::Timestamp::now(),
                     mission_id: "m-1".into(),
                     kind,
                 })
@@ -1251,7 +1251,7 @@ mod tests {
         let events = vec![
             Event {
                 seq: 1,
-                ts: chrono::Utc::now(),
+                ts: crate::timestamp::Timestamp::now(),
                 mission_id: "m-1".into(),
                 kind: EventKind::MilestoneBlocked {
                     block_context: None,
@@ -1261,7 +1261,7 @@ mod tests {
             },
             Event {
                 seq: 2,
-                ts: chrono::Utc::now(),
+                ts: crate::timestamp::Timestamp::now(),
                 mission_id: "m-1".into(),
                 kind: EventKind::GrantRequested {
                     milestone_id: "ms-1".into(),
@@ -1271,7 +1271,7 @@ mod tests {
             },
             Event {
                 seq: 3,
-                ts: chrono::Utc::now(),
+                ts: crate::timestamp::Timestamp::now(),
                 mission_id: "m-1".into(),
                 kind: EventKind::FixFeatureCreated {
                     milestone_id: "ms-1".into(),
@@ -1290,13 +1290,13 @@ mod tests {
             },
             Event {
                 seq: 4,
-                ts: chrono::Utc::now(),
+                ts: crate::timestamp::Timestamp::now(),
                 mission_id: "m-1".into(),
                 kind: EventKind::MissionResumed {},
             },
             Event {
                 seq: 5,
-                ts: chrono::Utc::now(),
+                ts: crate::timestamp::Timestamp::now(),
                 mission_id: "m-1".into(),
                 kind: EventKind::MissionCompleted {},
             },
@@ -1435,7 +1435,7 @@ mod tests {
             .enumerate()
             .map(|(i, kind)| Event {
                 seq: (i + 1) as u64,
-                ts: chrono::Utc::now(),
+                ts: crate::timestamp::Timestamp::now(),
                 mission_id: "m-1".into(),
                 kind,
             })

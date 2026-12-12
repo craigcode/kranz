@@ -554,7 +554,7 @@ impl AcpSession {
                     json!({"optionId":"execute-once","kind":"allow_once","name":"Execute this exact command"}),
                     json!({"optionId":"deny-once","kind":"reject_once","name":"Deny"}),
                 ];
-                let now = chrono::Utc::now();
+                let now = crate::timestamp::Timestamp::now();
                 let prohibition = if is_sgian {
                     sgian_terminal_prohibition(&self.spec, &action, &value)
                 } else {
@@ -576,7 +576,7 @@ impl AcpSession {
                     options,
                     observed_at: now,
                     deadline: now
-                        + chrono::Duration::seconds(crate::live_permission::REQUEST_TTL_SECS),
+                        + time::SignedDuration::seconds(crate::live_permission::REQUEST_TTL_SECS),
                     prohibition,
                 };
                 if is_sgian && proposal.prohibition.is_none() && proposal.ambiguous_display() {
@@ -1109,7 +1109,7 @@ mod tests {
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn base_resource_evidence() -> crate::acp_resources::ResourceEvidence {
-        let now = chrono::Utc::now();
+        let now = crate::timestamp::Timestamp::now();
         let counters = crate::acp_resources::Counters {
             oom_kill: Some(0),
             pids_max: Some(0),

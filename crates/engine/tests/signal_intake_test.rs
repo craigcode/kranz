@@ -1,6 +1,5 @@
 //! Integration tests for Signal Intake Pipeline (`signal-intake-1` .. `signal-intake-9`).
 
-use chrono::{TimeZone, Utc};
 use kranz_engine::escalation_metrics::compute_escalation_metrics;
 use kranz_engine::event_log::{EventLog, LockForce};
 use kranz_engine::events::EventKind;
@@ -25,6 +24,7 @@ use kranz_engine::signals::{
     fence_untrusted_signal_evidence_with_tag, fresh_fence_tag, SIGNAL_EVIDENCE_FENCE_WARNING,
 };
 use kranz_engine::ticket::Ticket;
+use kranz_engine::timestamp::Timestamp;
 use kranz_engine::types::{
     MissionConfig, Plan, PlanFeature, PlanMilestone, Role, RunResult, TokenUsage, WorkerReport,
 };
@@ -258,7 +258,7 @@ fn slice_3_4_5_7_8_end_to_end_sentry_signal_triage_proposal_consent_and_metrics(
     create_completed_mission_touching(repo_root, "m-a1b2c3", "src/auth.rs");
 
     let dummy_key = "dummy-sentry-placeholder";
-    let now = Utc.with_ymd_and_hms(2026, 7, 28, 12, 0, 0).unwrap();
+    let now = Timestamp::from_ymd_hms(2026, 7, 28, 12, 0, 0).unwrap();
     let ts_str = now.timestamp().to_string();
 
     let payload = serde_json::json!({
@@ -457,7 +457,7 @@ fn concurrent_sentry_deliveries_share_replay_checks_and_one_proposal() {
         secret: Some(dummy_key.to_string()),
         ..Default::default()
     });
-    let now = Utc::now();
+    let now = Timestamp::now();
     let replay = ReplayCache::default();
     let start = std::sync::Barrier::new(5);
     let results = std::thread::scope(|scope| {
@@ -510,7 +510,7 @@ fn slice_4_triage_parks_unmapped_and_marks_non_actionable_rules() {
     let repo_root = tmp.path();
 
     let stub = StubSignalSource::new(Some("secret".into()), vec!["example.com".into()]);
-    let now = Utc.with_ymd_and_hms(2026, 7, 28, 12, 0, 0).unwrap();
+    let now = Timestamp::from_ymd_hms(2026, 7, 28, 12, 0, 0).unwrap();
     let body = serde_json::to_vec(&serde_json::json!({
         "fingerprint": "noise-alert-1",
         "severity": "info",
@@ -775,7 +775,7 @@ async fn failed_consent_append_does_not_admit_a_proposal_and_retry_is_idempotent
         .unwrap()
         .ensure_recorded_signal_consent(repo)
         .is_err());
-    assert!(Scheduler::find_due_tickets(repo, Utc::now()).is_empty());
+    assert!(Scheduler::find_due_tickets(repo, Timestamp::now()).is_empty());
     assert!(enqueue(repo, entry.clone()).is_err());
 
     Ticket::record_mission(repo, slug, &entry.mission_id).unwrap();

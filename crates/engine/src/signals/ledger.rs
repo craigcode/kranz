@@ -9,11 +9,11 @@
 //!   bodies, written once and verified against their SHA-256 on ledger read.
 
 use crate::error::{EngineError, Result};
+use crate::timestamp::Timestamp;
 use cap_fs_ext::OpenOptionsFollowExt as _;
 use cap_primitives::fs::FollowSymlinks;
 use cap_std::ambient_authority;
 use cap_std::fs::{Dir, OpenOptions};
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::{Read as _, Write as _};
@@ -171,7 +171,7 @@ impl SignalRecordKind {
 #[serde(rename_all = "camelCase")]
 pub struct SignalLedgerEntry {
     pub seq: u64,
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
     #[serde(flatten)]
     pub record: SignalRecordKind,
 }
@@ -369,12 +369,12 @@ impl SignalLedger {
         let _lock = crate::paths::acquire_runtime_lock(&signals_dir, "ledger.lock", LOCK_WAIT)?;
 
         let existing = Self::read_entries_unlocked(repo_root, &signals_dir, &raw_dir)?;
-        let now = Utc::now();
+        let now = Timestamp::now();
         let limit = rate_limit_per_min.unwrap_or(DEFAULT_SOURCE_RATE_LIMIT_PER_MIN);
         let recent_from_source = existing
             .iter()
             .filter(|e| {
-                (now - e.timestamp).num_seconds() < 60
+                (now - e.timestamp).whole_seconds() < 60
                     && matches!(
                         &e.record,
                         SignalRecordKind::Received { source: s, .. } if s == source
@@ -582,7 +582,7 @@ impl SignalLedger {
 
         let entry = SignalLedgerEntry {
             seq: next_seq,
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             record,
         };
         let (line, _hash) = seal_ledger_entry(&entry, &prev_hash, Some(key.as_slice()))?;

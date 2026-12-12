@@ -11,6 +11,7 @@
 //! window read absent (`—`), never zero.
 
 use kranz_engine::outcomes::CostPerMergedChange;
+use kranz_engine::timestamp::Timestamp;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 
@@ -40,11 +41,7 @@ pub struct OrgMergedCosts {
 /// Fold every repo in the host catalog at `config_path`
 /// (`~/.kranz/config.json` for the CLI; injected for tests). `now` is an
 /// input so the window boundary is deterministic under test.
-pub fn assess_all(
-    config_path: &Path,
-    window_days: u64,
-    now: chrono::DateTime<chrono::Utc>,
-) -> OrgMergedCosts {
+pub fn assess_all(config_path: &Path, window_days: u64, now: Timestamp) -> OrgMergedCosts {
     let host = match kranz_server::load_host_config(config_path) {
         Ok(host) => host,
         Err(error) => {
@@ -152,7 +149,6 @@ pub fn render_org(report: &OrgMergedCosts) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::DateTime;
     use kranz_engine::events::{Event, EventKind};
     use kranz_engine::types::MissionConfig;
     use tempfile::TempDir;
@@ -160,8 +156,8 @@ mod tests {
     const NOW_MS: i64 = 1_754_000_000_000;
     const DAY_MS: i64 = 86_400_000;
 
-    fn now() -> chrono::DateTime<chrono::Utc> {
-        DateTime::from_timestamp_millis(NOW_MS).unwrap()
+    fn now() -> Timestamp {
+        Timestamp::from_timestamp_millis(NOW_MS).unwrap()
     }
 
     /// A repo-shaped dir (`.git` present so the availability check passes —
@@ -175,7 +171,7 @@ mod tests {
         let events = [
             Event {
                 seq: 1,
-                ts: DateTime::from_timestamp_millis(terminal - 1_000).unwrap(),
+                ts: Timestamp::from_timestamp_millis(terminal - 1_000).unwrap(),
                 mission_id: "m-1".into(),
                 kind: EventKind::MissionCreated {
                     goal: "g".into(),
@@ -186,7 +182,7 @@ mod tests {
             },
             Event {
                 seq: 2,
-                ts: DateTime::from_timestamp_millis(terminal).unwrap(),
+                ts: Timestamp::from_timestamp_millis(terminal).unwrap(),
                 mission_id: "m-1".into(),
                 kind: EventKind::MissionCompleted {},
             },

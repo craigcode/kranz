@@ -4,7 +4,7 @@
 //! A bounded channel connects them without borrowing the session's output pump.
 
 use crate::error::{EngineError, Result};
-use chrono::{DateTime, Utc};
+use crate::timestamp::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -35,8 +35,8 @@ pub struct Proposal {
     pub options: Vec<Value>,
     pub action_digest: String,
     pub options_digest: String,
-    pub observed_at: DateTime<Utc>,
-    pub deadline: DateTime<Utc>,
+    pub observed_at: Timestamp,
+    pub deadline: Timestamp,
     /// A prohibition is not overridable by the consent UI.
     pub prohibition: Option<String>,
 }
@@ -50,7 +50,7 @@ impl Proposal {
             || self.action_digest != digest(&self.action)?
             || self.options_digest != digest(&self.options)?
             || self.deadline <= self.observed_at
-            || self.deadline > self.observed_at + chrono::Duration::seconds(REQUEST_TTL_SECS)
+            || self.deadline > self.observed_at + time::SignedDuration::seconds(REQUEST_TTL_SECS)
             || serde_json::to_vec(self)?.len() > MAX_REQUEST_BYTES
         {
             return Err(EngineError::Backend(
@@ -197,26 +197,21 @@ pub struct Record {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolution: Option<Resolution>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub resolved_at: Option<DateTime<Utc>>,
+    pub resolved_at: Option<Timestamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery: Option<Delivery>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub responded_at: Option<DateTime<Utc>>,
+    pub responded_at: Option<Timestamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub closed: Option<String>,
 }
 
 impl Record {
-    pub fn pending(&self, now: DateTime<Utc>) -> bool {
+    pub fn pending(&self, now: Timestamp) -> bool {
         self.resolution.is_none() && self.closed.is_none() && now < self.request.proposal.deadline
     }
 
-    pub fn validate_answer(
-        &self,
-        binding_digest: &str,
-        allow: bool,
-        now: DateTime<Utc>,
-    ) -> Result<()> {
+    pub fn validate_answer(&self, binding_digest: &str, allow: bool, now: Timestamp) -> Result<()> {
         if !self.pending(now)
             || self.request.binding_digest != binding_digest
             || (allow

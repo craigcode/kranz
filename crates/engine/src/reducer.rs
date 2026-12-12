@@ -1385,7 +1385,7 @@ mod negative_control_tests {
     fn event(seq: u64, kind: EventKind) -> Event {
         Event {
             seq,
-            ts: chrono::Utc::now(),
+            ts: crate::timestamp::Timestamp::now(),
             mission_id: "m-controls".into(),
             kind,
         }
@@ -1588,7 +1588,7 @@ mod executor_tier_tests {
     fn created_event(config: MissionConfig) -> Event {
         Event {
             seq: 1,
-            ts: chrono::Utc::now(),
+            ts: crate::timestamp::Timestamp::now(),
             mission_id: "m-test".to_string(),
             kind: EventKind::MissionCreated {
                 goal: "ship the thing".to_string(),
@@ -1645,7 +1645,7 @@ mod hook_gate_projection_tests {
     fn event(seq: u64, kind: EventKind) -> Event {
         Event {
             seq,
-            ts: chrono::Utc::now(),
+            ts: crate::timestamp::Timestamp::now(),
             mission_id: "m-test".to_string(),
             kind,
         }
@@ -1752,7 +1752,7 @@ mod routing_abstraction_tests {
     fn event(seq: u64, kind: EventKind) -> Event {
         Event {
             seq,
-            ts: chrono::Utc::now(),
+            ts: crate::timestamp::Timestamp::now(),
             mission_id: "m-test".to_string(),
             kind,
         }

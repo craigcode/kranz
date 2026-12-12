@@ -49,6 +49,7 @@ use kranz_engine::paths::MissionPaths;
 use kranz_engine::planning::plan_identity;
 use kranz_engine::queue;
 use kranz_engine::ticket::Ticket;
+use kranz_engine::timestamp::Timestamp;
 use kranz_engine::types::{MissionConfig, MissionStatus, Plan, TokenUsage};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -928,7 +929,7 @@ impl MissionHost {
             standards_pin.as_ref(),
             standards_coverage.as_ref(),
             &events,
-            chrono::Utc::now(),
+            Timestamp::now(),
         );
         let metadata = KranzCommitMetadata {
             mission_id: state.mission.id.clone(),

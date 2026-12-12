@@ -24,6 +24,7 @@ use kranz_engine::signals::proposal::{ingest_verified_signal_for_repo, IngestRes
 use kranz_engine::signals::sentry::SentrySignalSource;
 use kranz_engine::signals::source::DropReason;
 use kranz_engine::signals::triage::SignalsConfig;
+use kranz_engine::timestamp::Timestamp;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -302,7 +303,7 @@ pub(crate) async fn sentry_hook(
                 &header_map,
                 &body,
                 &signals_cfg,
-                chrono::Utc::now(),
+                Timestamp::now(),
                 &mut context.sentry_replay.clone(),
             )
             .map_err(ApiError::from)

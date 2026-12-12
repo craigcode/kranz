@@ -724,9 +724,9 @@ mod tests {
     }
 
     use super::*;
-    use chrono::Utc;
     use clap::Parser;
     use kranz_engine::events::{Event, EventKind};
+    use kranz_engine::timestamp::Timestamp;
     use kranz_engine::types::MissionStatus;
     use serde_json::json;
     use tempfile::TempDir;
@@ -759,7 +759,7 @@ mod tests {
         let mut lines = String::new();
         let created = Event {
             seq: 1,
-            ts: Utc::now(),
+            ts: Timestamp::now(),
             mission_id: mission_id.to_string(),
             kind: EventKind::MissionCreated {
                 goal: "goal".into(),
@@ -773,7 +773,7 @@ mod tests {
         if completed {
             let done = Event {
                 seq: 2,
-                ts: Utc::now(),
+                ts: Timestamp::now(),
                 mission_id: mission_id.to_string(),
                 kind: EventKind::MissionCompleted {},
             };

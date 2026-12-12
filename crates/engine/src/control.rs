@@ -35,8 +35,8 @@
 
 use crate::error::{EngineError, Result};
 use crate::paths::MissionPaths;
+use crate::timestamp::Timestamp;
 use crate::types::{ControlCommand, MissionStatus};
-use chrono::Utc;
 use std::ffi::{OsStr, OsString};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
@@ -201,7 +201,7 @@ pub fn enqueue(paths: &MissionPaths, cmd: &ControlCommand) -> Result<PathBuf> {
     // unverifiable file the engine would quarantine minutes later.
     let key = crate::paths::load_or_create_authority_key(&paths.repo_root)?;
 
-    let nanos = Utc::now().timestamp_nanos_opt().unwrap_or(0).max(0) as u64;
+    let nanos = Timestamp::now().timestamp_nanos_opt().unwrap_or(0).max(0) as u64;
     let rand = uuid::Uuid::new_v4().simple().to_string();
     let name = format!(
         "{nanos:0width$}-{}.json",
@@ -548,7 +548,7 @@ mod tests {
         let mut lines = String::new();
         let created = Event {
             seq: 1,
-            ts: Utc::now(),
+            ts: Timestamp::now(),
             mission_id: mission_id.to_string(),
             kind: EventKind::MissionCreated {
                 goal: "goal".into(),
@@ -562,7 +562,7 @@ mod tests {
         if completed {
             let done = Event {
                 seq: 2,
-                ts: Utc::now(),
+                ts: Timestamp::now(),
                 mission_id: mission_id.to_string(),
                 kind: EventKind::MissionCompleted {},
             };

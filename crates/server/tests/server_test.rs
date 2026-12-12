@@ -11,6 +11,7 @@ use kranz_engine::control;
 use kranz_engine::event_log::{EventLog, LockForce};
 use kranz_engine::events::EventKind;
 use kranz_engine::paths::MissionPaths;
+use kranz_engine::timestamp::Timestamp;
 use kranz_engine::types::{
     Assertion, AssertionCheck, ControlCommand, MissionConfig, Plan, PlanFeature, PlanMilestone,
     Role, RunResult, TokenUsage,
@@ -2984,7 +2985,7 @@ async fn live_permission_api_requires_mutation_authority_and_exact_binding() {
         self, Actor, Binding, Proposal, Request as ConsentRequest,
     };
     let (_tmp, root, paths, app) = fixture();
-    let now = chrono::Utc::now();
+    let now = Timestamp::now();
     let action = json!({"kind":"execute","rawInput":{"command":"npm test"}});
     let options = vec![json!({"kind":"allow_once","optionId":"one"})];
     let request = ConsentRequest::new(
@@ -2999,7 +3000,7 @@ async fn live_permission_api_requires_mutation_authority_and_exact_binding() {
             action,
             options,
             observed_at: now,
-            deadline: now + chrono::Duration::seconds(300),
+            deadline: now + time::SignedDuration::seconds(300),
             prohibition: None,
         },
         Binding {

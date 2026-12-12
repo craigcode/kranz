@@ -12,7 +12,7 @@
 
 use crate::git_ops::GitRepo;
 use cap_std::fs::Dir;
-use chrono::NaiveDate;
+
 use serde::Serialize;
 use std::path::{Component, Path, PathBuf};
 
@@ -256,14 +256,14 @@ fn validated_last_verified(
         });
         return None;
     };
-    let Ok(date) = NaiveDate::parse_from_str(value, "%Y-%m-%d") else {
+    let Ok(date) = crate::timestamp::parse_date(value) else {
         verdicts.push(RefreshVerdict::InvalidMetadata {
             field: "last_verified".into(),
             value: Some(value.to_string()),
         });
         return None;
     };
-    Some(date.format("%Y-%m-%d").to_string())
+    Some(date.to_string())
 }
 
 fn refresh_citation(

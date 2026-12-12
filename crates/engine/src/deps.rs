@@ -152,7 +152,7 @@ fn approve_locked(
     // is fail-closed refused, naming the time — never silently skipped. The
     // clock is the only arbiter (no scheduler); `--force` overrides.
     if let Some(defer_until) = ticket.defer_until {
-        if defer_until > chrono::Utc::now() && !force {
+        if defer_until > crate::timestamp::Timestamp::now() && !force {
             return Err(EngineError::InvalidState(format!(
                 "cannot approve {slug}: deferred until {} (re-run with --force \
                  to queue it anyway)",

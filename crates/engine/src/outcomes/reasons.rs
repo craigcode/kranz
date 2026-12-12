@@ -2,8 +2,8 @@
 use crate::events::{Event, EventKind};
 use crate::gate_evaluation::{lifecycle, protocol};
 use crate::live_permission::Actor;
+use crate::timestamp::Timestamp;
 use crate::types::{BlockCause, BlockContext, BlockOwner, MissionStatus, RunResult};
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -126,7 +126,7 @@ pub enum ResolutionState {
 #[serde(rename_all = "camelCase")]
 pub struct Observation {
     pub seq: u64,
-    pub ts: DateTime<Utc>,
+    pub ts: Timestamp,
     pub event_type: String,
     pub category: Category,
     pub detail: String,
@@ -140,7 +140,7 @@ pub struct Observation {
     pub stage: Option<protocol::Stage>,
     pub actor: Option<Actor>,
     pub block_context: Option<BlockContext>,
-    pub deadline: Option<DateTime<Utc>>,
+    pub deadline: Option<Timestamp>,
 }
 impl Observation {
     fn new(event: &Event, category: Category, detail: &str) -> Self {
@@ -173,7 +173,7 @@ pub struct MissionReasons {
     pub task_class: String,
     /// The existing reducer's status, never a replacement outcome taxonomy.
     pub current_status: Option<MissionStatus>,
-    pub latest_event_at: Option<DateTime<Utc>>,
+    pub latest_event_at: Option<Timestamp>,
     pub latest_event_seq: Option<u64>,
     pub observations: Vec<Observation>,
 }
@@ -469,8 +469,8 @@ pub struct ClassCounts {
 #[serde(rename_all = "camelCase")]
 pub struct Report {
     pub mapping_version: u32,
-    pub from: Option<DateTime<Utc>>,
-    pub through: Option<DateTime<Utc>>,
+    pub from: Option<Timestamp>,
+    pub through: Option<Timestamp>,
     pub selection: String,
     pub missions: Vec<MissionReasons>,
     pub task_classes: Vec<ClassCounts>,
@@ -482,7 +482,7 @@ pub struct Report {
 pub fn report(
     mut missions: Vec<MissionReasons>,
     unavailable_logs: Vec<String>,
-    window: Option<(u64, DateTime<Utc>)>,
+    window: Option<(u64, Timestamp)>,
 ) -> anyhow::Result<Report> {
     let (from, through) = match window {
         Some((days, now)) => {
@@ -493,7 +493,7 @@ pub fn report(
             );
             (
                 Some(
-                    now.checked_sub_signed(chrono::Duration::days(days as i64))
+                    now.checked_sub(time::SignedDuration::days(days as i64))
                         .ok_or_else(|| anyhow::anyhow!("outcome reason window underflow"))?,
                 ),
                 Some(now),

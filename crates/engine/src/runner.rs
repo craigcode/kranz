@@ -1767,7 +1767,7 @@ async fn build_worker_spec(
                     mission_id,
                     &run_id,
                     &token,
-                    chrono::Utc::now(),
+                    crate::timestamp::Timestamp::now(),
                 ) {
                     Ok(_) => {
                         spec.hook_status = Some(crate::hook_status::HookStatusSeed {

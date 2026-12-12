@@ -5,8 +5,8 @@ use super::lifecycle::{Outcome, Policy, Record};
 use super::protocol::*;
 use super::snapshot::SourceSnapshot;
 use crate::pack::evaluator::{Kind, PinnedRegistration};
+use crate::timestamp::Timestamp;
 use crate::types::Plan;
-use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -106,7 +106,7 @@ pub struct BuildInput<'a> {
     /// Previously validated independent results selected from the engine log.
     pub prior_findings: &'a [&'a Record],
     pub source_log_range: Option<LogRange>,
-    pub deadline: DateTime<Utc>,
+    pub deadline: Timestamp,
     pub limits: Limits,
 }
 
@@ -330,7 +330,7 @@ pub fn build(input: BuildInput<'_>) -> Result<BuiltInput, String> {
                 digest: Digest::of(&manifest_bytes),
                 bytes: manifest_bytes.len() as u64,
             },
-            deadline: input.deadline.to_rfc3339_opts(SecondsFormat::Secs, true),
+            deadline: input.deadline.to_rfc3339_seconds(),
             limits: input.limits,
         },
     };

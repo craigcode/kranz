@@ -314,7 +314,7 @@ async fn run(root: &Path) -> Result<()> {
     write_json(
         &root.join("attempt.json"),
         &json!({"preparedDigest":Digest::of(&prepared_bytes),
-        "startedAt":chrono::Utc::now(),"providerCalls":0,"auth":"test seam, inconclusive; no credential probe"}),
+        "startedAt":kranz_engine::timestamp::Timestamp::now(),"providerCalls":0,"auth":"test seam, inconclusive; no credential probe"}),
     )?;
     let primary = root.join("primary");
     let mut config = MissionConfig {
@@ -372,7 +372,7 @@ async fn run(root: &Path) -> Result<()> {
     let status = tokio::time::timeout(std::time::Duration::from_secs(600), engine.run()).await??;
     write_json(
         &root.join("engine-result.json"),
-        &json!({"status":status,"finishedAt":chrono::Utc::now()}),
+        &json!({"status":status,"finishedAt":kranz_engine::timestamp::Timestamp::now()}),
     )?;
     ensure!(
         status == MissionStatus::Complete,

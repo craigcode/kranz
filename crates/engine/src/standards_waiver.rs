@@ -43,8 +43,8 @@ use crate::event_log::{read_events_checked, EventLog, LockForce};
 use crate::events::{Event, EventKind};
 use crate::paths::MissionPaths;
 use crate::reducer;
+use crate::timestamp::Timestamp;
 use crate::types::{Finding, PinnedRule, StandardsPin};
-use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
 use std::fmt::Write as _;
 use std::path::Path;
@@ -169,7 +169,7 @@ pub struct WaiverRecord {
     pub reason: String,
     pub approver: String,
     pub surface: String,
-    pub expires_at: DateTime<Utc>,
+    pub expires_at: Timestamp,
 }
 
 impl WaiverRecord {
@@ -234,7 +234,7 @@ pub fn waiver_covers(
     pin: &StandardsPin,
     approval_seq: u64,
     fingerprint: &str,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> bool {
     rule.waivable
         && waiver.seq > approval_seq
@@ -262,7 +262,7 @@ pub fn active_waiver_for_finding(
     finding: &Finding,
     base_ref: &str,
     head_ref: &str,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> crate::error::Result<Option<WaiverRecord>> {
     let approval_seq = events
         .iter()
@@ -317,7 +317,7 @@ pub struct WaiverRequest {
     pub reason: String,
     /// The expiry instant. Must be in the future — waivers are never
     /// permanent (D-I).
-    pub expires_at: DateTime<Utc>,
+    pub expires_at: Timestamp,
 }
 
 /// The recorded waiver plus the evidence it binds, returned so the caller
@@ -610,7 +610,7 @@ fn approve_waiver(
         })?;
     let fingerprint = finding_fingerprint(run_id, finding);
 
-    let now = Utc::now();
+    let now = Timestamp::now();
     if request.expires_at <= now {
         return Err(EngineError::InvalidState(format!(
             "the expiry {} is not in the future — an expired waiver excepts nothing (D-I: \
@@ -708,8 +708,8 @@ mod tests {
     use crate::types::RuleCitation;
 
     /// A fixed instant for fixtures that must not consult a wall clock.
-    fn ts() -> DateTime<Utc> {
-        chrono::TimeZone::with_ymd_and_hms(&chrono::Utc, 2026, 1, 2, 3, 4, 5).unwrap()
+    fn ts() -> Timestamp {
+        crate::timestamp::Timestamp::from_ymd_hms(2026, 1, 2, 3, 4, 5).unwrap()
     }
 
     fn cited_finding(subject: &str, evidence: &str) -> Finding {
@@ -777,7 +777,7 @@ mod tests {
             reason: "accepted risk".to_string(),
             approver: LOCAL_OPERATOR.to_string(),
             surface: "cli".to_string(),
-            expires_at: ts() + chrono::Duration::hours(1),
+            expires_at: ts() + time::SignedDuration::hours(1),
         }
     }
 
@@ -921,7 +921,7 @@ mod tests {
                 &pin,
                 1,
                 &fingerprint,
-                ts() + chrono::Duration::hours(2)
+                ts() + time::SignedDuration::hours(2)
             ),
             "expired"
         );
@@ -1077,7 +1077,7 @@ mod tests {
             revision: Some(2),
             finding_subject: None,
             reason: "accepted risk: matches the documented exception".to_string(),
-            expires_at: Utc::now() + chrono::Duration::hours(1),
+            expires_at: Timestamp::now() + time::SignedDuration::hours(1),
         }
     }
 
@@ -1257,7 +1257,7 @@ mod tests {
         assert!(err.contains("no recorded finding cites"), "{err}");
         // Past expiry.
         let err = refuse(&WaiverRequest {
-            expires_at: Utc::now() - chrono::Duration::hours(1),
+            expires_at: Timestamp::now() - time::SignedDuration::hours(1),
             ..record_request()
         });
         assert!(err.contains("not in the future"), "{err}");

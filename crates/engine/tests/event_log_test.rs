@@ -1,10 +1,10 @@
 //! Integration tests for the append-only JSONL event log (plan §4.3).
 
-use chrono::Utc;
 use kranz_engine::error::EngineError;
 use kranz_engine::event_log::{EventLog, LockForce};
 use kranz_engine::events::{Event, EventKind};
 use kranz_engine::paths::MissionPaths;
+use kranz_engine::timestamp::Timestamp;
 use std::io::Write;
 use std::time::Duration;
 
@@ -44,7 +44,7 @@ fn write_raw_log(path: &std::path::Path, lines: &[String]) {
 fn raw_event(seq: u64, kind: EventKind) -> String {
     serde_json::to_string(&Event {
         seq,
-        ts: Utc::now(),
+        ts: Timestamp::now(),
         mission_id: MISSION.to_string(),
         kind,
     })
@@ -1408,7 +1408,7 @@ fn legacy_float_seals_still_read_and_accept_versioned_appends() {
     {
         let event = Event {
             seq: index as u64 + 1,
-            ts: Utc::now(),
+            ts: Timestamp::now(),
             mission_id: MISSION.into(),
             kind,
         };

@@ -18,6 +18,7 @@ use kranz_cli::cli::{Cli, Command, TicketCommand};
 use kranz_engine::orchestrator::PlanRequest;
 use kranz_engine::queue::{self, QueueEntry};
 use kranz_engine::ticket::{Ticket, TicketState};
+use kranz_engine::timestamp::Timestamp;
 use kranz_engine::types::{MissionStatus, Plan, PlanFeature, PlanMilestone};
 use std::path::Path;
 
@@ -984,7 +985,7 @@ fn write_mission_events(root: &Path, mission_id: &str, complete: bool) {
     let dir = paths.events_file().parent().unwrap().to_path_buf();
     std::fs::create_dir_all(&dir).unwrap();
 
-    let ts = chrono::Utc::now();
+    let ts = Timestamp::now();
     let mut events = vec![Event {
         seq: 1,
         ts,

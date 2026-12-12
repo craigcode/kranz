@@ -563,7 +563,7 @@ pub struct Authority {
     nonce: String,
     scope: Scope,
     digest: String,
-    deadline: chrono::DateTime<chrono::Utc>,
+    deadline: crate::timestamp::Timestamp,
     expires_at: tokio::time::Instant,
     action_digest: String,
 }
@@ -804,7 +804,7 @@ impl Provider {
         let mut registry = self.registry.lock().map_err(|_| Error::Unavailable)?;
         let reserved = registry.reservations.remove(&proposal.id);
         self.check_scope(&self.scope)?;
-        let now = chrono::Utc::now();
+        let now = crate::timestamp::Timestamp::now();
         if !reserved
             || proposal.validate().is_err()
             || proposal.prohibition.is_some()
@@ -816,11 +816,9 @@ impl Provider {
         {
             return Err(Error::NotAuthorized);
         }
-        let max_ttl = (proposal.deadline - proposal.observed_at)
-            .to_std()
+        let max_ttl = std::time::Duration::try_from(proposal.deadline - proposal.observed_at)
             .unwrap_or_default();
-        let ttl = (proposal.deadline - now)
-            .to_std()
+        let ttl = std::time::Duration::try_from(proposal.deadline - now)
             .unwrap_or_default()
             .min(max_ttl);
         if ttl.is_zero() {
@@ -1457,7 +1455,7 @@ impl TerminalProvider for Provider {
                 return Err(Error::NotAuthorized);
             }
             let normalized = self.normalize(action)?;
-            let now_utc = chrono::Utc::now();
+            let now_utc = crate::timestamp::Timestamp::now();
             let now_inst = tokio::time::Instant::now();
             if now_utc >= authority.deadline
                 || now_inst >= authority.expires_at
@@ -2019,7 +2017,7 @@ mod tests {
             json!({"optionId":"execute-once","kind":"allow_once","name":"Execute this exact command"}),
             json!({"optionId":"deny-once","kind":"reject_once","name":"Deny"}),
         ];
-        let now = chrono::Utc::now();
+        let now = crate::timestamp::Timestamp::now();
         let proposal = Proposal {
             id: id.into(),
             engine_session_id: provider.scope.engine_session_id.clone(),
@@ -2031,7 +2029,7 @@ mod tests {
             action: value,
             options,
             observed_at: now,
-            deadline: now + chrono::Duration::seconds(60),
+            deadline: now + time::SignedDuration::seconds(60),
             prohibition: None,
         };
         proposal.validate().unwrap();

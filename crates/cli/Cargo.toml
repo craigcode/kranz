@@ -34,7 +34,6 @@ anyhow.workspace = true
 cap-std.workspace = true
 cap-fs-ext.workspace = true
 tokio.workspace = true
-chrono.workspace = true
 uuid.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

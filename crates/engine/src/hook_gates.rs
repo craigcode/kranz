@@ -95,7 +95,7 @@
 use crate::backend::SessionSpec;
 use crate::contract_sweep;
 use crate::events::EventKind;
-use chrono::{DateTime, Utc};
+use crate::timestamp::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -418,7 +418,7 @@ fn normalize_lexical(path: &Path) -> PathBuf {
 pub struct HookGateRecord {
     /// [`SPEC_VERSION`] at write time.
     pub v: u32,
-    pub ts: DateTime<Utc>,
+    pub ts: Timestamp,
     /// Gate identity ([`HOOK_GATE_ID`]).
     pub gate: String,
     /// The lifecycle event that fired (`"PreToolUse"`).
@@ -456,7 +456,7 @@ impl HookGateRecord {
     ) -> Self {
         HookGateRecord {
             v: SPEC_VERSION,
-            ts: Utc::now(),
+            ts: Timestamp::now(),
             gate: spec.gate.clone(),
             hook_event: hook_event.to_string(),
             tool: tool.to_string(),
@@ -473,7 +473,7 @@ impl HookGateRecord {
     pub fn error(spec: &HookGateSpec, note: &str) -> Self {
         HookGateRecord {
             v: SPEC_VERSION,
-            ts: Utc::now(),
+            ts: Timestamp::now(),
             gate: spec.gate.clone(),
             hook_event: "PreToolUse".to_string(),
             tool: String::new(),

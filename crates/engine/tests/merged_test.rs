@@ -4,11 +4,11 @@
 //! throwaway temp repos with git's global/system config masked, skipping
 //! cleanly when git is missing.
 
-use chrono::Utc;
 use kranz_engine::events::{Event, EventKind};
 use kranz_engine::git_ops::GitRepo;
 use kranz_engine::merged::ticket_merged;
 use kranz_engine::ticket::{Ticket, TicketState};
+use kranz_engine::timestamp::Timestamp;
 use kranz_engine::types::MissionConfig;
 use kranz_engine::work::reconcile_ticket_for_mission;
 use std::path::Path;
@@ -128,7 +128,7 @@ fn write_events(repo_root: &Path, mission_id: &str, kinds: Vec<EventKind>) {
     for (i, kind) in kinds.into_iter().enumerate() {
         let event = Event {
             seq: (i + 1) as u64,
-            ts: Utc::now(),
+            ts: Timestamp::now(),
             mission_id: mission_id.to_string(),
             kind,
         };

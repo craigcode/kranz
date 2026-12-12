@@ -52,7 +52,7 @@
 //!    rather than approximating from unrelated timestamps.
 
 use crate::escalation_metrics::traced_defects_from_tickets;
-use chrono::{DateTime, Utc};
+use crate::timestamp::Timestamp;
 use serde::{Deserialize, Serialize};
 
 /// The inline definition of the assisted-change share, rendered verbatim in
@@ -187,7 +187,7 @@ pub struct DefectResolutionTime {
 pub fn compute_comparison_report(
     repo_root: &std::path::Path,
     window_days: u64,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> anyhow::Result<ComparisonReport> {
     let index_contents = std::fs::read_to_string(
         crate::paths::MissionPaths::new(repo_root, "_")
@@ -231,11 +231,11 @@ pub(crate) fn comparison_report_from_inputs(
     repo_root: &std::path::Path,
     inputs: &[(String, crate::outcomes::ComparisonInputs)],
     window_days: u64,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> anyhow::Result<ComparisonReport> {
     // Bound the window BEFORE any arithmetic — the same guard and rationale
     // as compute_cost_per_merged_change (the `u64 → i64` conversion and the
-    // chrono subtraction must never wrap, for ANY caller).
+    // timestamp subtraction must never wrap, for ANY caller).
     if window_days > crate::outcomes::MAX_MERGED_CHANGE_WINDOW_DAYS {
         return Err(crate::error::EngineError::InvalidState(format!(
             "window_days {window_days} exceeds the maximum {} days",
@@ -248,12 +248,13 @@ pub(crate) fn comparison_report_from_inputs(
             "window_days {window_days} is out of range"
         ))
     })?;
-    let window = chrono::Duration::try_days(days).ok_or_else(|| {
-        crate::error::EngineError::InvalidState(format!(
-            "window_days {window_days} is out of range"
-        ))
-    })?;
-    let cutoff = now - window;
+    let cutoff = now
+        .checked_sub(time::SignedDuration::days(days))
+        .ok_or_else(|| {
+            crate::error::EngineError::InvalidState(format!(
+                "window_days {window_days} is out of range"
+            ))
+        })?;
     let repo = crate::git_ops::GitRepo::open(repo_root).ok();
 
     // Merged mission changes in the window (the native derivation: closed
@@ -392,14 +393,14 @@ mod tests {
     const NOW_MS: i64 = 1_754_000_000_000;
     const DAY_MS: i64 = 86_400_000;
 
-    fn now() -> DateTime<Utc> {
-        DateTime::from_timestamp_millis(NOW_MS).unwrap()
+    fn now() -> Timestamp {
+        Timestamp::from_timestamp_millis(NOW_MS).unwrap()
     }
 
     fn ev(seq: u64, mission_id: &str, ts_ms: i64, kind: EventKind) -> Event {
         Event {
             seq,
-            ts: DateTime::from_timestamp_millis(ts_ms).unwrap(),
+            ts: Timestamp::from_timestamp_millis(ts_ms).unwrap(),
             mission_id: mission_id.to_string(),
             kind,
         }

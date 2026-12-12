@@ -7,6 +7,7 @@ use clap::Parser;
 use kranz_cli::cli::{Cli, Command, TicketCommand};
 use kranz_cli::ticket_notes::{self, render_ticket_notes};
 use kranz_engine::ticket::Ticket;
+use kranz_engine::timestamp::Timestamp;
 use std::path::Path;
 
 fn scaffold(root: &Path, slug: &str) {
@@ -89,9 +90,7 @@ fn ticket_note_cmd_round_trip_and_chronological_render() {
 #[test]
 fn ticket_note_render_shape() {
     let notes = vec![kranz_engine::ticket_notes::TicketNote {
-        ts: chrono::DateTime::parse_from_rfc3339("2026-07-29T10:00:00Z")
-            .unwrap()
-            .with_timezone(&chrono::Utc),
+        ts: Timestamp::parse_from_rfc3339("2026-07-29T10:00:00Z").unwrap(),
         author: "operator".to_string(),
         text: "shipped it".to_string(),
     }];

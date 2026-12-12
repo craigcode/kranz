@@ -97,6 +97,7 @@ use kranz_engine::event_log::read_events_checked;
 use kranz_engine::event_log::EventLog;
 use kranz_engine::paths::MissionPaths;
 use kranz_engine::reducer;
+use kranz_engine::timestamp::Timestamp;
 use kranz_engine::types::{ControlCommand, MissionState, MissionStatus};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
@@ -2377,7 +2378,7 @@ fn enqueue_permission_control(
         .permissions
         .get(request_id)
         .ok_or_else(|| anyhow::anyhow!("unknown live permission"))?;
-    record.validate_answer(binding_digest, allow, chrono::Utc::now())?;
+    record.validate_answer(binding_digest, allow, Timestamp::now())?;
     kranz_engine::control::enqueue(
         &paths,
         &ControlCommand::ResolvePermission {
@@ -3083,7 +3084,7 @@ mod tests {
         let paths = MissionPaths::new(tmp.path(), "m-a");
         let event = Event {
             seq: 2,
-            ts: chrono::Utc::now(),
+            ts: Timestamp::now(),
             mission_id: "m-a".to_string(),
             kind: EventKind::PlanApproved {
                 plan: Plan {
@@ -3129,7 +3130,7 @@ mod tests {
         std::fs::create_dir_all(paths.mission_dir()).unwrap();
         let event = Event {
             seq: 1,
-            ts: chrono::Utc::now(),
+            ts: Timestamp::now(),
             mission_id: mission_id.to_string(),
             kind: EventKind::MissionCreated {
                 goal: goal.to_string(),
@@ -3151,7 +3152,7 @@ mod tests {
         seed_mission(tmp.path(), "m-permission", "goal");
         append_plan_approved(tmp.path(), "m-permission", "goal");
         let paths = MissionPaths::new(tmp.path(), "m-permission");
-        let now = chrono::Utc::now();
+        let now = Timestamp::now();
         let action = json!({"kind":"execute","rawInput":{"command":"npm test"}});
         let options = vec![json!({"kind":"allow_once","optionId":"one"})];
         let request = Request::new(
@@ -3166,7 +3167,7 @@ mod tests {
                 action,
                 options,
                 observed_at: now,
-                deadline: now + chrono::Duration::seconds(300),
+                deadline: now + time::SignedDuration::seconds(300),
                 prohibition: None,
             },
             Binding {
@@ -3299,7 +3300,7 @@ mod tests {
         let append = |seq: u64, kind: EventKind| {
             let event = Event {
                 seq,
-                ts: chrono::Utc::now(),
+                ts: Timestamp::now(),
                 mission_id: "m-q".to_string(),
                 kind,
             };
@@ -3426,7 +3427,7 @@ mod tests {
         let created = {
             let e = Event {
                 seq: 1,
-                ts: chrono::Utc::now(),
+                ts: Timestamp::now(),
                 mission_id: mission_id.to_string(),
                 kind: EventKind::MissionCreated {
                     goal: "goal".into(),
@@ -3440,7 +3441,7 @@ mod tests {
         let completed = {
             let e = Event {
                 seq: 2,
-                ts: chrono::Utc::now(),
+                ts: Timestamp::now(),
                 mission_id: mission_id.to_string(),
                 kind: EventKind::MissionCompleted {},
             };
@@ -3476,7 +3477,7 @@ mod tests {
         let paths = MissionPaths::new(repo_root, mission_id);
         let approved = Event {
             seq: 2,
-            ts: chrono::Utc::now(),
+            ts: Timestamp::now(),
             mission_id: mission_id.to_string(),
             kind: EventKind::PlanApproved {
                 plan: basic_plan(goal),
@@ -3485,7 +3486,7 @@ mod tests {
         };
         let started = Event {
             seq: 3,
-            ts: chrono::Utc::now(),
+            ts: Timestamp::now(),
             mission_id: mission_id.to_string(),
             kind: EventKind::MilestoneStarted {
                 milestone_id: "ms-1".into(),
@@ -3537,7 +3538,7 @@ mod tests {
     fn hook_status_signal_status_reply_renders_projection_without_touching_state() {
         let tmp = TempDir::new().unwrap();
         seed_mission(tmp.path(), "m-hook", "Ship the thing");
-        let now = chrono::Utc::now();
+        let now = Timestamp::now();
         kranz_engine::hook_status::register(tmp.path(), "m-hook", "r-1", "tok-1", now).unwrap();
         kranz_engine::hook_status::record_signal(
             tmp.path(),
@@ -3841,7 +3842,7 @@ mod tests {
         std::fs::create_dir_all(paths.mission_dir()).unwrap();
         let created = Event {
             seq: 1,
-            ts: chrono::Utc::now(),
+            ts: Timestamp::now(),
             mission_id: mission_id.to_string(),
             kind: EventKind::MissionCreated {
                 goal: "stacked leftover".into(),
@@ -3852,7 +3853,7 @@ mod tests {
         };
         let completed = Event {
             seq: 2,
-            ts: chrono::Utc::now(),
+            ts: Timestamp::now(),
             mission_id: mission_id.to_string(),
             kind: EventKind::MissionCompleted {},
         };
@@ -4494,7 +4495,7 @@ mod tests {
         let paths = MissionPaths::new(tmp.path(), "m-ok");
         let approved = kranz_engine::events::Event {
             seq: 2,
-            ts: chrono::Utc::now(),
+            ts: Timestamp::now(),
             mission_id: "m-ok".into(),
             kind: kranz_engine::events::EventKind::PlanApproved {
                 plan: sample_plan("goal"),
@@ -5246,7 +5247,7 @@ mod tests {
         std::fs::create_dir_all(paths.mission_dir()).unwrap();
         let created = Event {
             seq: 1,
-            ts: chrono::Utc::now(),
+            ts: Timestamp::now(),
             mission_id: mission_id.to_string(),
             kind: EventKind::MissionCreated {
                 goal: "goal".into(),
@@ -5257,7 +5258,7 @@ mod tests {
         };
         let completed = Event {
             seq: 2,
-            ts: chrono::Utc::now(),
+            ts: Timestamp::now(),
             mission_id: mission_id.to_string(),
             kind: EventKind::MissionCompleted {},
         };
@@ -5387,7 +5388,7 @@ mod tests {
         let events = [
             Event {
                 seq: 1,
-                ts: chrono::Utc::now(),
+                ts: Timestamp::now(),
                 mission_id: mission_id.to_string(),
                 kind: EventKind::MissionCreated {
                     goal: "build the thing".into(),
@@ -5398,7 +5399,7 @@ mod tests {
             },
             Event {
                 seq: 2,
-                ts: chrono::Utc::now(),
+                ts: Timestamp::now(),
                 mission_id: mission_id.to_string(),
                 kind: EventKind::PlanApproved {
                     plan,
@@ -5407,7 +5408,7 @@ mod tests {
             },
             Event {
                 seq: 3,
-                ts: chrono::Utc::now(),
+                ts: Timestamp::now(),
                 mission_id: mission_id.to_string(),
                 kind: EventKind::MilestoneStarted {
                     milestone_id: "ms-1".into(),
@@ -5416,7 +5417,7 @@ mod tests {
             },
             Event {
                 seq: request_seq,
-                ts: chrono::Utc::now(),
+                ts: Timestamp::now(),
                 mission_id: mission_id.to_string(),
                 kind: EventKind::GrantRequested {
                     milestone_id: "ms-1".into(),

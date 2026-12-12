@@ -1114,9 +1114,10 @@ impl AcpSession {
                     p.expires_at
                         .saturating_duration_since(tokio::time::Instant::now())
                         .min(
-                            (p.proposal.deadline - chrono::Utc::now())
-                                .to_std()
-                                .unwrap_or_default(),
+                            std::time::Duration::try_from(
+                                p.proposal.deadline - crate::timestamp::Timestamp::now(),
+                            )
+                            .unwrap_or_default(),
                         )
                 })
                 .min()
@@ -1601,7 +1602,7 @@ impl AcpSession {
         if let Some(fields) = action.as_object_mut() {
             fields.insert("kind".into(), Value::String(info.kind));
         }
-        let now = chrono::Utc::now();
+        let now = crate::timestamp::Timestamp::now();
         let mut proposal = crate::live_permission::Proposal {
             id: format!("permission-{}", uuid::Uuid::new_v4()),
             engine_session_id: self.session_id.clone(),
@@ -1617,7 +1618,7 @@ impl AcpSession {
             action,
             options,
             observed_at: now,
-            deadline: now + chrono::Duration::seconds(crate::live_permission::REQUEST_TTL_SECS),
+            deadline: now + time::SignedDuration::seconds(crate::live_permission::REQUEST_TTL_SECS),
             prohibition: match decision {
                 PermissionDecision::Deny(reason) => Some(reason),
                 PermissionDecision::Allow => None,
@@ -1663,7 +1664,7 @@ impl AcpSession {
             ));
         };
         if pending.proposal != answer.proposal
-            || chrono::Utc::now() >= pending.proposal.deadline
+            || crate::timestamp::Timestamp::now() >= pending.proposal.deadline
             || tokio::time::Instant::now() >= pending.expires_at
             || (answer.allow
                 && (pending.proposal.prohibition.is_some()

@@ -38,7 +38,7 @@
 
 use crate::events::{Event, EventKind};
 use crate::gate::{GateSurface, GateVerdict};
-use chrono::{DateTime, Utc};
+use crate::timestamp::Timestamp;
 use serde::{Deserialize, Serialize};
 
 /// One gate evaluation in the series: the replayable identity of one
@@ -52,7 +52,7 @@ use serde::{Deserialize, Serialize};
 pub struct GateScorePoint {
     pub mission_id: String,
     pub seq: u64,
-    pub ts: DateTime<Utc>,
+    pub ts: Timestamp,
     /// Which evaluation surface ran the pipeline (approval / final-gate) —
     /// the same gate id is evaluated more than once per mission (events.rs),
     /// so the surface is part of the evaluation's identity.
@@ -194,7 +194,7 @@ mod tests {
     fn ev(seq: u64, mission_id: &str, ts_ms: i64, kind: EventKind) -> Event {
         Event {
             seq,
-            ts: DateTime::from_timestamp_millis(ts_ms).unwrap(),
+            ts: Timestamp::from_timestamp_millis(ts_ms).unwrap(),
             mission_id: mission_id.to_string(),
             kind,
         }

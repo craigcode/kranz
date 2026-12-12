@@ -165,7 +165,7 @@ pub struct StandardsMergeEvidence {
     approval_seq: Option<u64>,
     waivers: Vec<crate::standards_waiver::WaiverRecord>,
     attestations: Vec<crate::standards_attestation::AttestationRecord>,
-    evaluated_at: Option<chrono::DateTime<chrono::Utc>>,
+    evaluated_at: Option<crate::timestamp::Timestamp>,
 }
 
 impl StandardsMergeEvidence {
@@ -174,7 +174,7 @@ impl StandardsMergeEvidence {
         pin: Option<&crate::types::StandardsPin>,
         coverage: Option<&crate::standards_coverage::StandardsCoverage>,
         events: &[crate::events::Event],
-        now: chrono::DateTime<chrono::Utc>,
+        now: crate::timestamp::Timestamp,
     ) -> Self {
         let mut evidence = Self::default();
         if let Some(coverage) = coverage {

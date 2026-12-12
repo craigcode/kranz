@@ -69,7 +69,7 @@ pub(crate) struct Authority {
     nonce: String,
     scope: Scope,
     digest: String,
-    deadline: chrono::DateTime<chrono::Utc>,
+    deadline: crate::timestamp::Timestamp,
     expires_at: tokio::time::Instant,
     action_digest: String,
 }
@@ -289,7 +289,7 @@ impl Provider {
         // leak a reserved capacity slot.
         let reserved = registry.reservations.remove(&proposal.id);
         self.check_scope(&self.scope)?;
-        let now = chrono::Utc::now();
+        let now = crate::timestamp::Timestamp::now();
         if !reserved
             || proposal.validate().is_err()
             || proposal.prohibition.is_some()
@@ -301,11 +301,9 @@ impl Provider {
         {
             return Err(Error::NotAuthorized);
         }
-        let max_ttl = (proposal.deadline - proposal.observed_at)
-            .to_std()
+        let max_ttl = std::time::Duration::try_from(proposal.deadline - proposal.observed_at)
             .unwrap_or_default();
-        let ttl = (proposal.deadline - now)
-            .to_std()
+        let ttl = std::time::Duration::try_from(proposal.deadline - now)
             .unwrap_or_default()
             .min(max_ttl);
         if ttl.is_zero() {
@@ -518,7 +516,7 @@ impl TerminalProvider for Provider {
                 return Err(Error::NotAuthorized);
             }
             let action = self.normalize(action)?;
-            if chrono::Utc::now() >= authority.deadline
+            if crate::timestamp::Timestamp::now() >= authority.deadline
                 || tokio::time::Instant::now() >= authority.expires_at
                 || authority.scope != scope
                 || authority.digest != digest(&action).map_err(|_| Error::InvalidRequest)?
@@ -919,7 +917,7 @@ mod tests {
         .unwrap();
         let value = provider.action(&action).unwrap();
         let options = vec![json!({"optionId":"yes","kind":"allow_once"})];
-        let now = chrono::Utc::now();
+        let now = crate::timestamp::Timestamp::now();
         let proposal = Proposal {
             id: "proposal".into(),
             engine_session_id: "engine".into(),
@@ -931,7 +929,7 @@ mod tests {
             action: value,
             options,
             observed_at: now,
-            deadline: now + chrono::Duration::seconds(10),
+            deadline: now + time::SignedDuration::seconds(10),
             prohibition: None,
         };
         (provider, action, proposal)
@@ -970,8 +968,8 @@ mod tests {
         }
         assert_eq!(provider.registry.lock().unwrap().creations, 0);
         let mut expired = proposal.clone();
-        expired.observed_at -= chrono::Duration::seconds(20);
-        expired.deadline -= chrono::Duration::seconds(20);
+        expired.observed_at -= time::SignedDuration::seconds(20);
+        expired.deadline -= time::SignedDuration::seconds(20);
         assert!(provider.authorize(&action, &expired).is_err());
         let mut prohibited = proposal.clone();
         prohibited.prohibition = Some("deny".into());
@@ -982,7 +980,7 @@ mod tests {
         assert!(provider.authorize(&action, &changed).is_err());
         provider.reserve(&proposal.id).unwrap();
         let mut authority = provider.authorize(&action, &proposal).unwrap();
-        authority.deadline = chrono::Utc::now() - chrono::Duration::seconds(1);
+        authority.deadline = crate::timestamp::Timestamp::now() - time::SignedDuration::seconds(1);
         assert_eq!(
             provider
                 .create(provider.scope.clone(), action, authority)
@@ -1089,7 +1087,7 @@ mod tests {
         use crate::acp_resources::{
             ContainerState, Counters, FailureClass, ResourceEvidence, Sample,
         };
-        let now = chrono::Utc::now();
+        let now = crate::timestamp::Timestamp::now();
         let mut evidence = ResourceEvidence {
             container_id: "a".repeat(64),
             image: FIXTURE_IMAGE.into(),
@@ -1199,7 +1197,7 @@ mod tests {
         );
         let value = oversized_provider.action(&max_create).unwrap();
         let options = vec![json!({"optionId":"yes","kind":"allow_once"})];
-        let now = chrono::Utc::now();
+        let now = crate::timestamp::Timestamp::now();
         let proposal = Proposal {
             id: "proposal-oversized".into(),
             engine_session_id: "engine".into(),
@@ -1211,7 +1209,7 @@ mod tests {
             action: value,
             options,
             observed_at: now,
-            deadline: now + chrono::Duration::seconds(10),
+            deadline: now + time::SignedDuration::seconds(10),
             prohibition: None,
         };
         oversized_provider.reserve(&proposal.id).unwrap();
@@ -1236,8 +1234,8 @@ mod tests {
         // Expired proposal burns its reservation instead of wedging capacity.
         let mut expired = proposal.clone();
         expired.id = "exp".into();
-        expired.observed_at -= chrono::Duration::seconds(20);
-        expired.deadline -= chrono::Duration::seconds(20);
+        expired.observed_at -= time::SignedDuration::seconds(20);
+        expired.deadline -= time::SignedDuration::seconds(20);
         provider.reserve(&expired.id).unwrap();
         assert_eq!(
             provider.authorize(&action, &expired),
@@ -1457,9 +1455,10 @@ mod tests {
         provider.session_deadline = tokio::time::Instant::now() + Duration::from_secs(600);
 
         // 2. Monotonic authority expiry rejects create() when monotonic deadline
-        // has elapsed even if wall-clock chrono::Utc::now() has not passed deadline.
+        // has elapsed even if wall-clock crate::timestamp::Timestamp::now() has not passed deadline.
         let mut long_wall_proposal = proposal.clone();
-        long_wall_proposal.deadline = chrono::Utc::now() + chrono::Duration::seconds(60);
+        long_wall_proposal.deadline =
+            crate::timestamp::Timestamp::now() + time::SignedDuration::seconds(60);
         provider.reserve(&long_wall_proposal.id).unwrap();
         let mut authority = provider.authorize(&action, &long_wall_proposal).unwrap();
         authority.expires_at = tokio::time::Instant::now() - Duration::from_millis(1);

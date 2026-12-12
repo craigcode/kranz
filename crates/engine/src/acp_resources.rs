@@ -90,8 +90,8 @@ pub struct ResourceEvidence {
     pub supervisor_sha256: String,
     pub owner: String,
     pub limits: Resources,
-    pub observation_started_at: chrono::DateTime<chrono::Utc>,
-    pub observation_finished_at: chrono::DateTime<chrono::Utc>,
+    pub observation_started_at: crate::timestamp::Timestamp,
+    pub observation_finished_at: crate::timestamp::Timestamp,
     pub state: Option<ContainerState>,
     pub sample: Option<Sample>,
     /// Missing observations are explicit, never a zero counter or clean bill.
@@ -194,8 +194,8 @@ mod tests {
                 tmpfs_mib: 64,
                 session_seconds: 3_600,
             },
-            observation_started_at: chrono::Utc::now(),
-            observation_finished_at: chrono::Utc::now(),
+            observation_started_at: crate::timestamp::Timestamp::now(),
+            observation_finished_at: crate::timestamp::Timestamp::now(),
             state: Some(ContainerState {
                 running: false,
                 oom_killed: false,

@@ -37,7 +37,7 @@
 //!    asked, what the operator decided.
 
 use crate::events::{Event, EventKind};
-use chrono::{DateTime, Utc};
+use crate::timestamp::Timestamp;
 use serde::{Deserialize, Serialize};
 
 /// Latency under which a grant decision reads as rubber-stamped (the
@@ -140,7 +140,7 @@ impl LedgerKind {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LedgerRow {
-    pub ts: DateTime<Utc>,
+    pub ts: Timestamp,
     pub mission_id: String,
     pub kind: LedgerKind,
     /// The milestone a grant parked for; None on steers.
@@ -475,7 +475,7 @@ pub fn mission_escalation(mission_id: &str, events: &[Event]) -> MissionEscalati
         let (decision, latency_ms) = match matched {
             Some(i) => {
                 let decided = mission_events[i];
-                let latency = (decided.ts - req.ts).num_milliseconds();
+                let latency = (decided.ts - req.ts).whole_milliseconds();
                 let latency_ms = if latency >= 0 {
                     Some(latency as u64)
                 } else {
@@ -813,7 +813,7 @@ mod tests {
     fn ev(seq: u64, mission_id: &str, ts_ms: i64, kind: EventKind) -> Event {
         Event {
             seq,
-            ts: DateTime::from_timestamp_millis(ts_ms).unwrap(),
+            ts: Timestamp::from_timestamp_millis(ts_ms).unwrap(),
             mission_id: mission_id.to_string(),
             kind,
         }

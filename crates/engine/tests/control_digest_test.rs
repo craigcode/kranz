@@ -1,12 +1,12 @@
 //! Integration tests for the control inbox (design.md "Cross-process
 //! control") and the orchestrator context digest (plan §4.8).
 
-use chrono::{DateTime, TimeZone, Utc};
 use kranz_engine::control::{self, ControlWatcher};
 use kranz_engine::digest;
 use kranz_engine::events::{Event, EventKind};
 use kranz_engine::paths::MissionPaths;
 use kranz_engine::reducer::fold;
+use kranz_engine::timestamp::Timestamp;
 use kranz_engine::types::*;
 use serde_json::json;
 use std::sync::Arc;
@@ -479,14 +479,14 @@ async fn wait_for_interrupt_does_not_fire_without_interrupt() {
 // Digest
 // ---------------------------------------------------------------------------
 
-fn base_ts() -> DateTime<Utc> {
-    Utc.with_ymd_and_hms(2026, 1, 2, 3, 4, 5).unwrap()
+fn base_ts() -> Timestamp {
+    Timestamp::from_ymd_hms(2026, 1, 2, 3, 4, 5).unwrap()
 }
 
 fn ev(seq: u64, kind: EventKind) -> Event {
     Event {
         seq,
-        ts: base_ts() + chrono::Duration::seconds(seq as i64),
+        ts: base_ts() + time::SignedDuration::seconds(seq as i64),
         mission_id: MISSION.to_string(),
         kind,
     }
