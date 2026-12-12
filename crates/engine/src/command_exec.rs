@@ -155,7 +155,7 @@ pub(crate) const ARTEFACT_TAIL_BYTES: usize = 64 * 1024;
 /// Hard cap on one contract `command` assertion at the final gate.
 pub(crate) const COMMAND_TIMEOUT: Duration = Duration::from_secs(600);
 
-/// Maximum bytes retained per stream in [`run_with_timeout`]; any additional
+/// Maximum bytes retained per stream in [`run_with_timeout_inner`]; any additional
 /// output is drained to `std::io::sink()` so a chatty child never blocks on a
 /// full OS pipe buffer.
 const MAX_CAPTURE_BYTES: usize = 64 * 1024;
@@ -175,33 +175,17 @@ fn spawn_pipe_reader<R: std::io::Read + Send + 'static>(
     })
 }
 
-/// Run `program args` to completion, polling with a bounded wall-clock
-/// (`timeout`) rather than blocking forever — the container provider's
-/// runtime probes (`workspace_container::spawn_bounded`) must never hang a
-/// readiness check. Returns `None` on spawn failure or on timeout (the child
-/// is killed). Synchronous and runtime-free so it is callable from inside the
-/// ambient tokio runtime; stdout and stderr are drained concurrently on reader
-/// threads so output exceeding the OS pipe buffer never deadlocks `try_wait`.
-#[cfg_attr(not(unix), allow(dead_code))]
-pub(crate) fn run_with_timeout(
+/// The macOS toolchain prewarm uses the operator's path and environment.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn run_with_timeout(
     program: &std::path::Path,
     args: &[String],
     timeout: Duration,
 ) -> Option<std::process::Output> {
-    run_with_timeout_env(program, args, &[], timeout)
+    run_with_timeout_inner(program, args, &[], false, timeout)
 }
 
-pub(crate) fn run_with_timeout_env(
-    program: &std::path::Path,
-    args: &[String],
-    env: &[(String, String)],
-    timeout: Duration,
-) -> Option<std::process::Output> {
-    run_with_timeout_inner(program, args, env, false, timeout)
-}
-
-/// As [`run_with_timeout_env`], but the child sees ONLY `env`: the engine's
-/// ambient environment is cleared first.
+/// Run a bounded runtime probe with only the caller-supplied environment.
 pub(crate) fn run_with_timeout_cleared_env(
     program: &std::path::Path,
     args: &[String],
@@ -211,6 +195,9 @@ pub(crate) fn run_with_timeout_cleared_env(
     run_with_timeout_inner(program, args, env, true, timeout)
 }
 
+/// Poll synchronously so callers inside a Tokio runtime can use this too.
+/// Drain both pipes concurrently to avoid blocking a chatty child. A spawn
+/// failure or a timeout returns `None` after any running child is stopped.
 fn run_with_timeout_inner(
     program: &std::path::Path,
     args: &[String],
