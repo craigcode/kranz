@@ -842,7 +842,10 @@ mod tests {
 
         assert_eq!(code, 0);
         for secret in ["KRANZ_SECRET_TEST", "GH_TOKEN"] {
-            assert!(!dumped.contains(secret), "{secret} reached the login probe");
+            assert!(
+                !dumped.contains(secret),
+                "an unexpected credential reached the login probe"
+            );
         }
         // The one credential the CLI may authenticate with DOES cross, or a
         // key-authenticated operator would be reported unauthenticated.

@@ -1552,30 +1552,47 @@ fn retain_boundary_baseline(
     })
 }
 
+// Keep each ACE inside the validated snapshot. Never dereference the pointer
+// returned by GetAce before proving that its header and body fit the buffer.
+fn dacl_entries(bytes: &[u8]) -> Result<Vec<(usize, usize)>> {
+    let invalid = || EngineError::Backend("invalid restoration DACL".to_string());
+    let acl = bytes.as_ptr().cast::<ACL>();
+    if bytes.len() < std::mem::size_of::<ACL>()
+        || usize::from(u16::from_le_bytes([bytes[2], bytes[3]])) != bytes.len()
+        || !unsafe { IsValidAcl(acl) }.as_bool()
+    {
+        return Err(invalid());
+    }
+    let count = std::mem::offset_of!(ACL, AceCount);
+    let mut result = Vec::new();
+    for index in 0..u16::from_le_bytes([bytes[count], bytes[count + 1]]) {
+        let mut ace = null_mut();
+        unsafe { GetAce(acl, u32::from(index), &mut ace) }.map_err(|error| {
+            EngineError::Backend(format!("failed to inspect restoration ACE: {error}"))
+        })?;
+        let offset = (ace as usize)
+            .checked_sub(bytes.as_ptr() as usize)
+            .ok_or_else(invalid)?;
+        if offset < std::mem::size_of::<ACL>() {
+            return Err(invalid());
+        }
+        let rest = bytes.get(offset..).ok_or_else(invalid)?;
+        if rest.len() < std::mem::size_of::<ACE_HEADER>() {
+            return Err(invalid());
+        }
+        let size = usize::from(u16::from_le_bytes([rest[2], rest[3]]));
+        if size < std::mem::size_of::<ACE_HEADER>() || size > rest.len() {
+            return Err(invalid());
+        }
+        result.push((offset, size));
+    }
+    Ok(result)
+}
+
 fn restore_inherited_ace_flags(current: &mut [u8], original: &[u8]) -> Result<()> {
     let inherited = INHERITED_ACE.0 as u8;
-    let entries = |bytes: &[u8]| -> Result<Vec<(usize, usize)>> {
-        let acl = bytes.as_ptr().cast::<ACL>();
-        if bytes.len() < std::mem::size_of::<ACL>()
-            || usize::from(u16::from_le_bytes([bytes[2], bytes[3]])) != bytes.len()
-            || !unsafe { IsValidAcl(acl) }.as_bool()
-        {
-            return Err(EngineError::Backend("invalid restoration DACL".to_string()));
-        }
-        let mut result = Vec::new();
-        for index in 0..unsafe { (*acl).AceCount } {
-            let mut ace = null_mut();
-            unsafe { GetAce(acl, u32::from(index), &mut ace) }.map_err(|error| {
-                EngineError::Backend(format!("failed to inspect restoration ACE: {error}"))
-            })?;
-            let offset = ace as usize - bytes.as_ptr() as usize;
-            let size = usize::from(unsafe { (*ace.cast::<ACE_HEADER>()).AceSize });
-            result.push((offset, size));
-        }
-        Ok(result)
-    };
-    let current_entries = entries(current)?;
-    let mut original_entries = entries(original)?;
+    let current_entries = dacl_entries(current)?;
+    let mut original_entries = dacl_entries(original)?;
     // Preserve original explicit entries before matching inherited copies,
     // including a redundant explicit rule identical to its inherited peer.
     original_entries.sort_by_key(|(offset, _)| original[offset + 1] & inherited != 0);
@@ -4839,6 +4856,17 @@ mod tests {
     }
 
     #[test]
+    fn dacl_entries_reject_truncated_snapshots() {
+        let root = tempfile::tempdir().unwrap();
+        let snapshot = snapshot_dacl(root.path()).unwrap();
+        let acl = snapshot.acl.as_deref().unwrap();
+        let entries = dacl_entries(acl).unwrap();
+        assert!(!entries.is_empty());
+        assert!(dacl_entries(&acl[..acl.len() - 1]).is_err());
+        assert!(dacl_entries(&acl[..std::mem::size_of::<ACL>() - 1]).is_err());
+    }
+
+    #[test]
     fn boundary_baseline_survives_a_late_joiner_and_preserves_explicit_rules() {
         let root = tempfile::tempdir().unwrap();
         let authority = root.path().join(".kranz");
@@ -4879,19 +4907,18 @@ mod tests {
             AclMode::Deny,
         );
         let baseline = snapshot_dacl(&authority).unwrap();
-        let acl = baseline.acl.as_ref().unwrap().as_ptr().cast::<ACL>();
+        let acl = baseline.acl.as_deref().unwrap();
+        let sid_offset = std::mem::offset_of!(ACCESS_ALLOWED_ACE, SidStart);
         let mut system_inheritance = Vec::new();
-        for index in 0..unsafe { (*acl).AceCount } {
-            let mut ace = null_mut();
-            unsafe { GetAce(acl, u32::from(index), &mut ace) }.unwrap();
+        for (offset, size) in dacl_entries(acl).unwrap() {
+            let entry = &acl[offset..offset + size];
             // Only ordinary allow and deny entries share this SID layout.
-            if unsafe { (*ace.cast::<ACE_HEADER>()).AceType } > 1 {
-                continue;
-            }
-            let entry = unsafe { &*ace.cast::<ACCESS_ALLOWED_ACE>() };
-            let sid = PSID((&entry.SidStart as *const u32).cast_mut().cast());
-            if unsafe { EqualSid(sid, PSID(system.as_mut_ptr().cast())) }.is_ok() {
-                system_inheritance.push(entry.Header.AceFlags & INHERITED_ACE.0 as u8 != 0);
+            if entry[0] <= 1
+                && entry
+                    .get(sid_offset..)
+                    .is_some_and(|sid| sid.starts_with(&system))
+            {
+                system_inheritance.push(entry[1] & INHERITED_ACE.0 as u8 != 0);
             }
         }
         assert!(system_inheritance.contains(&false));

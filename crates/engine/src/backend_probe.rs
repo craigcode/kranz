@@ -253,7 +253,7 @@ mod tests {
         ] {
             assert!(
                 !dumped.contains(secret),
-                "{secret} reached the version probe"
+                "an unexpected credential reached the version probe"
             );
         }
         // PATH still crosses: a probe that cannot resolve its own
