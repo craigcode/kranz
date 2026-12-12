@@ -2583,12 +2583,12 @@ mod tests {
         }
         std::fs::write(git.join("config"), "[core]\nrepositoryformatversion = 0\n").unwrap();
         std::fs::write(git.join("hooks"), "not a directory").unwrap();
-        let error =
-            try_container_gate_run_args(&plan, &spec(), "true", &Default::default(), "test")
-                .unwrap_err();
+        let result =
+            try_container_gate_run_args(&plan, &spec(), "true", &Default::default(), "test");
+        // Neither the generated arguments nor the error should expose host paths in CI.
         assert!(
-            error.contains("cannot protect Git metadata directory"),
-            "{error}"
+            matches!(result, Err(reason) if reason.contains("cannot protect Git metadata directory")),
+            "expected gate setup to reject an unprotectable Git metadata directory"
         );
     }
 
