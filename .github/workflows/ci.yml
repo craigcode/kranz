@@ -212,6 +212,8 @@ jobs:
         shell: bash
         timeout-minutes: 15
         run: |
+          # Report every failing fixture and still require a nonempty pass for each.
+          failed=0
           for name in \
             validator_snapshot::tests::snapshot_replays_uncommitted_state_and_cleans_up \
             orchestrator::reviewer_independence_tests::reviewer_independence_final_gate_refuses_an_already_dirty_review_baseline \
@@ -239,9 +241,12 @@ jobs:
             status=$?
             set -e
             cat "$log"
-            test "$status" -eq 0
-            grep -qE 'test result: ok\. [1-9]' "$log"
+            if [ "$status" -ne 0 ] || ! grep -qE 'test result: ok\. [1-9]' "$log"; then
+              echo "::error::Windows fixture failed or matched no tests: $name"
+              failed=1
+            fi
           done
+          test "$failed" -eq 0
       - name: Check Windows preparation with missing, mismatched and trusted binaries
         if: matrix.os == 'windows-latest'
         shell: pwsh

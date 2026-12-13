@@ -5127,19 +5127,53 @@ mod tests {
             SE_DACL_AUTO_INHERITED.0 | SE_DACL_PROTECTED.0,
         ] {
             let root = tempfile::tempdir().unwrap();
+            let check_control = |snapshot: &DaclSnapshot, phase: &str| {
+                assert_eq!(
+                    snapshot.protected,
+                    control & SE_DACL_PROTECTED.0 != 0,
+                    "{phase}: parent protection, control={control:#06x}"
+                );
+                assert_eq!(
+                    snapshot.inheritance & SE_DACL_AUTO_INHERITED.0,
+                    control & SE_DACL_AUTO_INHERITED.0,
+                    "{phase}: parent auto-inheritance, control={control:#06x}"
+                );
+            };
+            // Establish the parent inheritance mode before creating children.
+            // Changing that mode after taking child snapshots can change how
+            // Windows reports their INHERITED_ACE flags.
+            let mut initial = snapshot_dacl(root.path()).unwrap();
+            set_object_dacl(initial.handle.0, initial.acl.as_mut().unwrap(), control).unwrap();
+            check_control(&snapshot_dacl(root.path()).unwrap(), "setup");
             let dir = root.path().join("child");
             std::fs::create_dir(&dir).unwrap();
             let file = dir.join("existing");
             std::fs::write(&file, "fixture").unwrap();
             let child = snapshot_dacl(&dir).unwrap();
             let grandchild = snapshot_dacl(&file).unwrap();
-            assert!(!child.protected && !grandchild.protected);
-            let unchanged = || {
-                for original in [&child, &grandchild] {
+            assert!(
+                !child.protected && !grandchild.protected,
+                "setup: control={control:#06x}"
+            );
+            // Check the kernel descriptors directly as well as the decoded
+            // Win32 snapshots to distinguish a write from a reporting change.
+            let descendants = [&child, &grandchild]
+                .map(|snapshot| (snapshot, read_kernel_dacl(snapshot.handle.0).unwrap()));
+            let unchanged = |phase: &str| {
+                for (original, descriptor) in &descendants {
                     let now = snapshot_dacl(&original.path).unwrap();
-                    assert_eq!(now.acl, original.acl);
-                    assert_eq!(now.protected, original.protected);
-                    assert_eq!(now.inheritance, original.inheritance);
+                    let context = format!(
+                        "{phase}: {} parent control={control:#06x}, child inheritance {:#06x} -> {:#06x}",
+                        original.path.display(), original.inheritance, now.inheritance
+                    );
+                    assert_eq!(
+                        &read_kernel_dacl(original.handle.0).unwrap(),
+                        descriptor,
+                        "kernel: {context}"
+                    );
+                    assert_eq!(now.acl, original.acl, "Win32: {context}");
+                    assert_eq!(now.protected, original.protected, "{context}");
+                    assert_eq!(now.inheritance, original.inheritance, "{context}");
                 }
             };
 
@@ -5148,17 +5182,17 @@ mod tests {
             // will now be observable, even though our new grant is local.
             let sentinel = string_sid("S-1-15-2-1-2-3-4-5-6-7", "sentinel").unwrap();
             let mut fixture = snapshot_dacl(root.path()).unwrap();
+            check_control(&fixture, "before sentinel");
             let acl = fixture.acl.as_mut().unwrap();
             insert_ace(acl, &sentinel, FILE_GENERIC_READ.0, AclMode::Grant, true).unwrap();
             set_object_dacl(fixture.handle.0, acl, control).unwrap();
             let baseline = snapshot_dacl(root.path()).unwrap();
-            assert_eq!(baseline.protected, control & SE_DACL_PROTECTED.0 != 0);
+            check_control(&baseline, "after sentinel");
             assert_eq!(
-                baseline.inheritance & SE_DACL_AUTO_INHERITED.0,
-                control & SE_DACL_AUTO_INHERITED.0
+                baseline.acl, fixture.acl,
+                "sentinel: control={control:#06x}"
             );
-            assert_eq!(baseline.acl, fixture.acl);
-            unchanged();
+            unchanged("after sentinel");
 
             let mut profile = string_sid("S-1-15-2-1-2-3-4-5-6-8", "profile").unwrap();
             for mode in [AclMode::Grant, AclMode::Deny] {
@@ -5174,31 +5208,46 @@ mod tests {
                 )
                 .unwrap();
                 let applied = snapshot_dacl(root.path()).unwrap();
-                assert_ne!(applied.acl, baseline.acl);
-                assert_eq!(applied.protected, baseline.protected);
-                assert_eq!(applied.inheritance, baseline.inheritance);
+                let phase = format!("apply {mode:?}, control={control:#06x}");
+                assert_ne!(applied.acl, baseline.acl, "{phase}");
+                assert_eq!(applied.protected, baseline.protected, "{phase}");
+                assert_eq!(applied.inheritance, baseline.inheritance, "{phase}");
                 let (other, recursive) =
                     dacl_without_sid(applied.acl.as_ref().unwrap(), &profile).unwrap();
-                assert!(!recursive);
-                assert_eq!(Some(other), baseline.acl);
-                unchanged();
+                assert!(!recursive, "{phase}");
+                assert_eq!(Some(other), baseline.acl, "{phase}");
+                unchanged(&phase);
 
                 remove_sid_aces(&baseline, &profile).unwrap();
                 let restored = snapshot_dacl(root.path()).unwrap();
-                assert_eq!(restored.acl, baseline.acl);
-                assert_eq!(restored.protected, baseline.protected);
-                assert_eq!(restored.inheritance, baseline.inheritance);
-                unchanged();
+                let phase = format!("restore {mode:?}, control={control:#06x}");
+                assert_eq!(restored.acl, baseline.acl, "{phase}");
+                assert_eq!(restored.protected, baseline.protected, "{phase}");
+                assert_eq!(restored.inheritance, baseline.inheritance, "{phase}");
+                unchanged(&phase);
             }
 
             // Exercise the host preparation writer against an isolated
             // directory, without touching a real drive or requiring elevation.
-            assert!(apply_named_root_metadata_ace(root.path(), &profile, "fixture").unwrap());
-            assert!(!apply_named_root_metadata_ace(root.path(), &profile, "fixture").unwrap());
+            assert!(
+                apply_named_root_metadata_ace(root.path(), &profile, "fixture").unwrap(),
+                "host apply: control={control:#06x}"
+            );
+            unchanged("host apply");
+            assert!(
+                !apply_named_root_metadata_ace(root.path(), &profile, "fixture").unwrap(),
+                "host recheck: control={control:#06x}"
+            );
             let prepared = snapshot_dacl(root.path()).unwrap();
-            assert_eq!(prepared.protected, baseline.protected);
-            assert_eq!(prepared.inheritance, baseline.inheritance);
-            unchanged();
+            assert_eq!(
+                prepared.protected, baseline.protected,
+                "host: control={control:#06x}"
+            );
+            assert_eq!(
+                prepared.inheritance, baseline.inheritance,
+                "host: control={control:#06x}"
+            );
+            unchanged("host recheck");
 
             // Positive control: a recursive write on this same directory
             // really does cause the stale child to inherit the sentinel.
@@ -5218,13 +5267,23 @@ mod tests {
             }
             let inherited = snapshot_dacl(&dir).unwrap().acl.unwrap();
             let (without_sentinel, _) = dacl_without_sid(&inherited, &sentinel).unwrap();
-            assert_ne!(without_sentinel, inherited);
+            assert_ne!(
+                without_sentinel, inherited,
+                "recursive sentinel: control={control:#06x}"
+            );
             let (without_mixed, _) = dacl_without_sid(&inherited, &mixed).unwrap();
-            assert_ne!(without_mixed, inherited);
+            assert_ne!(
+                without_mixed, inherited,
+                "recursive grant: control={control:#06x}"
+            );
             // The last local grant must not suppress retraction of the
             // same profile's earlier recursive grant.
             remove_sid_aces(&prepared, &mixed).unwrap();
-            assert_eq!(snapshot_dacl(&dir).unwrap().acl, Some(without_mixed));
+            assert_eq!(
+                snapshot_dacl(&dir).unwrap().acl,
+                Some(without_mixed),
+                "recursive cleanup: control={control:#06x}"
+            );
         }
     }
 
