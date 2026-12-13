@@ -1,3 +1,5 @@
 #[derive(gtk3_macros::CompositeTemplate)]
-enum InvalidTemplate { Value }
+enum InvalidTemplate {
+    Value,
+}
 fn main() {}
