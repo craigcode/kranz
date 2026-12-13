@@ -3771,7 +3771,10 @@ esac
             "SSH_AUTH_SOCK",
             "AWS_SECRET_ACCESS_KEY",
         ] {
-            assert!(!env.contains_key(secret), "gate env leaked {secret}");
+            assert!(
+                !env.contains_key(secret),
+                "gate inherited a credential variable"
+            );
         }
         assert!(
             !env.contains_key("CARGO_HOME"),
