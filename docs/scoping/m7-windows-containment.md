@@ -244,7 +244,8 @@ no-follow object handles are retained before mutation. Cleanup removes only the
 unique profile SID's ACEs, root-first, through those handles. Overlapping
 launches therefore keep their live grants. Object-only grants and their
 cleanup use the same single-object write as host preparation. Recursive
-grants and denials still use `SetSecurityInfo` so existing children receive
+grants and denials pair `GetSecurityInfo` with `SetSecurityInfo` so Windows
+recognizes inherited rules on legacy directories and existing children receive
 the intended permissions and lose them again during cleanup.
 A bounded host-local mutex serializes the DACL read/modify/write batches across Kranz processes, while an
 uncontended descriptor returns byte-for-byte to its baseline. The profile and
