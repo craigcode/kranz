@@ -79,45 +79,45 @@ pub(crate) async fn draft_ticket(
     Ticket::ensure_valid_slug(&slug)
         .map_err(|e| ApiError::bad_request(format!("invalid ticket slug '{slug}': {e}")))?;
     let claim = server.host.claim_draft(&slug)?;
-    if !body.is_empty() && !body.iter().all(|b| b.is_ascii_whitespace()) {
-        let value = crate::host::parse_body(&body)?;
-        if value.get("actor").is_some() {
-            return Err(ApiError::unprocessable(
-                "consent actor is assigned by the server",
-            ));
-        }
-        let consent_signal = value
-            .get("consentSignal")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let traced_from_mission = value
-            .get("tracedFromMission")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        if consent_signal || traced_from_mission.is_some() {
-            let repo_root = server.host.repo_root().clone();
-            let slug_for_consent = slug.clone();
-            tokio::task::spawn_blocking(move || -> Result<(), ApiError> {
-                if consent_signal {
-                    kranz_engine::signals::proposal::consent_signal_proposal(
-                        &repo_root,
-                        &slug_for_consent,
-                        SERVE_CONSENT_ACTOR,
-                        traced_from_mission.as_deref(),
-                        None,
-                    )?;
-                } else if let Some(traced) = traced_from_mission.as_deref() {
-                    Ticket::seed_traced_from_mission(&repo_root, &slug_for_consent, traced)?;
-                }
-                Ok(())
-            })
-            .await
-            .map_err(|e| ApiError::internal(format!("draft consent task panicked: {e}")))??;
-        }
-    }
-    let mission_id = server.host.draft_async_claimed(&slug, false, claim).await?;
+    let (consent_signal, traced_from_mission) =
+        if !body.is_empty() && !body.iter().all(|b| b.is_ascii_whitespace()) {
+            let value = crate::host::parse_body(&body)?;
+            if value.get("actor").is_some() {
+                return Err(ApiError::unprocessable(
+                    "consent actor is assigned by the server",
+                ));
+            }
+            let consent_signal = value
+                .get("consentSignal")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let traced_from_mission = value
+                .get("tracedFromMission")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            (consent_signal, traced_from_mission)
+        } else {
+            (false, None)
+        };
+    let (mission_id, _task) = server
+        .host
+        .spawn_draft_claimed(&slug, false, claim, move |repo_root, slug| {
+            if consent_signal {
+                kranz_engine::signals::proposal::consent_signal_proposal(
+                    repo_root,
+                    slug,
+                    SERVE_CONSENT_ACTOR,
+                    traced_from_mission.as_deref(),
+                    None,
+                )?;
+            } else if let Some(traced) = traced_from_mission.as_deref() {
+                Ticket::seed_traced_from_mission(repo_root, slug, traced)?;
+            }
+            Ok(())
+        })
+        .await?;
     Ok((
         StatusCode::ACCEPTED,
         Json(json!({ "missionId": mission_id })),

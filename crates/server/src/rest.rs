@@ -374,7 +374,6 @@ pub(crate) async fn post_standards_waiver(
     UrlPath(id): UrlPath<String>,
     Json(body): Json<StandardsWaiverBody>,
 ) -> Result<Json<Value>, ApiError> {
-    mission_paths(&server, &id)?;
     let expires_at = Timestamp::parse_from_rfc3339(&body.expires_at)
         .map_err(|error| ApiError::bad_request(format!("expiresAt must be RFC 3339: {error}")))?;
     let request = kranz_engine::standards_waiver::WaiverRequest {
@@ -393,6 +392,7 @@ pub(crate) async fn post_standards_waiver(
         ));
     }
     let outcome = writes.run(move || {
+        mission_paths(&server, &id)?;
         kranz_engine::standards_waiver::approve_reviewed_standards_waiver(
             &server.repo_root, &id, &request, &candidate_id,
         )

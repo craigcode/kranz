@@ -101,6 +101,7 @@ pub struct RepoContext {
     /// other catalog entries even when they share the signing secret.
     pub(crate) sentry_replay: kranz_engine::signals::source::ReplayCache,
     pub(crate) sentry_work: crate::read_work::ReadWork,
+    pub(crate) github_work: crate::read_work::ReadWork,
     config: RepoConfig,
     host: Option<Arc<MissionHost>>,
     unavailable_reason: Option<String>,
@@ -271,6 +272,7 @@ impl MultiRepoHost {
         let context = Arc::new(RepoContext {
             sentry_replay: Default::default(),
             sentry_work: crate::read_work::ReadWork::new(crate::hooks::MAX_SENTRY_WORK),
+            github_work: crate::read_work::ReadWork::new(crate::hooks::MAX_GITHUB_WORK),
             config: RepoConfig {
                 id: id.clone(),
                 root,
@@ -378,6 +380,7 @@ impl MultiRepoHost {
                 Arc::new(RepoContext {
                     sentry_replay: Default::default(),
                     sentry_work: crate::read_work::ReadWork::new(crate::hooks::MAX_SENTRY_WORK),
+                    github_work: crate::read_work::ReadWork::new(crate::hooks::MAX_GITHUB_WORK),
                     config: repo.clone(),
                     host,
                     unavailable_reason,
@@ -474,6 +477,12 @@ impl MultiRepoHost {
                 if host.auto_work_tick().await {
                     started += 1;
                     last_started = Some(index);
+                    // Config and Git checks yield. A fast drain can finish
+                    // before we check the next root, so also cap successful
+                    // starts per pass to preserve round-robin fairness.
+                    if started == self.max_concurrent_repos {
+                        break;
+                    }
                 }
             }
         }
@@ -526,6 +535,7 @@ impl MultiRepoHost {
                 Arc::new(RepoContext {
                     sentry_replay: Default::default(),
                     sentry_work: crate::read_work::ReadWork::new(crate::hooks::MAX_SENTRY_WORK),
+                    github_work: crate::read_work::ReadWork::new(crate::hooks::MAX_GITHUB_WORK),
                     config: RepoConfig {
                         id: id.clone(),
                         root,

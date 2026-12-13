@@ -880,43 +880,48 @@ impl Ticket {
         let repo = repo_root.to_owned();
         let id = mission_id.to_owned();
         tokio::task::spawn_blocking(move || {
-            use crate::events::EventKind;
-            if !crate::paths::MissionPaths::is_safe_id(&id) {
-                return Err(EngineError::InvalidState("unsafe mission id".into()));
-            }
-            let paths = crate::paths::MissionPaths::new(&repo, &id);
-            // Each binding adds a requirement. No decision, even one with
-            // matching text, can supply consent or cancel another binding.
-            for event in crate::event_log::read_events_checked(&paths)? {
-                if let EventKind::OrchestratorDecision {
-                    summary,
-                    detail,
-                    consumed_user_messages: Some(0),
-                } = event.kind
-                {
-                    if summary == SIGNAL_ORIGIN {
-                        let origin: SignalOrigin =
-                            serde_json::from_str(detail.as_deref().unwrap_or_default())?;
-                        origin.verify(&repo)?;
-                    }
-                }
-            }
-            let mut slugs = Self::linked_slugs(&repo, &id)?;
-            slugs.extend(
-                crate::queue::list(&repo)
-                    .into_iter()
-                    .filter(|entry| entry.mission_id == id)
-                    .filter_map(|entry| entry.ticket_slug),
-            );
-            slugs.sort();
-            slugs.dedup();
-            for slug in slugs {
-                Self::check_linked_consent(&repo, &slug)?;
-            }
-            Ok(())
+            Self::ensure_mission_signal_consent_blocking(&repo, &id)
         })
         .await
         .map_err(|error| EngineError::Other(format!("checking signal consent failed: {error}")))?
+    }
+
+    /// The same check for hosts already running on a bounded blocking pool.
+    pub fn ensure_mission_signal_consent_blocking(repo: &Path, id: &str) -> Result<()> {
+        use crate::events::EventKind;
+        if !crate::paths::MissionPaths::is_safe_id(id) {
+            return Err(EngineError::InvalidState("unsafe mission id".into()));
+        }
+        let paths = crate::paths::MissionPaths::new(repo, id);
+        // Each binding adds a requirement. No decision, even one with
+        // matching text, can supply consent or cancel another binding.
+        for event in crate::event_log::read_events_checked(&paths)? {
+            if let EventKind::OrchestratorDecision {
+                summary,
+                detail,
+                consumed_user_messages: Some(0),
+            } = event.kind
+            {
+                if summary == SIGNAL_ORIGIN {
+                    let origin: SignalOrigin =
+                        serde_json::from_str(detail.as_deref().unwrap_or_default())?;
+                    origin.verify(repo)?;
+                }
+            }
+        }
+        let mut slugs = Self::linked_slugs(repo, id)?;
+        slugs.extend(
+            crate::queue::list(repo)
+                .into_iter()
+                .filter(|entry| entry.mission_id == id)
+                .filter_map(|entry| entry.ticket_slug),
+        );
+        slugs.sort();
+        slugs.dedup();
+        for slug in slugs {
+            Self::check_linked_consent(repo, &slug)?;
+        }
+        Ok(())
     }
 
     /// Check admission against the verified ledger. The frontmatter is a

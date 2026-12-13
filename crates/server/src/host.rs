@@ -25,12 +25,15 @@
 //! `kranz serve` never needs a `claude` binary installed.
 
 use crate::error::{ApiError, ApiErrorCode};
+use crate::read_work::ReadWork;
+use crate::request_json::parse_json_object;
 use crate::ServerState;
 use axum::body::Bytes;
 use axum::extract::{Path as UrlPath, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::Json;
+use futures::FutureExt;
 use kranz_engine::backend::{AgentBackend, AgentEvent, PromptMode, SessionExit, SessionSpec};
 use kranz_engine::backend_claude::ClaudeBackend;
 use kranz_engine::config;
@@ -50,9 +53,10 @@ use kranz_engine::planning::plan_identity;
 use kranz_engine::queue;
 use kranz_engine::ticket::Ticket;
 use kranz_engine::timestamp::Timestamp;
-use kranz_engine::types::{MissionConfig, MissionStatus, Plan, TokenUsage};
+use kranz_engine::types::{MissionConfig, MissionStatus, Plan, TokenUsage, WorkerIsolation};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
+use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -64,6 +68,9 @@ type EngineCell = Arc<tokio::sync::Mutex<Box<MissionEngine>>>;
 
 /// One mission hosted by this server process.
 enum HostedMission {
+    /// The writer is being flushed off-thread. A second release may not
+    /// report a successful handoff until the file lock is actually free.
+    Releasing,
     /// In planning (or approved, awaiting start): the live engine, holding
     /// the mission lock and the orchestrator conversation, plus when it was
     /// last touched by a planning turn (for the idle sweeper).
@@ -81,6 +88,8 @@ enum HostedMission {
     /// repo-wide busy lock for the lifetime of the hosted run so a sibling
     /// queue drain / `kranz work` cannot claim the same repo.
     Running {
+        // The last cell owner is always a cleanup worker, even on abort.
+        cell: EngineCell,
         handle: tokio::task::JoinHandle<()>,
         _repo_busy: kranz_engine::queue::RepoBusyHold,
     },
@@ -105,26 +114,29 @@ pub enum PendingApproval {
 }
 
 /// Registry of missions this server process hosts (see module docs).
+#[derive(Clone)]
 pub struct MissionHost {
+    /// One budget per host, shared by all HTTP aliases and the Slack bridge.
+    lifecycle: ReadWork,
     repo_root: PathBuf,
     /// Lazy real backend — discovered on first mutating use, so read-only
     /// serving works without a `claude` binary. Tests inject a mock via
     /// [`MissionHost::with_backend`].
-    backend: tokio::sync::OnceCell<Arc<dyn AgentBackend>>,
+    backend: Arc<Mutex<Option<Arc<dyn AgentBackend>>>>,
     /// Shared with each run task so it can remove its own entry on exit.
     missions: Arc<Mutex<HashMap<String, HostedMission>>>,
     /// The lazily-spawned idle-release background task, started at most once
     /// (see [`MissionHost::ensure_sweeper_started`]).
-    sweeper: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    sweeper: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
     /// The single tracked background queue drain slot (see
     /// [`MissionHost::drain`]).
-    drain: Mutex<DrainSlot>,
+    drain: Arc<Mutex<DrainSlot>>,
     /// Ticket slugs with an in-flight `POST /api/tickets/:slug/draft`: the
     /// single-start claim (see [`MissionHost::claim_draft`]) that closes the
     /// check-then-act race between the `Ticket::read_state` check and the
-    /// `TicketState::Drafting` write in [`MissionHost::draft_async_claimed`].
+    /// `TicketState::Drafting` write in [`MissionHost::spawn_draft_claimed`].
     /// Never held across an `.await` — lock, mutate, unlock.
-    draft_claims: Mutex<HashSet<String>>,
+    draft_claims: Arc<Mutex<HashSet<String>>>,
     /// Shared by every repository in a [`crate::MultiRepoHost`]. A permit is
     /// held for the complete background mission/drain lifetime, so the
     /// operator's `host.maxConcurrentRepos` is a real spend/load bound.
@@ -135,7 +147,7 @@ pub struct MissionHost {
     gate_executor: GateExecutor,
     /// Short-TTL cache for the queue-front readiness probe so a 3s dashboard
     /// poll does not re-shell every backend CLI on every GET /api/queue.
-    readiness_front_cache: Mutex<Option<FrontReadinessCache>>,
+    readiness_front_cache: Arc<Mutex<Option<FrontReadinessCache>>>,
     /// Backend readiness follows the same dependency-injection boundary as
     /// `backend`: real hosts probe configured CLIs, while hosts supplied an
     /// already-constructed backend treat that backend as available.
@@ -218,12 +230,12 @@ fn drain_state_json(state: &DrainState) -> Value {
 /// missing ticket, conflicting state, backend/engine error) or the normal
 /// release once `TicketState::Drafting` is persisted and the mission is
 /// registered.
-pub(crate) struct DraftClaim<'a> {
-    claims: &'a Mutex<HashSet<String>>,
+pub(crate) struct DraftClaim {
+    claims: Arc<Mutex<HashSet<String>>>,
     slug: String,
 }
 
-impl Drop for DraftClaim<'_> {
+impl Drop for DraftClaim {
     fn drop(&mut self) {
         self.claims
             .lock()
@@ -240,14 +252,9 @@ struct DrainHandle {
     state: Arc<Mutex<DrainState>>,
 }
 
-/// The drain tracker's state machine. `Starting` is a reservation held while
-/// `config::load` + `self.backend(...)` run with NO lock held (both can
-/// `.await`); it closes the race where two concurrent [`MissionHost::drain`]
-/// calls both observe "nothing tracked yet" and both spawn a task. A racing
-/// caller that sees `Starting` returns its shared [`DrainState`] instead of
-/// starting a second drain; the caller that installed the reservation later
-/// upgrades it to `Running` (same `Arc<Mutex<DrainState>>`), or clears it back
-/// to `Idle` on failure so a later call can retry.
+/// After asynchronous discovery, reserve Starting and the global permit
+/// together. A racing caller sees the published state while its owner sets
+/// up the background drain, then the same state under Running.
 enum DrainSlot {
     Idle,
     Starting(Arc<Mutex<DrainState>>),
@@ -272,14 +279,15 @@ impl MissionHost {
     pub fn new(repo_root: PathBuf) -> Self {
         MissionHost {
             repo_root,
-            backend: tokio::sync::OnceCell::new(),
+            backend: Arc::new(Mutex::new(None)),
+            lifecycle: ReadWork::new(4),
             missions: Arc::new(Mutex::new(HashMap::new())),
-            sweeper: Mutex::new(None),
-            drain: Mutex::new(DrainSlot::Idle),
-            draft_claims: Mutex::new(HashSet::new()),
+            sweeper: Arc::new(Mutex::new(None)),
+            drain: Arc::new(Mutex::new(DrainSlot::Idle)),
+            draft_claims: Arc::new(Mutex::new(HashSet::new())),
             global_run_permits: None,
             gate_executor: real_gate_executor(),
-            readiness_front_cache: Mutex::new(None),
+            readiness_front_cache: Arc::new(Mutex::new(None)),
             disk_probe: kranz_engine::disk_preflight::check,
             readiness_probe: kranz_engine::backend_readiness::probe_mission,
         }
@@ -289,17 +297,9 @@ impl MissionHost {
     /// `kranz_engine::backend_mock` without a `claude` binary).
     pub fn with_backend(repo_root: PathBuf, backend: Arc<dyn AgentBackend>) -> Self {
         MissionHost {
-            repo_root,
-            backend: tokio::sync::OnceCell::new_with(Some(backend)),
-            missions: Arc::new(Mutex::new(HashMap::new())),
-            sweeper: Mutex::new(None),
-            drain: Mutex::new(DrainSlot::Idle),
-            draft_claims: Mutex::new(HashSet::new()),
-            global_run_permits: None,
-            gate_executor: real_gate_executor(),
-            readiness_front_cache: Mutex::new(None),
-            disk_probe: kranz_engine::disk_preflight::check,
+            backend: Arc::new(Mutex::new(Some(backend))),
             readiness_probe: injected_backend_readiness,
+            ..Self::new(repo_root)
         }
     }
 
@@ -319,17 +319,8 @@ impl MissionHost {
         F: Fn(&str, &Path) -> (bool, String) + Send + Sync + 'static,
     {
         MissionHost {
-            repo_root,
-            backend: tokio::sync::OnceCell::new(),
-            missions: Arc::new(Mutex::new(HashMap::new())),
-            sweeper: Mutex::new(None),
-            drain: Mutex::new(DrainSlot::Idle),
-            draft_claims: Mutex::new(HashSet::new()),
-            global_run_permits: None,
             gate_executor: Arc::new(gate_executor),
-            readiness_front_cache: Mutex::new(None),
-            disk_probe: kranz_engine::disk_preflight::check,
-            readiness_probe: kranz_engine::backend_readiness::probe_mission,
+            ..Self::new(repo_root)
         }
     }
 
@@ -339,17 +330,8 @@ impl MissionHost {
         global_run_permits: Arc<Semaphore>,
     ) -> Self {
         MissionHost {
-            repo_root,
-            backend: tokio::sync::OnceCell::new(),
-            missions: Arc::new(Mutex::new(HashMap::new())),
-            sweeper: Mutex::new(None),
-            drain: Mutex::new(DrainSlot::Idle),
-            draft_claims: Mutex::new(HashSet::new()),
             global_run_permits: Some(global_run_permits),
-            gate_executor: real_gate_executor(),
-            readiness_front_cache: Mutex::new(None),
-            disk_probe: kranz_engine::disk_preflight::check,
-            readiness_probe: kranz_engine::backend_readiness::probe_mission,
+            ..Self::new(repo_root)
         }
     }
 
@@ -362,17 +344,8 @@ impl MissionHost {
         global_run_permits: Arc<Semaphore>,
     ) -> Self {
         MissionHost {
-            repo_root,
-            backend: tokio::sync::OnceCell::new_with(Some(backend)),
-            missions: Arc::new(Mutex::new(HashMap::new())),
-            sweeper: Mutex::new(None),
-            drain: Mutex::new(DrainSlot::Idle),
-            draft_claims: Mutex::new(HashSet::new()),
             global_run_permits: Some(global_run_permits),
-            gate_executor: real_gate_executor(),
-            readiness_front_cache: Mutex::new(None),
-            disk_probe: kranz_engine::disk_preflight::check,
-            readiness_probe: injected_backend_readiness,
+            ..Self::with_backend(repo_root, backend)
         }
     }
 
@@ -395,20 +368,27 @@ impl MissionHost {
             .transpose()
     }
 
-    /// The backend, constructing [`ClaudeBackend`] on first use.
-    async fn backend(
+    /// Move the complete synchronous operation, including its admission permit
+    /// and any file locks, into the worker. Dropping a caller cannot release
+    /// them while the operation is still running.
+    pub(crate) async fn blocking<T: Send + 'static>(
         &self,
-        claude_binary: Option<&str>,
-    ) -> Result<Arc<dyn AgentBackend>, ApiError> {
-        let configured = claude_binary.map(str::to_string);
-        self.backend
-            .get_or_try_init(|| async move {
-                let backend = ClaudeBackend::discover(configured.as_deref())?;
-                Ok::<Arc<dyn AgentBackend>, EngineError>(Arc::new(backend))
-            })
-            .await
-            .map(Arc::clone)
-            .map_err(ApiError::from)
+        work: impl FnOnce(&Self) -> Result<T, ApiError> + Send + 'static,
+    ) -> Result<T, ApiError> {
+        let host = self.clone();
+        self.lifecycle.run(move || work(&host)).await
+    }
+
+    /// Called only from blocking workers. Serialize first discovery while
+    /// allowing a later request to retry a failed discovery.
+    fn backend(&self, configured: Option<&str>) -> Result<Arc<dyn AgentBackend>, ApiError> {
+        let mut backend = self.backend.lock().expect("backend lock");
+        if let Some(backend) = &*backend {
+            return Ok(Arc::clone(backend));
+        }
+        let discovered: Arc<dyn AgentBackend> = Arc::new(ClaudeBackend::discover(configured)?);
+        *backend = Some(Arc::clone(&discovered));
+        Ok(discovered)
     }
 
     // -----------------------------------------------------------------------
@@ -425,6 +405,27 @@ impl MissionHost {
         goal: &str,
         config_patch: Option<&Value>,
     ) -> Result<String, ApiError> {
+        let goal = goal.to_owned();
+        let patch = config_patch.cloned();
+        let engine = self
+            .blocking(move |host| host.create_engine(&goal, patch.as_ref()))
+            .await?;
+        // Only publish on delivery. If the caller disconnected during
+        // creation, dropping the returned engine releases its writer lock.
+        let id = engine.mission_id().to_string();
+        self.missions
+            .lock()
+            .expect("missions registry lock")
+            .insert(id.clone(), new_planning(new_cell(Box::new(engine))));
+        self.ensure_sweeper_started();
+        Ok(id)
+    }
+
+    fn create_engine(
+        &self,
+        goal: &str,
+        config_patch: Option<&Value>,
+    ) -> Result<MissionEngine, ApiError> {
         let mut cfg = config::load(&self.repo_root)?;
         if let Some(patch) = config_patch {
             if !patch.is_object() {
@@ -443,15 +444,8 @@ impl MissionHost {
         // is about to execute (audit M22).
         config::validate_claude_binary(&cfg, &self.repo_root)?;
 
-        let backend = self.backend(cfg.claude_binary.as_deref()).await?;
-        let engine = MissionEngine::create(backend, self.repo_root.clone(), goal, cfg)?;
-        let id = engine.mission_id().to_string();
-        self.missions
-            .lock()
-            .expect("missions registry lock")
-            .insert(id.clone(), new_planning(new_cell(Box::new(engine))));
-        self.ensure_sweeper_started();
-        Ok(id)
+        let backend = self.backend(cfg.claude_binary.as_deref())?;
+        MissionEngine::create(backend, self.repo_root.clone(), goal, cfg).map_err(ApiError::from)
     }
 
     /// Entry point any surface (REST, Slack, CLI-over-HTTP) can call to draft
@@ -467,7 +461,9 @@ impl MissionHost {
     /// to restore.
     pub async fn draft(&self, slug: &str, then_enqueue: bool) -> Result<DraftOutcome, ApiError> {
         let claim = self.claim_draft(slug)?;
-        let (_, task) = self.spawn_draft_claimed(slug, then_enqueue, claim).await?;
+        let (_, task) = self
+            .spawn_draft_claimed(slug, then_enqueue, claim, |_, _| Ok(()))
+            .await?;
         task.await
             .map_err(|e| ApiError::internal(format!("draft task panicked: {e}")))?
     }
@@ -482,7 +478,10 @@ impl MissionHost {
     /// read back later via `GET /api/tickets/:slug`.
     pub async fn draft_async(&self, slug: &str, then_enqueue: bool) -> Result<String, ApiError> {
         let claim = self.claim_draft(slug)?;
-        self.draft_async_claimed(slug, then_enqueue, claim).await
+        let (id, _task) = self
+            .spawn_draft_claimed(slug, then_enqueue, claim, |_, _| Ok(()))
+            .await?;
+        Ok(id)
     }
 
     /// Takes the per-slug in-flight claim that makes a draft single-start: a
@@ -490,9 +489,9 @@ impl MissionHost {
     /// the state read, with no file or ledger work done. Callers that must
     /// take the claim before other side effects (`draft_ticket` consents a
     /// signal proposal before drafting) call this directly and pass the
-    /// claim into [`Self::draft_async_claimed`]; [`Self::draft_async`] and
+    /// claim into [`Self::spawn_draft_claimed`]; [`Self::draft_async`] and
     /// `hooks.rs` just take it themselves.
-    pub(crate) fn claim_draft(&self, slug: &str) -> Result<DraftClaim<'_>, ApiError> {
+    pub(crate) fn claim_draft(&self, slug: &str) -> Result<DraftClaim, ApiError> {
         let mut claims = self.draft_claims.lock().expect("draft claims lock");
         if !claims.insert(slug.to_string()) {
             return Err(ApiError::conflict(format!(
@@ -500,33 +499,43 @@ impl MissionHost {
             )));
         }
         Ok(DraftClaim {
-            claims: &self.draft_claims,
+            claims: Arc::clone(&self.draft_claims),
             slug: slug.to_string(),
         })
     }
 
-    /// [`Self::draft_async`]'s body, given an already-taken [`DraftClaim`].
-    /// The claim is held across the check-then-act window (the
-    /// `Ticket::read_state` check through the `TicketState::Drafting` write
-    /// and mission registration) and dropped — releasing the slug — right
-    /// after, or on any earlier error return (rollback included).
-    pub(crate) async fn draft_async_claimed(
-        &self,
-        slug: &str,
-        then_enqueue: bool,
-        claim: DraftClaim<'_>,
-    ) -> Result<String, ApiError> {
-        let (id, _task) = self.spawn_draft_claimed(slug, then_enqueue, claim).await?;
-        Ok(id)
-    }
-
     /// Both the synchronous Slack bridge and REST enter through this path.
     /// Hold the claim across input checks, backend setup and reservation.
-    async fn spawn_draft_claimed(
+    pub(crate) async fn spawn_draft_claimed(
         &self,
         slug: &str,
         then_enqueue: bool,
-        claim: DraftClaim<'_>,
+        claim: DraftClaim,
+        prepare: impl FnOnce(&Path, &str) -> Result<(), ApiError> + Send + 'static,
+    ) -> Result<
+        (
+            String,
+            tokio::task::JoinHandle<Result<DraftOutcome, ApiError>>,
+        ),
+        ApiError,
+    > {
+        let slug = slug.to_owned();
+        self.blocking(move |host| {
+            // Admit optional signal consent and launch as one unit. A
+            // disconnect must not let a second draft race a ledger write.
+            prepare(&host.repo_root, &slug)?;
+            host.reserve_and_spawn_draft(&slug, then_enqueue, claim)
+        })
+        .await
+    }
+
+    // Reservation and launch share one worker so cancellation cannot strand
+    // a ticket in Drafting or release its slug claim during preparation.
+    pub(crate) fn reserve_and_spawn_draft(
+        &self,
+        slug: &str,
+        then_enqueue: bool,
+        claim: DraftClaim,
     ) -> Result<
         (
             String,
@@ -535,37 +544,22 @@ impl MissionHost {
         ApiError,
     > {
         let repo_root = self.repo_root.clone();
-        let slug_owned = slug.to_string();
-        let (ticket, cfg) = tokio::task::spawn_blocking(move || {
-            Ticket::ensure_valid_slug(&slug_owned)?;
-            let Some(ticket_path) = existing_ticket_path(&repo_root, &slug_owned) else {
-                return Err(ApiError::not_found(format!(
-                    "ticket '{slug_owned}' not found"
-                )));
-            };
-            let ticket = Ticket::load(&ticket_path)?;
-            ticket
-                .ensure_draftable(&repo_root)
-                .map_err(|e| ApiError::conflict(e.to_string()))?;
-            // Reject invalid notes before creating a planning mission. The
-            // reservation rechecks inputs after asynchronous backend setup.
-            kranz_engine::ticket_notes::draft_context(&repo_root, &slug_owned)?;
-            let cfg = config_for_ticket(config::load(&repo_root)?, &ticket);
-            Ok((ticket, cfg))
-        })
-        .await
-        .map_err(|e| ApiError::internal(format!("draft prepare task panicked: {e}")))??;
-
-        let backend = self.backend(cfg.claude_binary.as_deref()).await?;
-        let repo_root = self.repo_root.clone();
-        let (engine, draft) = tokio::task::spawn_blocking(move || -> Result<_, ApiError> {
-            let engine =
-                MissionEngine::create(backend, repo_root.clone(), &ticket.mission_goal(), cfg)?;
-            let draft = ticket.reserve_draft(&repo_root, engine.mission_id())?;
-            Ok((engine, draft))
-        })
-        .await
-        .map_err(|e| ApiError::internal(format!("mission engine create task panicked: {e}")))??;
+        Ticket::ensure_valid_slug(slug)?;
+        let Some(ticket_path) = existing_ticket_path(&repo_root, slug) else {
+            return Err(ApiError::not_found(format!("ticket '{slug}' not found")));
+        };
+        let ticket = Ticket::load(&ticket_path)?;
+        ticket
+            .ensure_draftable(&repo_root)
+            .map_err(|e| ApiError::conflict(e.to_string()))?;
+        // Reject invalid notes before creating a planning mission. The
+        // reservation rechecks inputs after backend setup.
+        kranz_engine::ticket_notes::draft_context(&repo_root, slug)?;
+        let cfg = config_for_ticket(config::load(&repo_root)?, &ticket);
+        let backend = self.backend(cfg.claude_binary.as_deref())?;
+        let engine =
+            MissionEngine::create(backend, repo_root.clone(), &ticket.mission_goal(), cfg)?;
+        let draft = ticket.reserve_draft(&repo_root, engine.mission_id())?;
         let id = engine.mission_id().to_string();
         let cell = new_cell(Box::new(engine));
         self.missions
@@ -580,22 +574,16 @@ impl MissionHost {
         let missions = Arc::clone(&self.missions);
         let mission_id = id.clone();
         let task = tokio::spawn(async move {
-            let drive_result = {
-                let mut engine = cell.lock().await;
-                drive_reserved_draft(&mut engine, draft, then_enqueue).await
-            };
-            // Same drop-then-remove ordering as `draft`/`run_to_end`: the
-            // engine flushes its log and frees the single-writer lock before
-            // the mission stops being "hosted here".
-            missions
-                .lock()
-                .expect("missions registry lock")
-                .remove(&mission_id);
-            drop(cell);
-            if let Err(e) = &drive_result {
+            let mut engine = cell.lock_owned().await;
+            let result = AssertUnwindSafe(drive_reserved_draft(&mut engine, draft, then_enqueue))
+                .catch_unwind()
+                .await;
+            finish_hosted(engine, mission_id.clone(), missions).await?;
+            let result = result.map_err(|_| ApiError::internal("hosted ticket draft panicked"))?;
+            if let Err(e) = &result {
                 tracing::error!(mission = %mission_id, error = %e, "hosted ticket draft errored");
             }
-            Ok(drive_result?.outcome)
+            Ok(result?.outcome)
         });
 
         Ok((id, task))
@@ -627,15 +615,10 @@ impl MissionHost {
         force: bool,
         reviewed_mission: Option<&str>,
     ) -> Result<deps::ApprovedTicket, ApiError> {
-        let repo_root = self.repo_root.clone();
         let slug = slug.to_string();
         let reviewed_mission = reviewed_mission.map(str::to_string);
-        tokio::task::spawn_blocking(move || {
-            deps::approve_reviewed_ticket(&repo_root, &slug, reviewed_mission.as_deref(), force)
-        })
-        .await
-        .map_err(|e| ApiError::internal(format!("approve ticket task panicked: {e}")))?
-        .map_err(ApiError::from)
+        self.blocking(move |host| host.approve_ticket(&slug, force, reviewed_mission.as_deref()))
+            .await
     }
 
     /// `POST /api/missions/:id/planning/turn`: one conversational turn. A
@@ -658,14 +641,16 @@ impl MissionHost {
         let seed = engine.take_seed_reply();
         match request {
             PlanRequest::Ready(plan) => {
+                // Invalidate the earlier preview before calibration can
+                // yield, fail admission or lose its caller.
+                self.set_pending_plan(id, Some(plan.clone()));
                 // Estimate with params calibrated from this repo's completed
                 // missions (built-in defaults when there are none yet).
-                let calibration = cost::calibrate(&self.repo_root);
+                let calibration = self
+                    .blocking(|host| Ok(cost::calibrate(&host.repo_root)))
+                    .await?;
                 let estimate = cost::estimate(&plan, &engine.state().config, &calibration.params);
                 let estimate = cost::apply_shape(estimate, &plan, &calibration);
-                // Park the reviewed plan so ANY surface's approve affordance
-                // (Slack buttons, web, glasses ring) can commit it later.
-                self.set_pending_plan(id, Some(plan.clone()));
                 Ok(json!({
                     "ready": true,
                     "planIdentity": plan_identity(&plan),
@@ -687,13 +672,14 @@ impl MissionHost {
     /// the mission branch exactly like the CLI. Returns the mission branch.
     pub async fn approve(&self, id: &str, plan: Plan) -> Result<String, ApiError> {
         let cell = self.planning_cell_or_attach(id).await?;
-        let mut engine = try_lock(&cell)?;
-        engine.approve_plan_as(
-            plan,
-            kranz_engine::live_permission::Actor::LocalMutationCapability,
-        )?;
-        self.set_pending_plan(id, None);
-        Ok(engine.state().mission.mission_branch.clone())
+        let id = id.to_owned();
+        self.blocking(move |host| {
+            let mut engine = try_lock(&cell)?;
+            let branch = host.commit_plan(&mut engine, plan)?;
+            host.set_pending_plan(&id, None);
+            Ok(branch)
+        })
+        .await
     }
 
     /// `POST /api/missions/:id/start`: consume the hosted engine into a
@@ -701,25 +687,44 @@ impl MissionHost {
     /// (blocked earlier, server restarted, or CLI-created), resume it from
     /// the event log and run that.
     pub async fn start(&self, id: &str) -> Result<(), ApiError> {
+        let id = id.to_owned();
+        self.blocking(move |host| host.start_blocking(&id)).await
+    }
+
+    fn start_blocking(&self, id: &str) -> Result<(), ApiError> {
         // Report refusal to REST and Slack before consuming a hosted engine
         // or replying that the background run started. The engine rechecks.
-        Ticket::ensure_mission_signal_consent(&self.repo_root, id).await?;
+        Ticket::ensure_mission_signal_consent_blocking(&self.repo_root, id)?;
         // Try to consume a hosted planning-phase engine.
         let taken: Option<Box<MissionEngine>> = {
             let mut map = self.missions.lock().expect("missions registry lock");
             match map.remove(id) {
                 None => None,
-                Some(HostedMission::Running { handle, _repo_busy }) => {
+                Some(HostedMission::Releasing) => {
+                    map.insert(id.to_owned(), HostedMission::Releasing);
+                    return Err(turn_in_flight());
+                }
+                Some(HostedMission::Running {
+                    cell,
+                    handle,
+                    _repo_busy,
+                }) => {
                     if handle.is_finished() {
                         // The task ended but its cleanup lost the race with
                         // this request: treat as not hosted (resume below).
                         // Drop the busy hold so a resume can re-acquire.
+                        drop(map);
+                        drop(cell);
                         drop(_repo_busy);
                         None
                     } else {
                         map.insert(
                             id.to_string(),
-                            HostedMission::Running { handle, _repo_busy },
+                            HostedMission::Running {
+                                cell,
+                                handle,
+                                _repo_busy,
+                            },
                         );
                         return Err(ApiError::conflict(format!(
                             "mission '{id}' is already running — observe it via GET \
@@ -749,7 +754,14 @@ impl MissionHost {
                     Ok(mutex) => {
                         let engine = mutex.into_inner();
                         if engine.state().mission.status == MissionStatus::Planning {
-                            map.insert(id.to_string(), new_planning(new_cell(engine)));
+                            map.insert(
+                                id.to_string(),
+                                HostedMission::Planning {
+                                    cell: new_cell(engine),
+                                    last_use,
+                                    pending_plan,
+                                },
+                            );
                             return Err(ApiError::conflict(format!(
                                 "mission '{id}' has no approved plan yet — approve one via \
                                  POST /api/missions/{id}/approve first"
@@ -767,20 +779,7 @@ impl MissionHost {
                 // Re-invocable path: resume from the log. A live engine
                 // elsewhere (CLI, or a hosted run racing this request) holds
                 // the single-writer lock → EngineError::LockHeld → 409.
-                if !MissionPaths::new(&self.repo_root, id)
-                    .events_file()
-                    .is_file()
-                {
-                    return Err(ApiError::not_found(format!("unknown mission '{id}'")));
-                }
-                let cfg = config::load(&self.repo_root)?;
-                let backend = self.backend(cfg.claude_binary.as_deref()).await?;
-                let engine = Box::new(MissionEngine::resume(
-                    backend,
-                    self.repo_root.clone(),
-                    id,
-                    LockForce::No,
-                )?);
+                let engine = self.resume(id)?;
                 match engine.state().mission.status {
                     MissionStatus::Planning => {
                         return Err(ApiError::conflict(format!(
@@ -791,6 +790,11 @@ impl MissionHost {
                     MissionStatus::Complete => {
                         return Err(ApiError::conflict(format!(
                             "mission '{id}' is already complete — nothing to run"
+                        )))
+                    }
+                    MissionStatus::Abandoned => {
+                        return Err(ApiError::conflict(format!(
+                            "mission '{id}' was abandoned — nothing to run"
                         )))
                     }
                     MissionStatus::Failed => {
@@ -833,12 +837,7 @@ impl MissionHost {
                         .insert(id.to_string(), new_planning(new_cell(engine)));
                 }
                 // Resume path: dropping `engine` releases the mission lock.
-                return Err(match e {
-                    e @ EngineError::LockHeld(_) => {
-                        ApiError::from(e).with_code(ApiErrorCode::RepositoryBusy)
-                    }
-                    other => other.into(),
-                });
+                return Err(repo_error(e));
             }
         };
 
@@ -849,13 +848,15 @@ impl MissionHost {
             let mut map = self.missions.lock().expect("missions registry lock");
             let missions = Arc::clone(&self.missions);
             let mission_id = id.to_string();
+            let cell = new_cell(engine);
             let handle = spawn_with_global_run_permit(
                 global_run_permit,
-                run_to_end(engine, mission_id, missions),
+                run_to_end(Arc::clone(&cell), mission_id, missions),
             );
             map.insert(
                 id.to_string(),
                 HostedMission::Running {
+                    cell,
                     handle,
                     _repo_busy: repo_busy,
                 },
@@ -879,6 +880,16 @@ impl MissionHost {
         id: &str,
         accepted_base_policy: Option<String>,
     ) -> Result<Value, ApiError> {
+        let id = id.to_owned();
+        self.blocking(move |host| host.merge_blocking(&id, accepted_base_policy))
+            .await
+    }
+
+    fn merge_blocking(
+        &self,
+        id: &str,
+        accepted_base_policy: Option<String>,
+    ) -> Result<Value, ApiError> {
         if !MissionPaths::is_safe_id(id) {
             return Err(ApiError::not_found(format!("unknown mission '{id}'")));
         }
@@ -889,20 +900,9 @@ impl MissionHost {
         // Serialize the complete read/pin/integrate/gate/advance transaction
         // against other merges in this repo, and against a mission that
         // works in the primary checkout. A mission running in its own
-        // worktree no longer blocks a merge, nor a merge it. The hold moves
-        // INTO the blocking task below: if the client disconnects mid-gate-
-        // suite this handler future is dropped, but the detached blocking
-        // merge keeps mutating the primary tree — a hold living here would
-        // be released early, letting a second merge start.
-        let repo_busy =
-            kranz_engine::queue::acquire_repo_merge(&self.repo_root, id).map_err(|error| {
-                match error {
-                    error @ EngineError::LockHeld(_) => {
-                        ApiError::from(error).with_code(ApiErrorCode::RepositoryBusy)
-                    }
-                    other => other.into(),
-                }
-            })?;
+        // worktree no longer blocks a merge, nor a merge it. The hold lives
+        // in this worker through the gate suite, even on client disconnect.
+        let _repo_busy = queue::acquire_repo_merge(&self.repo_root, id).map_err(repo_error)?;
         let events = read_events_checked(&paths)?;
         let state = kranz_engine::reducer::fold(&events).map_err(ApiError::from)?;
         if state.mission.status != MissionStatus::Complete {
@@ -937,8 +937,7 @@ impl MissionHost {
             tokens: state.totals.clone(),
         };
 
-        let repo_root = self.repo_root.clone();
-        let gate_executor = Arc::clone(&self.gate_executor);
+        let gate_executor = &self.gate_executor;
         // engine-gates-sandbox-wrapped: the merged mission's own
         // `worker.sandbox` posture decides whether the gate suite (which
         // executes that mission's worker-authored test/build code) runs
@@ -966,40 +965,30 @@ impl MissionHost {
         if let Some(note) = gate_policy.degradation_note() {
             tracing::warn!(mission = %id, note = %note, "merge gate sandbox cannot wrap; gates fail closed");
         }
-        let merge_paths = paths.clone();
-        let report = tokio::task::spawn_blocking(move || {
-            let repo = GitRepo::open(&repo_root)?;
-            let report = merge_mission_with_external_evidence(
-                &repo,
-                &base_branch,
-                &base_sha,
-                &mission_branch,
-                Some(metadata),
-                standards_pin.as_ref(),
-                &standards_evidence,
-                |cmd, cwd| {
-                    if gate_policy.enforces_on_this_host() {
-                        kranz_engine::command_exec::run_bounded_gate_command_sandboxed(
-                            cwd,
-                            cmd,
-                            &gate_policy,
-                        )
-                    } else {
-                        gate_executor(cmd, cwd)
-                    }
-                },
-                &merge_paths,
-                kranz_engine::live_permission::Actor::LocalMutationCapability,
-                accepted_base_policy.as_deref(),
-            );
-            // Explicit: the merge hold is released HERE, once the merge
-            // has fully finished — never earlier by a dropped handler future.
-            drop(repo_busy);
-            report
-        })
-        .await
-        .map_err(|e| ApiError::internal(format!("merge task panicked: {e}")))?
-        .map_err(ApiError::from)?;
+        let repo = GitRepo::open(&self.repo_root)?;
+        let report = merge_mission_with_external_evidence(
+            &repo,
+            &base_branch,
+            &base_sha,
+            &mission_branch,
+            Some(metadata),
+            standards_pin.as_ref(),
+            &standards_evidence,
+            |cmd, cwd| {
+                if gate_policy.enforces_on_this_host() {
+                    kranz_engine::command_exec::run_bounded_gate_command_sandboxed(
+                        cwd,
+                        cmd,
+                        &gate_policy,
+                    )
+                } else {
+                    gate_executor(cmd, cwd)
+                }
+            },
+            &paths,
+            kranz_engine::live_permission::Actor::LocalMutationCapability,
+            accepted_base_policy.as_deref(),
+        )?;
 
         match report {
             MergeReport::Merged { commit, stale_base } => Ok(json!({
@@ -1111,11 +1100,19 @@ impl MissionHost {
         if question.is_empty() {
             return Err(ApiError::bad_request("ask requires a question"));
         }
-        let cfg = config::load(&self.repo_root)?;
-        config::validate(&cfg)?;
-        let role = cfg.validator_scrutiny.clone();
-        let backend = self.backend(cfg.claude_binary.as_deref()).await?;
-        let prompt = ask_prompt(question, &ask_context(&self.repo_root));
+        let (role, backend, context) = self
+            .blocking(|host| {
+                let cfg = config::load(&host.repo_root)?;
+                config::validate(&cfg)?;
+                let backend = host.backend(cfg.claude_binary.as_deref())?;
+                Ok((
+                    cfg.validator_scrutiny,
+                    backend,
+                    ask_context(&host.repo_root),
+                ))
+            })
+            .await?;
+        let prompt = ask_prompt(question, &context);
         let mut disallowed_tools = vec![
             "Bash(*)".to_string(),
             "Edit(*)".to_string(),
@@ -1180,6 +1177,12 @@ impl MissionHost {
         release_from(&self.missions, id)
     }
 
+    /// Async bridge for Slack. Releasing an idle engine flushes its event log.
+    pub async fn release_on_blocking_pool(&self, id: &str) -> Result<bool, ApiError> {
+        let id = id.to_owned();
+        self.blocking(move |host| host.release(&id)).await
+    }
+
     /// Release every `Planning` entry idle for at least `threshold` (a mission
     /// touched more recently than that is left alone). A mid-turn cell can
     /// never actually be released — [`release`](Self::release) refuses it via
@@ -1201,19 +1204,26 @@ impl MissionHost {
         }
         let repo_root = self.repo_root.clone();
         let missions = Arc::clone(&self.missions);
+        let lifecycle = self.lifecycle.clone();
         *guard = Some(tokio::spawn(async move {
             const SWEEP_INTERVAL: Duration = Duration::from_secs(60);
             loop {
                 tokio::time::sleep(SWEEP_INTERVAL).await;
-                let minutes = match config::load(&repo_root) {
-                    Ok(cfg) => cfg.planning_idle_release_minutes,
-                    Err(_) => continue,
-                };
-                if minutes == 0 {
+                let repo_root = repo_root.clone();
+                let missions = Arc::clone(&missions);
+                let Ok(released) = lifecycle
+                    .run(move || {
+                        let minutes = config::load(&repo_root)?.planning_idle_release_minutes;
+                        if minutes == 0 {
+                            return Ok(Vec::new());
+                        }
+                        let threshold = Duration::from_secs(minutes.saturating_mul(60));
+                        Ok(sweep_idle_from(&missions, threshold))
+                    })
+                    .await
+                else {
                     continue;
-                }
-                let threshold = Duration::from_secs(minutes * 60);
-                let released = sweep_idle_from(&missions, threshold);
+                };
                 for id in released {
                     tracing::info!(mission = %id, "released idle planning engine");
                 }
@@ -1239,19 +1249,19 @@ impl MissionHost {
     /// [`crate::MultiRepoHost`] watcher (and by tests) — per-host watchers
     /// are not started.
     pub(crate) async fn auto_work_tick(&self) -> bool {
-        let cfg = match config::load(&self.repo_root) {
-            Ok(cfg) => cfg,
-            Err(_) => return false,
-        };
-        let queue_non_empty = kranz_engine::queue::peek(&self.repo_root).is_some();
-        if should_auto_drain(cfg.auto_work, queue_non_empty, self.drain_is_live()) {
-            // A sibling dispatcher already owns this repository. Skip it
-            // before taking a process-wide permit so the catalog scheduler
-            // can try another ready root in this same pass. `drain_once`
-            // also stops on busy if ownership races this check.
-            if kranz_engine::queue::is_repo_busy(&self.repo_root).is_some() {
-                return false;
-            }
+        let ready = self
+            .blocking(|host| {
+                let cfg = config::load(&host.repo_root)?;
+                let queue_non_empty = queue::peek(&host.repo_root).is_some();
+                // Skip a busy sibling before taking a process-wide permit.
+                Ok(
+                    should_auto_drain(cfg.auto_work, queue_non_empty, host.drain_is_live())
+                        && queue::is_repo_busy(&host.repo_root).is_none(),
+                )
+            })
+            .await
+            .unwrap_or(false);
+        if ready {
             match self.drain_once().await {
                 Ok(_) => return true,
                 Err(e) if e.code == Some(ApiErrorCode::RepositoryBusy) => {}
@@ -1270,45 +1280,46 @@ impl MissionHost {
     /// held by a FOREIGN process (a terminal `kranz plan/run`) surfaces as
     /// the engine's LockHeld → 409; the web never force-steals.
     pub async fn abandon(&self, id: &str, reason: &str) -> Result<(), ApiError> {
-        let taken = self
-            .missions
-            .lock()
-            .expect("missions registry lock")
-            .remove(id);
-        match taken {
-            None => {}
-            Some(HostedMission::Planning {
-                cell,
-                last_use,
-                pending_plan,
-            }) => match Arc::try_unwrap(cell) {
-                Ok(mutex) => drop(mutex.into_inner()),
-                Err(cell) => {
-                    self.missions
-                        .lock()
-                        .expect("missions registry lock")
-                        .insert(
-                            id.to_string(),
-                            HostedMission::Planning {
-                                cell,
-                                last_use,
-                                pending_plan,
-                            },
-                        );
+        let id = id.to_owned();
+        let reason = reason.to_owned();
+        self.blocking(move |host| host.abandon_blocking(&id, &reason))
+            .await
+    }
+
+    fn abandon_blocking(&self, id: &str, reason: &str) -> Result<(), ApiError> {
+        // Refuse a planning turn under the same guard that removes an
+        // idle entry. A racing turn must always see its parked plan slot.
+        let taken = {
+            let mut map = self.missions.lock().expect("missions registry lock");
+            if let Some(HostedMission::Planning { cell, .. }) = map.get(id) {
+                if Arc::strong_count(cell) != 1 {
                     return Err(turn_in_flight());
                 }
-            },
-            Some(HostedMission::Running { handle, _repo_busy }) => {
-                if !handle.is_finished() {
-                    handle.abort();
-                }
-                // Cancelled or finished either way: await settles the task so
-                // the engine is dropped (log flushed, lock freed) before we
-                // append the abandon event. Dropping `_repo_busy` releases the
-                // repo-wide busy lock.
-                let _ = handle.await;
-                drop(_repo_busy);
             }
+            if matches!(map.get(id), Some(HostedMission::Releasing)) {
+                return Err(turn_in_flight());
+            }
+            map.insert(id.to_owned(), HostedMission::Releasing)
+        };
+        let _release = ReleaseGuard {
+            missions: &self.missions,
+            id,
+        };
+        if let Some(HostedMission::Running {
+            cell,
+            handle,
+            _repo_busy,
+        }) = taken
+        {
+            handle.abort();
+            // Wait only in the admitted worker. Joining the run flushes
+            // the log and releases its writer before the catalog append,
+            // even if the requester has gone away.
+            let _ = tokio::runtime::Handle::current().block_on(handle);
+            drop(cell);
+            drop(_repo_busy);
+        } else {
+            drop(taken); // flush the planning engine outside the registry
         }
         kranz_engine::mission_catalog::abandon_mission(
             self.repo_root.clone(),
@@ -1348,31 +1359,38 @@ impl MissionHost {
         if !paths.events_file().is_file() {
             return Err(ApiError::not_found(format!("unknown mission '{id}'")));
         }
-        let events = read_events_checked(&paths)?;
-        let state = kranz_engine::reducer::fold(&events).map_err(ApiError::from)?;
-        let has_plan = paths.plan_file().is_file();
-        match cleanable_class(state.mission.status, has_plan) {
-            CleanClass::Keep => {
-                return Err(ApiError::conflict(format!(
-                    "mission '{id}' is live ({:?}) — abandon it before deleting",
-                    state.mission.status
-                )))
+        // Refusals must not open the log for append or repair it. Recheck
+        // under the writer lock to close the race with a concurrent resume.
+        let check_cleanable = || -> Result<(), ApiError> {
+            let events = read_events_checked(&paths)?;
+            let state = kranz_engine::reducer::fold(&events).map_err(ApiError::from)?;
+            let has_plan = paths.plan_file().is_file();
+            match cleanable_class(state.mission.status, has_plan) {
+                CleanClass::Keep => {
+                    return Err(ApiError::conflict(format!(
+                        "mission '{id}' is live ({:?}) — abandon it before deleting",
+                        state.mission.status
+                    )))
+                }
+                CleanClass::CompleteKeepByDefault if !all => {
+                    return Err(ApiError::conflict(format!(
+                        "mission '{id}' is Complete; completed missions feed the cost-calibration \
+                         corpus — pass \"all\": true to delete it anyway"
+                    )))
+                }
+                CleanClass::Stale | CleanClass::CompleteKeepByDefault => {}
             }
-            CleanClass::CompleteKeepByDefault if !all => {
-                return Err(ApiError::conflict(format!(
-                    "mission '{id}' is Complete; completed missions feed the cost-calibration \
-                     corpus — pass \"all\": true to delete it anyway"
-                )))
-            }
-            CleanClass::Stale | CleanClass::CompleteKeepByDefault => {}
-        }
-        // Same last-instant liveness re-check as the CLI's remove_missions: a
-        // husk can go live between the fold and the removal.
+            Ok(())
+        };
+        check_cleanable()?;
+        // Preserve the conservative refusal for unreadable lock files.
         if mission_lock_is_live(&paths) {
             return Err(ApiError::conflict(format!(
                 "mission '{id}' became live — nothing was deleted"
             )));
         }
+        let _writer = EventLog::acquire(&paths, id, Duration::ZERO, LockForce::No)?;
+        check_cleanable()?;
         // As `kranz clean` does: the directory is the only record tying the
         // mission's leftover worktrees to it, so the ones holding only
         // committed files are removed first. What was kept is logged.
@@ -1400,6 +1418,13 @@ impl MissionHost {
         plan
     }
 
+    /// The Slack preview must not block the runtime on an approval's Git commit.
+    pub async fn pending_plan_identity(&self, id: &str) -> Result<Option<String>, ApiError> {
+        let id = id.to_owned();
+        self.blocking(move |host| Ok(host.pending_plan(&id).as_ref().map(plan_identity)))
+            .await
+    }
+
     fn set_pending_plan(&self, id: &str, plan: Option<Plan>) {
         let map = self.missions.lock().expect("missions registry lock");
         if let Some(HostedMission::Planning { pending_plan, .. }) = map.get(id) {
@@ -1410,7 +1435,11 @@ impl MissionHost {
     /// Approve the currently parked plan for an explicit untargeted command
     /// (`/kranz approve`). Preview-based clients must use the matching variant.
     pub async fn try_approve_pending(&self, id: &str) -> Result<Option<String>, ApiError> {
-        match self.approve_parked(id, |_| true)? {
+        let id = id.to_owned();
+        match self
+            .blocking(move |host| host.approve_parked(&id, |_| true))
+            .await?
+        {
             PendingApproval::Approved(branch) => Ok(Some(branch)),
             PendingApproval::NothingParked => Ok(None),
             PendingApproval::Mismatch { .. } => unreachable!("unconditional approval"),
@@ -1426,9 +1455,14 @@ impl MissionHost {
         id: &str,
         expected_identity: Option<&str>,
     ) -> Result<PendingApproval, ApiError> {
-        self.approve_parked(id, |plan| {
-            expected_identity == Some(plan_identity(plan).as_str())
+        let id = id.to_owned();
+        let expected_identity = expected_identity.map(str::to_owned);
+        self.blocking(move |host| {
+            host.approve_parked(&id, |plan| {
+                expected_identity.as_deref() == Some(plan_identity(plan).as_str())
+            })
         })
+        .await
     }
 
     fn approve_parked(
@@ -1461,14 +1495,28 @@ impl MissionHost {
                 parked: plan_identity(plan),
             });
         }
+        let branch = self.commit_plan(&mut engine, plan.clone())?;
+        parked.take();
+        Ok(PendingApproval::Approved(branch))
+    }
+
+    // Checkout-mode approval switches branches and commits in the primary
+    // tree. Serialize it with other checkout writers across all surfaces.
+    // Worktree approval keeps its independent per-mission writer.
+    fn commit_plan(&self, engine: &mut MissionEngine, plan: Plan) -> Result<String, ApiError> {
+        let _busy = if engine.state().config.isolation() == WorkerIsolation::Checkout {
+            Some(
+                queue::acquire_repo_busy(&self.repo_root, engine.mission_id())
+                    .map_err(repo_error)?,
+            )
+        } else {
+            None
+        };
         engine.approve_plan_as(
-            plan.clone(),
+            plan,
             kranz_engine::live_permission::Actor::LocalMutationCapability,
         )?;
-        parked.take();
-        Ok(PendingApproval::Approved(
-            engine.state().mission.mission_branch.clone(),
-        ))
+        Ok(engine.state().mission.mission_branch.clone())
     }
 
     /// REST approval requires the identity returned with the reviewed preview.
@@ -1529,8 +1577,12 @@ impl MissionHost {
         // process-wide run permit. Holding either across `.await` would either
         // publish a false-live Starting reservation (on later saturation) or
         // starve sibling repositories during Claude discovery.
-        let cfg = config::load(&self.repo_root)?;
-        let backend = self.backend(cfg.claude_binary.as_deref()).await?;
+        let backend = self
+            .blocking(|host| {
+                let cfg = config::load(&host.repo_root)?;
+                host.backend(cfg.claude_binary.as_deref())
+            })
+            .await?;
         let repo_root = self.repo_root.clone();
 
         // Re-check under the drain lock, then acquire the global permit and
@@ -1686,6 +1738,7 @@ impl MissionHost {
                 *last_use.lock().expect("last-use lock") = Instant::now();
                 Ok(Arc::clone(cell))
             }
+            Some(HostedMission::Releasing) => Err(turn_in_flight()),
             Some(HostedMission::Running { .. }) => Err(ApiError::conflict(format!(
                 "mission '{id}' is running — steer it via POST /api/missions/{id}/control"
             ))),
@@ -1705,41 +1758,33 @@ impl MissionHost {
             Ok(cell) => return Ok(cell),
             Err(miss) => miss,
         };
-        // Only "exists on disk but not hosted" is attachable; Running entries
-        // and unknown missions keep their original error.
-        if !MissionPaths::new(&self.repo_root, id)
-            .events_file()
-            .is_file()
-            || self
-                .missions
-                .lock()
-                .expect("missions registry lock")
-                .contains_key(id)
-        {
+        if miss.code != Some(ApiErrorCode::MissionNotHosted) {
             return Err(miss);
         }
-        let cfg = config::load(&self.repo_root)?;
-        let backend = self.backend(cfg.claude_binary.as_deref()).await?;
-        let engine = match MissionEngine::resume(backend, self.repo_root.clone(), id, LockForce::No)
+        let mission_id = id.to_owned();
+        let engine = match self
+            .blocking(move |host| {
+                let engine = host.resume(&mission_id)?;
+                if engine.state().mission.status != MissionStatus::Planning {
+                    // Dropping the engine releases the just-taken lock.
+                    return Err(ApiError::conflict(format!(
+                        "mission '{mission_id}' is not in planning (status {:?}) — planning turns only \
+                         apply before a plan is approved",
+                        engine.state().mission.status
+                    )));
+                }
+                Ok(engine)
+            })
+            .await
         {
-            Ok(engine) => Box::new(engine),
-            // LockHeld can mean a concurrent request won the attach race and
-            // the winner's engine now sits in the registry: prefer that cell.
-            Err(EngineError::LockHeld(holder)) => {
-                return self
-                    .planning_cell(id)
-                    .map_err(|_| ApiError::from(EngineError::LockHeld(holder)))
+            Ok(engine) => engine,
+            // A concurrent attach can win the writer lock. Prefer its cell
+            // if it was published by the time we observed the conflict.
+            Err(error) if error.status == StatusCode::CONFLICT => {
+                return self.planning_cell(id).map_err(|_| error);
             }
-            Err(e) => return Err(e.into()),
+            Err(error) => return Err(error),
         };
-        if engine.state().mission.status != MissionStatus::Planning {
-            // Dropping the engine releases the just-taken lock.
-            return Err(ApiError::conflict(format!(
-                "mission '{id}' is not in planning (status {:?}) — planning turns only \
-                 apply before a plan is approved",
-                engine.state().mission.status
-            )));
-        }
         let cell = new_cell(engine);
         let mut map = self.missions.lock().expect("missions registry lock");
         // We hold the mission's file lock, so nobody else can have inserted a
@@ -1750,21 +1795,32 @@ impl MissionHost {
         Ok(cell)
     }
 
-    /// A mission that exists on disk but has no engine in this registry:
-    /// its engine lives elsewhere (CLI) or was released (run ended, server
-    /// restarted). Unknown missions are a plain 404.
-    fn not_hosted(&self, id: &str) -> ApiError {
+    fn resume(&self, id: &str) -> Result<Box<MissionEngine>, ApiError> {
         let paths = MissionPaths::new(&self.repo_root, id);
-        if paths.events_file().is_file() {
-            ApiError::conflict(format!(
-                "mission '{id}' is not hosted by this server — resume planning with \
+        if !MissionPaths::is_safe_id(id)
+            || paths.require_no_follow().is_err()
+            || !paths.events_file().is_file()
+        {
+            return Err(ApiError::not_found(format!("unknown mission '{id}'")));
+        }
+        let cfg = config::load(&self.repo_root)?;
+        let backend = self.backend(cfg.claude_binary.as_deref())?;
+        Ok(Box::new(MissionEngine::resume(
+            backend,
+            self.repo_root.clone(),
+            id,
+            LockForce::No,
+        )?))
+    }
+
+    // Pure registry miss. Check disk existence only in the resume worker.
+    fn not_hosted(&self, id: &str) -> ApiError {
+        ApiError::conflict(format!(
+            "mission '{id}' is not hosted by this server — resume planning with \
                  `kranz plan --mission {id}`, or start execution via POST \
                  /api/missions/{id}/start"
-            ))
-            .with_code(ApiErrorCode::MissionNotHosted)
-        } else {
-            ApiError::not_found(format!("unknown mission '{id}'"))
-        }
+        ))
+        .with_code(ApiErrorCode::MissionNotHosted)
     }
 }
 
@@ -1788,31 +1844,75 @@ where
 }
 
 async fn run_to_end(
-    mut engine: Box<MissionEngine>,
+    cell: EngineCell,
     mission_id: String,
     missions: Arc<Mutex<HashMap<String, HostedMission>>>,
 ) {
-    let repo_root = engine.paths().repo_root.clone();
-    let result = engine.run().await;
-    match &result {
-        Ok(status) => {
+    let mut engine = cell.lock_owned().await;
+    // A panicking engine still needs the writer and registry cleanup.
+    // Discard the engine before propagating the panic, never reuse it.
+    let result = AssertUnwindSafe(engine.run()).catch_unwind().await;
+    if let Err(error) = finish_hosted(engine, mission_id.clone(), missions).await {
+        tracing::error!(mission = %mission_id, error = %error.message, "hosted mission cleanup failed");
+    }
+    match result {
+        Ok(Ok(status)) => {
             tracing::info!(mission = %mission_id, status = ?status, "hosted mission run ended")
         }
-        Err(e) => {
+        Ok(Err(e)) => {
             tracing::error!(mission = %mission_id, error = %e, "hosted mission run errored")
         }
+        Err(panic) => std::panic::resume_unwind(panic),
     }
-    drop(engine);
-    // Reconcile the linked ticket's .status sidecar to match the mission's
-    // terminal/blocked status. Non-fatal: a reconcile failure must never
-    // affect the registry cleanup below.
-    if let Err(e) = kranz_engine::work::reconcile_ticket_for_mission(&repo_root, &mission_id) {
-        tracing::warn!(mission = %mission_id, error = %e, "failed to reconcile linked ticket");
-    }
-    missions
-        .lock()
-        .expect("missions registry lock")
-        .remove(&mission_id);
+}
+
+// One mandatory cleanup per admitted run/draft, even if all request
+// workers are busy. Keep the registry marker until the log and repo
+// locks are released. A racing abandon instead owns the cell and joins
+// this task before dropping the engine in its own blocking worker.
+async fn finish_hosted(
+    engine: tokio::sync::OwnedMutexGuard<Box<MissionEngine>>,
+    mission_id: String,
+    missions: Arc<Mutex<HashMap<String, HostedMission>>>,
+) -> Result<(), ApiError> {
+    let retired = {
+        let mut map = missions.lock().expect("missions registry lock");
+        let Some(entry) = map.get_mut(&mission_id) else {
+            return Ok(());
+        };
+        if matches!(entry, HostedMission::Releasing) {
+            return Ok(());
+        }
+        std::mem::replace(entry, HostedMission::Releasing)
+    };
+    tokio::task::spawn_blocking(move || {
+        let _release = ReleaseGuard {
+            missions: &missions,
+            id: &mission_id,
+        };
+        let repo_root = engine.paths().repo_root.clone();
+        drop(engine);
+        match retired {
+            HostedMission::Running {
+                cell, _repo_busy, ..
+            } => {
+                drop(cell);
+                if let Err(e) =
+                    kranz_engine::work::reconcile_ticket_for_mission(&repo_root, &mission_id)
+                {
+                    tracing::warn!(
+                        mission = %mission_id,
+                        error = %e,
+                        "failed to reconcile linked ticket"
+                    );
+                }
+                drop(_repo_busy);
+            }
+            other => drop(other),
+        }
+    })
+    .await
+    .map_err(|error| ApiError::internal(format!("hosted cleanup failed: {error}")))
 }
 
 struct AskRunOutcome {
@@ -2022,9 +2122,17 @@ async fn drain_task<R, Fut>(
 {
     // Capture BEFORE `drain_queue` runs anything — nothing has touched the
     // checkout yet, so this is genuinely the operator's dispatch-time branch.
-    let dispatch_branch = GitRepo::open(&repo_root)
-        .ok()
-        .and_then(|g| g.current_branch().ok());
+    // The single drain slot bounds these workers even if the HTTP
+    // requester has disconnected. Never hold a lifecycle permit while a
+    // mission runs.
+    let dispatch_root = repo_root.clone();
+    let dispatch_branch = tokio::task::spawn_blocking(move || {
+        GitRepo::open(&dispatch_root)
+            .ok()
+            .and_then(|g| g.current_branch().ok())
+    })
+    .await
+    .unwrap_or_default();
 
     let result = kranz_engine::work::drain_queue_with_probes(
         &repo_root,
@@ -2060,7 +2168,7 @@ async fn drain_task<R, Fut>(
                     }
                 }
             }
-            restore_drain_checkout(&repo_root, dispatch_branch.as_deref());
+            restore_drain_checkout(repo_root, dispatch_branch).await;
         }
         Ok(report) => {
             let mut guard = state.lock().expect("drain state lock");
@@ -2078,7 +2186,7 @@ async fn drain_task<R, Fut>(
             tracing::error!(error = %e, "hosted queue drain errored");
             // Same restore as the success path: an errored drain must not
             // leave the operator stranded on a mission branch.
-            restore_drain_checkout(&repo_root, dispatch_branch.as_deref());
+            restore_drain_checkout(repo_root, dispatch_branch).await;
         }
     }
     state.lock().expect("drain state lock").live = false;
@@ -2092,16 +2200,32 @@ async fn drain_task<R, Fut>(
 /// no-op; a dirty TRACKED working tree aborts the restore (never carry
 /// uncommitted operator edits across a branch switch) and leaves the
 /// checkout on the mission branch with a warning logged.
-fn restore_drain_checkout(repo_root: &Path, original: Option<&str>) {
+async fn restore_drain_checkout(repo_root: PathBuf, original: Option<String>) {
     let Some(original) = original else { return };
+    if let Err(error) =
+        tokio::task::spawn_blocking(move || restore_checkout(&repo_root, &original)).await
+    {
+        tracing::warn!(%error, "hosted drain restore worker failed");
+    }
+}
+
+fn restore_checkout(repo_root: &Path, original: &str) {
     if original.starts_with("kranz/mission-") {
         return;
     }
+    // The queue has released its claim. A new dispatcher might own
+    // the primary tree before the restore worker gets scheduled.
+    let Ok(_busy) = queue::acquire_repo_busy(repo_root, "drain-restore") else {
+        return;
+    };
     let Ok(git) = GitRepo::open(repo_root) else {
         return;
     };
-    if git.current_branch().ok().as_deref() == Some(original) {
-        return;
+    if !git
+        .current_branch()
+        .is_ok_and(|branch| branch.starts_with("kranz/mission-"))
+    {
+        return; // the operator selected a different checkout
     }
     match git.is_clean_tracked() {
         Ok(true) => match git.checkout(original) {
@@ -2129,12 +2253,11 @@ async fn run_mission_headless(
     repo_root: PathBuf,
     mission_id: String,
 ) -> anyhow::Result<i32> {
-    let mut engine = Box::new(MissionEngine::resume(
-        backend,
-        repo_root,
-        &mission_id,
-        LockForce::No,
-    )?);
+    // At most one resume can run under the host's tracked drain slot.
+    let mut engine = tokio::task::spawn_blocking(move || {
+        MissionEngine::resume(backend, repo_root, &mission_id, LockForce::No).map(Box::new)
+    })
+    .await??;
     let status = Box::pin(engine.run()).await?;
     Ok(exit_code_for(status))
 }
@@ -2222,45 +2345,40 @@ fn release_from(
     id: &str,
 ) -> Result<bool, ApiError> {
     let mut map = missions.lock().expect("missions registry lock");
-    match map.remove(id) {
-        None => Ok(true),
-        Some(HostedMission::Running { handle, _repo_busy }) => {
-            let finished = handle.is_finished();
-            if !finished {
-                map.insert(
-                    id.to_string(),
-                    HostedMission::Running { handle, _repo_busy },
-                );
-            }
-            Ok(finished)
+    match map.get(id) {
+        None => return Ok(true),
+        Some(HostedMission::Running { handle, .. }) if !handle.is_finished() => return Ok(false),
+        Some(HostedMission::Planning { cell, .. }) if Arc::strong_count(cell) != 1 => {
+            return Err(turn_in_flight())
         }
-        Some(HostedMission::Planning {
-            cell,
-            last_use,
-            pending_plan,
-        }) => match Arc::try_unwrap(cell) {
-            Ok(mutex) => {
-                drop(mutex.into_inner()); // flushes the log, frees the lock
-                Ok(true)
-            }
-            Err(cell) => {
-                map.insert(
-                    id.to_string(),
-                    HostedMission::Planning {
-                        cell,
-                        last_use,
-                        pending_plan,
-                    },
-                );
-                Err(turn_in_flight())
-            }
-        },
+        Some(HostedMission::Releasing) => return Err(turn_in_flight()),
+        _ => {}
+    }
+    let taken = map.insert(id.to_owned(), HostedMission::Releasing);
+    drop(map);
+    let _release = ReleaseGuard { missions, id };
+    drop(taken);
+    Ok(true)
+}
+
+/// Keep a release visible while disk work happens without the registry lock.
+struct ReleaseGuard<'a> {
+    missions: &'a Mutex<HashMap<String, HostedMission>>,
+    id: &'a str,
+}
+
+impl Drop for ReleaseGuard<'_> {
+    fn drop(&mut self) {
+        let mut map = self.missions.lock().expect("missions registry lock");
+        if matches!(map.get(self.id), Some(HostedMission::Releasing)) {
+            map.remove(self.id);
+        }
     }
 }
 
 /// Collect ids of `Planning` entries idle for at least `threshold`, release
 /// each via [`release_from`], and return the ids actually freed. A mid-turn
-/// cell (its `try_unwrap` fails inside `release_from`) is skipped, not an
+/// cell (another handler holds a clone) is skipped, not an
 /// error — it simply isn't idle yet from the sweeper's point of view.
 /// `Running` entries are never candidates.
 fn sweep_idle_from(
@@ -2275,7 +2393,7 @@ fn sweep_idle_from(
                     let elapsed = last_use.lock().expect("last-use lock").elapsed();
                     (elapsed >= threshold).then(|| id.clone())
                 }
-                HostedMission::Running { .. } => None,
+                HostedMission::Running { .. } | HostedMission::Releasing => None,
             })
             .collect()
     };
@@ -2290,6 +2408,15 @@ fn try_lock(
     cell: &EngineCell,
 ) -> Result<tokio::sync::MutexGuard<'_, Box<MissionEngine>>, ApiError> {
     cell.try_lock().map_err(|_| turn_in_flight())
+}
+
+fn repo_error(error: EngineError) -> ApiError {
+    match error {
+        error @ EngineError::LockHeld(_) => {
+            ApiError::from(error).with_code(ApiErrorCode::RepositoryBusy)
+        }
+        other => other.into(),
+    }
 }
 
 fn turn_in_flight() -> ApiError {
@@ -2353,7 +2480,7 @@ pub(crate) async fn planning_turn(
     UrlPath(id): UrlPath<String>,
     body: Bytes,
 ) -> Result<Json<Value>, ApiError> {
-    let id = valid_id(&server, &id)?;
+    let id = valid_id(&server, id).await?;
     let value = parse_body(&body)?;
     let text = value
         .get("text")
@@ -2374,7 +2501,7 @@ pub(crate) async fn request_plan(
     State(server): State<Arc<ServerState>>,
     UrlPath(id): UrlPath<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let id = valid_id(&server, &id)?;
+    let id = valid_id(&server, id).await?;
     Ok(Json(server.host.request_plan(&id).await?))
 }
 
@@ -2385,7 +2512,7 @@ pub(crate) async fn approve_mission(
     UrlPath(id): UrlPath<String>,
     body: Bytes,
 ) -> Result<Json<Value>, ApiError> {
-    let id = valid_id(&server, &id)?;
+    let id = valid_id(&server, id).await?;
     let value = parse_body(&body)?;
     let plan = value
         .get("plan")
@@ -2407,7 +2534,7 @@ pub(crate) async fn pending_plan_route(
 ) -> Result<Json<Value>, ApiError> {
     reads
         .run(move || {
-            let id = valid_id(&server, &id)?;
+            crate::rest::mission_paths(&server, &id)?;
             Ok(Json(match server.host.pending_plan(&id) {
                 Some(plan) => {
                     json!({ "pending": true, "planIdentity": plan_identity(&plan), "plan": plan })
@@ -2426,7 +2553,7 @@ pub(crate) async fn approve_pending_route(
     UrlPath(id): UrlPath<String>,
     body: Bytes,
 ) -> Result<Json<Value>, ApiError> {
-    let id = valid_id(&server, &id)?;
+    let id = valid_id(&server, id).await?;
     let value = parse_body(&body)?;
     let start = value.get("start").and_then(Value::as_bool).unwrap_or(false);
     let expected_identity = value.get("planIdentity").and_then(Value::as_str);
@@ -2444,7 +2571,7 @@ pub(crate) async fn abandon_mission_route(
     UrlPath(id): UrlPath<String>,
     body: Bytes,
 ) -> Result<Json<Value>, ApiError> {
-    let id = valid_id(&server, &id)?;
+    let id = valid_id(&server, id).await?;
     let value = parse_body(&body)?;
     let reason = value
         .get("reason")
@@ -2465,15 +2592,19 @@ pub(crate) async fn release_mission_route(
     UrlPath(id): UrlPath<String>,
     body: Bytes,
 ) -> Result<Json<Value>, ApiError> {
-    let id = valid_id(&server, &id)?;
     let _ = parse_body(&body)?;
-    if !MissionPaths::new(server.host.repo_root(), &id)
-        .events_file()
-        .is_file()
-    {
-        return Err(ApiError::not_found(format!("mission '{id}' not found")));
-    }
-    let released = server.host.release(&id)?;
+    let released = server
+        .host
+        .lifecycle
+        .clone()
+        .run(move || {
+            let paths = crate::rest::mission_paths(&server, &id)?;
+            if !paths.events_file().is_file() {
+                return Err(ApiError::not_found(format!("mission '{id}' not found")));
+            }
+            server.host.release(&id)
+        })
+        .await?;
     Ok(Json(json!({ "released": released })))
 }
 
@@ -2486,10 +2617,17 @@ pub(crate) async fn delete_mission_route(
     UrlPath(id): UrlPath<String>,
     body: Bytes,
 ) -> Result<Json<Value>, ApiError> {
-    let id = valid_id(&server, &id)?;
     let value = parse_body(&body)?;
     let all = value.get("all").and_then(Value::as_bool).unwrap_or(false);
-    server.host.clean(&id, all)?;
+    server
+        .host
+        .lifecycle
+        .clone()
+        .run(move || {
+            crate::rest::mission_paths(&server, &id)?;
+            server.host.clean(&id, all)
+        })
+        .await?;
     Ok(Json(json!({ "deleted": true })))
 }
 
@@ -2498,7 +2636,7 @@ pub(crate) async fn start_mission(
     State(server): State<Arc<ServerState>>,
     UrlPath(id): UrlPath<String>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let id = valid_id(&server, &id)?;
+    let id = valid_id(&server, id).await?;
     server.host.start(&id).await?;
     Ok((StatusCode::ACCEPTED, Json(json!({ "running": true }))))
 }
@@ -2513,7 +2651,7 @@ pub(crate) async fn merge_mission_route(
     UrlPath(id): UrlPath<String>,
     body: Bytes,
 ) -> Result<Json<Value>, ApiError> {
-    let id = valid_id(&server, &id)?;
+    let id = valid_id(&server, id).await?;
     let value = parse_body(&body)?;
     let accepted = match value.get("acceptBasePolicy") {
         None | Some(Value::Null) => None,
@@ -2543,17 +2681,23 @@ pub(crate) async fn queue_state_route(
 }
 
 /// Validate the URL id with the same traversal rules as the read endpoints.
-fn valid_id(server: &ServerState, id: &str) -> Result<String, ApiError> {
-    crate::rest::mission_paths(server, id)?;
-    Ok(id.to_string())
+async fn valid_id(server: &Arc<ServerState>, id: String) -> Result<String, ApiError> {
+    let state = Arc::clone(server);
+    server
+        .host
+        .lifecycle
+        .run(move || {
+            crate::rest::mission_paths(&state, &id)?;
+            Ok(id)
+        })
+        .await
 }
 
-pub(crate) fn parse_body(body: &Bytes) -> Result<Value, ApiError> {
+pub(crate) fn parse_body(body: &Bytes) -> Result<serde_json::Map<String, Value>, ApiError> {
     if body.is_empty() {
-        return Ok(json!({}));
+        return Ok(serde_json::Map::new());
     }
-    serde_json::from_slice(body)
-        .map_err(|e| ApiError::bad_request(format!("invalid JSON body: {e}")))
+    parse_json_object(body)
 }
 
 // ---------------------------------------------------------------------------
@@ -2569,6 +2713,226 @@ mod tests {
     use kranz_engine::backend_mock::{mock_init, mock_result_text, MockBackend, MockScript};
     use std::process::Command;
     use std::sync::Once;
+
+    #[test]
+    fn request_bodies_are_bounded_objects_with_explicit_empty_body_support() {
+        assert!(parse_body(&Bytes::new()).unwrap().is_empty());
+        assert_eq!(
+            parse_json_object(br#" {"goal": "ship it"} "#).unwrap()["goal"],
+            "ship it"
+        );
+        for input in [
+            "", " ", "null", "false", "123", r#""foo""#, "[]", "[{}]", "{", "{} {}", "{} junk",
+        ] {
+            assert_eq!(
+                parse_json_object(input.as_bytes()).unwrap_err().status,
+                StatusCode::BAD_REQUEST,
+                "{input}"
+            );
+        }
+        let nested = format!(r#"{{"x":{}0{}}}"#, "[".repeat(150), "]".repeat(150));
+        assert_eq!(
+            parse_json_object(nested.as_bytes()).unwrap_err().status,
+            StatusCode::BAD_REQUEST
+        );
+        let mut large = b"{}".to_vec();
+        large.resize(crate::request_json::MAX_JSON_BODY_BYTES, b' ');
+        assert!(parse_json_object(&large).is_ok());
+        large.push(b' ');
+        assert_eq!(
+            parse_json_object(&large).unwrap_err().status,
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn blocked_creation_keeps_health_live_and_admission_until_worker_returns() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use std::io::Write;
+        use tower::ServiceExt;
+
+        let Some((_dir, root)) = init_repo() else {
+            return;
+        };
+        let mut host = MissionHost::with_backend(root.clone(), Arc::new(MockBackend::new()));
+        host.lifecycle = ReadWork::new(1);
+        let host = Arc::new(host);
+        let app = crate::router_with_shared_host(
+            Arc::clone(&host),
+            None,
+            crate::MutationAuthority::new("lifecycle-test").unwrap(),
+        );
+        let fifo = kranz_engine::paths::project_config(&root);
+        std::fs::create_dir_all(fifo.parent().unwrap()).unwrap();
+        assert!(Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success());
+
+        let (opened_tx, opened_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            // Opening for write synchronizes with the real config reader.
+            // The watchdog lets a regressed synchronous handler unwind.
+            let mut file = std::fs::OpenOptions::new().write(true).open(&fifo).unwrap();
+            std::fs::remove_file(fifo).unwrap();
+            opened_tx.send(()).unwrap();
+            let released = release_rx.recv_timeout(Duration::from_secs(10));
+            file.write_all(b"{}").unwrap();
+            released.unwrap();
+        });
+        let create = || {
+            Request::builder()
+                .method("POST")
+                .uri("/api/missions")
+                .header("x-kranz-token", "lifecycle-test")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"goal":"ship it"}"#))
+                .unwrap()
+        };
+        let task = tokio::spawn(app.clone().oneshot(create()));
+        tokio::time::timeout(Duration::from_secs(5), opened_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        let health = Request::builder()
+            .uri("/api/health")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), app.clone().oneshot(health))
+                .await
+                .unwrap()
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert_eq!(
+            app.oneshot(create()).await.unwrap().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        // Direct callers (including the Slack bridge) share this host limit.
+        for error in [
+            host.try_approve_pending("missing").await.unwrap_err(),
+            host.try_approve_pending_matching("missing", None)
+                .await
+                .unwrap_err(),
+            host.release_on_blocking_pool("missing").await.unwrap_err(),
+            host.approve_ticket_on_blocking_pool("missing", false, None)
+                .await
+                .unwrap_err(),
+        ] {
+            assert_eq!(error.status, StatusCode::SERVICE_UNAVAILABLE);
+        }
+        release_tx.send(()).unwrap();
+        writer.join().unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if host.try_approve_pending("missing").await.is_ok() {
+                    let ids = MissionPaths::list_missions(&root);
+                    assert_eq!(ids.len(), 1);
+                    let paths = MissionPaths::new(&root, &ids[0]);
+                    if !paths.lock_file().exists() {
+                        break;
+                    }
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(host.missions.lock().unwrap().is_empty());
+        let id = host.create("try again", None).await.unwrap();
+        assert!(host.release_on_blocking_pool(&id).await.unwrap());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn abandon_joins_the_run_and_releases_its_writer_before_appending() {
+        let Some((_dir, root)) = init_repo() else {
+            return;
+        };
+        let host = MissionHost::with_backend(root.clone(), Arc::new(MockBackend::new()));
+        let id = host.create("ship it", None).await.unwrap();
+        let paths = MissionPaths::new(&root, &id);
+        let cell = host.planning_cell(&id).unwrap();
+        let running = Arc::clone(&cell);
+        let permits = Arc::new(Semaphore::new(1));
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let handle = spawn_with_global_run_permit(
+            Some(Arc::clone(&permits).try_acquire_owned().unwrap()),
+            async move {
+                let _engine = running.lock_owned().await;
+                entered_tx.send(()).unwrap();
+                std::future::pending::<()>().await;
+            },
+        );
+        let busy = queue::acquire_repo_busy(&root, &id).unwrap();
+        host.missions.lock().unwrap().insert(
+            id.clone(),
+            HostedMission::Running {
+                cell,
+                handle,
+                _repo_busy: busy,
+            },
+        );
+        entered_rx.await.unwrap();
+        assert!(!host.release_on_blocking_pool(&id).await.unwrap());
+        assert_eq!(
+            host.clean(&id, true).unwrap_err().status,
+            StatusCode::CONFLICT
+        );
+        assert!(paths.events_file().exists());
+        host.abandon(&id, "stop").await.unwrap();
+        assert_eq!(permits.available_permits(), 1);
+        assert!(host.missions.lock().unwrap().is_empty());
+        assert!(!paths.lock_file().exists());
+        assert!(queue::is_repo_busy(&root).is_none());
+        assert_eq!(
+            host.start(&id).await.unwrap_err().status,
+            StatusCode::CONFLICT
+        );
+        assert!(!paths.lock_file().exists());
+    }
+
+    #[tokio::test]
+    async fn failed_start_preserves_parked_plan_and_clean_refuses_live_writers() {
+        let Some((_dir, root)) = init_repo() else {
+            return;
+        };
+        let host = MissionHost::with_backend(root.clone(), Arc::new(MockBackend::new()));
+        let id = host.create("ship it", None).await.unwrap();
+        let paths = MissionPaths::new(&root, &id);
+        let plan: Plan = serde_json::from_value(plan_json()).unwrap();
+        let identity = plan_identity(&plan);
+        host.set_pending_plan(&id, Some(plan));
+        assert_eq!(
+            host.start(&id).await.unwrap_err().status,
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            host.pending_plan_identity(&id).await.unwrap(),
+            Some(identity)
+        );
+        assert_eq!(
+            host.clean(&id, true).unwrap_err().status,
+            StatusCode::CONFLICT
+        );
+        assert!(host.release_on_blocking_pool(&id).await.unwrap());
+        let writer = EventLog::acquire(&paths, &id, Duration::ZERO, LockForce::No).unwrap();
+        assert_eq!(
+            host.clean(&id, true).unwrap_err().status,
+            StatusCode::CONFLICT
+        );
+        assert!(paths.events_file().exists());
+        drop(writer);
+        host.clean(&id, true).unwrap();
+        assert!(!paths.mission_dir().exists());
+    }
 
     static ENV_ISOLATION: Once = Once::new();
 
@@ -2912,6 +3276,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn checkout_approval_respects_repo_writer_and_keeps_preview_for_retry() {
+        let Some((_dir, root)) = init_repo() else {
+            return;
+        };
+        let hold = queue::acquire_repo_busy(&root, "m-sibling").unwrap();
+        let host = MissionHost::with_backend(root.clone(), Arc::new(MockBackend::new()));
+        let id = host
+            .create("ship it", Some(&json!({"workerIsolation": "checkout"})))
+            .await
+            .unwrap();
+        let plan: Plan = serde_json::from_value(plan_json()).unwrap();
+        let identity = plan_identity(&plan);
+        host.set_pending_plan(&id, Some(plan.clone()));
+        for refusal in [
+            host.approve(&id, plan).await.unwrap_err(),
+            host.try_approve_pending_matching(&id, Some(&identity))
+                .await
+                .unwrap_err(),
+        ] {
+            assert_eq!(refusal.code, Some(ApiErrorCode::RepositoryBusy));
+        }
+        assert_eq!(
+            host.pending_plan_identity(&id).await.unwrap().as_ref(),
+            Some(&identity)
+        );
+        let repo = GitRepo::open(&root).unwrap();
+        assert_eq!(repo.current_branch().unwrap(), "main");
+        drop(hold);
+        assert_eq!(
+            host.approve_pending(&id, Some(&identity)).await.unwrap(),
+            format!("kranz/mission-{id}")
+        );
+        assert!(host.pending_plan(&id).is_none());
+    }
+
+    #[tokio::test]
     async fn start_is_409_when_repo_busy() {
         let Some((_dir, root)) = init_repo() else {
             return;
@@ -3246,21 +3646,9 @@ mod tests {
         let backend: Arc<dyn AgentBackend> = Arc::new(MockBackend::new());
         let host = MissionHost::with_backend(root, backend);
 
-        // Fire two drains concurrently from a cold (Idle) tracker. Neither
-        // `config::load` nor `self.backend(...)` yields here (the backend
-        // is pre-populated via `with_backend`, and this test runs on the
-        // default current-thread flavor), so the first call's poll runs
-        // synchronously all the way through installing the `Starting`
-        // reservation, spawning the task, and upgrading to `Running` before
-        // the second call is ever polled. The second call therefore always
-        // observes an in-progress drain (`Starting` or `Running`, task not
-        // yet scheduled) and returns its tracked state instead of spawning
-        // a second drain task.
-        //
-        // NOTE: because nothing yields here, this test alone cannot catch a
-        // regression that deletes the `DrainSlot::Starting` deflection arm —
-        // see `starting_reservation_is_not_overwritten_or_double_spawned`
-        // below for the deterministic test that actually guards that arm.
+        // Config discovery can yield, so both calls can reach the second
+        // slot check. The Starting deflection arm is tested deterministically
+        // by starting_reservation_is_not_overwritten_or_double_spawned below.
         let (first, second) = tokio::join!(host.drain(), host.drain());
         let first = first.expect("first drain must not error");
         let second = second.expect("second drain must not error");
@@ -3357,6 +3745,24 @@ mod tests {
         let remaining = kranz_engine::queue::list(&root);
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].mission_id, "m-second");
+    }
+
+    #[test]
+    fn checkout_restore_skips_a_new_writer_or_operator_branch() {
+        let Some((_dir, root)) = init_repo() else {
+            return;
+        };
+        let repo = GitRepo::open(&root).unwrap();
+        repo.create_branch("kranz/mission-m-restore", None).unwrap();
+        repo.checkout("kranz/mission-m-restore").unwrap();
+        let hold = queue::acquire_repo_busy(&root, "m-sibling").unwrap();
+        restore_checkout(&root, "main");
+        assert_eq!(repo.current_branch().unwrap(), "kranz/mission-m-restore");
+        drop(hold);
+        repo.create_branch("operator", None).unwrap();
+        repo.checkout("operator").unwrap();
+        restore_checkout(&root, "main");
+        assert_eq!(repo.current_branch().unwrap(), "operator");
     }
 
     #[tokio::test]

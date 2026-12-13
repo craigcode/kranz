@@ -27,28 +27,61 @@ use kranz_engine::signals::triage::SignalsConfig;
 use kranz_engine::timestamp::Timestamp;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 /// `POST /api/hooks/github` — see module docs. Always answers a JSON body;
 /// refusals are honest status codes (401 bad signature, 403 wrong repo or
 /// unconfigured, 400/422 malformed), non-trigger events are 202-ignored.
 pub(crate) async fn github_hook(
+    axum::Extension(context): axum::Extension<Arc<crate::RepoContext>>,
     State(server): State<Arc<ServerState>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     let repo_root = server.host.repo_root().clone();
+    let event = context
+        .github_work
+        .run(move || verify_github(&repo_root, &headers, &body))
+        .await?;
+    match event {
+        GithubEvent::Ignored(reason) => Ok((
+            StatusCode::ACCEPTED,
+            Json(json!({"outcome": "ignored", "reason": reason})),
+        )),
+        GithubEvent::Matched(verified) => {
+            // Reject saturation before writing a deduplication ticket. Once
+            // admitted, reservation and launch survive a client disconnect.
+            let (trigger, cfg) = *verified;
+            server
+                .host
+                .blocking(move |host| draft_github(host, trigger, cfg))
+                .await
+        }
+    }
+}
+
+enum GithubEvent {
+    Ignored(&'static str),
+    Matched(Box<(Trigger, HooksConfig)>),
+}
+
+fn verify_github(
+    repo_root: &Path,
+    headers: &HeaderMap,
+    body: &[u8],
+) -> Result<GithubEvent, ApiError> {
     let event = headers
         .get("x-github-event")
         .and_then(|value| value.to_str().ok())
         .unwrap_or("")
         .to_string();
 
-    let cfg = load_hooks_config(repo_root.clone()).await?;
+    // An unsigned caller must never see paths in a config-load error.
+    let mut cfg = hooks::load_hooks(repo_root).map_err(|error| hook_config_error(&error))?;
 
     // Absent secret ⇒ refuse closed, never open-accept.
-    let Some(secret) = cfg.secret.as_deref().filter(|s| !s.is_empty()) else {
+    let Some(secret) = cfg.secret.take().filter(|s| !s.is_empty()) else {
         decision(
             &event,
             None,
@@ -64,7 +97,7 @@ pub(crate) async fn github_hook(
     let signature = headers
         .get("x-hub-signature-256")
         .and_then(|value| value.to_str().ok());
-    if !hooks::verify_signature(secret, &body, signature) {
+    if !hooks::verify_signature(&secret, body, signature) {
         decision(&event, None, None, "refused", "bad X-Hub-Signature-256");
         return Err(ApiError::unauthorized("invalid X-Hub-Signature-256"));
     }
@@ -72,40 +105,33 @@ pub(crate) async fn github_hook(
     // Allowlisted event kinds only; everything else is 202-ignored.
     if !hooks::ACCEPTED_EVENTS.contains(&event.as_str()) {
         decision(&event, None, None, "ignored", "event kind not allowlisted");
-        return Ok((
-            StatusCode::ACCEPTED,
-            Json(json!({ "outcome": "ignored", "reason": "event kind not allowlisted" })),
-        ));
+        return Ok(GithubEvent::Ignored("event kind not allowlisted"));
     }
 
-    let payload: Value = serde_json::from_slice(&body)
-        .map_err(|e| ApiError::bad_request(format!("webhook body is not valid JSON: {e}")))?;
+    let payload = Value::Object(crate::request_json::parse_json_object(body).inspect_err(
+        |_| {
+            decision(&event, None, None, "refused", "invalid webhook JSON object");
+        },
+    )?);
 
     // No cross-repo triggers: the payload's repository.full_name must match
     // the served repo's origin identity. Opening the repo and reading its
     // remote shells out to git, which is blocking work.
-    let git_root = repo_root.clone();
-    let served = tokio::task::spawn_blocking(move || served_full_name(&git_root))
-        .await
-        .map_err(|error| ApiError::internal(format!("git lookup task failed: {error}")))??
-        .ok_or_else(|| {
-            ApiError::forbidden(
-                "cannot establish the served repository's GitHub full_name (origin remote \
+    let served = served_full_name(repo_root)?.ok_or_else(|| {
+        ApiError::forbidden(
+            "cannot establish the served repository's GitHub full_name (origin remote \
                  missing or not a github.com URL); refusing webhooks closed",
-            )
-        })?;
+        )
+    })?;
     match hooks::repo_full_name_from_payload(&payload) {
         Some(claimed) if claimed.eq_ignore_ascii_case(&served) => {}
-        other => {
+        _ => {
             decision(
                 &event,
                 None,
                 None,
                 "refused",
-                &format!(
-                    "payload repository {:?} does not match served repository",
-                    other.unwrap_or_default()
-                ),
+                "payload repository does not match served repository",
             );
             return Err(ApiError::forbidden(
                 "webhook repository does not match the served repository",
@@ -117,24 +143,18 @@ pub(crate) async fn github_hook(
     // branch, label); anything else is 202-ignored.
     let Some(trigger) = hooks::parse_trigger(&event, &payload, &cfg) else {
         decision(&event, None, None, "ignored", "no trigger rule matched");
-        return Ok((
-            StatusCode::ACCEPTED,
-            Json(json!({ "outcome": "ignored", "reason": "event did not match a trigger rule" })),
-        ));
+        return Ok(GithubEvent::Ignored("event did not match a trigger rule"));
     };
 
-    // Each CI-failure draft starts a paid planner session; a burst of failing
-    // runs gets the first few and a clear refusal after that. Both the rate
-    // check and the ticket write are blocking filesystem work.
-    let blocking_root = repo_root.clone();
-    let blocking_trigger = trigger.clone();
-    let blocking_cfg = cfg.clone();
-    let draft_outcome = tokio::task::spawn_blocking(move || {
-        hooks::reserve_trigger_ticket(&blocking_root, &blocking_trigger, &blocking_cfg)
-    })
-    .await
-    .map_err(|error| ApiError::internal(format!("draft task failed: {error}")))??;
+    Ok(GithubEvent::Matched(Box::new((trigger, cfg))))
+}
 
+fn draft_github(
+    host: &crate::MissionHost,
+    trigger: Trigger,
+    cfg: HooksConfig,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let draft_outcome = hooks::reserve_trigger_ticket(host.repo_root(), &trigger, &cfg)?;
     let Some(draft_outcome) = draft_outcome else {
         decision_trigger(
             &trigger,
@@ -171,7 +191,8 @@ pub(crate) async fn github_hook(
             // review; otherwise it parks for review. Nothing starts running
             // here: a queued mission still waits for `kranz work`.
             let then_enqueue = trigger.consent.then_enqueue();
-            let mission_id = server.host.draft_async(&slug, then_enqueue).await?;
+            let claim = host.claim_draft(&slug)?;
+            let (mission_id, _task) = host.reserve_and_spawn_draft(&slug, then_enqueue, claim)?;
             decision_trigger(
                 &trigger,
                 "accepted",
@@ -190,18 +211,9 @@ pub(crate) async fn github_hook(
     }
 }
 
-/// Load the repo's `hooks` config off the blocking pool, and never let a
-/// config-load failure answer with the path the engine's error names: an
-/// UNSIGNED request must not learn the repo's filesystem layout from a
-/// malformed or operator-only `.kranz/config.json`. The status stays what it
-/// was before this boundary existed (400); the full engine error — path and
-/// all — goes to stderr for the operator running `kranz serve`.
-async fn load_hooks_config(repo_root: PathBuf) -> Result<HooksConfig, ApiError> {
-    tokio::task::spawn_blocking(move || hooks::load_hooks(&repo_root))
-        .await
-        .map_err(|error| ApiError::internal(format!("hook config task failed: {error}")))?
-        .map_err(|error| hook_config_error(&error))
-}
+/// Authentication and parsing have their own pool. Unauthenticated GitHub
+/// traffic cannot occupy lifecycle, Sentry or ordinary read slots.
+pub(crate) const MAX_GITHUB_WORK: usize = 4;
 
 /// Separate per-repository budget shared by scoped and unscoped Sentry URLs.
 /// A slow intake must leave capacity for ordinary reads and operator actions.
@@ -381,6 +393,26 @@ pub(crate) async fn sentry_hook(
 #[cfg(test)]
 #[tokio::test]
 async fn sentry_aliases_share_a_bounded_pool_separate_from_reads() {
+    check_hook_aliases("sentry", MAX_SENTRY_WORK, |context| {
+        context.sentry_work.clone()
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn github_aliases_share_a_bounded_pool_separate_from_reads() {
+    check_hook_aliases("github", MAX_GITHUB_WORK, |context| {
+        context.github_work.clone()
+    })
+    .await;
+}
+
+#[cfg(test)]
+async fn check_hook_aliases(
+    name: &str,
+    limit: usize,
+    pool: fn(&crate::RepoContext) -> crate::read_work::ReadWork,
+) {
     use axum::body::Body;
     use axum::http::Request;
     use std::time::Duration;
@@ -403,8 +435,8 @@ async fn sentry_aliases_share_a_bounded_pool_separate_from_reads() {
         false,
     );
     let mut held = Vec::new();
-    for _ in 0..MAX_SENTRY_WORK {
-        let work = context.sentry_work.clone();
+    for _ in 0..limit {
+        let work = pool(&context);
         let (started, ready) = tokio::sync::oneshot::channel();
         let (release, wait) = std::sync::mpsc::channel();
         let task = tokio::spawn(async move {
@@ -419,8 +451,8 @@ async fn sentry_aliases_share_a_bounded_pool_separate_from_reads() {
         held.push((release, task));
     }
     for uri in [
-        "/api/hooks/sentry".to_string(),
-        format!("/api/repos/{}/hooks/sentry", context.id()),
+        format!("/api/hooks/{name}"),
+        format!("/api/repos/{}/hooks/{name}", context.id()),
     ] {
         let request = Request::post(uri)
             .header("content-type", "application/json")
