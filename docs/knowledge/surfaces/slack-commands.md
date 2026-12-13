@@ -2,7 +2,7 @@
 title: Slack /kranz command surface
 owner: agent
 freshness: check-on-touch
-last_verified: 2026-12-12
+last_verified: 2026-12-13
 verified_against:
   - crates/slack/src/catalog.rs
   - crates/slack/src/inbound.rs
@@ -20,6 +20,11 @@ verified_against:
   - crates/engine/src/event_log.rs
   - 'command: cargo test -p kranz-slack'
 ---
+
+Rechecked 2026-12-13 (UTC). The CLI bridge now awaits the shared
+host's bounded workers for parked plan identity, release and ticket
+approval. The current plan must still match the reviewed identity before
+approval, and the bridge retains its existing consent checks.
 
 Rechecked 2026-12-12 (UTC) against `bridge.rs`, `dispatch.rs` and the
 hosted draft path. Slack reads check for log rollback, and a failed

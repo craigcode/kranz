@@ -35,9 +35,17 @@ it is unknown; message-based fallback applies only when the field is absent
 (older servers). Explanatory wording is not the recovery contract.
 
 Each repository shares its capacity across URL aliases. Expensive REST
-reads, writes, pull request creation, Sentry intake and live polling run
+reads, writes, pull request creation, GitHub intake, Sentry intake and live polling run
 under independent limits. Excess requests receive `503`. Live pollers
 retry when capacity returns, keeping their validated cursor.
+
+Mission and ticket mutations that take JSON objects, and signed GitHub
+events selected for processing, accept up to 2 MiB. The parser requires
+one object with unique keys at every depth. It counts up to 65,536 JSON
+values including the root and nested containers, and keeps the JSON
+decoder's recursion limit. Oversized bodies receive `413`. Malformed
+objects, duplicate fields and excessive nesting or value counts receive
+`400`. Routes with optional bodies still accept an empty request.
 
 Command assertions may include optional
 [`negativeControl`](contract-controls.md) definitions, and an optional
@@ -151,6 +159,12 @@ THAT repository's config and identity. CI-failure triggers are capped: at most `
 IS the single-writer engine (it holds the mission lock; a concurrent
 `kranz run` correctly refuses, and either side can resume what the other
 started — the event log is the source of truth).
+
+HTTP and Slack share four blocking lifecycle slots per repository.
+A request that cannot acquire a slot receives a busy error (HTTP `503`).
+Disconnecting does not release a slot while filesystem or Git work is
+still running. The separate gates for running missions and approving
+plans continue to apply.
 
 | Method/Path | Behavior |
 |---|---|

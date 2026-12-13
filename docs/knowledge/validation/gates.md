@@ -2,7 +2,7 @@
 title: Mission gates and deterministic safety nets
 owner: agent
 freshness: check-on-touch
-last_verified: 2026-12-12
+last_verified: 2026-12-13
 verified_against:
   - crates/engine/src/build_output.rs
   - crates/engine/src/config.rs
@@ -82,6 +82,12 @@ verified_against:
   - crates/engine/src/pack.rs
   - docs/pack-contract.md
 ---
+
+Rechecked 2026-12-13 (UTC). CI runs the domain lint reader against
+local Git fixtures using the binary built for knowledge refresh. The server
+tests cover the WebSocket frame, message and session limits over TCP.
+Credential isolation tests keep the same assertions with static messages.
+The workspace gate requirements are unchanged.
 
 Rechecked 2026-12-12 (UTC). A due terminal assertion needs a verdict
 from the current round. An earlier pass cannot cover skipped or failed

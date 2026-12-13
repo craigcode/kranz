@@ -2,7 +2,7 @@
 title: Mission pipeline & event-sourced core
 owner: agent
 freshness: check-on-touch
-last_verified: 2026-12-12
+last_verified: 2026-12-13
 verified_against:
   - crates/engine/src/git_ops.rs
   - crates/engine/src/contract_standard_gates.rs
@@ -56,6 +56,11 @@ verified_against:
   - crates/engine/src/build_output.rs
   - crates/engine/src/config.rs
 ---
+
+Rechecked 2026-12-13 (UTC). The host reuses the ticket consent check
+inside its bounded blocking worker. Standards waiver approval validates the
+mission path inside the write worker. Consent, approval and waiver checks
+still precede the corresponding actions.
 
 Rechecked 2026-12-12 (UTC). Signal drafts record the required signal
 and ticket in the mission history before plan approval. Hosted starts and

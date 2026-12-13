@@ -2,7 +2,7 @@
 title: Lessons — curated index
 owner: mixed
 freshness: check-on-touch
-last_verified: 2026-12-12
+last_verified: 2026-12-13
 verified_against:
   - .kranz/lessons/index.md
   - crates/engine/src/lessons.rs
@@ -10,6 +10,9 @@ verified_against:
   - AGENTS.md
   - docs/knowledge/decisions/inviolable-invariants.md
 ---
+
+Rechecked 2026-12-13 (UTC) against the invariants note's review of
+server JSON validation. The lessons and their checklist are unchanged.
 
 Rechecked 2026-12-12 (UTC) against the updated publication rule in the
 invariants note and the workspace and anti-vacuity rules in `AGENTS.md`.

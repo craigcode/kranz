@@ -1,4 +1,6 @@
 ---
+state: done
+state-note: "REST and Slack share bounded lifecycle workers. Single-worker tests cover blocked creation, cancellation, recovery and writer ownership. Socket tests cover the frame and fragmented message boundaries, 32 simultaneous sessions and admission after disconnect."
 title: Bound blocking mission lifecycle work and verify server responsiveness
 priority: 2
 schedule: once
