@@ -43,8 +43,8 @@ use windows::Win32::Foundation::{
     INVALID_HANDLE_VALUE, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows::Win32::Security::Authorization::{
-    ConvertStringSecurityDescriptorToSecurityDescriptorW, ConvertStringSidToSidW, GetSecurityInfo,
-    SetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT,
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, ConvertStringSidToSidW, SetSecurityInfo,
+    SDDL_REVISION_1, SE_FILE_OBJECT,
 };
 use windows::Win32::Security::Isolation::{
     CreateAppContainerProfile, DeleteAppContainerProfile, DeriveAppContainerSidFromAppContainerName,
@@ -54,17 +54,16 @@ use windows::Win32::Security::PROTECTED_DACL_SECURITY_INFORMATION;
 use windows::Win32::Security::{
     AclSizeInformation, AddAce, CreateWellKnownSid, DeleteAce, DeriveCapabilitySidsFromName,
     FreeSid, GetAce, GetAclInformation, GetKernelObjectSecurity, GetLengthSid,
-    GetSecurityDescriptorControl, GetSecurityDescriptorDacl, GetSecurityDescriptorLength,
-    GetTokenInformation, IsValidAcl, IsValidSid, SetKernelObjectSecurity, TokenElevation,
-    TokenIsAppContainer, WinBuiltinAnyPackageSid, WinCapabilityInternetClientSid,
-    ACCESS_ALLOWED_ACE, ACE_HEADER, ACE_REVISION, ACL, ACL_SIZE_INFORMATION, CONTAINER_INHERIT_ACE,
-    DACL_SECURITY_INFORMATION, GROUP_SECURITY_INFORMATION, INHERITED_ACE,
-    LABEL_SECURITY_INFORMATION, OBJECT_INHERIT_ACE, OWNER_SECURITY_INFORMATION,
-    PSECURITY_DESCRIPTOR, PSID, SECURITY_CAPABILITIES, SECURITY_DESCRIPTOR,
-    SECURITY_DESCRIPTOR_CONTROL, SECURITY_DESCRIPTOR_RELATIVE, SECURITY_MAX_SID_SIZE,
-    SE_DACL_AUTO_INHERITED, SE_DACL_AUTO_INHERIT_REQ, SE_DACL_DEFAULTED, SE_DACL_PRESENT,
-    SE_DACL_PROTECTED, SID, SID_AND_ATTRIBUTES, TOKEN_INFORMATION_CLASS, TOKEN_QUERY,
-    WELL_KNOWN_SID_TYPE,
+    GetSecurityDescriptorControl, GetSecurityDescriptorDacl, GetTokenInformation, IsValidAcl,
+    IsValidSid, SetKernelObjectSecurity, TokenElevation, TokenIsAppContainer,
+    WinBuiltinAnyPackageSid, WinCapabilityInternetClientSid, ACCESS_ALLOWED_ACE, ACE_HEADER,
+    ACE_REVISION, ACL, ACL_SIZE_INFORMATION, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION,
+    GROUP_SECURITY_INFORMATION, INHERITED_ACE, LABEL_SECURITY_INFORMATION, OBJECT_INHERIT_ACE,
+    OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_CAPABILITIES,
+    SECURITY_DESCRIPTOR, SECURITY_DESCRIPTOR_CONTROL, SECURITY_DESCRIPTOR_RELATIVE,
+    SECURITY_MAX_SID_SIZE, SE_DACL_AUTO_INHERITED, SE_DACL_AUTO_INHERIT_REQ, SE_DACL_DEFAULTED,
+    SE_DACL_PRESENT, SE_DACL_PROTECTED, SID, SID_AND_ATTRIBUTES, TOKEN_INFORMATION_CLASS,
+    TOKEN_QUERY, WELL_KNOWN_SID_TYPE,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, GetFileInformationByHandle, ReadFile, BY_HANDLE_FILE_INFORMATION, DELETE,
@@ -601,23 +600,23 @@ fn snapshot_dacl_handle(path: &Path, handle: OwnedHandle, pin: bool) -> Result<D
     })
 }
 
+// GetSecurityInfo can infer INHERITED_ACE from the current parent even
+// when the stored descriptor is unchanged. Read the actual bytes from the
+// pinned object so applying and cleaning up a lease never saves that view.
 fn read_handle_dacl(handle: HANDLE) -> Result<(Option<Vec<u8>>, u16)> {
+    let mut bytes = read_kernel_dacl(handle)?;
+    let descriptor = PSECURITY_DESCRIPTOR(bytes.as_mut_ptr().cast());
+    let mut present = BOOL(0);
+    let mut defaulted = BOOL(0);
     let mut acl: *mut ACL = null_mut();
-    let mut descriptor = PSECURITY_DESCRIPTOR::default();
-    win32(unsafe {
-        GetSecurityInfo(
-            handle,
-            SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION,
-            None,
-            None,
-            Some(&mut acl),
-            None,
-            Some(&mut descriptor),
-        )
-    })?;
-    let allocation = LocalAllocation(HLOCAL(descriptor.0));
-    let acl = unsafe { local_dacl(&allocation, acl) }?.map(<[u8]>::to_vec);
+    // SAFETY: the self-relative kernel descriptor lives through both
+    // calls. Check the returned ACL bounds before copying it.
+    unsafe { GetSecurityDescriptorDacl(descriptor, &mut present, &mut acl, &mut defaulted) }
+        .map_err(|error| EngineError::Backend(format!("failed to locate object DACL: {error}")))?;
+    if !present.as_bool() {
+        return Err(EngineError::Backend("object has no DACL".to_string()));
+    }
+    let acl = descriptor_dacl(&bytes, acl)?.map(<[u8]>::to_vec);
     let mut control = 0u16;
     let mut revision = 0u32;
     unsafe { GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) }.map_err(
@@ -627,26 +626,6 @@ fn read_handle_dacl(handle: HANDLE) -> Result<(Option<Vec<u8>>, u16)> {
 }
 
 const DESCRIPTOR_HEADER_SIZE: usize = std::mem::size_of::<SECURITY_DESCRIPTOR_RELATIVE>();
-
-// SAFETY: allocation must own the descriptor just returned by a successful
-// GetSecurityInfo call. Windows places the DACL in it.
-unsafe fn local_dacl(allocation: &LocalAllocation, acl: *const ACL) -> Result<Option<&[u8]>> {
-    let LocalAllocation(HLOCAL(ptr)) = *allocation;
-    let descriptor = PSECURITY_DESCRIPTOR(ptr);
-    if descriptor.0.is_null() {
-        return Err(EngineError::Backend(
-            "missing security descriptor".to_string(),
-        ));
-    }
-    let len = unsafe { GetSecurityDescriptorLength(descriptor) } as usize;
-    if !(DESCRIPTOR_HEADER_SIZE..=isize::MAX as usize).contains(&len) {
-        return Err(EngineError::Backend(
-            "invalid security descriptor length".to_string(),
-        ));
-    }
-    let bytes = unsafe { std::slice::from_raw_parts(descriptor.0.cast::<u8>(), len) };
-    descriptor_dacl(bytes, acl)
-}
 
 fn descriptor_dacl(bytes: &[u8], acl: *const ACL) -> Result<Option<&[u8]>> {
     if acl.is_null() {
@@ -974,13 +953,13 @@ fn read_kernel_dacl(handle: HANDLE) -> Result<Vec<u8>> {
         let error = unsafe { GetLastError() };
         if error != ERROR_INSUFFICIENT_BUFFER {
             return Err(EngineError::Backend(format!(
-                "failed to size \\Device\\Null security descriptor: {error:?}"
+                "failed to size object security descriptor: {error:?}"
             )));
         }
     }
     if needed == 0 {
         return Err(EngineError::Backend(
-            "\\Device\\Null returned an empty security descriptor".to_string(),
+            "object returned an empty security descriptor".to_string(),
         ));
     }
     let mut bytes = vec![0u8; needed as usize];
@@ -996,12 +975,12 @@ fn read_kernel_dacl(handle: HANDLE) -> Result<Vec<u8>> {
     }
     .map_err(|error| {
         EngineError::Backend(format!(
-            "failed to read \\Device\\Null security descriptor: {error}"
+            "failed to read object security descriptor: {error}"
         ))
     })?;
     if !(DESCRIPTOR_HEADER_SIZE..=bytes.len()).contains(&(written as usize)) {
         return Err(EngineError::Backend(
-            "\\Device\\Null returned an invalid security descriptor length".to_string(),
+            "object returned an invalid security descriptor length".to_string(),
         ));
     }
     bytes.truncate(written as usize);
@@ -1010,23 +989,9 @@ fn read_kernel_dacl(handle: HANDLE) -> Result<Vec<u8>> {
 
 fn verify_null_device_prepared() -> Result<()> {
     let handle = open_null_device(false)?;
-    let mut bytes = read_kernel_dacl(handle.0)?;
-    let descriptor = PSECURITY_DESCRIPTOR(bytes.as_mut_ptr().cast());
-    let mut present = BOOL(0);
-    let mut defaulted = BOOL(0);
-    let mut acl: *mut ACL = null_mut();
-    unsafe { GetSecurityDescriptorDacl(descriptor, &mut present, &mut acl, &mut defaulted) }
-        .map_err(|error| {
-            EngineError::Backend(format!("failed to locate \\Device\\Null DACL: {error}"))
-        })?;
-    if !present.as_bool() {
-        return Err(EngineError::Backend(
-            "\\Device\\Null has no DACL; refusing AppContainer launch".to_string(),
-        ));
-    }
-    let acl = descriptor_dacl(&bytes, acl)?;
+    let (acl, _) = read_handle_dacl(handle.0)?;
     let (any_package_present, restricted_present) =
-        exact_package_aces(acl, NULL_DEVICE_ACCESS_MASK)?;
+        exact_package_aces(acl.as_deref(), NULL_DEVICE_ACCESS_MASK)?;
     if any_package_present && restricted_present {
         return Ok(());
     }
@@ -1125,24 +1090,9 @@ fn verify_volume_root_prepared(root: &Path) -> Result<()> {
             root.display()
         ))
     })?;
-    let mut acl: *mut ACL = null_mut();
-    let mut descriptor = PSECURITY_DESCRIPTOR::default();
-    win32(unsafe {
-        GetSecurityInfo(
-            handle.0,
-            SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION,
-            None,
-            None,
-            Some(&mut acl),
-            None,
-            Some(&mut descriptor),
-        )
-    })?;
-    let allocation = LocalAllocation(HLOCAL(descriptor.0));
-    let acl = unsafe { local_dacl(&allocation, acl) }?;
+    let (acl, _) = read_handle_dacl(handle.0)?;
     let (any_package_present, restricted_present) =
-        exact_package_aces(acl, ROOT_METADATA_ACCESS_MASK)?;
+        exact_package_aces(acl.as_deref(), ROOT_METADATA_ACCESS_MASK)?;
     if any_package_present && restricted_present {
         return Ok(());
     }
@@ -5155,8 +5105,8 @@ mod tests {
                 !child.protected && !grandchild.protected,
                 "setup: control={control:#06x}"
             );
-            // Check the kernel descriptors directly as well as the decoded
-            // Win32 snapshots to distinguish a write from a reporting change.
+            // Compare the entire stored descriptor on each original handle
+            // and recheck the decoded ACL and control flags through its path.
             let descendants = [&child, &grandchild]
                 .map(|snapshot| (snapshot, read_kernel_dacl(snapshot.handle.0).unwrap()));
             let unchanged = |phase: &str| {
@@ -5171,7 +5121,7 @@ mod tests {
                         descriptor,
                         "kernel: {context}"
                     );
-                    assert_eq!(now.acl, original.acl, "Win32: {context}");
+                    assert_eq!(now.acl, original.acl, "stored ACL: {context}");
                     assert_eq!(now.protected, original.protected, "{context}");
                     assert_eq!(now.inheritance, original.inheritance, "{context}");
                 }

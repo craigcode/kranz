@@ -212,7 +212,7 @@ package ACEs ordinary redirected tools fail during startup with access denied.
 The script invokes the public
 `kranz sandbox-prepare --target <drive-root>` command using a prebuilt
 executable whose SHA-256 matches the supplied digest. The compiled path reads the root DACL with
-`GetSecurityInfo`, inserts missing entries with `AddAce`, writes the descriptor
+`GetKernelObjectSecurity`, inserts missing entries with `AddAce`, writes the descriptor
 through the same handle with `SetKernelObjectSecurity`, then verifies the
 resulting tuples. This keeps the write local to the root even when other
 entries on it are inheritable.
