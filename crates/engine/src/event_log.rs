@@ -400,8 +400,11 @@ pub struct EventLog {
     /// on-disk generation (and token, when present) still match — so a
     /// stolen-from teardown cannot wipe the stealer's lock.
     lock_token: Option<String>,
-    /// Pinned mission directory capability retained from acquisition through
-    /// every lock read/removal. Absolute paths below are display-only.
+    /// Cleanup transfers ownership to the directory rename while the
+    /// on-disk writer record stays in place.
+    unlock_on_drop: bool,
+    /// The writer pins the mission directory. Terminal cleanup switches
+    /// to a pinned parent and verifies the child identity across rename.
     mission_dir: Dir,
     file: File,
     /// Seq to assign to the next appended event.
@@ -755,6 +758,7 @@ impl EventLog {
                 lock_generation,
                 replaced_existing,
                 lock_token: process_identity_token(std::process::id() as i32),
+                unlock_on_drop: true,
                 mission_dir: mission_dir.try_clone()?,
                 file,
                 next_seq: last_seq + 1,
@@ -773,6 +777,68 @@ impl EventLog {
                 Err(e)
             }
         }
+    }
+
+    /// Remove the mission directory after the caller has checked cleanup
+    /// eligibility under this writer. Never recurse through the public name:
+    /// a new mission could already have acquired it after the rename.
+    pub fn remove_mission_dir(mut self) -> Result<()> {
+        use cap_fs_ext::MetadataExt as _;
+
+        self.flush()?;
+        let paths = MissionPaths::new(&self.repo_root, &self.mission_id);
+        if !MissionPaths::is_safe_id(&self.mission_id) || self.events_path != paths.events_file() {
+            return Err(EngineError::InvalidState(
+                "inconsistent cleanup path".into(),
+            ));
+        }
+        let (parent, leaf) = crate::paths::open_parent_nofollow(&paths.mission_dir())?;
+        #[cfg(unix)]
+        let steal = StealGuard::acquire(&self.mission_dir, "events.jsonl.lock")?;
+        #[cfg(windows)]
+        let steal = windows_process::StealGuard::acquire(&self.lock_path)?;
+
+        let original = self.mission_dir.dir_metadata()?;
+        let generation = self.lock_generation;
+        let writer_identity = self.lock_token.clone();
+        let id = self.mission_id.clone();
+        let verify = |name: &str| -> Result<Dir> {
+            let dir = crate::paths::open_real_subdir(
+                &parent,
+                name,
+                &paths.missions_dir().join(name),
+                false,
+            )?;
+            let current = dir.dir_metadata()?;
+            let owner = read_lock_info_at(&dir, "events.jsonl.lock");
+            if (current.dev(), current.ino()) != (original.dev(), original.ino())
+                || owner.pid != Some(std::process::id() as i32)
+                || owner.generation != Some(generation)
+                || owner.token != writer_identity
+            {
+                return Err(EngineError::LockHeld(format!(
+                    "mission '{id}' changed ownership during cleanup"
+                )));
+            }
+            Ok(dir)
+        };
+        verify(&id)?;
+        let retired = format!(".deleting-{}", uuid::Uuid::new_v4());
+        // Windows directory capabilities deny delete sharing. Close both
+        // handles while the writer record and the steal guard still exclude
+        // other writers. Keep the parent pinned until removal is complete.
+        self.unlock_on_drop = false;
+        drop(self);
+        if let Err(error) = parent.rename(&leaf, &parent, &retired) {
+            verify(&id)?.remove_file("events.jsonl.lock")?;
+            return Err(error.into());
+        }
+        let dir = verify(&retired)?;
+        dir.remove_file("events.jsonl.lock")?;
+        #[cfg(any(unix, windows))]
+        drop(steal);
+        dir.remove_open_dir_all()?;
+        Ok(())
     }
 
     /// Mission id this log was acquired for.
@@ -1256,6 +1322,9 @@ impl EventLog {
 
 impl Drop for EventLog {
     fn drop(&mut self) {
+        if !self.unlock_on_drop {
+            return; // flushed and handed off to remove_mission_dir
+        }
         if let Err(e) = self.flush() {
             tracing::warn!(
                 error = %e,
@@ -2316,6 +2385,59 @@ mod tests {
         let err = EventLog::acquire(&paths, "m-1", Duration::ZERO, LockForce::No).unwrap_err();
         assert!(err.to_string().contains("refusing"), "{err}");
         assert_eq!(std::fs::read(&target).unwrap(), b"");
+    }
+
+    #[test]
+    fn cleanup_refuses_a_replaced_writer_and_preserves_its_lock() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = MissionPaths::new(temp.path(), "m-1");
+        let log = EventLog::acquire(&paths, "m-1", Duration::ZERO, LockForce::No).unwrap();
+        let replacement = current_lock_holder_record_with_generation(log.lock_generation() + 1);
+        std::fs::write(paths.lock_file(), &replacement).unwrap();
+        assert!(matches!(
+            log.remove_mission_dir(),
+            Err(EngineError::LockHeld(_))
+        ));
+        assert_eq!(
+            std::fs::read_to_string(paths.lock_file()).unwrap(),
+            replacement
+        );
+        assert!(paths.events_file().exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_refuses_a_replaced_directory_even_with_a_copied_lock() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = MissionPaths::new(temp.path(), "m-1");
+        let log = EventLog::acquire(&paths, "m-1", Duration::ZERO, LockForce::No).unwrap();
+        let saved = paths.missions_dir().join("saved");
+        std::fs::rename(paths.mission_dir(), &saved).unwrap();
+        std::fs::create_dir(paths.mission_dir()).unwrap();
+        std::fs::copy(saved.join("events.jsonl.lock"), paths.lock_file()).unwrap();
+        assert!(matches!(
+            log.remove_mission_dir(),
+            Err(EngineError::LockHeld(_))
+        ));
+        assert!(paths.lock_file().exists());
+        assert!(saved.join("events.jsonl").exists());
+        assert!(!saved.join("events.jsonl.lock").exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cleanup_blocked_by_an_open_directory_releases_the_writer_for_retry() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = MissionPaths::new(temp.path(), "m-1");
+        let log = EventLog::acquire(&paths, "m-1", Duration::ZERO, LockForce::No).unwrap();
+        let held = paths.open_mission_dir_nofollow(false).unwrap();
+        assert!(log.remove_mission_dir().is_err());
+        assert!(!paths.lock_file().exists());
+        assert!(paths.events_file().exists());
+        drop(held);
+        let retry = EventLog::acquire(&paths, "m-1", Duration::ZERO, LockForce::No).unwrap();
+        retry.remove_mission_dir().unwrap();
+        assert!(!paths.mission_dir().exists());
     }
 
     #[cfg(unix)]

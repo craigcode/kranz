@@ -1389,15 +1389,14 @@ impl MissionHost {
                 "mission '{id}' became live — nothing was deleted"
             )));
         }
-        let _writer = EventLog::acquire(&paths, id, Duration::ZERO, LockForce::No)?;
+        let writer = EventLog::acquire(&paths, id, Duration::ZERO, LockForce::No)?;
         check_cleanable()?;
         // As `kranz clean` does: the directory is the only record tying the
         // mission's leftover worktrees to it, so the ones holding only
         // committed files are removed first. What was kept is logged.
         kranz_engine::mission_catalog::remove_worktrees_of_terminal_mission(&self.repo_root, id);
+        writer.remove_mission_dir()?;
         kranz_engine::queue::remove(&self.repo_root, id);
-        std::fs::remove_dir_all(paths.mission_dir())
-            .map_err(|e| ApiError::internal(format!("removing mission '{id}': {e}")))?;
         prune_mission_index_file(&self.repo_root, id);
         Ok(())
     }

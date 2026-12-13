@@ -60,7 +60,9 @@ verified_against:
 Rechecked 2026-12-13 (UTC). The host reuses the ticket consent check
 inside its bounded blocking worker. Standards waiver approval validates the
 mission path inside the write worker. Consent, approval and waiver checks
-still precede the corresponding actions.
+still precede the corresponding actions. Cleanup rechecks eligibility
+under the writer lock and verifies directory identity and lock ownership
+before and after renaming the directory for removal.
 
 Rechecked 2026-12-12 (UTC). Signal drafts record the required signal
 and ticket in the mission history before plan approval. Hosted starts and

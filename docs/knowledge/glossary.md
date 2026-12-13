@@ -2,7 +2,7 @@
 title: Glossary
 owner: mixed
 freshness: check-on-touch
-last_verified: 2026-12-12
+last_verified: 2026-12-13
 verified_against:
   - crates/engine/src/build_output.rs
   - crates/engine/src/git_ops.rs
@@ -32,6 +32,10 @@ verified_against:
   - crates/slack/src/format.rs
   - AGENTS.md
 ---
+
+Rechecked 2026-12-13 (UTC). Server cleanup keeps the event log's writer
+record in place while closing handles and renaming a mission directory.
+The event format and single-writer definition remain unchanged.
 
 Rechecked 2026-12-12 (UTC). The operator file selects build output
 directories and sets GitHub webhook authority. Control-inbox commands
