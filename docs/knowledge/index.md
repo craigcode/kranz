@@ -2,7 +2,7 @@
 title: Kranz knowledge vault — index
 owner: mixed
 freshness: live
-last_verified: 2026-12-12
+last_verified: 2026-12-13
 verified_against:
   - docs/scoping/repo-knowledge-store.md
   - crates/engine/src/knowledge.rs
@@ -10,6 +10,11 @@ verified_against:
   - docs/knowledge/decisions/skill-capture-boundary.md
   - .kranz/tickets/repo-knowledge-refresh-drift.md
 ---
+
+Rechecked 2026-12-13 (UTC) against `crates/engine/src/knowledge.rs` and
+`docs/knowledge/decisions/skill-capture-boundary.md` (`refresh_knowledge`
+now uses no-follow directory opens and bounded regular-file reads). The map
+and the skill capture boundary are unchanged.
 
 Rechecked 2026-12-12 (UTC) against the skill capture note's recheck of the
 positioning decision. The map and the skill capture boundary are unchanged.
