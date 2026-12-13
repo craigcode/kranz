@@ -490,6 +490,20 @@ fn commit_dirty_paths_still_stages_an_unstaged_deletion() {
     assert!(!tree.lines().any(|l| l == "doomed.txt"), "tree: {tree}");
 }
 
+// A failing redaction check must not print the very input it is protecting.
+fn assert_secret_refusal(detail: &str, secret: &str) {
+    assert!(
+        detail.contains("secret scan blocked engine commit"),
+        "missing scan context"
+    );
+    assert!(
+        detail.contains(".kranz/secret-allowlist"),
+        "missing waiver guidance"
+    );
+    assert!(detail.contains("anthropic-api-key"), "missing rule id");
+    assert!(!detail.contains(secret), "secret value leaked in refusal");
+}
+
 #[test]
 fn commit_paths_blocks_unwaived_secret_findings_before_staging() {
     if !setup() {
@@ -504,21 +518,9 @@ fn commit_paths_blocks_unwaived_secret_findings_before_staging() {
         .expect_err("secret finding must block the engine commit");
     match err {
         EngineError::Git(msg) => {
-            assert!(
-                msg.contains("secret scan blocked engine commit"),
-                "missing scan context: {msg}"
-            );
-            assert!(
-                msg.contains(".kranz/secret-allowlist"),
-                "missing waiver guidance: {msg}"
-            );
-            assert!(msg.contains("anthropic-api-key"), "missing rule id: {msg}");
-            assert!(
-                !msg.contains(secret),
-                "secret value leaked through error: {msg}"
-            );
+            assert_secret_refusal(&msg, secret);
         }
-        other => panic!("expected EngineError::Git, got: {other:?}"),
+        _ => panic!("expected EngineError::Git"),
     }
     assert_eq!(repo.head_sha().unwrap(), base, "commit must not advance");
     assert!(
@@ -544,27 +546,12 @@ fn commit_dirty_paths_surfaces_secret_scan_refusal_as_outcome() {
 
     let outcome = repo
         .commit_dirty_paths("checkpoint the leak")
-        .expect("a scan refusal is an outcome, not a git error");
+        .unwrap_or_else(|_| panic!("a scan refusal is an outcome, not a git error"));
     match outcome {
         CheckpointOutcome::RefusedBySecretScan { detail } => {
-            assert!(
-                detail.contains("secret scan blocked engine commit"),
-                "missing scan context: {detail}"
-            );
-            assert!(
-                detail.contains(".kranz/secret-allowlist"),
-                "missing waiver guidance: {detail}"
-            );
-            assert!(
-                detail.contains("anthropic-api-key"),
-                "missing rule id: {detail}"
-            );
-            assert!(
-                !detail.contains(secret),
-                "secret value leaked through the refusal detail: {detail}"
-            );
+            assert_secret_refusal(&detail, secret);
         }
-        other => panic!("expected RefusedBySecretScan, got: {other:?}"),
+        _ => panic!("expected RefusedBySecretScan"),
     }
     assert_eq!(repo.head_sha().unwrap(), base, "commit must not advance");
     assert!(
@@ -602,10 +589,10 @@ fn checkpoint_scan_judges_added_lines_not_base_content() {
     );
     let outcome = repo
         .commit_dirty_paths("checkpoint an innocent edit")
-        .expect("checkpoint ran");
+        .unwrap_or_else(|_| panic!("checkpoint failed unexpectedly"));
     match outcome {
         CheckpointOutcome::Committed(_) => {}
-        other => panic!("base-region pattern must not refuse a clean added diff, got: {other:?}"),
+        _ => panic!("base-region pattern must not refuse a clean added diff"),
     }
 
     // Case 2: an added line carries a NEW secret — refused for that line.
@@ -620,16 +607,12 @@ fn checkpoint_scan_judges_added_lines_not_base_content() {
     );
     let outcome = repo
         .commit_dirty_paths("checkpoint the added secret")
-        .expect("checkpoint ran");
+        .unwrap_or_else(|_| panic!("checkpoint failed unexpectedly"));
     match outcome {
         CheckpointOutcome::RefusedBySecretScan { detail } => {
-            assert!(detail.contains("anthropic-api-key"), "{detail}");
-            assert!(
-                !detail.contains(added_secret),
-                "secret value leaked through the refusal: {detail}"
-            );
+            assert_secret_refusal(&detail, added_secret);
         }
-        other => panic!("added-line secret must refuse, got: {other:?}"),
+        _ => panic!("added-line secret must refuse"),
     }
     assert_eq!(
         repo.head_sha().unwrap(),

@@ -2096,13 +2096,15 @@ mod tests {
 
         let env = cursor_child_env(&session_spec);
 
-        assert_eq!(
-            env.get("CURSOR_API_KEY").map(String::as_str),
-            Some("hunter2"),
+        assert!(
+            env.get("CURSOR_API_KEY").map(String::as_str) == Some("hunter2"),
             "the sanctioned auth var must be injected explicitly"
         );
         for secret in ["GH_TOKEN", "SLACK_BOT_TOKEN", "ANTHROPIC_API_KEY"] {
-            assert!(!env.contains_key(secret), "child env leaked {secret}");
+            assert!(
+                !env.contains_key(secret),
+                "child inherited a credential variable"
+            );
         }
     }
 

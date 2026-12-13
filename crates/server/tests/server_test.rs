@@ -2043,6 +2043,100 @@ async fn ws_since_ahead_of_head_gets_fresh_snapshot() {
 }
 
 #[tokio::test]
+async fn ws_enforces_frame_and_reassembled_message_limits() {
+    use tokio_tungstenite::tungstenite::protocol::frame::{
+        coding::{Data, OpCode},
+        Frame,
+    };
+    use tokio_tungstenite::tungstenite::{error::ProtocolError, Error};
+
+    let (_tmp, _root, _paths, app) = fixture();
+    let addr = spawn_server(app).await;
+    let url = format!("ws://{addr}/api/missions/{MISSION_ID}/ws");
+    for fragmented in [false, true] {
+        let mut ws = connect_allowed_ws(&url).await;
+        assert_eq!(next_frame(&mut ws).await["type"], "snapshot");
+        for size in [4096, 4097] {
+            if fragmented {
+                for (kind, len, fin) in [
+                    (Data::Binary, 2048, false),
+                    (Data::Continue, size - 2048, true),
+                ] {
+                    let frame = Frame::message(vec![0; len], OpCode::Data(kind), fin);
+                    ws.send(WsMessage::Frame(frame)).await.unwrap();
+                }
+            } else {
+                ws.send(WsMessage::Binary(vec![0; size].into()))
+                    .await
+                    .unwrap();
+            }
+            if size == 4096 {
+                // The boundary message must leave a working connection.
+                ws.send(WsMessage::Text(r#"{"type":"ping"}"#.into()))
+                    .await
+                    .unwrap();
+                assert_eq!(next_frame(&mut ws).await["type"], "pong");
+            }
+        }
+        let result = tokio::time::timeout(WAIT, ws.next())
+            .await
+            .expect("server did not reject the oversized message");
+        match result {
+            None
+            | Some(Ok(WsMessage::Close(_)))
+            | Some(Err(Error::Protocol(ProtocolError::ResetWithoutClosingHandshake))) => {}
+            Some(Err(Error::Io(err)))
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+                ) => {}
+            other => panic!(
+                "unexpected response to oversized message (fragmented={fragmented}): {other:?}"
+            ),
+        }
+    }
+}
+
+#[tokio::test]
+async fn ws_session_limit_returns_503_and_recovers_on_disconnect() {
+    use tokio_tungstenite::tungstenite::Error;
+
+    let (_tmp, _root, _paths, app) = fixture();
+    let addr = spawn_server(app).await;
+    let url = format!("ws://{addr}/api/missions/{MISSION_ID}/ws");
+    let mut sessions = Vec::new();
+    for _ in 0..32 {
+        let mut ws = connect_allowed_ws(&url).await;
+        assert_eq!(next_frame(&mut ws).await["type"], "snapshot");
+        sessions.push(ws);
+    }
+
+    let connect = || connect_async(ws_request(&url, Some("http://localhost:5173")));
+    let rejected = tokio::time::timeout(WAIT, connect()).await.unwrap();
+    assert!(
+        matches!(rejected, Err(Error::Http(response)) if response.status() == StatusCode::SERVICE_UNAVAILABLE)
+    );
+    drop(sessions.pop().unwrap());
+    // The server may not have observed the socket EOF at the next handshake.
+    let mut replacement = tokio::time::timeout(WAIT, async {
+        loop {
+            match connect().await {
+                Ok((ws, _)) => break ws,
+                Err(Error::Http(response))
+                    if response.status() == StatusCode::SERVICE_UNAVAILABLE =>
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(err) => panic!("unexpected handshake error: {err}"),
+            }
+        }
+    })
+    .await
+    .expect("disconnected session did not release its permit");
+    assert_eq!(next_frame(&mut replacement).await["type"], "snapshot");
+}
+
+#[tokio::test]
 async fn ws_rejects_missing_or_foreign_origin() {
     let (_tmp, _repo_root, _paths, app) = fixture();
     let addr = spawn_server(app).await;

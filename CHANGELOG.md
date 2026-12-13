@@ -5,6 +5,8 @@ Notable user-visible changes are documented here. This project follows
 
 ## Unreleased
 
+- The server and Slack bridge now limit concurrent blocking mission operations per repository. Busy HTTP callers receive `503`. GitHub webhook verification has its own capacity limit.
+- Mission and ticket JSON objects and accepted GitHub events reject duplicate keys and more than 65,536 values. Existing byte and nesting limits remain in force.
 - Final validation now stops if a gate changes the reviewed checkout. File moves trigger checks for both paths, and incomplete validator replies no longer count as passes.
 - Merge, explicit push and dashboard PR handoff now scan the full mission history, including intermediate commits. Use a full checkout. Push and PR handoff require the validated commit to match the mission branch.
 - Merge cleanup removes only its own temporary worktree. Inspect leftover worktrees manually after an interruption.

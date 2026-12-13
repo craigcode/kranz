@@ -6409,7 +6409,7 @@ MIT License (MIT)
 Used by:
 - time-core 0.1.9 <https://github.com/time-rs/time>
 - time-macros 0.2.32 <https://github.com/time-rs/time>
-- time 0.3.54 <https://github.com/time-rs/time>
+- time 0.3.55 <https://github.com/time-rs/time>
 
 Copyright (c) Jacob Pratt et al.
 

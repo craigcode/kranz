@@ -875,7 +875,10 @@ mod tests {
             "SSH_AUTH_SOCK",
             "GOOGLE_APPLICATION_CREDENTIALS",
         ] {
-            assert!(!env.contains_key(secret), "child env leaked {secret}");
+            assert!(
+                !env.contains_key(secret),
+                "child inherited a credential variable"
+            );
         }
         assert_eq!(
             env.get("HOME").map(String::as_str),

@@ -81,13 +81,7 @@ impl PlanningHost for HostedPlanning {
         &'a self,
         id: &'a str,
     ) -> BoxFuture<'a, anyhow::Result<Option<String>>> {
-        Box::pin(async move {
-            Ok(self
-                .0
-                .pending_plan(id)
-                .as_ref()
-                .map(kranz_engine::planning::plan_identity))
-        })
+        Box::pin(async move { self.0.pending_plan_identity(id).await.map_err(plain) })
     }
 
     fn start<'a>(&'a self, id: &'a str) -> BoxFuture<'a, anyhow::Result<()>> {
@@ -95,7 +89,7 @@ impl PlanningHost for HostedPlanning {
     }
 
     fn release<'a>(&'a self, id: &'a str) -> BoxFuture<'a, anyhow::Result<bool>> {
-        Box::pin(async move { self.0.release(id).map_err(plain) })
+        Box::pin(async move { self.0.release_on_blocking_pool(id).await.map_err(plain) })
     }
 
     fn draft<'a>(&'a self, slug: &'a str) -> BoxFuture<'a, anyhow::Result<DraftOutcome>> {
@@ -115,7 +109,8 @@ impl PlanningHost for HostedPlanning {
         // reason to silently override it from Slack.
         Box::pin(async move {
             self.0
-                .approve_ticket(slug, false, reviewed_mission)
+                .approve_ticket_on_blocking_pool(slug, false, reviewed_mission)
+                .await
                 .map(|a| a.mission_id)
                 .map_err(plain)
         })

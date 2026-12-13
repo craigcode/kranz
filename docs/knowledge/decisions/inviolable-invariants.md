@@ -2,7 +2,7 @@
 title: Inviolable invariants
 owner: agent
 freshness: check-on-touch
-last_verified: 2026-12-12
+last_verified: 2026-12-13
 verified_against:
   - crates/engine/src/build_output.rs
   - crates/engine/src/config.rs
@@ -49,6 +49,10 @@ verified_against:
   - crates/engine/src/reducer.rs
   - crates/engine/src/events.rs
 ---
+
+Rechecked 2026-12-13 (UTC). The new private `request_json` module in
+the server validates JSON object requests. Authentication, approval
+requirements and the event contract are unchanged.
 
 Rechecked 2026-12-12 (UTC) against the final checkout checks, event-log
 rollback protection and the Git publication path. Every mission must

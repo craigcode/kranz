@@ -192,7 +192,10 @@ fn sign(secret: &str, body: &str) -> String {
 }
 
 fn hook_post(event: &str, sign_with: Option<&str>, body: &Value) -> Request<Body> {
-    let text = body.to_string();
+    raw_hook_post(event, sign_with, body.to_string())
+}
+
+fn raw_hook_post(event: &str, sign_with: Option<&str>, text: String) -> Request<Body> {
     let mut builder = Request::builder()
         .method("POST")
         .uri("/api/hooks/github")
@@ -556,6 +559,45 @@ async fn ghook_queue_label_parks_for_review_unless_the_operator_enabled_auto_que
 // ---------------------------------------------------------------------------
 // Refusals (closed) and ignores
 // ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn ghook_only_parses_one_bounded_object_after_authentication() {
+    if !setup() {
+        return;
+    }
+    let (_dir, root) = init_hook_repo(Some(SECRET));
+    let app = hook_app(&root, 0);
+    let unsigned = raw_hook_post("workflow_run", None, "invalid".into());
+    assert_eq!(
+        app.clone().oneshot(unsigned).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    for body in [
+        String::new(),
+        "[]".into(),
+        r#""private-input""#.into(),
+        "{} {}".into(),
+        r#"{"repository":{"full_name":"one","full_name":"two"}}"#.into(),
+        format!(r#"{{"nested":{}0{}}}"#, "[".repeat(150), "]".repeat(150)),
+    ] {
+        let request = raw_hook_post("workflow_run", Some(SECRET), body);
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(!body_json(response)
+            .await
+            .to_string()
+            .contains("private-input"));
+    }
+    let oversized = format!("{}{{}}", " ".repeat(2 * 1024 * 1024));
+    let request = raw_hook_post("workflow_run", Some(SECRET), oversized);
+    assert_eq!(
+        app.oneshot(request).await.unwrap().status(),
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
+    assert!(trigger_tickets_in(&root).is_empty());
+    assert!(MissionPaths::list_missions(&root).is_empty());
+}
 
 #[tokio::test]
 async fn ghook_bad_signature_is_401_and_drafts_nothing() {

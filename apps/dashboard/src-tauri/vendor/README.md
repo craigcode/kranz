@@ -8,6 +8,9 @@ by the standalone desktop workspace, never by the published Kranz CLI crates.
   [gtk-rs-core #1343](https://github.com/gtk-rs/gtk-rs-core/pull/1343), merged as
   `05dff0ee696f9bcd8617cd48c4b812d046d440cb`. The C out-argument points to a
   mutable local through `&mut p`, addressing RUSTSEC-2024-0429.
+  A separate local change uses `PtrSlice::pop` in `truncate` so the slice is
+  null-terminated before each removed element's destructor runs. The optimized
+  desktop tests check prefix retention, object lifetimes and reuse.
 - `glib-macros` 0.18.5 and `gtk3-macros` 0.18.2: replace `proc-macro-error`
   with a small Kranz-maintained diagnostic adapter using existing `syn` and
   standard-library facilities. It retains diagnostic spans, converts only its

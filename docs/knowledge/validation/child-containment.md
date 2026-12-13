@@ -2,7 +2,7 @@
 title: Child containment (children are hostile by default)
 owner: human
 freshness: check-on-touch
-last_verified: 2026-12-12
+last_verified: 2026-12-13
 verified_against:
   - AGENTS.md
   - crates/engine/src/agent_env.rs
@@ -16,6 +16,11 @@ verified_against:
   - crates/engine/src/validator_snapshot.rs
   - docs/acp-containment.md
 ---
+
+Rechecked 2026-12-13 (UTC) under the human-note rule. Tests in
+`agent_env.rs` and `command_exec.rs` still check every prohibited variable
+and now use static failure messages. The child environment policy and
+containment rules in this note are unchanged.
 
 Rechecked 2026-12-12 (UTC) under the human-note rule. Gate profiles
 exclude existing macOS terminals, Compose limits container privileges and

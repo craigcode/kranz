@@ -91,20 +91,26 @@ waiver covers every occurrence of one term in one file — present and future
 two governance docs whose job is to DEFINE the boundary by naming its
 protected classes; every other mention needs its own review.
 
-## CI: trusted base, full tree
+## Trusted CI scans the full tree
 
-`.github/workflows/domain-lint.yml` mirrors `secret-scan.yml`'s trusted-base
-posture (`pull_request_target` + push to `main`, status published on the
-proposed SHA) because the self-judgment hole is identical: linter, denylist,
-and allowlist all travel with the repository, so a plain `pull_request` job
-would let a change weaken its own judge. The one difference is scope — this
-lint judges the whole tree, not a diff range — so the job checks out the
-proposed tree as inert data, overlays the TRUSTED policy files
-(`.kranz/domain-denylist.json`, `.kranz/domain-allowlist`) onto it, and runs
-the TRUSTED-built linter against it. Consequences, both deliberate:
+`.github/workflows/domain-lint.yml` runs on `pull_request_target` and pushes to
+`main`. The read-only lint job checks out the PR base or the previous main
+tip. It builds the linter there and reads both policy files from that same
+revision. A missing base or denylist fails the job. If the trusted base has
+no allowlist, there are no waivers.
 
-- a change cannot un-ban a term or waive its own leak — policy always comes
-  from the base side;
-- a LEGITIMATE policy change (new term seeded, new reviewed waiver) takes
-  effect for CI only after it lands on the base branch, exactly like the
-  secret allowlist. Land policy first, then the content that needs it.
+After the build, the job fetches the proposed commit from the public
+repository without credentials into a temporary bare repository. It verifies
+the event SHA and reads regular files with `git cat-file`. These files stay
+outside the workspace and build cache, with no executable bits or symlinks.
+The Git index keeps tracked files in scope even if the proposal changes
+`.gitignore` or adds `export-ignore` attributes. The linter never reads a
+proposed denylist or allowlist. Land policy changes before content that
+depends on them.
+
+Separate jobs publish pending and final statuses on the PR head. These jobs
+have no checkout and receive only the lint job's conclusion as a result.
+Dependabot runs still scan the proposal and skip status writes.
+
+Run `python3 scripts/test-domain-lint-workflow.py` with `kranz` on
+`PATH` to exercise the workflow reader against local Git fixtures.
