@@ -12,9 +12,8 @@
 //! agent session launch, or per resolved engine-gate posture across that
 //! posture's contract commands. The parent retains a no-follow handle for every
 //! DACL it changes and removes only that SID's ACEs when the launch/posture is
-//! reaped or aborted;
-//! removing an inheritable parent ACE also removes its inherited copies from
-//! descendants.
+//! reaped or aborted. Local grants and seals never update existing descendants.
+//! Only deliberate recursive grants and denials propagate, in both directions.
 //! An elevated host step owns the two well-known, non-inheriting drive-root
 //! metadata ACEs Windows tools require and reapplies the documented
 //! AppContainer descriptor to `\Device\Null` once per boot; the launcher
@@ -44,27 +43,28 @@ use windows::Win32::Foundation::{
     INVALID_HANDLE_VALUE, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows::Win32::Security::Authorization::{
-    ConvertStringSecurityDescriptorToSecurityDescriptorW, ConvertStringSidToSidW,
-    GetNamedSecurityInfoW, GetSecurityInfo, SetEntriesInAclW, SetNamedSecurityInfoW,
-    SetSecurityInfo, DENY_ACCESS, EXPLICIT_ACCESS_W, GRANT_ACCESS, SDDL_REVISION_1, SE_FILE_OBJECT,
-    TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, ConvertStringSidToSidW, GetSecurityInfo,
+    SetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT,
 };
 use windows::Win32::Security::Isolation::{
     CreateAppContainerProfile, DeleteAppContainerProfile, DeriveAppContainerSidFromAppContainerName,
 };
+#[cfg(test)]
+use windows::Win32::Security::PROTECTED_DACL_SECURITY_INFORMATION;
 use windows::Win32::Security::{
-    AclSizeInformation, CreateWellKnownSid, DeleteAce, DeriveCapabilitySidsFromName, FreeSid,
-    GetAce, GetAclInformation, GetKernelObjectSecurity, GetLengthSid, GetSecurityDescriptorControl,
-    GetSecurityDescriptorDacl, GetSecurityDescriptorLength, GetTokenInformation, IsValidAcl,
-    IsValidSid, SetKernelObjectSecurity, TokenElevation, TokenIsAppContainer,
-    WinBuiltinAnyPackageSid, WinCapabilityInternetClientSid, ACCESS_ALLOWED_ACE, ACE_HEADER, ACL,
-    ACL_SIZE_INFORMATION, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION,
-    GROUP_SECURITY_INFORMATION, INHERITED_ACE, LABEL_SECURITY_INFORMATION, NO_INHERITANCE,
-    OBJECT_INHERIT_ACE, OBJECT_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
-    PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_CAPABILITIES,
-    SECURITY_DESCRIPTOR_RELATIVE, SECURITY_MAX_SID_SIZE, SE_DACL_PROTECTED, SID,
-    SID_AND_ATTRIBUTES, TOKEN_INFORMATION_CLASS, TOKEN_QUERY,
-    UNPROTECTED_DACL_SECURITY_INFORMATION, WELL_KNOWN_SID_TYPE,
+    AclSizeInformation, AddAce, CreateWellKnownSid, DeleteAce, DeriveCapabilitySidsFromName,
+    FreeSid, GetAce, GetAclInformation, GetKernelObjectSecurity, GetLengthSid,
+    GetSecurityDescriptorControl, GetSecurityDescriptorDacl, GetSecurityDescriptorLength,
+    GetTokenInformation, IsValidAcl, IsValidSid, SetKernelObjectSecurity, TokenElevation,
+    TokenIsAppContainer, WinBuiltinAnyPackageSid, WinCapabilityInternetClientSid,
+    ACCESS_ALLOWED_ACE, ACE_HEADER, ACE_REVISION, ACL, ACL_SIZE_INFORMATION, CONTAINER_INHERIT_ACE,
+    DACL_SECURITY_INFORMATION, GROUP_SECURITY_INFORMATION, INHERITED_ACE,
+    LABEL_SECURITY_INFORMATION, OBJECT_INHERIT_ACE, OWNER_SECURITY_INFORMATION,
+    PSECURITY_DESCRIPTOR, PSID, SECURITY_CAPABILITIES, SECURITY_DESCRIPTOR,
+    SECURITY_DESCRIPTOR_CONTROL, SECURITY_DESCRIPTOR_RELATIVE, SECURITY_MAX_SID_SIZE,
+    SE_DACL_AUTO_INHERITED, SE_DACL_AUTO_INHERIT_REQ, SE_DACL_DEFAULTED, SE_DACL_PRESENT,
+    SE_DACL_PROTECTED, SID, SID_AND_ATTRIBUTES, TOKEN_INFORMATION_CLASS, TOKEN_QUERY,
+    WELL_KNOWN_SID_TYPE,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, GetFileInformationByHandle, ReadFile, BY_HANDLE_FILE_INFORMATION, DELETE,
@@ -81,6 +81,7 @@ use windows::Win32::System::Memory::{
     FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, PAGE_READWRITE,
 };
 use windows::Win32::System::SystemServices::{
+    ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE, SECURITY_DESCRIPTOR_REVISION,
     SE_GROUP_ENABLED, SID_MAX_SUB_AUTHORITIES, SID_REVISION,
 };
 use windows::Win32::System::Threading::{
@@ -243,12 +244,14 @@ struct DaclSnapshot {
     path: PathBuf,
     acl: Option<Vec<u8>>,
     protected: bool,
+    // Non-protection control flags are also needed when a boundary is unsealed.
+    inheritance: u16,
     handle: OwnedHandle,
 }
 
 // File handles are kernel-object references whose access rights and lifetime
 // are independent of the thread using them. The snapshot owns its handle and
-// only performs synchronous Get/SetSecurityInfo calls during lease cleanup,
+// only performs synchronous security operations during lease cleanup,
 // so moving the whole snapshot with an async session is sound. Keep the
 // narrower mutex guard non-Send: Win32 mutex ownership is thread-affine.
 unsafe impl Send for DaclSnapshot {}
@@ -576,27 +579,7 @@ fn snapshot_dacl_with_pin(path: &Path, pin: bool) -> Result<DaclSnapshot> {
 // `path` is a diagnostic label only. Cleanup must keep using the retained
 // kernel object even if an ancestor has moved since preparation.
 fn snapshot_dacl_handle(path: &Path, handle: OwnedHandle, pin: bool) -> Result<DaclSnapshot> {
-    let mut acl: *mut ACL = null_mut();
-    let mut descriptor = PSECURITY_DESCRIPTOR::default();
-    win32(unsafe {
-        GetSecurityInfo(
-            handle.0,
-            SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION,
-            None,
-            None,
-            Some(&mut acl),
-            None,
-            Some(&mut descriptor),
-        )
-    })?;
-    let allocation = LocalAllocation(HLOCAL(descriptor.0));
-    let acl = unsafe { local_dacl(&allocation, acl) }?.map(<[u8]>::to_vec);
-    let mut control = 0u16;
-    let mut revision = 0u32;
-    unsafe { GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) }.map_err(
-        |error| EngineError::Backend(format!("failed to inspect DACL protection: {error}")),
-    )?;
+    let (acl, control) = read_handle_dacl(handle.0)?;
     if pin {
         let mut info = BY_HANDLE_FILE_INFORMATION::default();
         unsafe { GetFileInformationByHandle(handle.0, &mut info) }.map_err(|error| {
@@ -613,14 +596,40 @@ fn snapshot_dacl_handle(path: &Path, handle: OwnedHandle, pin: bool) -> Result<D
         path: path.to_path_buf(),
         acl,
         protected: control & SE_DACL_PROTECTED.0 != 0,
+        inheritance: control & (SE_DACL_AUTO_INHERITED.0 | SE_DACL_DEFAULTED.0),
         handle,
     })
+}
+
+fn read_handle_dacl(handle: HANDLE) -> Result<(Option<Vec<u8>>, u16)> {
+    let mut acl: *mut ACL = null_mut();
+    let mut descriptor = PSECURITY_DESCRIPTOR::default();
+    win32(unsafe {
+        GetSecurityInfo(
+            handle,
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            None,
+            None,
+            Some(&mut acl),
+            None,
+            Some(&mut descriptor),
+        )
+    })?;
+    let allocation = LocalAllocation(HLOCAL(descriptor.0));
+    let acl = unsafe { local_dacl(&allocation, acl) }?.map(<[u8]>::to_vec);
+    let mut control = 0u16;
+    let mut revision = 0u32;
+    unsafe { GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) }.map_err(
+        |error| EngineError::Backend(format!("failed to inspect DACL protection: {error}")),
+    )?;
+    Ok((acl, control))
 }
 
 const DESCRIPTOR_HEADER_SIZE: usize = std::mem::size_of::<SECURITY_DESCRIPTOR_RELATIVE>();
 
 // SAFETY: allocation must own the descriptor just returned by a successful
-// GetSecurityInfo or GetNamedSecurityInfoW call. Windows places the DACL in it.
+// GetSecurityInfo call. Windows places the DACL in it.
 unsafe fn local_dacl(allocation: &LocalAllocation, acl: *const ACL) -> Result<Option<&[u8]>> {
     let LocalAllocation(HLOCAL(ptr)) = *allocation;
     let descriptor = PSECURITY_DESCRIPTOR(ptr);
@@ -771,40 +780,25 @@ fn validate_host_preparation_root(root: &Path) -> Result<()> {
     }
 }
 
-fn apply_named_root_metadata_ace(root: &Path, sid: &mut [u8], label: &str) -> Result<bool> {
+fn apply_named_root_metadata_ace(root: &Path, sid: &[u8], label: &str) -> Result<bool> {
     eprintln!(
         "AppContainer host preparation: inspecting {label} on {}",
         root.display()
     );
-    let root_wide = wide(root.as_os_str());
-    let mut old_acl: *mut ACL = null_mut();
-    let mut descriptor = PSECURITY_DESCRIPTOR::default();
-    win32(unsafe {
-        GetNamedSecurityInfoW(
-            PCWSTR(root_wide.as_ptr()),
-            SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION,
-            None,
-            None,
-            Some(&mut old_acl),
-            None,
-            &mut descriptor,
-        )
-    })?;
-    let allocation = LocalAllocation(HLOCAL(descriptor.0));
-    eprintln!(
-        "AppContainer host preparation: inspected {label} on {}",
-        root.display()
-    );
-    let acl = unsafe { local_dacl(&allocation, old_acl) }?;
-    match root_metadata_ace_state(acl, sid)? {
-        RootMetadataAceState::Exact => {
-            eprintln!(
-                "AppContainer host preparation: {label} is already exact on {}",
-                root.display()
-            );
-            return Ok(false);
-        }
+    // An already prepared root needs only READ_CONTROL. For a write,
+    // recheck the ACL of the exact object retained by the writable handle.
+    if root_metadata_ace_state(read_dacl_bytes(root)?.as_deref(), sid)?
+        == RootMetadataAceState::Exact
+    {
+        eprintln!(
+            "AppContainer host preparation: {label} is already exact on {}",
+            root.display()
+        );
+        return Ok(false);
+    }
+    let mut snapshot = snapshot_dacl(root)?;
+    match root_metadata_ace_state(snapshot.acl.as_deref(), sid)? {
+        RootMetadataAceState::Exact => return Ok(false),
         RootMetadataAceState::Conflicting { mask, flags } => {
             return Err(EngineError::Backend(format!(
                 "{} already has a conflicting explicit allow ACE for {label}: mask=0x{mask:08x}, flags=0x{flags:02x}; refusing to merge rights",
@@ -814,40 +808,22 @@ fn apply_named_root_metadata_ace(root: &Path, sid: &mut [u8], label: &str) -> Re
         RootMetadataAceState::Missing => {}
     }
 
-    let entry = EXPLICIT_ACCESS_W {
-        grfAccessPermissions: ROOT_METADATA_ACCESS_MASK,
-        grfAccessMode: GRANT_ACCESS,
-        grfInheritance: NO_INHERITANCE,
-        Trustee: TRUSTEE_W {
-            TrusteeForm: TRUSTEE_IS_SID,
-            TrusteeType: TRUSTEE_IS_UNKNOWN,
-            ptstrName: PWSTR(sid.as_mut_ptr().cast()),
-            ..Default::default()
-        },
-    };
-    let mut new_acl: *mut ACL = null_mut();
-    win32(unsafe { SetEntriesInAclW(Some(&[entry]), Some(old_acl), &mut new_acl) })?;
-    if new_acl.is_null() {
-        return Err(EngineError::Backend(
-            "SetEntriesInAclW returned a null drive-root DACL".to_string(),
-        ));
-    }
-    let _new_acl = LocalAllocation(HLOCAL(new_acl.cast()));
+    let acl = snapshot
+        .acl
+        .as_mut()
+        .expect("inspection rejects a null DACL");
+    insert_ace(acl, sid, ROOT_METADATA_ACCESS_MASK, AclMode::Grant, false)?;
     eprintln!(
         "AppContainer host preparation: applying {label} on {}",
         root.display()
     );
-    win32(unsafe {
-        SetNamedSecurityInfoW(
-            PCWSTR(root_wide.as_ptr()),
-            SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION,
-            None,
-            None,
-            Some(new_acl),
-            None,
-        )
-    })?;
+    let control = snapshot.inheritance
+        | if snapshot.protected {
+            SE_DACL_PROTECTED.0
+        } else {
+            0
+        };
+    set_object_dacl(snapshot.handle.0, acl, control)?;
     eprintln!(
         "AppContainer host preparation: applied {label} on {}",
         root.display()
@@ -855,10 +831,10 @@ fn apply_named_root_metadata_ace(root: &Path, sid: &mut [u8], label: &str) -> Re
     Ok(true)
 }
 
-/// Persistent, elevated host setup for one local drive root. This deliberately
-/// uses Microsoft's `GetNamedSecurityInfoW` -> `SetEntriesInAclW` ->
-/// `SetNamedSecurityInfoW` sequence rather than the managed `Set-Acl` path,
-/// which can walk the drive's descendant tree even for non-inheriting ACEs.
+/// Persistent, elevated host setup for one local drive root. SetSecurityInfo
+/// and SetNamedSecurityInfoW can propagate unrelated inheritable entries to
+/// the entire drive even when adding a non-inheriting ACE. Write only the
+/// inspected object through its retained no-follow handle.
 pub(crate) fn prepare_appcontainer_host(root: &Path) -> Result<bool> {
     validate_host_preparation_root(root)?;
     eprintln!(
@@ -880,8 +856,8 @@ pub(crate) fn prepare_appcontainer_host(root: &Path) -> Result<bool> {
         "AppContainer host preparation: mutation lock acquired for {}",
         root.display()
     );
-    let mut any_package = string_sid("S-1-15-2-1", "ALL APPLICATION PACKAGES")?;
-    let mut restricted = string_sid(
+    let any_package = string_sid("S-1-15-2-1", "ALL APPLICATION PACKAGES")?;
+    let restricted = string_sid(
         ALL_RESTRICTED_APPLICATION_PACKAGES_SID,
         "ALL RESTRICTED APPLICATION PACKAGES",
     )?;
@@ -889,14 +865,11 @@ pub(crate) fn prepare_appcontainer_host(root: &Path) -> Result<bool> {
         "AppContainer host preparation: package SIDs built for {}",
         root.display()
     );
-    let changed_any = apply_named_root_metadata_ace(
-        root,
-        &mut any_package,
-        "ALL APPLICATION PACKAGES (S-1-15-2-1)",
-    )?;
+    let changed_any =
+        apply_named_root_metadata_ace(root, &any_package, "ALL APPLICATION PACKAGES (S-1-15-2-1)")?;
     let changed_restricted = apply_named_root_metadata_ace(
         root,
-        &mut restricted,
+        &restricted,
         "ALL RESTRICTED APPLICATION PACKAGES (S-1-15-2-2)",
     )?;
     eprintln!(
@@ -948,19 +921,19 @@ pub(crate) fn prepare_appcontainer_profile_parent() -> Result<(PathBuf, bool)> {
         ));
     }
     let _guard = DaclMutationGuard::acquire()?;
-    let mut any_package = string_sid("S-1-15-2-1", "ALL APPLICATION PACKAGES")?;
-    let mut restricted = string_sid(
+    let any_package = string_sid("S-1-15-2-1", "ALL APPLICATION PACKAGES")?;
+    let restricted = string_sid(
         ALL_RESTRICTED_APPLICATION_PACKAGES_SID,
         "ALL RESTRICTED APPLICATION PACKAGES",
     )?;
     let changed_any = apply_named_root_metadata_ace(
         &parent,
-        &mut any_package,
+        &any_package,
         "ALL APPLICATION PACKAGES (S-1-15-2-1)",
     )?;
     let changed_restricted = apply_named_root_metadata_ace(
         &parent,
-        &mut restricted,
+        &restricted,
         "ALL RESTRICTED APPLICATION PACKAGES (S-1-15-2-2)",
     )?;
     verify_volume_root_prepared(&parent)?;
@@ -1222,60 +1195,83 @@ fn read_dacl_bytes(path: &Path) -> Result<Option<Vec<u8>>> {
             path.display()
         ))
     })?;
-    let mut acl: *mut ACL = null_mut();
-    let mut descriptor = PSECURITY_DESCRIPTOR::default();
-    win32(unsafe {
-        GetSecurityInfo(
-            handle.0,
-            SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION,
-            None,
-            None,
-            Some(&mut acl),
-            None,
-            Some(&mut descriptor),
-        )
-    })?;
-    let allocation = LocalAllocation(HLOCAL(descriptor.0));
-    Ok(unsafe { local_dacl(&allocation, acl) }?.map(<[u8]>::to_vec))
+    Ok(read_handle_dacl(handle.0)?.0)
 }
 
-fn remove_sid_aces(snapshot: &DaclSnapshot, sid: &[u8]) -> Result<()> {
-    let mut current_acl: *mut ACL = null_mut();
-    let mut descriptor = PSECURITY_DESCRIPTOR::default();
-    win32(unsafe {
-        GetSecurityInfo(
-            snapshot.handle.0,
-            SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION,
-            None,
-            None,
-            Some(&mut current_acl),
-            None,
-            Some(&mut descriptor),
-        )
-    })?;
-    let allocation = LocalAllocation(HLOCAL(descriptor.0));
-    let Some(current) = unsafe { local_dacl(&allocation, current_acl) }? else {
-        return Ok(());
+// SetSecurityInfo propagates the entire inheritable part of the DACL even
+// when the only change is a local ACE. The kernel setter acts on one object.
+fn set_object_dacl(handle: HANDLE, acl: &mut [u8], control: u16) -> Result<()> {
+    dacl_entries(acl)?;
+    // AUTO_INHERIT_REQ is an input qualifier for AUTO_INHERITED on this
+    // kernel API. Omitting it clears the stored flag. Never copy SELF_RELATIVE
+    // into the absolute descriptor below.
+    let mut flags = SE_DACL_PRESENT.0 | (control & (SE_DACL_PROTECTED.0 | SE_DACL_DEFAULTED.0));
+    if control & SE_DACL_AUTO_INHERITED.0 != 0 {
+        flags |= SE_DACL_AUTO_INHERITED.0 | SE_DACL_AUTO_INHERIT_REQ.0;
+    }
+    let mut descriptor = SECURITY_DESCRIPTOR {
+        Revision: SECURITY_DESCRIPTOR_REVISION as u8,
+        Control: SECURITY_DESCRIPTOR_CONTROL(flags),
+        Dacl: acl.as_mut_ptr().cast(),
+        ..Default::default()
     };
-    let mut acl = dacl_without_sid(current, sid)?;
-    let acl_ptr = acl.as_mut_ptr().cast::<ACL>();
+    // SAFETY: the validated ACL and absolute descriptor remain live through
+    // this synchronous DACL-only call. The handle pins the inspected object.
+    unsafe {
+        SetKernelObjectSecurity(
+            handle,
+            DACL_SECURITY_INFORMATION,
+            PSECURITY_DESCRIPTOR(std::ptr::from_mut(&mut descriptor).cast()),
+        )
+    }
+    .map_err(|error| EngineError::Backend(format!("failed to set object DACL: {error}")))
+}
 
+// Only use this when existing children must gain or lose this profile's ACE.
+fn propagate_dacl(handle: HANDLE, acl: &[u8]) -> Result<()> {
+    dacl_entries(acl)?;
     win32(unsafe {
         SetSecurityInfo(
-            snapshot.handle.0,
+            handle,
             SE_FILE_OBJECT,
             DACL_SECURITY_INFORMATION,
             None,
             None,
-            Some(acl_ptr),
+            Some(acl.as_ptr().cast()),
             None,
         )
     })
 }
 
-fn dacl_without_sid(current: &[u8], sid: &[u8]) -> Result<Vec<u8>> {
+fn remove_sid_aces(snapshot: &DaclSnapshot, sid: &[u8]) -> Result<()> {
+    let (current, control) = read_handle_dacl(snapshot.handle.0)?;
+    let Some(current) = current else {
+        return Ok(());
+    };
+    let (mut acl, propagate) = dacl_without_sid(&current, sid)?;
+    if acl == current {
+        return Ok(());
+    }
+    // Recover any original trailing ACL capacity only if every remaining
+    // entry still matches. Never overwrite changes from other leases or users.
+    if let Some(original) = &snapshot.acl {
+        if original.len() > acl.len()
+            && original[..2] == acl[..2]
+            && original[4..acl.len()] == acl[4..]
+        {
+            acl.clone_from(original);
+        }
+    }
+    if propagate {
+        propagate_dacl(snapshot.handle.0, &acl)
+    } else {
+        set_object_dacl(snapshot.handle.0, &mut acl, control)
+    }
+}
+
+fn dacl_without_sid(current: &[u8], sid: &[u8]) -> Result<(Vec<u8>, bool)> {
+    let mut propagate = false;
+    let mut removed = false;
     let mut acl = current.to_vec();
     // Walk backwards so DeleteAce only moves bytes after the entries still
     // to inspect. Preserve all other trustees and unsupported ACE types.
@@ -1284,12 +1280,21 @@ fn dacl_without_sid(current: &[u8], sid: &[u8]) -> Result<Vec<u8>> {
             continue;
         };
         if entry.sid == sid {
+            removed = true;
+            // A local grant and a recursive grant can share the same handle.
+            // Only the latter requires retracting copies from children.
+            propagate |= entry.flags & INHERITED_ACE.0 as u8 == 0
+                && entry.flags & (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE).0 as u8 != 0;
             unsafe { DeleteAce(acl.as_mut_ptr().cast::<ACL>(), index as u32) }.map_err(
                 |error| {
                     EngineError::Backend(format!("failed to remove AppContainer DACL ACE: {error}"))
                 },
             )?;
         }
+    }
+
+    if !removed {
+        return Ok((acl, false));
     }
 
     // DeleteAce leaves capacity in the ACL buffer. Compact the advertised
@@ -1315,66 +1320,98 @@ fn dacl_without_sid(current: &[u8], sid: &[u8]) -> Result<Vec<u8>> {
     }
     acl[2..4].copy_from_slice(&compact_len.to_le_bytes());
     acl.truncate(usize::from(compact_len));
-    Ok(acl)
+    Ok((acl, propagate))
+}
+
+// Insert a separate explicit ACE instead of merging a local grant with an
+// inheritable ACE for the same trustee. AddAce preserves the existing ACE
+// bytes, including INHERITED_ACE, and their relative order.
+fn insert_ace(
+    acl: &mut Vec<u8>,
+    sid: &[u8],
+    mask: u32,
+    mode: AclMode,
+    inherit: bool,
+) -> Result<()> {
+    let entries = dacl_entries(acl)?;
+    let (kind, index) = match mode {
+        AclMode::Deny => (ACCESS_DENIED_ACE_TYPE, 0),
+        AclMode::Grant => (
+            ACCESS_ALLOWED_ACE_TYPE,
+            entries
+                .iter()
+                .position(|&(offset, _)| acl[offset + 1] & INHERITED_ACE.0 as u8 != 0)
+                .unwrap_or(entries.len()),
+        ),
+    };
+    let flags = if inherit {
+        (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE).0 as u8
+    } else {
+        0
+    };
+    let size = std::mem::offset_of!(ACCESS_ALLOWED_ACE, SidStart) + sid.len();
+    let len = u16::try_from(acl.len() + size).map_err(|_| {
+        EngineError::Backend("AppContainer DACL would exceed the Win32 ACL size limit".to_string())
+    })?;
+    let mut ace = vec![kind as u8, flags];
+    ace.extend((size as u16).to_le_bytes());
+    ace.extend(mask.to_le_bytes());
+    ace.extend(sid);
+    // The input SID was copied from a validated Win32 allocation.
+    if ordinary_ace(&ace)?.is_none_or(|entry| entry.sid != sid) {
+        return Err(EngineError::Backend(
+            "invalid AppContainer trustee SID".to_string(),
+        ));
+    }
+    acl.resize(usize::from(len), 0);
+    acl[2..4].copy_from_slice(&len.to_le_bytes());
+    // SAFETY: the validated ACL now has room for this complete ordinary ACE.
+    unsafe {
+        AddAce(
+            acl.as_mut_ptr().cast(),
+            ACE_REVISION(u32::from(acl[0])),
+            index as u32,
+            ace.as_ptr().cast(),
+            size as u32,
+        )
+    }
+    .map_err(|error| EngineError::Backend(format!("failed to insert AppContainer ACE: {error}")))
 }
 
 fn apply_acl_change(change: &AclChange, sid: PSID, handle: HANDLE) -> Result<()> {
-    apply_acl_change_security(change, sid, handle, DACL_SECURITY_INFORMATION)
+    apply_acl_change_security(change, sid, handle, false)
 }
 
 fn apply_acl_change_security(
     change: &AclChange,
     sid: PSID,
     handle: HANDLE,
-    security: OBJECT_SECURITY_INFORMATION,
+    protect: bool,
 ) -> Result<()> {
-    let mut old_acl: *mut ACL = null_mut();
-    let mut descriptor = PSECURITY_DESCRIPTOR::default();
-    win32(unsafe {
-        GetSecurityInfo(
-            handle,
-            SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION,
-            None,
-            None,
-            Some(&mut old_acl),
-            None,
-            Some(&mut descriptor),
-        )
+    let (acl, mut control) = read_handle_dacl(handle)?;
+    let mut acl = acl.ok_or_else(|| {
+        EngineError::Backend(format!(
+            "refusing to replace a null DACL on {}",
+            change.path.display()
+        ))
     })?;
-    let _descriptor = LocalAllocation(HLOCAL(descriptor.0));
-    let entry = EXPLICIT_ACCESS_W {
-        grfAccessPermissions: change.permissions,
-        grfAccessMode: match change.mode {
-            AclMode::Grant => GRANT_ACCESS,
-            AclMode::Deny => DENY_ACCESS,
-        },
-        grfInheritance: if change.inherit {
-            OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE
-        } else {
-            NO_INHERITANCE
-        },
-        Trustee: TRUSTEE_W {
-            TrusteeForm: TRUSTEE_IS_SID,
-            TrusteeType: TRUSTEE_IS_UNKNOWN,
-            ptstrName: PWSTR(sid.0.cast()),
-            ..Default::default()
-        },
-    };
-    let mut new_acl: *mut ACL = null_mut();
-    win32(unsafe { SetEntriesInAclW(Some(&[entry]), Some(old_acl), &mut new_acl) })?;
-    let _new_acl = LocalAllocation(HLOCAL(new_acl.cast()));
-    win32(unsafe {
-        SetSecurityInfo(
-            handle,
-            SE_FILE_OBJECT,
-            security,
-            None,
-            None,
-            Some(new_acl),
-            None,
-        )
-    })
+    // SAFETY: the caller retains its profile or a copied SID for this call.
+    let sid = unsafe { copy_sid(sid, "AppContainer ACL") }?;
+    insert_ace(
+        &mut acl,
+        &sid,
+        change.permissions,
+        change.mode,
+        change.inherit,
+    )?;
+    if protect {
+        control |= SE_DACL_PROTECTED.0;
+    }
+    if change.inherit {
+        propagate_dacl(handle, &acl)
+    } else {
+        set_object_dacl(handle, &mut acl, control)
+    }
 }
 
 // A non-inheriting, disposable-profile marker records the original protection
@@ -1461,8 +1498,8 @@ fn boundary_state_name(snapshot: &DaclSnapshot) -> Result<String> {
     ))
 }
 
-// SetSecurityInfo converts inherited ACEs into explicit entries when a DACL
-// is protected. Keep their original provenance across processes and lease
+// A concurrent older launcher can still protect a DACL with SetSecurityInfo,
+// converting inherited ACEs to explicit entries. Share provenance across
 // cleanup order. The pagefile-backed object lives until the last lease closes
 // its non-inheritable handle; no worker-readable filesystem sidecar is used.
 fn retain_boundary_baseline(
@@ -1600,21 +1637,32 @@ fn restore_inherited_ace_flags(current: &mut [u8], original: &[u8]) -> Result<()
     let mut matched = HashSet::new();
     for (offset, size) in original_entries {
         let old = &original[offset..offset + size];
+        let mut converted = None;
         for &(current_offset, current_size) in &current_entries {
             if current_size != size || matched.contains(&current_offset) {
                 continue;
             }
             let now = &current[current_offset..current_offset + size];
-            if old[0] == now[0]
-                && old[1] & !inherited == now[1] & !inherited
-                && old[2..] == now[2..]
-            {
+            // Kernel writes retain the inherited flag. An operator may
+            // have added a matching explicit rule before that intact ACE.
+            if old == now {
                 matched.insert(current_offset);
-                if old[1] & inherited != 0 {
-                    current[current_offset + 1] |= inherited;
-                }
+                converted = None;
                 break;
             }
+            // Older overlapping leases can strip the flag. Only fall back
+            // to an explicit copy when no exact inherited match survives.
+            if old[1] & inherited != 0
+                && old[0] == now[0]
+                && old[1] & !inherited == now[1]
+                && old[2..] == now[2..]
+            {
+                converted = Some(current_offset);
+            }
+        }
+        if let Some(current_offset) = converted {
+            matched.insert(current_offset);
+            current[current_offset + 1] |= inherited;
         }
     }
     Ok(())
@@ -1628,7 +1676,8 @@ fn prepare_acl_boundary(
 ) -> Result<()> {
     let key = comparable_path(path);
     if lease.boundary_protection.contains_key(&key) {
-        return Ok(());
+        let retained = &lease.original_dacls[lease.snapshot_indices[&key]];
+        return verify_boundary_protection(retained.handle.0, path);
     }
     // Pin the object throughout the lease in addition to excluding package
     // delete rights on both this object and its writable parent.
@@ -1671,7 +1720,7 @@ fn prepare_acl_boundary(
         },
         sid,
         handle,
-        DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+        true,
     )?;
     if allowed != 0 {
         apply_acl_change(
@@ -1684,6 +1733,19 @@ fn prepare_acl_boundary(
             sid,
             handle,
         )?;
+    }
+    verify_boundary_protection(handle, path)
+}
+
+// Fail before granting the parent recursively if the filesystem did not
+// honor the seal. Recheck through the pinned object on lease reuse as well.
+fn verify_boundary_protection(handle: HANDLE, path: &Path) -> Result<()> {
+    let (acl, control) = read_handle_dacl(handle)?;
+    if acl.is_none() || control & SE_DACL_PROTECTED.0 == 0 {
+        return Err(EngineError::Backend(format!(
+            "AppContainer boundary {} is not protected from inheritance",
+            path.display()
+        )));
     }
     Ok(())
 }
@@ -1723,17 +1785,7 @@ fn restore_boundary_inheritance(
         .expect("inspection rejects a null DACL")
         .clone();
     restore_inherited_ace_flags(&mut acl, original_acl)?;
-    win32(unsafe {
-        SetSecurityInfo(
-            snapshot.handle.0,
-            SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION,
-            None,
-            None,
-            Some(acl.as_ptr().cast::<ACL>()),
-            None,
-        )
-    })
+    set_object_dacl(snapshot.handle.0, &mut acl, current.inheritance)
 }
 
 fn env_value_ci<'a>(env: &'a HashMap<String, String>, name: &str) -> Option<&'a str> {
@@ -2106,9 +2158,8 @@ fn contained_search_path(
         })
 }
 
-/// A single ACL grant slower than this is reported by path: it means the
-/// root carries enough existing descendants that inheritance propagation,
-/// not the launch itself, is the cost.
+/// Report slow ACL operations by path. Only recursive SetSecurityInfo
+/// updates can spend this time propagating entries to existing children.
 const SLOW_ACL_GRANT: std::time::Duration = std::time::Duration::from_secs(2);
 
 const GIT_POINTER_MAX_BYTES: u64 = 4096;
@@ -2601,6 +2652,9 @@ fn acl_changes(
     let toolchain_entries = toolchain_entry_points(env);
     let mut changes = Vec::new();
     let rx = FILE_GENERIC_READ.0 | FILE_GENERIC_EXECUTE.0;
+    // Existing checkout files and explicitly approved extraWrite contents
+    // must be writable. The private session scratch starts empty or small.
+    // Never extend this recursive grant to their traversal ancestors.
     for root in &write_roots {
         changes.push(AclChange {
             path: root.clone(),
@@ -2609,6 +2663,9 @@ fn acl_changes(
             mode: AclMode::Grant,
         });
     }
+    // Existing toolchain libraries, package caches and shared Git objects
+    // require RX. These selected roots can be large. A local ACE alone only
+    // reaches future children and would break an offline build or Git read.
     for root in &read_roots {
         changes.push(AclChange {
             path: root.clone(),
@@ -2653,6 +2710,8 @@ fn acl_changes(
             });
         }
     }
+    // Protect existing authority records as well as future files. Directory
+    // traversal restrictions alone cannot prevent a direct open by name.
     for path in crate::sandbox::authority_read_deny_dirs(inputs) {
         if path.is_dir() {
             changes.push(AclChange {
@@ -2674,6 +2733,8 @@ fn acl_changes(
             });
         }
     }
+    // Kranz creates small control directories. Their queued commands need
+    // write protection even if the command predates this lease.
     for path in mission_denies.control_dirs {
         if path.is_dir() {
             changes.push(AclChange {
@@ -2701,6 +2762,8 @@ fn acl_changes(
             });
         }
     }
+    // Existing cached dependencies must remain write-denied even when the
+    // cache is large. The read grant above does not cancel ambient writes.
     for path in crate::sandbox::cargo_cache_write_deny_paths() {
         if path.exists() {
             changes.push(AclChange {
@@ -2729,6 +2792,7 @@ fn acl_changes(
             });
         }
     }
+    // Cover existing records in every engine store and sibling mission.
     for path in authority_writes.dirs {
         if path.is_dir() {
             changes.push(AclChange {
@@ -2768,6 +2832,8 @@ fn acl_changes(
             });
         }
     }
+    // Cover existing hooks and config fragments inside the selected
+    // metadata subdirectories, never the whole Git tree for this deny.
     for path in git_writes.dirs {
         if path.is_dir() {
             changes.push(AclChange {
@@ -2779,6 +2845,8 @@ fn acl_changes(
         }
     }
     for entry in crate::sandbox::validator_read_deny_entries(inputs)? {
+        // Validators must also be denied every existing file inside the
+        // selected real-checkout entries, regardless of subtree size.
         // Enumeration proved this mandatory path exists. Let ACL setup
         // report a race or access error instead of silently omitting it.
         changes.push(AclChange {
@@ -2989,18 +3057,16 @@ fn prepare_launch_for_lease(
         let started = std::time::Instant::now();
         apply_acl_change(change, sid, handle)?;
         lease.applied_changes.insert(applied_key);
-        // An inheritable ACE on a directory makes Windows propagate it to
-        // every existing descendant, so one grant costs a full tree rewrite.
-        // Name any root where that dominates the launch instead of letting a
-        // wrapped command look mysteriously slow.
+        // SetSecurityInfo can reapply unrelated inheritable entries. The
+        // kernel path for a local update never asks for that tree walk.
         let elapsed = started.elapsed();
         if elapsed >= SLOW_ACL_GRANT {
             tracing::warn!(
                 path = %change.path.display(),
                 inherit = change.inherit,
                 elapsed_ms = elapsed.as_millis(),
-                "AppContainer ACL grant propagated slowly; an inheritable ACE rewrites every \
-                 descendant of this root"
+                "slow AppContainer ACL grant; only recursive updates use SetSecurityInfo, \
+                 which can reapply all inheritable entries to existing descendants"
             );
             eprintln!(
                 "slow AppContainer ACL grant: path={} inherit={} elapsed_ms={}",
@@ -4942,6 +5008,139 @@ mod tests {
     }
 
     #[test]
+    fn boundary_cleanup_prefers_intact_inheritance_over_new_explicit_duplicates() {
+        let sid = string_sid("S-1-5-18", "SYSTEM").unwrap();
+        let explicit = (0, 0, FILE_GENERIC_READ.0, sid.as_slice());
+        let inherited = (
+            0,
+            INHERITED_ACE.0 as u8,
+            FILE_GENERIC_READ.0,
+            sid.as_slice(),
+        );
+        let original = fixture_dacl(&[inherited]);
+        let mut current = fixture_dacl(&[explicit, inherited]);
+        restore_inherited_ace_flags(&mut current, &original).unwrap();
+        assert_eq!(current, fixture_dacl(&[explicit, inherited]));
+
+        // A v1 baseline can still come from a launcher that flattened both
+        // rules when protecting the boundary.
+        let mut converted = fixture_dacl(&[explicit, explicit]);
+        restore_inherited_ace_flags(&mut converted, &current).unwrap();
+        assert_eq!(converted, current);
+    }
+
+    #[test]
+    fn local_acl_writes_preserve_inheritance_and_leave_existing_children_untouched() {
+        let _guard = DaclMutationGuard::acquire().unwrap();
+        for control in [
+            0,
+            SE_DACL_AUTO_INHERITED.0,
+            SE_DACL_PROTECTED.0,
+            SE_DACL_AUTO_INHERITED.0 | SE_DACL_PROTECTED.0,
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let dir = root.path().join("child");
+            std::fs::create_dir(&dir).unwrap();
+            let file = dir.join("existing");
+            std::fs::write(&file, "fixture").unwrap();
+            let child = snapshot_dacl(&dir).unwrap();
+            let grandchild = snapshot_dacl(&file).unwrap();
+            assert!(!child.protected && !grandchild.protected);
+            let unchanged = || {
+                for original in [&child, &grandchild] {
+                    let now = snapshot_dacl(&original.path).unwrap();
+                    assert_eq!(now.acl, original.acl);
+                    assert_eq!(now.protected, original.protected);
+                    assert_eq!(now.inheritance, original.inheritance);
+                }
+            };
+
+            // Deliberately put an inheritable sentinel on the parent *after*
+            // creating the children. Any propagation of the existing ACEs
+            // will now be observable, even though our new grant is local.
+            let sentinel = string_sid("S-1-15-2-1-2-3-4-5-6-7", "sentinel").unwrap();
+            let mut fixture = snapshot_dacl(root.path()).unwrap();
+            let acl = fixture.acl.as_mut().unwrap();
+            insert_ace(acl, &sentinel, FILE_GENERIC_READ.0, AclMode::Grant, true).unwrap();
+            set_object_dacl(fixture.handle.0, acl, control).unwrap();
+            let baseline = snapshot_dacl(root.path()).unwrap();
+            assert_eq!(baseline.protected, control & SE_DACL_PROTECTED.0 != 0);
+            assert_eq!(
+                baseline.inheritance & SE_DACL_AUTO_INHERITED.0,
+                control & SE_DACL_AUTO_INHERITED.0
+            );
+            assert_eq!(baseline.acl, fixture.acl);
+            unchanged();
+
+            let mut profile = string_sid("S-1-15-2-1-2-3-4-5-6-8", "profile").unwrap();
+            for mode in [AclMode::Grant, AclMode::Deny] {
+                apply_acl_change(
+                    &AclChange {
+                        path: root.path().to_path_buf(),
+                        permissions: FILE_GENERIC_EXECUTE.0,
+                        inherit: false,
+                        mode,
+                    },
+                    PSID(profile.as_mut_ptr().cast()),
+                    baseline.handle.0,
+                )
+                .unwrap();
+                let applied = snapshot_dacl(root.path()).unwrap();
+                assert_ne!(applied.acl, baseline.acl);
+                assert_eq!(applied.protected, baseline.protected);
+                assert_eq!(applied.inheritance, baseline.inheritance);
+                let (other, recursive) =
+                    dacl_without_sid(applied.acl.as_ref().unwrap(), &profile).unwrap();
+                assert!(!recursive);
+                assert_eq!(Some(other), baseline.acl);
+                unchanged();
+
+                remove_sid_aces(&baseline, &profile).unwrap();
+                let restored = snapshot_dacl(root.path()).unwrap();
+                assert_eq!(restored.acl, baseline.acl);
+                assert_eq!(restored.protected, baseline.protected);
+                assert_eq!(restored.inheritance, baseline.inheritance);
+                unchanged();
+            }
+
+            // Exercise the host preparation writer against an isolated
+            // directory, without touching a real drive or requiring elevation.
+            assert!(apply_named_root_metadata_ace(root.path(), &profile, "fixture").unwrap());
+            assert!(!apply_named_root_metadata_ace(root.path(), &profile, "fixture").unwrap());
+            let prepared = snapshot_dacl(root.path()).unwrap();
+            assert_eq!(prepared.protected, baseline.protected);
+            assert_eq!(prepared.inheritance, baseline.inheritance);
+            unchanged();
+
+            // Positive control: a recursive write on this same directory
+            // really does cause the stale child to inherit the sentinel.
+            let mut mixed = string_sid("S-1-15-2-1-2-3-4-5-6-9", "mixed").unwrap();
+            for inherit in [true, false] {
+                apply_acl_change(
+                    &AclChange {
+                        path: root.path().to_path_buf(),
+                        permissions: FILE_GENERIC_EXECUTE.0,
+                        inherit,
+                        mode: AclMode::Grant,
+                    },
+                    PSID(mixed.as_mut_ptr().cast()),
+                    prepared.handle.0,
+                )
+                .unwrap();
+            }
+            let inherited = snapshot_dacl(&dir).unwrap().acl.unwrap();
+            let (without_sentinel, _) = dacl_without_sid(&inherited, &sentinel).unwrap();
+            assert_ne!(without_sentinel, inherited);
+            let (without_mixed, _) = dacl_without_sid(&inherited, &mixed).unwrap();
+            assert_ne!(without_mixed, inherited);
+            // The last local grant must not suppress retraction of the
+            // same profile's earlier recursive grant.
+            remove_sid_aces(&prepared, &mixed).unwrap();
+            assert_eq!(snapshot_dacl(&dir).unwrap().acl, Some(without_mixed));
+        }
+    }
+
+    #[test]
     fn cleanup_removes_only_matching_allow_and_deny_aces() {
         let profile = string_sid("S-1-15-2-1-2-3-4-5-6-7", "profile").unwrap();
         let other = string_sid("S-1-15-2-1-2-3-4-5-6-8", "other profile").unwrap();
@@ -4960,7 +5159,7 @@ mod tests {
         let marker = ordinary_ace(&acl[offset..offset + size]).unwrap().unwrap();
         assert_eq!(boundary_marker(&marker), Some(true));
         assert_eq!(
-            dacl_without_sid(&acl, &profile).unwrap(),
+            dacl_without_sid(&acl, &profile).unwrap().0,
             fixture_dacl(&[keep])
         );
     }
@@ -5187,6 +5386,14 @@ mod tests {
                 drop(remaining);
                 for before in [&authority_before, &gitlink_before, &root_before] {
                     let after = snapshot_dacl(&before.path).unwrap();
+                    if before.path != root_before.path {
+                        assert_eq!(
+                            before.inheritance,
+                            after.inheritance,
+                            "{}",
+                            before.path.display()
+                        );
+                    }
                     if before.protected != after.protected || before.acl != after.acl {
                         eprintln!(
                             "boundary restoration mismatch: before={before:?} after={after:?}"

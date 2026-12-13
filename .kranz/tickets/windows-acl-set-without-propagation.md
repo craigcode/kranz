@@ -1,4 +1,6 @@
 ---
+state: open
+state-note: Directory-only grants, cleanup and host preparation now use single-object writes. Existing worktree, toolchain and protected paths still require recursive updates for descendant access or denial. Reducing that cost without weakening isolation remains open. Confirm field timing separately on the reporting host.
 title: Set Windows sandbox ACLs without re-propagating to every descendant
 priority: 1
 schedule: once
