@@ -1419,9 +1419,8 @@ impl GitRepo {
         self.filter_pinned_findings(allowlist_sha, findings)
     }
 
-    /// A worker can repair its local feature by adding a follow-up commit.
-    /// This is only a feedback check. Publication and merge still scan every
-    /// commit, including rejected content absent from the current tree.
+    /// Check whether a worker can still remove flagged lines from the tip.
+    /// This only guides retries. Completion always requires a clean history.
     pub(crate) fn secret_scan_feature_diff(
         &self,
         allowlist_sha: Option<&str>,

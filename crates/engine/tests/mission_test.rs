@@ -14088,11 +14088,69 @@ async fn feature_range_scan_ignores_allowlist_added_in_range() {
     );
 }
 
-/// After a refusal, a respawned worker that reworks the flagged line in a
-/// NEW commit clears the finding on the net diff — and the respawned
-/// worker's own prompt names the fingerprint and location, never the canary.
+/// A clean patch cannot hide a finding in the worker's commit message.
+/// No follow-up commit can change that message, even with retry budget left.
 #[tokio::test(flavor = "multi_thread")]
-async fn feature_range_scan_respawn_after_rewording_completes() {
+async fn feature_range_scan_refuses_worker_commit_message_before_judgement() {
+    if !setup() {
+        return;
+    }
+    let (_dir, root) = init_repo();
+
+    let mut worker = worker_commits_clean();
+    worker.commits[0] = leaked_secret_file_contents();
+    let backend = Arc::new(MockBackend::with_scripts(vec![
+        worker,
+        orch_script(vec![judgement("complete", ""), no_lesson()]),
+    ]));
+    let cfg = MissionConfig {
+        max_respawns: 1,
+        ..test_cfg()
+    };
+    let mut engine = make_engine(&backend, &root, cfg);
+    engine.approve_plan(simple_plan(1, vec![])).unwrap();
+
+    assert_eq!(
+        timeout(TEST_TIMEOUT, engine.run()).await.unwrap().unwrap(),
+        MissionStatus::Blocked
+    );
+    let feature = &engine.state().mission.milestones[0].features[0];
+    assert_eq!(feature.status, FeatureStatus::Failed);
+    assert_eq!(feature.respawns, 0);
+    let tip = GitRepo::open(&root)
+        .unwrap()
+        .branch_tip(&engine.state().mission.mission_branch)
+        .unwrap();
+    let paths = engine.paths().clone();
+    drop(engine);
+    let events = read_log(&paths);
+    let reason = events
+        .iter()
+        .find_map(|event| match &event.kind {
+            EventKind::FeatureFailed { reason, .. } => Some(reason),
+            _ => None,
+        })
+        .expect("the scan failed the feature");
+    assert!(reason.contains(&leaked_secret_fingerprint()));
+    assert!(reason.contains("anthropic-api-key"));
+    assert!(reason.contains(&format!("commit {tip}")));
+    assert!(!events.iter().any(|event| matches!(
+        event.kind,
+        EventKind::MilestoneValidating { .. } | EventKind::FeatureCompleted { .. }
+    )));
+    let raw_log = std::fs::read_to_string(paths.events_file()).unwrap();
+    assert!(!raw_log.contains(LEAKED_SECRET));
+    for spec in backend.started_specs() {
+        if let PromptMode::SingleShot(task) = &spec.prompt {
+            assert!(!task.contains(LEAKED_SECRET));
+        }
+    }
+}
+
+/// A worker can remove the live finding on respawn, but the original commit
+/// remains in history and must block the feature before judgement.
+#[tokio::test(flavor = "multi_thread")]
+async fn feature_range_scan_respawn_after_rewording_still_blocks_history() {
     if !setup() {
         return;
     }
@@ -14108,7 +14166,7 @@ async fn feature_range_scan_respawn_after_rewording_completes() {
     ]));
 
     let cfg = MissionConfig {
-        max_respawns: 1,
+        max_respawns: 2,
         ..test_cfg()
     };
     let mut engine = make_engine(&backend, &root, cfg);
@@ -14118,10 +14176,10 @@ async fn feature_range_scan_respawn_after_rewording_completes() {
         .await
         .expect("run must not hang")
         .expect("a respawn after rewording must not error the run loop");
-    assert_eq!(status, MissionStatus::Complete);
+    assert_eq!(status, MissionStatus::Blocked);
     assert_eq!(
         engine.state().mission.milestones[0].features[0].status,
-        FeatureStatus::Complete
+        FeatureStatus::Failed
     );
 
     // Local repair clears the work-in-progress finding, but the original
@@ -14129,6 +14187,10 @@ async fn feature_range_scan_respawn_after_rewording_completes() {
     let mission = &engine.state().mission;
     let git = GitRepo::open(&root).unwrap();
     let tip = git.branch_tip(&mission.mission_branch).unwrap();
+    assert_eq!(
+        git.show_file(&tip, "leak.txt").unwrap().unwrap(),
+        b"nothing secret here\n"
+    );
     assert!(git
         .secret_scan_range_refusal(mission.base_sha.as_deref().unwrap(), &tip)
         .unwrap()
