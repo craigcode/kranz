@@ -8,7 +8,13 @@ import { useKranzStore } from './store';
 export function useRouteAction(recordId?: string) {
   const repoId = useKranzStore((s) => s.repoId);
   const pending = useRef<AbortController | null>(null);
-  useLayoutEffect(() => () => pending.current?.abort(), [repoId, recordId]);
+  useLayoutEffect(
+    () => () => {
+      pending.current?.abort();
+      pending.current = null;
+    },
+    [repoId, recordId],
+  );
 
   return () => {
     const route = window.location.hash;
@@ -22,7 +28,9 @@ export function useRouteAction(recordId?: string) {
       current: () => !controller.signal.aborted && route === window.location.hash,
       finish: () => {
         window.removeEventListener('hashchange', cancel);
-        pending.current = null;
+        if (pending.current === controller) {
+          pending.current = null;
+        }
       },
     };
   };

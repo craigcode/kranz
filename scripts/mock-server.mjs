@@ -46,7 +46,7 @@
 
 import { createServer } from 'node:http';
 import { createHash } from 'node:crypto';
-import { readFileSync, existsSync } from 'node:fs';
+import { readFileSync, existsSync, statSync } from 'node:fs';
 import { extname, join, normalize } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -960,7 +960,7 @@ function serveStatic(res, pathname) {
   let rel = normalize(pathname).replace(/^([/\\]|\.\.)+/, '');
   if (rel === '' || rel === '.') rel = 'index.html';
   let file = join(DIST, rel);
-  if (!existsSync(file)) file = join(DIST, 'index.html'); // SPA fallback
+  if (!existsSync(file) || !statSync(file).isFile()) file = join(DIST, 'index.html'); // SPA fallback
   const type = MIME[extname(file)] ?? 'application/octet-stream';
   res.writeHead(200, { 'content-type': type });
   res.end(readFileSync(file));
@@ -1160,12 +1160,15 @@ function wsDecode(buf) {
     const masked = (buf[off + 1] & 0x80) !== 0;
     let p = off + 2;
     if (len === 126) {
+      if (p + 2 > buf.length) break;
       len = buf.readUInt16BE(p);
       p += 2;
     } else if (len === 127) {
+      if (p + 8 > buf.length) break;
       len = Number(buf.readBigUInt64BE(p));
       p += 8;
     }
+    if (masked && p + 4 > buf.length) break;
     const mask = masked ? buf.subarray(p, p + 4) : null;
     if (masked) p += 4;
     if (p + len > buf.length) break; // partial frame

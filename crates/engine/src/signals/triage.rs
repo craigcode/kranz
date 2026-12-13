@@ -249,8 +249,15 @@ pub fn triage_signal(
     now: Timestamp,
 ) -> Result<TriageDecision> {
     let entries = SignalLedger::read_entries(repo_root)?;
-    let window_secs = config.dedupe_window_for(&signal.source);
-    let cutoff = now - Duration::seconds(window_secs as i64);
+    // Cap the dedupe window to 365 days so a repo-controlled huge u64 never
+    // overflows i64 or panics Timestamp::sub.
+    const MAX_DEDUPE_WINDOW_SECS: u64 = 365 * 24 * 60 * 60;
+    let window_secs = config
+        .dedupe_window_for(&signal.source)
+        .min(MAX_DEDUPE_WINDOW_SECS);
+    let cutoff = now
+        .checked_sub(Duration::seconds(window_secs as i64))
+        .unwrap_or(now);
 
     // Count existing occurrences of `(source, fingerprint)` within the dedupe window.
     let prior_count: u64 = entries

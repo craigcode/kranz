@@ -393,9 +393,17 @@ fn code_phrase(code: Option<i32>) -> String {
 fn check_fixed_port_collisions(contract: &WorkspaceContract) -> Result<()> {
     for service in &contract.services {
         if let PortPolicy::Fixed(port) = service.port.policy {
-            // Compose publishes on 0.0.0.0 by default, so probe the wildcard
-            // address: it collides with any existing bind on that port.
-            if std::net::TcpListener::bind((std::net::Ipv4Addr::UNSPECIFIED, port)).is_err() {
+            // Probe both 127.0.0.1 (the Compose publish address) and 0.0.0.0
+            // (wildcard listeners on macOS/BSD don't collide with a 127.0.0.1
+            // probe alone, and vice versa).
+            let free = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port))
+                .ok()
+                .and_then(|listener| {
+                    drop(listener);
+                    std::net::TcpListener::bind((std::net::Ipv4Addr::UNSPECIFIED, port)).ok()
+                })
+                .is_some();
+            if !free {
                 return Err(EngineError::InvalidState(format!(
                     "workspace.provider \"container\": fixed port {port} for service {:?} is \
                      already bound on the host; refusing rather than silently rebinding \

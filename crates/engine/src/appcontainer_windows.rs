@@ -346,10 +346,13 @@ impl AppContainerLease {
         // Parent directories first: removing their inheritable AppContainer
         // ACEs makes Windows retract inherited copies from existing children.
         // Remove only this random profile's SID so overlapping leases compose.
-        self.original_dacls
-            .sort_by_key(|entry| entry.path.components().count());
+        // Sort an index order rather than mutating `self.original_dacls` in
+        // place so `self.snapshot_indices` stays valid if cleanup fails partway.
+        let mut order: Vec<usize> = (0..self.original_dacls.len()).collect();
+        order.sort_by_key(|&idx| self.original_dacls[idx].path.components().count());
         let mut failures = Vec::new();
-        for snapshot in &self.original_dacls {
+        for &idx in &order {
+            let snapshot = &self.original_dacls[idx];
             if let Err(error) = remove_sid_aces(snapshot, &sid) {
                 failures.push(format!("{}: {error}", snapshot.path.display()));
             }
@@ -357,7 +360,8 @@ impl AppContainerLease {
         // Restore inheritance only after this lease's grants are gone. Other
         // leases keep their own boundary marker and shared baseline pinned.
         if failures.is_empty() {
-            for snapshot in &self.original_dacls {
+            for &idx in &order {
+                let snapshot = &self.original_dacls[idx];
                 if let Some(original) = self
                     .boundary_protection
                     .get(&comparable_path(&snapshot.path))
@@ -3178,7 +3182,18 @@ fn prepare_launch_for_lease(
         rustup_toolchain: lease.rustup_toolchain.clone(),
         raw_command_tail: raw_command_tail.map(str::to_string),
     };
-    let plan_path = inputs.tmpdir.join(format!(
+    // Store the trusted LaunchPlan outside `inputs.tmpdir` (which is granted
+    // inheritable write access to the AppContainer SID) so a concurrent child
+    // under the same profile SID cannot tamper with the plan before the helper
+    // reads it.
+    let plan_dir = std::env::temp_dir().join("kranz-appcontainer-plans");
+    std::fs::create_dir_all(&plan_dir).map_err(|error| {
+        EngineError::Backend(format!(
+            "failed to create AppContainer plan directory {}: {error}",
+            plan_dir.display()
+        ))
+    })?;
+    let plan_path = plan_dir.join(format!(
         "appcontainer-plan-{}.json",
         uuid::Uuid::new_v4().simple()
     ));
@@ -4812,8 +4827,27 @@ pub fn run_internal_launcher() -> std::result::Result<u32, String> {
         .nth(2)
         .map(PathBuf::from)
         .ok_or_else(|| "AppContainer helper missing its launch-plan path".to_string())?;
-    let bytes = std::fs::read(&plan_path)
+    // Open with FILE_FLAG_OPEN_REPARSE_POINT (0x0020_0000) so a symlink or
+    // reparse point at the plan path is never followed.
+    const FILE_FLAG_OPEN_REPARSE_POINT_RAW: u32 = 0x0020_0000;
+    let mut plan_file = {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT_RAW)
+            .open(&plan_path)
+            .map_err(|error| format!("failed to open AppContainer launch plan: {error}"))?
+    };
+    let meta = plan_file
+        .metadata()
+        .map_err(|error| format!("failed to stat AppContainer launch plan: {error}"))?;
+    if !meta.is_file() || meta.file_type().is_symlink() {
+        return Err("AppContainer launch plan is not a regular file".to_string());
+    }
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut plan_file, &mut bytes)
         .map_err(|error| format!("failed to read AppContainer launch plan: {error}"))?;
+    drop(plan_file);
     // Remove before any hostile instruction runs. The child receives the plan's
     // arguments and environment, never the engine-only launch file.
     let _ = std::fs::remove_file(&plan_path);

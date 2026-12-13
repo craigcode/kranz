@@ -192,7 +192,7 @@ write_native_rigs() {
     if [ -n "${KRANZ_RIG_DIR:-}" ]; then
         printf '%s\n' "$KRANZ_RIG_DIR" > "$1"
     else
-        gc rig list --json 2>/dev/null | jq -r '.rigs[]?.path // empty' > "$1"
+        gc --city "$CITY" rig list --json 2>/dev/null | jq -r '.rigs[]?.path // empty' > "$1"
     fi
 }
 
@@ -200,13 +200,39 @@ valid_mission_id() {
     printf '%s\n' "$1" | grep -qE '^m-[0-9a-f]{6}$'
 }
 
-# A runtime file this adapter may act on: a regular file, not a link, that
-# git does not track. kranz never commits anything under .kranz/missions/, so
-# a tracked receipt or state file came with the repository, not from a
-# mission this host ran, and must not decide which bead is closed.
+valid_bead_id() {
+    printf '%s\n' "$1" | grep -qE '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$'
+}
+
+# A runtime file this adapter may act on: a regular file, not a link (nor under
+# any symlinked ancestor directory from .kranz down to the leaf), that git does
+# not track. kranz never commits anything under .kranz/missions/, so a tracked
+# receipt or state file came with the repository, not from a mission this host
+# ran, and must not decide which bead is closed.
 runtime_file() {
     # $1 = rig directory, $2 = path relative to it.
-    [ -f "$1/$2" ] && [ ! -L "$1/$2" ] || return 1
+    [ -n "$2" ] || return 1
+    case $2 in
+        /* | *..* ) return 1 ;;
+    esac
+    _rf_cur="$1"
+    _rf_rest="$2"
+    while [ -n "$_rf_rest" ]; do
+        case $_rf_rest in
+            */*)
+                _rf_part=${_rf_rest%%/*}
+                _rf_rest=${_rf_rest#*/}
+                ;;
+            *)
+                _rf_part=$_rf_rest
+                _rf_rest=""
+                ;;
+        esac
+        [ -n "$_rf_part" ] || return 1
+        _rf_cur="$_rf_cur/$_rf_part"
+        [ ! -L "$_rf_cur" ] || return 1
+    done
+    [ -f "$1/$2" ] || return 1
     if git -C "$1" ls-files --error-unmatch -- "$2" >/dev/null 2>&1; then
         return 1
     fi
@@ -238,6 +264,7 @@ native_terminal_return() {
             [ "$SCHEMA" = "1" ] || continue
             [ "$PRODUCER" = "gascity" ] || continue
             valid_mission_id "$MID" || continue
+            valid_bead_id "$ID" || continue
             [ -n "$MID" ] && [ "$MID" = "$DIR_MID" ] && [ -n "$ID" ] || continue
             STATUS=$(mission_status "$RIG_DIR" "$MID")
             case $STATUS in
@@ -262,6 +289,7 @@ native_queue_front() {
         [ -d "$RIG_DIR/.git" ] || continue
         for ENTRY in "$RIG_DIR"/.kranz/queue/*.json; do
             [ -e "$ENTRY" ] || continue
+            runtime_file "$RIG_DIR" "${ENTRY#"$RIG_DIR"/}" || break
             MID=$(jq -r '.missionId // empty' < "$ENTRY" 2>/dev/null) || MID=""
             [ -n "$MID" ] || continue
             valid_mission_id "$MID" || break
@@ -275,7 +303,7 @@ native_queue_front() {
             # worker to drain the rig. Never skip past unrelated queued work:
             # `kranz work --once` would otherwise execute that foreign front.
             [ "$SCHEMA" = "1" ] && [ "$PRODUCER" = "gascity" ] &&
-                [ "$SOURCE_MID" = "$MID" ] && [ -n "$ID" ] || break
+                [ "$SOURCE_MID" = "$MID" ] && valid_bead_id "$ID" || break
             jq -n --arg rig "$RIG_DIR" --arg missionId "$MID" --arg beadId "$ID" \
                 '{rigDir:$rig, missionId:$missionId, beadId:$beadId}'
             RESULT=$?
@@ -309,7 +337,10 @@ drain_native_one() {
                 ;;
             *)
                 echo "kranz-city-worker: bead $ID is '$STATUS'; abandoning stale native mission $MID"
-                ( cd "$RIG_DIR" && kranz abandon "$MID" --reason "Gas City bead $ID left in_progress before execution" >/dev/null 2>&1 ) || true
+                if ! ( cd "$RIG_DIR" && kranz abandon "$MID" --reason "Gas City bead $ID left in_progress before execution" >/dev/null 2>&1 ); then
+                    echo "kranz-city-worker: failed to abandon stale native mission $MID; leaving for retry" >&2
+                    return 75
+                fi
                 ( cd "$RIG_DIR" && kranz queue --remove "$MID" >/dev/null 2>&1 ) || true
                 if [ -e "$RIG_DIR/.kranz/missions/$MID/enqueue-source.json" ]; then
                     mv -f "$RIG_DIR/.kranz/missions/$MID/enqueue-source.json" \

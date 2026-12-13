@@ -719,30 +719,86 @@ pub fn scrub(text: &str) -> String {
 /// Redact every string leaf in a JSON value. Findings carry JSON-pointer-ish
 /// locations rooted at `location`.
 pub fn scrub_json_value(value: &mut serde_json::Value, location: &str) -> Vec<SecretFinding> {
-    fn walk(value: &mut serde_json::Value, path: String, findings: &mut Vec<SecretFinding>) {
+    fn walk(
+        value: &mut serde_json::Value,
+        parent_key: Option<&str>,
+        path: String,
+        findings: &mut Vec<SecretFinding>,
+    ) {
         match value {
             serde_json::Value::String(s) => {
                 let scan = scrub_with_findings(s, &path);
-                *s = scan.redacted;
+                let mut redacted = scan.redacted;
+                let had_findings = !scan.findings.is_empty();
                 findings.extend(scan.findings);
+                if !had_findings {
+                    let key_redacted = scrub_json_assignment(redacted.clone(), parent_key);
+                    if key_redacted != redacted {
+                        let synthetic = format!("{}={}", parent_key.unwrap_or("secret"), redacted);
+                        let key_scan = scrub_with_findings(&synthetic, &path);
+                        if !key_scan.findings.is_empty() {
+                            findings.extend(key_scan.findings);
+                        } else {
+                            findings.push(SecretFinding {
+                                rule_id: "json-secret-assignment".to_string(),
+                                fingerprint: secret_fingerprint(
+                                    "json-secret-assignment",
+                                    &redacted,
+                                ),
+                                location: path.clone(),
+                                start: 0,
+                                end: redacted.len(),
+                            });
+                        }
+                        redacted = key_redacted;
+                    }
+                }
+                *s = redacted;
+            }
+            serde_json::Value::Number(num) => {
+                if let Some(key) = parent_key {
+                    let raw = num.to_string();
+                    let key_redacted = scrub_json_assignment(raw.clone(), Some(key));
+                    if key_redacted != raw {
+                        findings.push(SecretFinding {
+                            rule_id: "json-secret-assignment".to_string(),
+                            fingerprint: secret_fingerprint("json-secret-assignment", &raw),
+                            location: path.clone(),
+                            start: 0,
+                            end: raw.len(),
+                        });
+                        *value = serde_json::Value::String(key_redacted);
+                    }
+                }
             }
             serde_json::Value::Array(items) => {
                 for (idx, item) in items.iter_mut().enumerate() {
-                    walk(item, format!("{path}/{idx}"), findings);
+                    walk(item, None, format!("{path}/{idx}"), findings);
                 }
             }
             serde_json::Value::Object(map) => {
+                let mut renamed: Vec<(String, String)> = Vec::new();
                 for (key, item) in map.iter_mut() {
-                    walk(item, format!("{path}/{key}"), findings);
+                    let key_path = format!("{path}/{key}");
+                    let key_scan = scrub_with_findings(key, &key_path);
+                    if !key_scan.findings.is_empty() {
+                        findings.extend(key_scan.findings);
+                        renamed.push((key.clone(), key_scan.redacted));
+                    }
+                    walk(item, Some(key.as_str()), key_path, findings);
+                }
+                for (old_key, new_key) in renamed {
+                    if let Some(val) = map.remove(&old_key) {
+                        map.insert(new_key, val);
+                    }
                 }
             }
-            serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {
-            }
+            serde_json::Value::Null | serde_json::Value::Bool(_) => {}
         }
     }
 
     let mut findings = Vec::new();
-    walk(value, location.to_string(), &mut findings);
+    walk(value, None, location.to_string(), &mut findings);
     findings
 }
 

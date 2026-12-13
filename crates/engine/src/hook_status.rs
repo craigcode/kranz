@@ -492,6 +492,52 @@ fn token_hash(token: &str) -> String {
 /// token hash. Called by the runner at spec time. Ids are validated before
 /// any path is joined; a failure here degrades to NO lane (the caller
 /// logs and leaves the spec seed unset) — never to a spawn error.
+const MAX_HOOK_STATUS_BYTES: u64 = 64 * 1024;
+
+fn open_mission_dir_cap(
+    repo_root: &Path,
+    mission_id: &str,
+    create: bool,
+) -> std::io::Result<cap_std::fs::Dir> {
+    let root = cap_std::fs::Dir::open_ambient_dir(repo_root, cap_std::ambient_authority())?;
+    let kranz_path = repo_root.join(".kranz");
+    let kranz = crate::paths::open_real_subdir(&root, ".kranz", &kranz_path, create)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
+    let status_path = kranz_path.join("hook-status");
+    let status = crate::paths::open_real_subdir(&kranz, "hook-status", &status_path, create)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
+    let mission_path = status_path.join(mission_id);
+    crate::paths::open_real_subdir(&status, mission_id, &mission_path, create)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))
+}
+
+fn atomic_write_under_cap(
+    dir: &cap_std::fs::Dir,
+    file_name: &str,
+    contents: &str,
+) -> std::io::Result<()> {
+    use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt as _};
+    use std::io::Write as _;
+    let tmp_name = format!(".{file_name}.{}.tmp", uuid::Uuid::new_v4().simple());
+    let mut opts = cap_std::fs::OpenOptions::new();
+    opts.write(true).create_new(true).follow(FollowSymlinks::No);
+    let mut file = dir.open_with(&tmp_name, &opts)?;
+    if let Err(err) = file
+        .write_all(contents.as_bytes())
+        .and_then(|()| file.sync_data())
+    {
+        drop(file);
+        let _ = dir.remove_file(&tmp_name);
+        return Err(err);
+    }
+    drop(file);
+    if let Err(err) = dir.rename(&tmp_name, dir, file_name) {
+        let _ = dir.remove_file(&tmp_name);
+        return Err(err);
+    }
+    Ok(())
+}
+
 pub fn register(
     repo_root: &Path,
     mission_id: &str,
@@ -513,13 +559,11 @@ pub fn register(
         registered_at: now,
         signal: None,
     };
-    let path = run_file(repo_root, mission_id, run_id);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
+    let dir = open_mission_dir_cap(repo_root, mission_id, true)?;
+    let file_name = format!("{run_id}.json");
     let text = serde_json::to_string_pretty(&entry).map_err(std::io::Error::other)?;
-    std::fs::write(&path, text)?;
-    Ok(path)
+    atomic_write_under_cap(&dir, &file_name, &text)?;
+    Ok(run_file(repo_root, mission_id, run_id))
 }
 
 /// Why a signal POST was rejected. The endpoint maps these to statuses
@@ -559,11 +603,19 @@ pub fn record_signal(
     {
         return Err(RecordRejection::UnsafeId);
     }
-    let path = run_file(repo_root, mission_id, run_id);
-    let text = std::fs::read_to_string(&path).map_err(|e| match e.kind() {
-        std::io::ErrorKind::NotFound => RecordRejection::UnknownRun,
-        _ => RecordRejection::RegistrationUnreadable,
-    })?;
+    let dir = open_mission_dir_cap(repo_root, mission_id, false)
+        .map_err(|_| RecordRejection::UnknownRun)?;
+    let file_name = format!("{run_id}.json");
+    let text =
+        crate::paths::read_regular_file_under(&dir, Path::new(&file_name), MAX_HOOK_STATUS_BYTES)
+            .map_err(|e| match e {
+            crate::error::EngineError::Io(ref io_err)
+                if io_err.kind() == std::io::ErrorKind::NotFound =>
+            {
+                RecordRejection::UnknownRun
+            }
+            _ => RecordRejection::RegistrationUnreadable,
+        })?;
     let mut entry: RunHookStatus =
         serde_json::from_str(&text).map_err(|_| RecordRejection::RegistrationUnreadable)?;
     use subtle::ConstantTimeEq as _;
@@ -582,11 +634,10 @@ pub fn record_signal(
             .map(|d| crate::scrub::scrub_and_truncate(d, DETAIL_MAX_CHARS)),
         received_at: now,
     });
-    let tmp = path.with_extension("json.tmp");
     let out = serde_json::to_string_pretty(&entry)
         .map_err(|_| RecordRejection::RegistrationUnreadable)?;
-    std::fs::write(&tmp, out).map_err(|_| RecordRejection::RegistrationUnreadable)?;
-    std::fs::rename(&tmp, &path).map_err(|_| RecordRejection::RegistrationUnreadable)?;
+    atomic_write_under_cap(&dir, &file_name, &out)
+        .map_err(|_| RecordRejection::RegistrationUnreadable)?;
     Ok(entry)
 }
 
@@ -610,23 +661,28 @@ pub fn read_mission_signals(repo_root: &Path, mission_id: &str) -> Vec<RunHookSt
     if !crate::paths::MissionPaths::is_safe_id(mission_id) {
         return Vec::new();
     }
-    let dir = mission_dir(repo_root, mission_id);
-    let read_dir = match std::fs::read_dir(&dir) {
-        Ok(read_dir) => read_dir,
-        Err(_) => return Vec::new(),
+    let Ok(dir) = open_mission_dir_cap(repo_root, mission_id, false) else {
+        return Vec::new();
+    };
+    let Ok(read_dir) = dir.entries() else {
+        return Vec::new();
     };
     let mut entries: Vec<RunHookStatusView> = Vec::new();
     for entry in read_dir.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("json") {
-            continue;
-        }
-        let Some(run_id) = path.file_stem().and_then(|s| s.to_str()) else {
+        let name_os = entry.file_name();
+        let Some(name) = name_os.to_str() else {
             continue;
         };
-        let parsed = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|text| serde_json::from_str::<RunHookStatus>(&text).ok());
+        let Some(run_id) = name.strip_suffix(".json") else {
+            continue;
+        };
+        if !crate::paths::MissionPaths::is_safe_id(run_id) {
+            continue;
+        }
+        let parsed =
+            crate::paths::read_regular_file_under(&dir, Path::new(name), MAX_HOOK_STATUS_BYTES)
+                .ok()
+                .and_then(|text| serde_json::from_str::<RunHookStatus>(&text).ok());
         if let Some(status) = parsed {
             entries.push(RunHookStatusView {
                 run_id: run_id.to_string(),

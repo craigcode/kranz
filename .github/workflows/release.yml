@@ -87,7 +87,7 @@ jobs:
 
       - name: Audit any configured confidentiality vocabulary in the public tree
         env:
-          KRANZ_REQUIRE_OPERATOR_MARKERS: ${{ secrets.KRANZ_PUBLIC_AUDIT_MARKERS != '' && '1' || '0' }}
+          KRANZ_REQUIRE_OPERATOR_MARKERS: '1'
           KRANZ_PUBLIC_AUDIT_MARKERS: ${{ secrets.KRANZ_PUBLIC_AUDIT_MARKERS }}
         run: scripts/audit-public-tree.sh
 
@@ -112,7 +112,7 @@ jobs:
 
       - name: Scan all reachable history for secrets and operator metadata
         env:
-          KRANZ_REQUIRE_OPERATOR_MARKERS: ${{ secrets.KRANZ_PUBLIC_AUDIT_MARKERS != '' && '1' || '0' }}
+          KRANZ_REQUIRE_OPERATOR_MARKERS: '1'
           KRANZ_PUBLIC_AUDIT_MARKERS: ${{ secrets.KRANZ_PUBLIC_AUDIT_MARKERS }}
         run: scripts/audit-public-history.sh
 
@@ -271,15 +271,14 @@ jobs:
       # guard below short-circuits and the `choco install` path is UNPROVEN.
       # It is kept as insurance against a future image dropping it, which is
       # precisely the failure that blocks an ARM64 build.
-      - name: Install clang for aws-lc-sys (Windows ARM64)
+      - name: Verify clang for aws-lc-sys (Windows ARM64)
         if: matrix.target == 'aarch64-pc-windows-msvc'
         shell: pwsh
         run: |
           if (Get-Command clang -ErrorAction SilentlyContinue) {
             "clang already present: $((Get-Command clang).Source)"
           } else {
-            choco install llvm --no-progress -y
-            "$env:ProgramFiles\LLVM\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            throw "clang is missing from the Windows ARM64 runner image; pin a checksum-verified LLVM archive instead of installing an unpinned package"
           }
 
       - name: Build kranz CLI

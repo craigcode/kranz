@@ -118,7 +118,7 @@ pub fn create_or_update_proposal(
     let mut seq = 1u32;
     loop {
         let md_path = Ticket::md_path(repo_root, &chosen_slug);
-        if !md_path.exists() {
+        if std::fs::symlink_metadata(&md_path).is_err() {
             break;
         }
         // Serialize the occurrence edit with consent and draft reservation.
@@ -138,7 +138,7 @@ pub fn create_or_update_proposal(
             && existing.is_unconsented_signal_proposal()
             && state == TicketState::New
         {
-            update_proposal_occurrences(&md_path, triage.dedupe_count)?;
+            update_proposal_occurrences(repo_root, &chosen_slug, &md_path, triage.dedupe_count)?;
             SignalLedger::append(
                 repo_root,
                 SignalRecordKind::Proposed {
@@ -187,8 +187,14 @@ pub fn create_or_update_proposal(
     })
 }
 
-fn update_proposal_occurrences(md_path: &Path, dedupe_count: u64) -> Result<()> {
-    let text = std::fs::read_to_string(md_path)?;
+fn update_proposal_occurrences(
+    repo_root: &Path,
+    slug: &str,
+    md_path: &Path,
+    dedupe_count: u64,
+) -> Result<()> {
+    let file = crate::paths::open_read_nofollow(md_path)?;
+    let text = crate::paths::read_regular_file_bounded(file, 2 * 1024 * 1024)?;
     let mut updated = String::with_capacity(text.len() + 16);
     for (idx, line) in text.split('\n').enumerate() {
         if idx > 0 {
@@ -200,7 +206,7 @@ fn update_proposal_occurrences(md_path: &Path, dedupe_count: u64) -> Result<()> 
             updated.push_str(line);
         }
     }
-    std::fs::write(md_path, updated.as_bytes())?;
+    Ticket::create_or_replace_markdown(repo_root, slug, &updated, true)?;
     Ok(())
 }
 

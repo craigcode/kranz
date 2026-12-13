@@ -12,18 +12,26 @@ use std::path::Path;
 use std::sync::Arc;
 
 const MAX_ASSET_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_STATIC_READS: usize = 8;
 
 #[derive(Clone)]
-pub(crate) struct DashboardDir(Option<Arc<Dir>>);
+pub(crate) struct DashboardDir {
+    root: Option<Arc<Dir>>,
+    work: crate::read_work::ReadWork,
+}
 
 impl DashboardDir {
     pub(crate) fn open(path: &Path) -> Self {
-        match Dir::open_ambient_dir(path, cap_std::ambient_authority()) {
-            Ok(dir) => Self(Some(Arc::new(dir))),
+        let root = match Dir::open_ambient_dir(path, cap_std::ambient_authority()) {
+            Ok(dir) => Some(Arc::new(dir)),
             Err(error) => {
                 tracing::error!(%error, "cannot open the selected dashboard directory");
-                Self(None)
+                None
             }
+        };
+        Self {
+            root,
+            work: crate::read_work::ReadWork::new(MAX_STATIC_READS),
         }
     }
 
@@ -31,7 +39,7 @@ impl DashboardDir {
         if method != Method::GET && method != Method::HEAD {
             return StatusCode::METHOD_NOT_ALLOWED.into_response();
         }
-        let Some(root) = self.0.clone() else {
+        let Some(root) = self.root.clone() else {
             return StatusCode::NOT_FOUND.into_response();
         };
         let Ok(path) = percent_encoding::percent_decode_str(uri.path()).decode_utf8() else {
@@ -46,20 +54,22 @@ impl DashboardDir {
             return StatusCode::NOT_FOUND.into_response();
         }
         let path = if path.is_empty() { "index.html" } else { path }.to_owned();
-        let result = tokio::task::spawn_blocking(move || {
-            match read_asset(&root, &path) {
+        let result = self
+            .work
+            .run(move || match read_asset(&root, &path) {
                 Ok(bytes) => Ok((path, bytes)),
                 // SPA navigation falls back only for missing paths. A refused
                 // symlink, non-regular file, or permission error stays refused.
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    read_asset(&root, "index.html").map(|bytes| ("index.html".into(), bytes))
+                    read_asset(&root, "index.html")
+                        .map(|bytes| ("index.html".into(), bytes))
+                        .map_err(|_| crate::error::ApiError::not_found("asset not found"))
                 }
-                Err(error) => Err(error),
-            }
-        })
-        .await;
+                Err(_) => Err(crate::error::ApiError::not_found("asset not found")),
+            })
+            .await;
         match result {
-            Ok(Ok((path, bytes))) => Response::builder()
+            Ok((path, bytes)) => Response::builder()
                 .header(
                     header::CONTENT_TYPE,
                     mime_guess::from_path(path).first_or_octet_stream().as_ref(),
@@ -72,8 +82,7 @@ impl DashboardDir {
                     Body::from(bytes)
                 })
                 .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
-            Ok(Err(_)) => StatusCode::NOT_FOUND.into_response(),
-            Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+            Err(error) => error.into_response(),
         }
     }
 }

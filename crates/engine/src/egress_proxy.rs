@@ -353,6 +353,22 @@ impl EgressProxy {
                             ));
                         }
                         Err(e) => {
+                            let transient = matches!(
+                                e.kind(),
+                                std::io::ErrorKind::ConnectionAborted
+                                    | std::io::ErrorKind::ConnectionReset
+                                    | std::io::ErrorKind::ConnectionRefused
+                                    | std::io::ErrorKind::Interrupted
+                                    | std::io::ErrorKind::WouldBlock
+                            ) || matches!(e.raw_os_error(), Some(24 | 23));
+                            if transient {
+                                tracing::warn!(
+                                    error = %e,
+                                    "egress proxy transient accept error; backing off and continuing"
+                                );
+                                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                                continue;
+                            }
                             tracing::warn!(error = %e, "egress proxy accept failed; stopping accept loop");
                             break;
                         }

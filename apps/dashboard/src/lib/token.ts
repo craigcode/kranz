@@ -31,12 +31,15 @@ function takeTokenFromHash(): string | null {
   const hash = window.location.hash;
   const match = /(^#|[#&?])token=([^&]+)/.exec(hash);
   if (!match) return null;
-  const token = decodeURIComponent(match[2]);
   const stripped = hash.replace(/(^#|[#&?])token=[^&]+/, (_, sep: string) => (sep === '#' ? '#' : ''));
   const clean = stripped === '#' ? '' : stripped;
   // replaceState avoids a hashchange event (which would re-route the app).
   history.replaceState(null, '', window.location.pathname + window.location.search + clean);
-  return token;
+  try {
+    return decodeURIComponent(match[2]);
+  } catch {
+    return null;
+  }
 }
 
 function readSessionStorage(): string | null {
@@ -61,6 +64,11 @@ export function setToken(token: string): void {
  *  stale post-restart token cannot keep failing silently). */
 export function clearToken(): void {
   cached = null;
+  try {
+    delete window.__KRANZ_TOKEN__;
+  } catch {
+    window.__KRANZ_TOKEN__ = undefined;
+  }
   try {
     sessionStorage.removeItem(STORAGE_KEY);
   } catch {

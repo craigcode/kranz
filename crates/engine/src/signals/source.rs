@@ -566,7 +566,10 @@ impl SignalSource for GitHubSignalSource {
         let delivery_id = header_value(headers, "x-github-delivery")
             .map(str::to_string)
             .unwrap_or_else(|| crate::standards_waiver::sha256_hex(sig.as_bytes()));
-        replay_cache.check_and_insert(self.source_id(), &delivery_id, timestamp, now)?;
+        // Replay protection keys strictly on signed bytes (body), never an
+        // unsigned header like X-GitHub-Delivery.
+        let replay_key = crate::standards_waiver::sha256_hex(body);
+        replay_cache.check_and_insert(self.source_id(), &replay_key, timestamp, now)?;
         Ok(VerifiedDelivery {
             source: self.source_id().to_string(),
             delivery_id,
@@ -667,7 +670,10 @@ impl SignalSource for StubSignalSource {
         let delivery_id = header_value(headers, "x-signal-delivery")
             .map(str::to_string)
             .unwrap_or_else(|| crate::standards_waiver::sha256_hex(sig.as_bytes()));
-        replay_cache.check_and_insert(self.source_id(), &delivery_id, timestamp, now)?;
+        // Replay protection keys strictly on signed bytes, never an unsigned
+        // header like X-Signal-Delivery.
+        let replay_key = crate::standards_waiver::sha256_hex(&signed_msg);
+        replay_cache.check_and_insert(self.source_id(), &replay_key, timestamp, now)?;
         Ok(VerifiedDelivery {
             source: self.source_id().to_string(),
             delivery_id,
