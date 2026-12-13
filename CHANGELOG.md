@@ -5,6 +5,21 @@ Notable user-visible changes are documented here. This project follows
 
 ## Unreleased
 
+## 0.7.0 - 2026-12-12
+
+### Upgrade notes
+
+- Rust clients now use `kranz_engine::timestamp::Timestamp` for event, mission,
+  worker and workspace timestamps. Update callers that construct or match
+  `chrono::DateTime<Utc>` fields. Existing event logs, signatures and JSON
+  timestamps retain their wire format.
+- When upgrading from v0.5.0, also review the v0.6.0 notes below, including
+  the license change and token file options.
+
+### Changes
+
+- Windows sandbox preparation and session grants limited to one directory now leave existing children untouched. Recursive sandbox permissions still cover the intended trees.
+- Sequential features now check every worker commit, including its message, before judgement. Deleting a flagged line in a later commit leaves the original finding for operator review.
 - The server and Slack bridge now limit concurrent blocking mission operations per repository. Busy HTTP callers receive `503`. GitHub webhook verification has its own capacity limit.
 - Mission and ticket JSON objects and accepted GitHub events reject duplicate keys and more than 65,536 values. Existing byte and nesting limits remain in force.
 - Final validation now stops if a gate changes the reviewed checkout. File moves trigger checks for both paths, and incomplete validator replies no longer count as passes.
@@ -19,6 +34,8 @@ Notable user-visible changes are documented here. This project follows
 - Fixed: `scripts/check-actions-allowlist.py` now refuses, with a file and line error, a workflow `uses` reference it cannot read from one line, for example a block scalar, anchor, alias, tag, flow collection, explicit key, extra YAML document or non-newline line break.
 
 ## 0.6.0 - 2026-12-09
+
+These notes cover the v0.6.0 candidate. Its changes are included in v0.7.0.
 
 Upgrade notes:
 
