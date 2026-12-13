@@ -53,17 +53,17 @@ use windows::Win32::Security::Isolation::{
     CreateAppContainerProfile, DeleteAppContainerProfile, DeriveAppContainerSidFromAppContainerName,
 };
 use windows::Win32::Security::{
-    AclSizeInformation, CreateWellKnownSid, DeleteAce, DeriveCapabilitySidsFromName, EqualSid,
-    FreeSid, GetAce, GetAclInformation, GetKernelObjectSecurity, GetLengthSid,
-    GetSecurityDescriptorControl, GetSecurityDescriptorDacl, GetSidIdentifierAuthority,
-    GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, IsValidAcl,
-    SetKernelObjectSecurity, TokenElevation, TokenIsAppContainer, WinBuiltinAnyPackageSid,
-    WinCapabilityInternetClientSid, ACCESS_ALLOWED_ACE, ACCESS_DENIED_ACE, ACE_HEADER, ACL,
+    AclSizeInformation, CreateWellKnownSid, DeleteAce, DeriveCapabilitySidsFromName, FreeSid,
+    GetAce, GetAclInformation, GetKernelObjectSecurity, GetLengthSid, GetSecurityDescriptorControl,
+    GetSecurityDescriptorDacl, GetSecurityDescriptorLength, GetTokenInformation, IsValidAcl,
+    IsValidSid, SetKernelObjectSecurity, TokenElevation, TokenIsAppContainer,
+    WinBuiltinAnyPackageSid, WinCapabilityInternetClientSid, ACCESS_ALLOWED_ACE, ACE_HEADER, ACL,
     ACL_SIZE_INFORMATION, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION,
     GROUP_SECURITY_INFORMATION, INHERITED_ACE, LABEL_SECURITY_INFORMATION, NO_INHERITANCE,
     OBJECT_INHERIT_ACE, OBJECT_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
     PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_CAPABILITIES,
-    SE_DACL_PROTECTED, SID_AND_ATTRIBUTES, TOKEN_INFORMATION_CLASS, TOKEN_QUERY,
+    SECURITY_DESCRIPTOR_RELATIVE, SECURITY_MAX_SID_SIZE, SE_DACL_PROTECTED, SID,
+    SID_AND_ATTRIBUTES, TOKEN_INFORMATION_CLASS, TOKEN_QUERY,
     UNPROTECTED_DACL_SECURITY_INFORMATION, WELL_KNOWN_SID_TYPE,
 };
 use windows::Win32::Storage::FileSystem::{
@@ -80,7 +80,9 @@ use windows::Win32::System::Memory::{
     CreateFileMappingW, MapViewOfFile, OpenFileMappingW, UnmapViewOfFile, FILE_MAP_READ,
     FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, PAGE_READWRITE,
 };
-use windows::Win32::System::SystemServices::SE_GROUP_ENABLED;
+use windows::Win32::System::SystemServices::{
+    SE_GROUP_ENABLED, SID_MAX_SUB_AUTHORITIES, SID_REVISION,
+};
 use windows::Win32::System::Threading::{
     CreateMutexW, CreateProcessW, DeleteProcThreadAttributeList, GetCurrentProcess,
     GetExitCodeProcess, InitializeProcThreadAttributeList, OpenProcessToken, ReleaseMutex,
@@ -337,7 +339,7 @@ impl AppContainerLease {
         }
 
         let _guard = DaclMutationGuard::acquire()?;
-        let sid = derive_profile_sid(&self.profile_name)?;
+        let sid = derive_profile_sid(&self.profile_name)?.to_bytes()?;
         // Parent directories first: removing their inheritable AppContainer
         // ACEs makes Windows retract inherited copies from existing children.
         // Remove only this random profile's SID so overlapping leases compose.
@@ -345,7 +347,7 @@ impl AppContainerLease {
             .sort_by_key(|entry| entry.path.components().count());
         let mut failures = Vec::new();
         for snapshot in &self.original_dacls {
-            if let Err(error) = remove_sid_aces(snapshot, sid.0) {
+            if let Err(error) = remove_sid_aces(snapshot, &sid) {
                 failures.push(format!("{}: {error}", snapshot.path.display()));
             }
         }
@@ -412,6 +414,13 @@ impl Drop for AppContainerLease {
 
 struct OwnedSid(PSID);
 
+impl OwnedSid {
+    fn to_bytes(&self) -> Result<Vec<u8>> {
+        // SAFETY: the owned profile SID remains live through the copy.
+        unsafe { copy_sid(self.0, "AppContainer profile") }
+    }
+}
+
 impl Drop for OwnedSid {
     fn drop(&mut self) {
         unsafe {
@@ -435,19 +444,32 @@ struct LocalSidArray {
     count: u32,
 }
 
+impl LocalSidArray {
+    fn as_slice(&self) -> &[PSID] {
+        let count = self.count as usize;
+        if self.sids.is_null()
+            || !self.sids.is_aligned()
+            || count > isize::MAX as usize / std::mem::size_of::<PSID>()
+        {
+            return &[];
+        }
+        // SAFETY: DeriveCapabilitySidsFromName returned this array and its
+        // element count together. The owning allocation outlives the borrow.
+        unsafe { std::slice::from_raw_parts(self.sids, count) }
+    }
+}
+
 impl Drop for LocalSidArray {
     fn drop(&mut self) {
         if self.sids.is_null() {
             return;
         }
-        unsafe {
-            for sid in std::slice::from_raw_parts(self.sids, self.count as usize) {
-                if !sid.0.is_null() {
-                    LocalFree(Some(HLOCAL(sid.0)));
-                }
+        for sid in self.as_slice() {
+            if !sid.0.is_null() {
+                unsafe { LocalFree(Some(HLOCAL(sid.0))) };
             }
-            LocalFree(Some(HLOCAL(self.sids.cast())));
         }
+        unsafe { LocalFree(Some(HLOCAL(self.sids.cast()))) };
     }
 }
 
@@ -568,7 +590,8 @@ fn snapshot_dacl_handle(path: &Path, handle: OwnedHandle, pin: bool) -> Result<D
             Some(&mut descriptor),
         )
     })?;
-    let _descriptor = LocalAllocation(HLOCAL(descriptor.0));
+    let allocation = LocalAllocation(HLOCAL(descriptor.0));
+    let acl = unsafe { local_dacl(&allocation, acl) }?.map(<[u8]>::to_vec);
     let mut control = 0u16;
     let mut revision = 0u32;
     unsafe { GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) }.map_err(
@@ -586,12 +609,6 @@ fn snapshot_dacl_handle(path: &Path, handle: OwnedHandle, pin: bool) -> Result<D
             )));
         }
     }
-    let acl = if acl.is_null() {
-        None
-    } else {
-        let len = unsafe { (*acl).AclSize as usize };
-        Some(unsafe { std::slice::from_raw_parts(acl.cast::<u8>(), len) }.to_vec())
-    };
     Ok(DaclSnapshot {
         path: path.to_path_buf(),
         acl,
@@ -600,41 +617,108 @@ fn snapshot_dacl_handle(path: &Path, handle: OwnedHandle, pin: bool) -> Result<D
     })
 }
 
-fn dacl_has_root_metadata_ace(acl: *mut ACL, sid: PSID) -> Result<bool> {
-    if acl.is_null() {
-        return Ok(false);
-    }
-    let mut info = ACL_SIZE_INFORMATION::default();
-    unsafe {
-        GetAclInformation(
-            acl,
-            (&mut info as *mut ACL_SIZE_INFORMATION).cast(),
-            std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
-            AclSizeInformation,
-        )
-    }
-    .map_err(|error| EngineError::Backend(format!("failed to inspect drive-root DACL: {error}")))?;
+const DESCRIPTOR_HEADER_SIZE: usize = std::mem::size_of::<SECURITY_DESCRIPTOR_RELATIVE>();
 
-    const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
-    for index in 0..info.AceCount {
-        let mut raw = null_mut();
-        unsafe { GetAce(acl, index, &mut raw) }.map_err(|error| {
-            EngineError::Backend(format!("failed to read drive-root DACL ACE: {error}"))
-        })?;
-        let header = unsafe { &*raw.cast::<ACE_HEADER>() };
-        if header.AceType != ACCESS_ALLOWED_ACE_TYPE || header.AceFlags != 0 {
+// SAFETY: allocation must own the descriptor just returned by a successful
+// GetSecurityInfo or GetNamedSecurityInfoW call. Windows places the DACL in it.
+unsafe fn local_dacl(allocation: &LocalAllocation, acl: *const ACL) -> Result<Option<&[u8]>> {
+    let LocalAllocation(HLOCAL(ptr)) = *allocation;
+    let descriptor = PSECURITY_DESCRIPTOR(ptr);
+    if descriptor.0.is_null() {
+        return Err(EngineError::Backend(
+            "missing security descriptor".to_string(),
+        ));
+    }
+    let len = unsafe { GetSecurityDescriptorLength(descriptor) } as usize;
+    if !(DESCRIPTOR_HEADER_SIZE..=isize::MAX as usize).contains(&len) {
+        return Err(EngineError::Backend(
+            "invalid security descriptor length".to_string(),
+        ));
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(descriptor.0.cast::<u8>(), len) };
+    descriptor_dacl(bytes, acl)
+}
+
+fn descriptor_dacl(bytes: &[u8], acl: *const ACL) -> Result<Option<&[u8]>> {
+    if acl.is_null() {
+        return Ok(None);
+    }
+    let invalid = || EngineError::Backend("DACL outside security descriptor".to_string());
+    let offset = (acl as usize)
+        .checked_sub(bytes.as_ptr() as usize)
+        .ok_or_else(invalid)?;
+    let rest = bytes.get(offset..).ok_or_else(invalid)?;
+    if offset < DESCRIPTOR_HEADER_SIZE
+        || rest.len() < std::mem::size_of::<ACL>()
+        || !acl.is_aligned()
+    {
+        return Err(invalid());
+    }
+    let len = usize::from(u16::from_le_bytes([rest[2], rest[3]]));
+    if len < std::mem::size_of::<ACL>() {
+        return Err(invalid());
+    }
+    Ok(Some(rest.get(..len).ok_or_else(invalid)?))
+}
+
+// Ordinary allow and deny ACEs share the mask/SID layout. Other ACEs have
+// different layouts and must never be treated as ordinary trustees.
+struct OrdinaryAce<'a> {
+    kind: u8,
+    flags: u8,
+    mask: u32,
+    sid: &'a [u8],
+}
+
+fn ordinary_ace(bytes: &[u8]) -> Result<Option<OrdinaryAce<'_>>> {
+    let invalid = || EngineError::Backend("invalid ordinary DACL ACE or trustee SID".to_string());
+    if bytes.len() < std::mem::size_of::<ACE_HEADER>() {
+        return Err(invalid());
+    }
+    if bytes[0] > 1 {
+        return Ok(None);
+    }
+    let sid = bytes
+        .get(std::mem::offset_of!(ACCESS_ALLOWED_ACE, SidStart)..)
+        .ok_or_else(invalid)?;
+    let header = std::mem::offset_of!(SID, SubAuthority);
+    if sid.len() < header
+        || u32::from(sid[0]) != SID_REVISION
+        || u32::from(sid[1]) > SID_MAX_SUB_AUTHORITIES
+    {
+        return Err(invalid());
+    }
+    let len = header + usize::from(sid[1]) * std::mem::size_of::<u32>();
+    let sid = sid.get(..len).ok_or_else(invalid)?;
+    Ok(Some(OrdinaryAce {
+        kind: bytes[0],
+        flags: bytes[1],
+        mask: u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
+        sid,
+    }))
+}
+
+fn exact_package_aces(acl: Option<&[u8]>, mask: u32) -> Result<(bool, bool)> {
+    let Some(acl) = acl else {
+        return Ok((false, false));
+    };
+    let any_package = well_known_sid(WinBuiltinAnyPackageSid, "ALL APPLICATION PACKAGES")?;
+    let restricted = string_sid(
+        ALL_RESTRICTED_APPLICATION_PACKAGES_SID,
+        "ALL RESTRICTED APPLICATION PACKAGES",
+    )?;
+    let mut any_package_present = false;
+    let mut restricted_present = false;
+    for (offset, size) in dacl_entries(acl)? {
+        let Some(entry) = ordinary_ace(&acl[offset..offset + size])? else {
             continue;
-        }
-        let ace = unsafe { &*raw.cast::<ACCESS_ALLOWED_ACE>() };
-        if ace.Mask != ROOT_METADATA_ACCESS_MASK {
-            continue;
-        }
-        let trustee = PSID((&ace.SidStart as *const u32).cast_mut().cast());
-        if unsafe { EqualSid(trustee, sid) }.is_ok() {
-            return Ok(true);
+        };
+        if entry.kind == 0 && entry.flags == 0 && entry.mask == mask {
+            any_package_present |= entry.sid == any_package;
+            restricted_present |= entry.sid == restricted;
         }
     }
-    Ok(false)
+    Ok((any_package_present, restricted_present))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -644,46 +728,26 @@ enum RootMetadataAceState {
     Conflicting { mask: u32, flags: u8 },
 }
 
-fn root_metadata_ace_state(acl: *mut ACL, sid: PSID) -> Result<RootMetadataAceState> {
-    if acl.is_null() {
-        return Err(EngineError::Backend(
+fn root_metadata_ace_state(acl: Option<&[u8]>, sid: &[u8]) -> Result<RootMetadataAceState> {
+    let acl = acl.ok_or_else(|| {
+        EngineError::Backend(
             "refusing AppContainer host preparation on a drive root with a null DACL".to_string(),
-        ));
-    }
-    let mut info = ACL_SIZE_INFORMATION::default();
-    unsafe {
-        GetAclInformation(
-            acl,
-            (&mut info as *mut ACL_SIZE_INFORMATION).cast(),
-            std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
-            AclSizeInformation,
         )
-    }
-    .map_err(|error| EngineError::Backend(format!("failed to inspect drive-root DACL: {error}")))?;
-
-    const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+    })?;
     let mut found_exact = false;
-    for index in 0..info.AceCount {
-        let mut raw = null_mut();
-        unsafe { GetAce(acl, index, &mut raw) }.map_err(|error| {
-            EngineError::Backend(format!("failed to read drive-root DACL ACE: {error}"))
-        })?;
-        let header = unsafe { &*raw.cast::<ACE_HEADER>() };
-        if header.AceType != ACCESS_ALLOWED_ACE_TYPE || header.AceFlags & INHERITED_ACE.0 as u8 != 0
-        {
+    for (offset, size) in dacl_entries(acl)? {
+        let Some(entry) = ordinary_ace(&acl[offset..offset + size])? else {
+            continue;
+        };
+        if entry.kind != 0 || entry.flags & INHERITED_ACE.0 as u8 != 0 || entry.sid != sid {
             continue;
         }
-        let ace = unsafe { &*raw.cast::<ACCESS_ALLOWED_ACE>() };
-        let trustee = PSID((&ace.SidStart as *const u32).cast_mut().cast());
-        if unsafe { EqualSid(trustee, sid) }.is_err() {
-            continue;
-        }
-        if ace.Mask == ROOT_METADATA_ACCESS_MASK && ace.Header.AceFlags == 0 {
+        if entry.mask == ROOT_METADATA_ACCESS_MASK && entry.flags == 0 {
             found_exact = true;
         } else {
             return Ok(RootMetadataAceState::Conflicting {
-                mask: ace.Mask,
-                flags: ace.Header.AceFlags,
+                mask: entry.mask,
+                flags: entry.flags,
             });
         }
     }
@@ -707,7 +771,7 @@ fn validate_host_preparation_root(root: &Path) -> Result<()> {
     }
 }
 
-fn apply_named_root_metadata_ace(root: &Path, sid: PSID, label: &str) -> Result<bool> {
+fn apply_named_root_metadata_ace(root: &Path, sid: &mut [u8], label: &str) -> Result<bool> {
     eprintln!(
         "AppContainer host preparation: inspecting {label} on {}",
         root.display()
@@ -727,12 +791,13 @@ fn apply_named_root_metadata_ace(root: &Path, sid: PSID, label: &str) -> Result<
             &mut descriptor,
         )
     })?;
-    let _descriptor = LocalAllocation(HLOCAL(descriptor.0));
+    let allocation = LocalAllocation(HLOCAL(descriptor.0));
     eprintln!(
         "AppContainer host preparation: inspected {label} on {}",
         root.display()
     );
-    match root_metadata_ace_state(old_acl, sid)? {
+    let acl = unsafe { local_dacl(&allocation, old_acl) }?;
+    match root_metadata_ace_state(acl, sid)? {
         RootMetadataAceState::Exact => {
             eprintln!(
                 "AppContainer host preparation: {label} is already exact on {}",
@@ -756,7 +821,7 @@ fn apply_named_root_metadata_ace(root: &Path, sid: PSID, label: &str) -> Result<
         Trustee: TRUSTEE_W {
             TrusteeForm: TRUSTEE_IS_SID,
             TrusteeType: TRUSTEE_IS_UNKNOWN,
-            ptstrName: PWSTR(sid.0.cast()),
+            ptstrName: PWSTR(sid.as_mut_ptr().cast()),
             ..Default::default()
         },
     };
@@ -826,12 +891,12 @@ pub(crate) fn prepare_appcontainer_host(root: &Path) -> Result<bool> {
     );
     let changed_any = apply_named_root_metadata_ace(
         root,
-        PSID(any_package.as_mut_ptr().cast()),
+        &mut any_package,
         "ALL APPLICATION PACKAGES (S-1-15-2-1)",
     )?;
     let changed_restricted = apply_named_root_metadata_ace(
         root,
-        PSID(restricted.as_mut_ptr().cast()),
+        &mut restricted,
         "ALL RESTRICTED APPLICATION PACKAGES (S-1-15-2-2)",
     )?;
     eprintln!(
@@ -890,12 +955,12 @@ pub(crate) fn prepare_appcontainer_profile_parent() -> Result<(PathBuf, bool)> {
     )?;
     let changed_any = apply_named_root_metadata_ace(
         &parent,
-        PSID(any_package.as_mut_ptr().cast()),
+        &mut any_package,
         "ALL APPLICATION PACKAGES (S-1-15-2-1)",
     )?;
     let changed_restricted = apply_named_root_metadata_ace(
         &parent,
-        PSID(restricted.as_mut_ptr().cast()),
+        &mut restricted,
         "ALL RESTRICTED APPLICATION PACKAGES (S-1-15-2-2)",
     )?;
     verify_volume_root_prepared(&parent)?;
@@ -961,50 +1026,19 @@ fn read_kernel_dacl(handle: HANDLE) -> Result<Vec<u8>> {
             "failed to read \\Device\\Null security descriptor: {error}"
         ))
     })?;
+    if !(DESCRIPTOR_HEADER_SIZE..=bytes.len()).contains(&(written as usize)) {
+        return Err(EngineError::Backend(
+            "\\Device\\Null returned an invalid security descriptor length".to_string(),
+        ));
+    }
     bytes.truncate(written as usize);
     Ok(bytes)
 }
 
-fn dacl_has_null_device_ace(acl: *mut ACL, sid: PSID) -> Result<bool> {
-    if acl.is_null() {
-        return Ok(false);
-    }
-    let mut info = ACL_SIZE_INFORMATION::default();
-    unsafe {
-        GetAclInformation(
-            acl,
-            (&mut info as *mut ACL_SIZE_INFORMATION).cast(),
-            std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
-            AclSizeInformation,
-        )
-    }
-    .map_err(|error| {
-        EngineError::Backend(format!("failed to inspect \\Device\\Null DACL: {error}"))
-    })?;
-
-    const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
-    for index in 0..info.AceCount {
-        let mut raw = null_mut();
-        unsafe { GetAce(acl, index, &mut raw) }.map_err(|error| {
-            EngineError::Backend(format!("failed to read \\Device\\Null DACL ACE: {error}"))
-        })?;
-        let header = unsafe { &*raw.cast::<ACE_HEADER>() };
-        if header.AceType != ACCESS_ALLOWED_ACE_TYPE || header.AceFlags != 0 {
-            continue;
-        }
-        let ace = unsafe { &*raw.cast::<ACCESS_ALLOWED_ACE>() };
-        let trustee = PSID((&ace.SidStart as *const u32).cast_mut().cast());
-        if ace.Mask == NULL_DEVICE_ACCESS_MASK && unsafe { EqualSid(trustee, sid) }.is_ok() {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
 fn verify_null_device_prepared() -> Result<()> {
     let handle = open_null_device(false)?;
-    let mut descriptor = read_kernel_dacl(handle.0)?;
-    let descriptor = PSECURITY_DESCRIPTOR(descriptor.as_mut_ptr().cast());
+    let mut bytes = read_kernel_dacl(handle.0)?;
+    let descriptor = PSECURITY_DESCRIPTOR(bytes.as_mut_ptr().cast());
     let mut present = BOOL(0);
     let mut defaulted = BOOL(0);
     let mut acl: *mut ACL = null_mut();
@@ -1017,13 +1051,9 @@ fn verify_null_device_prepared() -> Result<()> {
             "\\Device\\Null has no DACL; refusing AppContainer launch".to_string(),
         ));
     }
-    let mut any_package = well_known_sid(WinBuiltinAnyPackageSid, "ALL APPLICATION PACKAGES")?;
-    let mut restricted = string_sid(
-        ALL_RESTRICTED_APPLICATION_PACKAGES_SID,
-        "ALL RESTRICTED APPLICATION PACKAGES",
-    )?;
-    let any_package_present = dacl_has_null_device_ace(acl, PSID(any_package.as_mut_ptr().cast()))?;
-    let restricted_present = dacl_has_null_device_ace(acl, PSID(restricted.as_mut_ptr().cast()))?;
+    let acl = descriptor_dacl(&bytes, acl)?;
+    let (any_package_present, restricted_present) =
+        exact_package_aces(acl, NULL_DEVICE_ACCESS_MASK)?;
     if any_package_present && restricted_present {
         return Ok(());
     }
@@ -1136,15 +1166,10 @@ fn verify_volume_root_prepared(root: &Path) -> Result<()> {
             Some(&mut descriptor),
         )
     })?;
-    let _descriptor = LocalAllocation(HLOCAL(descriptor.0));
-    let mut any_package = well_known_sid(WinBuiltinAnyPackageSid, "ALL APPLICATION PACKAGES")?;
-    let mut restricted = string_sid(
-        ALL_RESTRICTED_APPLICATION_PACKAGES_SID,
-        "ALL RESTRICTED APPLICATION PACKAGES",
-    )?;
-    let any_package_present =
-        dacl_has_root_metadata_ace(acl, PSID(any_package.as_mut_ptr().cast()))?;
-    let restricted_present = dacl_has_root_metadata_ace(acl, PSID(restricted.as_mut_ptr().cast()))?;
+    let allocation = LocalAllocation(HLOCAL(descriptor.0));
+    let acl = unsafe { local_dacl(&allocation, acl) }?;
+    let (any_package_present, restricted_present) =
+        exact_package_aces(acl, ROOT_METADATA_ACCESS_MASK)?;
     if any_package_present && restricted_present {
         return Ok(());
     }
@@ -1211,17 +1236,11 @@ fn read_dacl_bytes(path: &Path) -> Result<Option<Vec<u8>>> {
             Some(&mut descriptor),
         )
     })?;
-    let _descriptor = LocalAllocation(HLOCAL(descriptor.0));
-    if acl.is_null() {
-        return Ok(None);
-    }
-    let len = unsafe { (*acl).AclSize as usize };
-    Ok(Some(
-        unsafe { std::slice::from_raw_parts(acl.cast::<u8>(), len) }.to_vec(),
-    ))
+    let allocation = LocalAllocation(HLOCAL(descriptor.0));
+    Ok(unsafe { local_dacl(&allocation, acl) }?.map(<[u8]>::to_vec))
 }
 
-fn remove_sid_aces(snapshot: &DaclSnapshot, sid: PSID) -> Result<()> {
+fn remove_sid_aces(snapshot: &DaclSnapshot, sid: &[u8]) -> Result<()> {
     let mut current_acl: *mut ACL = null_mut();
     let mut descriptor = PSECURITY_DESCRIPTOR::default();
     win32(unsafe {
@@ -1236,68 +1255,12 @@ fn remove_sid_aces(snapshot: &DaclSnapshot, sid: PSID) -> Result<()> {
             Some(&mut descriptor),
         )
     })?;
-    let _descriptor = LocalAllocation(HLOCAL(descriptor.0));
-    if current_acl.is_null() {
+    let allocation = LocalAllocation(HLOCAL(descriptor.0));
+    let Some(current) = unsafe { local_dacl(&allocation, current_acl) }? else {
         return Ok(());
-    }
-
-    let len = unsafe { (*current_acl).AclSize as usize };
-    let mut acl = unsafe { std::slice::from_raw_parts(current_acl.cast::<u8>(), len) }.to_vec();
+    };
+    let mut acl = dacl_without_sid(current, sid)?;
     let acl_ptr = acl.as_mut_ptr().cast::<ACL>();
-    let mut info = ACL_SIZE_INFORMATION::default();
-    unsafe {
-        GetAclInformation(
-            acl_ptr,
-            (&mut info as *mut ACL_SIZE_INFORMATION).cast(),
-            std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
-            AclSizeInformation,
-        )
-    }
-    .map_err(|error| EngineError::Backend(format!("failed to inspect DACL ACEs: {error}")))?;
-
-    // SetEntriesInAclW emits ordinary allow/deny ACEs for a SID trustee.
-    // Walk backwards so DeleteAce indices remain valid, and leave every ACE
-    // belonging to another concurrent launch or the operator untouched.
-    const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
-    const ACCESS_DENIED_ACE_TYPE: u8 = 1;
-    for index in (0..info.AceCount).rev() {
-        let mut ace = null_mut();
-        unsafe { GetAce(acl_ptr, index, &mut ace) }
-            .map_err(|error| EngineError::Backend(format!("failed to read DACL ACE: {error}")))?;
-        let header = unsafe { &*ace.cast::<ACE_HEADER>() };
-        let trustee = match header.AceType {
-            ACCESS_ALLOWED_ACE_TYPE => unsafe {
-                &(*ace.cast::<ACCESS_ALLOWED_ACE>()).SidStart as *const u32
-            },
-            ACCESS_DENIED_ACE_TYPE => unsafe {
-                &(*ace.cast::<ACCESS_DENIED_ACE>()).SidStart as *const u32
-            },
-            _ => continue,
-        };
-        if unsafe { EqualSid(PSID(trustee.cast_mut().cast()), sid) }.is_ok() {
-            unsafe { DeleteAce(acl_ptr, index) }.map_err(|error| {
-                EngineError::Backend(format!("failed to remove AppContainer DACL ACE: {error}"))
-            })?;
-        }
-    }
-
-    // DeleteAce leaves capacity in the ACL buffer. Compact the advertised
-    // size to the bytes still in use so an uncontended add/remove cycle
-    // recovers the original descriptor bytes instead of persisting slack.
-    let mut final_info = ACL_SIZE_INFORMATION::default();
-    unsafe {
-        GetAclInformation(
-            acl_ptr,
-            (&mut final_info as *mut ACL_SIZE_INFORMATION).cast(),
-            std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
-            AclSizeInformation,
-        )
-    }
-    .map_err(|error| EngineError::Backend(format!("failed to size cleaned DACL: {error}")))?;
-    let compact_len = u16::try_from(final_info.AclBytesInUse).map_err(|_| {
-        EngineError::Backend("cleaned DACL exceeded the Win32 ACL size limit".to_string())
-    })?;
-    unsafe { (*acl_ptr).AclSize = compact_len };
 
     win32(unsafe {
         SetSecurityInfo(
@@ -1310,6 +1273,49 @@ fn remove_sid_aces(snapshot: &DaclSnapshot, sid: PSID) -> Result<()> {
             None,
         )
     })
+}
+
+fn dacl_without_sid(current: &[u8], sid: &[u8]) -> Result<Vec<u8>> {
+    let mut acl = current.to_vec();
+    // Walk backwards so DeleteAce only moves bytes after the entries still
+    // to inspect. Preserve all other trustees and unsupported ACE types.
+    for (index, (offset, size)) in dacl_entries(&acl)?.into_iter().enumerate().rev() {
+        let Some(entry) = ordinary_ace(&acl[offset..offset + size])? else {
+            continue;
+        };
+        if entry.sid == sid {
+            unsafe { DeleteAce(acl.as_mut_ptr().cast::<ACL>(), index as u32) }.map_err(
+                |error| {
+                    EngineError::Backend(format!("failed to remove AppContainer DACL ACE: {error}"))
+                },
+            )?;
+        }
+    }
+
+    // DeleteAce leaves capacity in the ACL buffer. Compact the advertised
+    // size to the bytes still in use so an uncontended add/remove cycle
+    // recovers the original descriptor bytes instead of persisting slack.
+    let mut final_info = ACL_SIZE_INFORMATION::default();
+    unsafe {
+        GetAclInformation(
+            acl.as_ptr().cast::<ACL>(),
+            (&mut final_info as *mut ACL_SIZE_INFORMATION).cast(),
+            std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
+            AclSizeInformation,
+        )
+    }
+    .map_err(|error| EngineError::Backend(format!("failed to size cleaned DACL: {error}")))?;
+    let compact_len = u16::try_from(final_info.AclBytesInUse).map_err(|_| {
+        EngineError::Backend("cleaned DACL exceeded the Win32 ACL size limit".to_string())
+    })?;
+    if !(std::mem::size_of::<ACL>()..=acl.len()).contains(&usize::from(compact_len)) {
+        return Err(EngineError::Backend(
+            "invalid cleaned DACL size".to_string(),
+        ));
+    }
+    acl[2..4].copy_from_slice(&compact_len.to_le_bytes());
+    acl.truncate(usize::from(compact_len));
+    Ok(acl)
 }
 
 fn apply_acl_change(change: &AclChange, sid: PSID, handle: HANDLE) -> Result<()> {
@@ -1381,23 +1387,22 @@ const BOUNDARY_MARKER: u32 = WRITE_DAC.0 | WRITE_OWNER.0;
 const WRITABLE_ROOT_ACCESS: u32 =
     FILE_GENERIC_READ.0 | FILE_GENERIC_WRITE.0 | FILE_GENERIC_EXECUTE.0 | DELETE.0;
 
-fn appcontainer_sid(sid: PSID) -> bool {
-    unsafe { (*GetSidIdentifierAuthority(sid)).Value == [0, 0, 0, 0, 0, 15] }
+fn appcontainer_sid(sid: &[u8]) -> bool {
+    sid.get(2..8) == Some(&[0, 0, 0, 0, 0, 15])
 }
 
-fn boundary_marker(entry: &ACCESS_ALLOWED_ACE) -> Option<bool> {
-    let header = &entry.Header;
-    if header.AceType != 1
-        || header.AceFlags != 0
-        || ![BOUNDARY_MARKER, BOUNDARY_MARKER | DELETE.0].contains(&entry.Mask)
+fn boundary_marker(entry: &OrdinaryAce<'_>) -> Option<bool> {
+    if entry.kind != 1
+        || entry.flags != 0
+        || ![BOUNDARY_MARKER, BOUNDARY_MARKER | DELETE.0].contains(&entry.mask)
     {
         return None;
     }
-    let sid = PSID((&entry.SidStart as *const u32).cast_mut().cast());
-    if appcontainer_sid(sid)
-        && unsafe { *GetSidSubAuthorityCount(sid) == 8 && *GetSidSubAuthority(sid, 0) == 2 }
+    if appcontainer_sid(entry.sid)
+        && entry.sid[1] == 8
+        && entry.sid.get(8..12) == Some(&2u32.to_le_bytes())
     {
-        Some(entry.Mask & DELETE.0 == 0)
+        Some(entry.mask & DELETE.0 == 0)
     } else {
         None
     }
@@ -1410,30 +1415,22 @@ fn inspect_boundary_acl(snapshot: &DaclSnapshot, allowed: u32) -> Result<Option<
             snapshot.path.display()
         ))
     })?;
-    let acl = bytes.as_ptr().cast::<ACL>();
     let mut original = None;
-    for index in 0..unsafe { (*acl).AceCount } {
-        let mut ace = null_mut();
-        unsafe { GetAce(acl, u32::from(index), &mut ace) }.map_err(|error| {
-            EngineError::Backend(format!("failed to inspect boundary ACE: {error}"))
-        })?;
-        let header = unsafe { &*ace.cast::<ACE_HEADER>() };
-        if header.AceType > 1 {
+    for (offset, size) in dacl_entries(bytes)? {
+        let Some(entry) = ordinary_ace(&bytes[offset..offset + size])? else {
             return Err(EngineError::Backend(format!(
                 "AppContainer boundary {} has an unsupported ACE type {}",
                 snapshot.path.display(),
-                header.AceType
+                bytes[offset]
             )));
-        }
-        let entry = unsafe { &*ace.cast::<ACCESS_ALLOWED_ACE>() };
-        let sid = PSID((&entry.SidStart as *const u32).cast_mut().cast());
-        if header.AceType == 0 && appcontainer_sid(sid) && entry.Mask & !allowed != 0 {
+        };
+        if entry.kind == 0 && appcontainer_sid(entry.sid) && entry.mask & !allowed != 0 {
             return Err(EngineError::Backend(format!(
                 "AppContainer boundary {} already grants package/capability access beyond its protected rights",
                 snapshot.path.display()
             )));
         }
-        if let Some(value) = boundary_marker(entry) {
+        if let Some(value) = boundary_marker(&entry) {
             if original.is_some_and(|previous| previous != value) {
                 return Err(EngineError::Backend(
                     "conflicting AppContainer boundary lease markers".to_string(),
@@ -1555,9 +1552,10 @@ fn retain_boundary_baseline(
 // Keep each ACE inside the validated snapshot. Never dereference the pointer
 // returned by GetAce before proving that its header and body fit the buffer.
 fn dacl_entries(bytes: &[u8]) -> Result<Vec<(usize, usize)>> {
-    let invalid = || EngineError::Backend("invalid restoration DACL".to_string());
+    let invalid = || EngineError::Backend("invalid AppContainer DACL".to_string());
     let acl = bytes.as_ptr().cast::<ACL>();
     if bytes.len() < std::mem::size_of::<ACL>()
+        || !acl.is_aligned()
         || usize::from(u16::from_le_bytes([bytes[2], bytes[3]])) != bytes.len()
         || !unsafe { IsValidAcl(acl) }.as_bool()
     {
@@ -1568,8 +1566,11 @@ fn dacl_entries(bytes: &[u8]) -> Result<Vec<(usize, usize)>> {
     for index in 0..u16::from_le_bytes([bytes[count], bytes[count + 1]]) {
         let mut ace = null_mut();
         unsafe { GetAce(acl, u32::from(index), &mut ace) }.map_err(|error| {
-            EngineError::Backend(format!("failed to inspect restoration ACE: {error}"))
+            EngineError::Backend(format!("failed to inspect AppContainer ACE: {error}"))
         })?;
+        if ace.is_null() {
+            return Err(invalid());
+        }
         let offset = (ace as usize)
             .checked_sub(bytes.as_ptr() as usize)
             .ok_or_else(invalid)?;
@@ -3213,6 +3214,7 @@ fn well_known_sid(kind: WELL_KNOWN_SID_TYPE, label: &str) -> Result<Vec<u8>> {
         )
     }
     .map_err(|error| EngineError::Backend(format!("failed to build {label} SID: {error}")))?;
+    storage.truncate(bytes as usize);
     Ok(storage)
 }
 
@@ -3221,14 +3223,23 @@ fn string_sid(value: &str, label: &str) -> Result<Vec<u8>> {
     let mut sid = PSID::default();
     unsafe { ConvertStringSidToSidW(PCWSTR(value.as_ptr()), &mut sid) }
         .map_err(|error| EngineError::Backend(format!("failed to build {label} SID: {error}")))?;
-    let allocation = LocalAllocation(HLOCAL(sid.0));
-    let len = unsafe { GetLengthSid(sid) } as usize;
-    if len == 0 {
-        return Err(EngineError::Backend(format!("{label} SID had zero length")));
+    let _allocation = LocalAllocation(HLOCAL(sid.0));
+    // SAFETY: ConvertStringSidToSidW succeeded and the allocation is live.
+    unsafe { copy_sid(sid, label) }
+}
+
+// SAFETY: every non-null pointer must address a live Windows SID allocation.
+unsafe fn copy_sid(sid: PSID, label: &str) -> Result<Vec<u8>> {
+    if sid.0.is_null() || !unsafe { IsValidSid(sid) }.as_bool() {
+        return Err(EngineError::Backend(format!("{label} SID is invalid")));
     }
-    let storage = unsafe { std::slice::from_raw_parts(sid.0.cast::<u8>(), len) }.to_vec();
-    drop(allocation);
-    Ok(storage)
+    let len = unsafe { GetLengthSid(sid) } as usize;
+    if !(std::mem::offset_of!(SID, SubAuthority)..=SECURITY_MAX_SID_SIZE as usize).contains(&len) {
+        return Err(EngineError::Backend(format!(
+            "{label} SID length is invalid"
+        )));
+    }
+    Ok(unsafe { std::slice::from_raw_parts(sid.0.cast::<u8>(), len) }.to_vec())
 }
 
 fn internet_capability() -> Result<Vec<u8>> {
@@ -3241,7 +3252,7 @@ fn named_capability(name: &str) -> Result<Vec<u8>> {
     let mut group_count = 0u32;
     let mut capability_sids = null_mut();
     let mut capability_count = 0u32;
-    let derived = unsafe {
+    unsafe {
         DeriveCapabilitySidsFromName(
             PCWSTR(name_wide.as_ptr()),
             &mut group_sids,
@@ -3249,7 +3260,10 @@ fn named_capability(name: &str) -> Result<Vec<u8>> {
             &mut capability_sids,
             &mut capability_count,
         )
-    };
+    }
+    .map_err(|error| {
+        EngineError::Backend(format!("failed to derive {name} capability SID: {error}"))
+    })?;
     let _group_sids = LocalSidArray {
         sids: group_sids,
         count: group_count,
@@ -3258,23 +3272,19 @@ fn named_capability(name: &str) -> Result<Vec<u8>> {
         sids: capability_sids,
         count: capability_count,
     };
-    derived.map_err(|error| {
-        EngineError::Backend(format!("failed to derive {name} capability SID: {error}"))
-    })?;
-    if capability_sids.count != 1 || capability_sids.sids.is_null() {
+    // SAFETY: the owning array keeps the derived SIDs live through the copy.
+    unsafe { copy_capability_sid(capability_sids.as_slice(), name) }
+}
+
+// SAFETY: each non-null SID must remain live for the copy.
+unsafe fn copy_capability_sid(sids: &[PSID], name: &str) -> Result<Vec<u8>> {
+    let [sid] = sids else {
         return Err(EngineError::Backend(format!(
             "{name} capability derivation returned {} SIDs; expected exactly one",
-            capability_sids.count
+            sids.len()
         )));
-    }
-    let sid = unsafe { *capability_sids.sids };
-    let len = unsafe { GetLengthSid(sid) } as usize;
-    if len == 0 {
-        return Err(EngineError::Backend(format!(
-            "{name} capability SID had zero length"
-        )));
-    }
-    Ok(unsafe { std::slice::from_raw_parts(sid.0.cast::<u8>(), len) }.to_vec())
+    };
+    unsafe { copy_sid(*sid, &format!("{name} capability")) }
 }
 
 fn launch_capability_policy(allow_network: bool) -> Vec<LaunchCapability> {
@@ -3730,7 +3740,7 @@ pub fn run_production_hostile_self_test() -> std::result::Result<String, String>
 // this evidence in failures so native ACL propagation and overlap regressions
 // can be distinguished from a child's access-check behavior.
 fn self_test_acl_diagnostics(paths: &[PathBuf], profile: &str, stage: &str) -> Result<()> {
-    let sid = derive_profile_sid(profile)?;
+    let sid = derive_profile_sid(profile)?.to_bytes()?;
     for path in paths {
         if !path.exists() {
             continue;
@@ -3738,21 +3748,12 @@ fn self_test_acl_diagnostics(paths: &[PathBuf], profile: &str, stage: &str) -> R
         let snapshot = snapshot_dacl(path)?;
         let mut entries = Vec::new();
         if let Some(acl) = &snapshot.acl {
-            let acl = acl.as_ptr().cast::<ACL>();
-            for index in 0..unsafe { (*acl).AceCount } {
-                let mut ace = null_mut();
-                unsafe { GetAce(acl, u32::from(index), &mut ace) }.map_err(|error| {
-                    EngineError::Backend(format!("failed to inspect fixture ACE: {error}"))
-                })?;
-                let header = unsafe { &*ace.cast::<ACE_HEADER>() };
-                if header.AceType > 1 {
+            for (offset, size) in dacl_entries(acl)? {
+                let Some(entry) = ordinary_ace(&acl[offset..offset + size])? else {
                     continue;
-                }
-                // Ordinary allow and deny ACEs have the same mask/SID layout.
-                let entry = unsafe { &*ace.cast::<ACCESS_ALLOWED_ACE>() };
-                let trustee = PSID((&entry.SidStart as *const u32).cast_mut().cast());
-                if unsafe { EqualSid(trustee, sid.0) }.is_ok() {
-                    entries.push((header.AceType, header.AceFlags, entry.Mask));
+                };
+                if entry.sid == sid {
+                    entries.push((entry.kind, entry.flags, entry.mask));
                 }
             }
         }
@@ -4852,6 +4853,136 @@ mod tests {
                 inspect_boundary_acl(&current, WRITABLE_ROOT_ACCESS).is_ok(),
                 permissions == WRITABLE_ROOT_ACCESS
             );
+        }
+    }
+
+    fn fixture_dacl(entries: &[(u8, u8, u32, &[u8])]) -> Vec<u8> {
+        let mut acl = vec![0u8; std::mem::size_of::<ACL>()];
+        acl[0] = windows::Win32::Security::ACL_REVISION.0 as u8;
+        acl[4..6].copy_from_slice(&(entries.len() as u16).to_le_bytes());
+        for &(kind, flags, mask, sid) in entries {
+            let len = std::mem::offset_of!(ACCESS_ALLOWED_ACE, SidStart) + sid.len();
+            acl.extend([kind, flags]);
+            acl.extend((len as u16).to_le_bytes());
+            acl.extend(mask.to_le_bytes());
+            acl.extend(sid);
+        }
+        let len = acl.len() as u16;
+        acl[2..4].copy_from_slice(&len.to_le_bytes());
+        acl
+    }
+
+    #[test]
+    fn descriptor_dacl_requires_a_complete_in_bounds_acl() {
+        let acl = fixture_dacl(&[]);
+        let mut descriptor = vec![0; DESCRIPTOR_HEADER_SIZE];
+        descriptor.extend(&acl);
+        let ptr = descriptor[DESCRIPTOR_HEADER_SIZE..].as_ptr().cast::<ACL>();
+        assert_eq!(
+            descriptor_dacl(&descriptor, ptr).unwrap(),
+            Some(acl.as_slice())
+        );
+        assert!(descriptor_dacl(&descriptor, null_mut()).unwrap().is_none());
+        assert!(descriptor_dacl(&descriptor, descriptor.as_ptr().cast()).is_err());
+        assert!(descriptor_dacl(&descriptor[DESCRIPTOR_HEADER_SIZE + 1..], ptr).is_err());
+        assert!(descriptor_dacl(&descriptor, ptr.wrapping_add(1)).is_err());
+        assert!(descriptor_dacl(&descriptor[..descriptor.len() - 1], ptr).is_err());
+        descriptor[DESCRIPTOR_HEADER_SIZE + 2..DESCRIPTOR_HEADER_SIZE + 4]
+            .copy_from_slice(&u16::MAX.to_le_bytes());
+        assert!(descriptor_dacl(&descriptor, ptr).is_err());
+    }
+
+    #[test]
+    fn ordinary_ace_bounds_the_sid_to_its_own_entry() {
+        let sid = string_sid("S-1-15-2-1", "package").unwrap();
+        let acl = fixture_dacl(&[(0, 0, ROOT_METADATA_ACCESS_MASK, &sid)]);
+        let mut ace = acl[std::mem::size_of::<ACL>()..].to_vec();
+        for len in 0..ace.len() {
+            assert!(ordinary_ace(&ace[..len]).is_err());
+        }
+        let start = std::mem::offset_of!(ACCESS_ALLOWED_ACE, SidStart);
+        ace[start + 1] += 1;
+        assert!(ordinary_ace(&ace).is_err());
+        ace[start + 1] = sid[1];
+        ace[start] = 0;
+        assert!(ordinary_ace(&ace).is_err());
+        ace[0] = 2;
+        assert!(ordinary_ace(&ace).unwrap().is_none());
+    }
+
+    #[test]
+    fn host_package_aces_require_exact_masks_and_no_flags() {
+        let package = string_sid("S-1-15-2-1", "package").unwrap();
+        let restricted = string_sid(ALL_RESTRICTED_APPLICATION_PACKAGES_SID, "restricted").unwrap();
+        let root = ROOT_METADATA_ACCESS_MASK;
+        let inherited = INHERITED_ACE.0 as u8;
+        let acl = fixture_dacl(&[
+            (1, 0, root, &restricted),
+            (0, inherited, root, &restricted),
+            (0, 0, root, &package),
+            (0, 0, NULL_DEVICE_ACCESS_MASK, &restricted),
+        ]);
+        assert_eq!(exact_package_aces(Some(&acl), root).unwrap(), (true, false));
+        assert_eq!(
+            exact_package_aces(Some(&acl), NULL_DEVICE_ACCESS_MASK).unwrap(),
+            (false, true)
+        );
+        assert_eq!(
+            root_metadata_ace_state(Some(&acl), &package).unwrap(),
+            RootMetadataAceState::Exact
+        );
+        assert_eq!(
+            root_metadata_ace_state(Some(&acl), &restricted).unwrap(),
+            RootMetadataAceState::Conflicting {
+                mask: NULL_DEVICE_ACCESS_MASK,
+                flags: 0
+            }
+        );
+        assert!(root_metadata_ace_state(None, &package).is_err());
+    }
+
+    #[test]
+    fn cleanup_removes_only_matching_allow_and_deny_aces() {
+        let profile = string_sid("S-1-15-2-1-2-3-4-5-6-7", "profile").unwrap();
+        let other = string_sid("S-1-15-2-1-2-3-4-5-6-8", "other profile").unwrap();
+        let keep = (
+            0,
+            INHERITED_ACE.0 as u8,
+            WRITABLE_ROOT_ACCESS,
+            other.as_slice(),
+        );
+        let acl = fixture_dacl(&[
+            (1, 0, BOUNDARY_MARKER, &profile),
+            keep,
+            (0, 0, WRITABLE_ROOT_ACCESS, &profile),
+        ]);
+        let (offset, size) = dacl_entries(&acl).unwrap()[0];
+        let marker = ordinary_ace(&acl[offset..offset + size]).unwrap().unwrap();
+        assert_eq!(boundary_marker(&marker), Some(true));
+        assert_eq!(
+            dacl_without_sid(&acl, &profile).unwrap(),
+            fixture_dacl(&[keep])
+        );
+    }
+
+    #[test]
+    fn capability_sid_requires_one_valid_result() {
+        let mut sid = internet_capability().unwrap();
+        let valid = PSID(sid.as_mut_ptr().cast());
+        let empty = LocalSidArray {
+            sids: null_mut(),
+            count: 1,
+        };
+        assert!(empty.as_slice().is_empty());
+        let mut invalid = SID::default();
+        let bad_revision = PSID(std::ptr::from_mut(&mut invalid).cast());
+        // SAFETY: all non-null pointers refer to the live SID buffers above.
+        unsafe {
+            assert!(copy_capability_sid(&[bad_revision], "fixture").is_err());
+            assert!(copy_capability_sid(&[], "fixture").is_err());
+            assert!(copy_capability_sid(&[PSID::default()], "fixture").is_err());
+            assert!(copy_capability_sid(&[valid, valid], "fixture").is_err());
+            assert_eq!(copy_capability_sid(&[valid], "fixture").unwrap(), sid);
         }
     }
 
