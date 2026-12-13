@@ -4414,34 +4414,29 @@ impl MissionEngine {
             let milestone_id = self.state.mission.milestones[mi].id.clone();
             self.emit_worker_questions(&milestone_id, &feature.id, &outcome)?;
 
-            // Feature-range secret scan (sequential path): the worker's own
-            // commits are never covered by the checkpoint scan above (which
-            // only scans the engine's dirty-tree checkpoint commit), and the
-            // only other whole-range scan runs at merge or push — long after
-            // this judgement turn. Scan the feature's NET diff from its
-            // stable recorded base against the approval-pinned allowlist.
-            // A follow-up commit can clear this local feedback check.
-            // Merge, PR handoff and push still refuse the original commit
-            // if the finding remains anywhere in the published history.
+            // Use the same history scan as merge and push. The checkpoint
+            // covers only dirty-tree edits, and a net diff misses messages
+            // and secrets removed by a later commit in this feature.
             let base_sha = self.state.mission.base_sha.clone();
-            match self.active_repo().secret_scan_feature_diff(
+            match self.active_repo().secret_scan_range(
                 base_sha.as_deref(),
                 &feature_base_sha,
                 "HEAD",
             ) {
-                Err(e) => {
-                    self.emit_decision(
-                        &format!(
-                            "feature-range secret scan could not read the feature's diff: {e}"
-                        ),
-                        None,
-                    )?;
+                Err(_) => {
+                    // Git diagnostics can contain worker-controlled text.
+                    let reason = "feature-range secret scan could not read the complete \
+                                  commit history or the approval-pinned allowlist";
+                    self.emit_decision(reason, None)?;
                     self.emit(EventKind::FeatureFailed {
                         feature_id: feature.id.clone(),
-                        reason: format!(
-                            "feature-range secret scan could not read the feature's diff: {e}"
-                        ),
+                        reason: reason.into(),
                         commits,
+                    })?;
+                    self.emit(EventKind::MilestoneBlocked {
+                        block_context: Some(BlockContext::engine(BlockCause::SecretScan)),
+                        milestone_id: milestone_id.clone(),
+                        reason: reason.into(),
                     })?;
                     return Ok(());
                 }
@@ -4457,15 +4452,27 @@ impl MissionEngine {
                     )?;
                     let respawns = self.state.mission.milestones[mi].features[fi].respawns;
                     let credit = self.respawn_credit(&feature.id);
-                    if respawns.saturating_sub(credit) < self.state.config.max_respawns {
+                    // Only spend a retry if there are still lines to fix.
+                    // An unreadable diff or history-only finding goes straight
+                    // to the operator. Neither can clear the history refusal.
+                    if respawns.saturating_sub(credit) < self.state.config.max_respawns
+                        && self
+                            .active_repo()
+                            .secret_scan_feature_diff(
+                                base_sha.as_deref(),
+                                &feature_base_sha,
+                                "HEAD",
+                            )
+                            .is_ok_and(|live| !live.is_empty())
+                    {
                         guidance = Some(format!(
                             "The engine's feature-range secret scan found {} unwaived \
                              finding(s) in this feature's commits ({feature_base_sha}..HEAD), \
                              judged against the secret allowlist pinned at plan approval:\n\
                              {rendered}\n\
-                             Remove or reword each flagged line in a NEW commit. Editing \
-                             .kranz/secret-allowlist inside the mission waives nothing. \
-                             Delivery still requires separate review of the original history.",
+                             Remove or reword any flagged lines still present in a NEW commit. \
+                             Do not rewrite history. Editing .kranz/secret-allowlist inside the \
+                             mission waives nothing. An operator must review the original commits.",
                             findings.len()
                         ));
                         continue;
@@ -4483,10 +4490,10 @@ impl MissionEngine {
                         block_context: Some(BlockContext::engine(BlockCause::SecretScan)),
                         milestone_id: milestone_id.clone(),
                         reason: format!(
-                            "feature-range secret scan for {} found {} unwaived finding(s); the \
-                             allowlist pinned at plan approval cannot be extended mid-mission, \
-                             so the flagged lines must be removed or reworded (for example via a \
-                             fix feature after an operator message):\n{rendered}",
+                            "feature-range secret scan for {} found {} unwaived finding(s). \
+                             A follow-up commit cannot remove findings from history or extend \
+                             the approval-pinned allowlist. Review the original commits before \
+                             retrying:\n{rendered}",
                             feature.id,
                             findings.len()
                         ),

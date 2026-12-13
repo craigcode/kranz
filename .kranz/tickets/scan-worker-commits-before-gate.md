@@ -1,4 +1,6 @@
 ---
+state: done
+state-note: Sequential features check added lines and messages in all worker commits against the approval-pinned allowlist before judgement. Tests cover both a clean tip after a flagged commit and a finding confined to the message.
 title: Scan worker commits for secrets when the feature completes
 priority: 2
 schedule: once

@@ -970,13 +970,13 @@ entropy-gated pass ≥4.0 bits/char; no external deps).
   ([git_ops.rs](../../../crates/engine/src/git_ops.rs)), with the allowlist read
   from the mission's approval-pinned `base_sha` (so an allowlist edit inside
   the mission waives nothing):
-  - **Sequential:** `secret_scan_feature_diff` checks the net diff of
-    `feature_base_sha..HEAD`, stable across respawns. A finding respawns the
-    worker with
-    engine-written guidance naming fingerprint, rule and path:line, within
-    `max_respawns` and without a model judgement turn. On exhaustion the
-    feature fails with the findings in its reason and the milestone blocks
-    with cause `secret-scan`.
+  - **Sequential:** `secret_scan_range` checks commit messages and added lines
+    throughout `feature_base_sha..HEAD`. The feature base stays fixed across
+    respawns. If the net diff still contains a finding, the worker can receive
+    bounded cleanup guidance with the fingerprint, rule and location, without
+    a judgement turn. A later deletion leaves the original commit in history.
+    History-only findings, unreadable history and exhausted retries fail the
+    feature and block the milestone with cause `secret-scan`.
   - **Parallel:** `secret_scan_range` checks the history of `start_sha..HEAD`
     in the worktree. A finding fails the feature and its branch is never
     merged. There is no respawn in this path.
@@ -987,8 +987,7 @@ entropy-gated pass ≥4.0 bits/char; no external deps).
     noted on the candidate's line (record-only).
 - **Merge and publication:** step 2 above and the explicit `exec --push`
   handoff scan commit messages and added lines throughout the range.
-  Deleting a secret in a follow-up commit can clear local repair feedback
-  while the original commit still blocks publication. History scans refuse
+  These checks run independently of feature completion. History scans refuse
   shallow repositories.
 - **`kranz scan`** ([commands.rs](../../../crates/cli/src/commands.rs) `cmd_scan`):
   `kranz scan --range main..HEAD` scans the commit history. The staged

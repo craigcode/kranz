@@ -211,11 +211,12 @@ descriptor once per boot; Windows resets it at restart, and without both
 package ACEs ordinary redirected tools fail during startup with access denied.
 The script invokes the public
 `kranz sandbox-prepare --target <drive-root>` command using a prebuilt
-executable whose SHA-256 matches the supplied digest. That compiled path
-follows Microsoft's `GetNamedSecurityInfoW` →
-`SetEntriesInAclW` → `SetNamedSecurityInfoW` sequence and verifies the resulting
-tuples instead of using the managed `Set-Acl` path. The
-ordinary Kranz launcher verifies the root tuples and null-device package ACEs
+executable whose SHA-256 matches the supplied digest. The compiled path reads the root DACL with
+`GetKernelObjectSecurity`, inserts missing entries with `AddAce`, writes the descriptor
+through the same handle with `SetKernelObjectSecurity`, then verifies the
+resulting tuples. This keeps the write local to the root even when other
+entries on it are inheritable.
+The ordinary Kranz launcher verifies the root tuples and null-device package ACEs
 read-only; missing preparation fails before the hostile child starts and names
 the elevated command to run. This follows Microsoft's AppContainer
 host-preparation contract instead of trying to substitute a per-profile
@@ -240,9 +241,13 @@ writable set.
 Authority files, mission metadata, shared Cargo caches, and validator
 real-checkout sources receive explicit deny entries. Original DACL bytes and
 no-follow object handles are retained before mutation. Cleanup removes only the
-unique profile SID's ACEs, root-first, through those handles; overlapping
-launches therefore keep their live grants. A bounded host-local mutex
-serializes the DACL read/modify/write batches across Kranz processes, while an
+unique profile SID's ACEs, root-first, through those handles. Overlapping
+launches therefore keep their live grants. Object-only grants and their
+cleanup use the same single-object write as host preparation. Recursive
+grants and denials pair `GetSecurityInfo` with `SetSecurityInfo` so Windows
+recognizes inherited rules on legacy directories and existing children receive
+the intended permissions and lose them again during cleanup.
+A bounded host-local mutex serializes the DACL read/modify/write batches across Kranz processes, while an
 uncontended descriptor returns byte-for-byte to its baseline. The profile and
 all private per-command launch plans are then deleted.
 
