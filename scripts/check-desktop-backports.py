@@ -16,7 +16,7 @@ for crate in manifest["crates"]:
     name, version = crate["name"], crate["version"]
     directory = base / "vendor" / name
     actual = {p.relative_to(directory).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
-              for p in directory.rglob("*") if p.is_file() and "target" not in p.relative_to(directory).parts}
+              for p in directory.rglob("*") if p.is_file() and p.relative_to(directory).parts[0] != "target"}
     if actual != crate["patchedFiles"]:
         sys.exit(f"desktop backport contents drifted: {name}")
     changed = {path for path in set(crate["upstreamFiles"]) | set(actual)

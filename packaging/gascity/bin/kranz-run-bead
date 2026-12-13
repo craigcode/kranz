@@ -119,13 +119,39 @@ valid_mission_id() {
     printf '%s\n' "$1" | grep -qE '^m-[0-9a-f]{6}$'
 }
 
-# A runtime file this adapter may act on: a regular file, not a link, that
-# git does not track. kranz never commits anything under .kranz/missions/, so
-# a tracked receipt or state file came with the repository, not from a
-# mission this host ran, and must not decide which bead is closed.
+valid_bead_id() {
+    printf '%s\n' "$1" | grep -qE '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$'
+}
+
+# A runtime file this adapter may act on: a regular file, not a link (nor under
+# any symlinked ancestor directory from .kranz down to the leaf), that git does
+# not track. kranz never commits anything under .kranz/missions/, so a tracked
+# receipt or state file came with the repository, not from a mission this host
+# ran, and must not decide which bead is closed.
 runtime_file() {
     # $1 = rig directory, $2 = path relative to it.
-    [ -f "$1/$2" ] && [ ! -L "$1/$2" ] || return 1
+    [ -n "$2" ] || return 1
+    case $2 in
+        /* | *..* ) return 1 ;;
+    esac
+    _rf_cur="$1"
+    _rf_rest="$2"
+    while [ -n "$_rf_rest" ]; do
+        case $_rf_rest in
+            */*)
+                _rf_part=${_rf_rest%%/*}
+                _rf_rest=${_rf_rest#*/}
+                ;;
+            *)
+                _rf_part=$_rf_rest
+                _rf_rest=""
+                ;;
+        esac
+        [ -n "$_rf_part" ] || return 1
+        _rf_cur="$_rf_cur/$_rf_part"
+        [ ! -L "$_rf_cur" ] || return 1
+    done
+    [ -f "$1/$2" ] || return 1
     if git -C "$1" ls-files --error-unmatch -- "$2" >/dev/null 2>&1; then
         return 1
     fi
@@ -139,6 +165,11 @@ mission_status() {
     runtime_file "$1" ".kranz/missions/$2/state.json" || return 0
     jq -r '.mission.status // empty' < "$1/.kranz/missions/$2/state.json" 2>/dev/null || true
 }
+
+if ! valid_bead_id "$ID"; then
+    echo "kranz-run-bead: refusing unsafe bead id '$ID'" >&2
+    exit 75
+fi
 
 if [ "$MODE" != "exec" ] && ! valid_mission_id "$MISSION_ID"; then
     echo "kranz-run-bead: refusing unsafe mission id '$MISSION_ID'" >&2

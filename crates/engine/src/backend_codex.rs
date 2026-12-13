@@ -537,7 +537,7 @@ fn parse_terminal(value: Value, model: &str) -> AgentEvent {
         input: usage_field("input_tokens")
             .saturating_sub(cache_read)
             .saturating_sub(cache_write),
-        output: usage_field("output_tokens") + usage_field("reasoning_output_tokens"),
+        output: usage_field("output_tokens").saturating_add(usage_field("reasoning_output_tokens")),
         cache_read,
         cache_write,
     };

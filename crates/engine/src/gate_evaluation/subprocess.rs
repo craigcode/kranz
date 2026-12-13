@@ -143,8 +143,25 @@ impl DockerEvaluator {
                 .ok_or(error)?
                 .to_owned()
         };
+        if endpoint
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
+        {
+            return Err("Docker endpoint contains control or whitespace characters".into());
+        }
         if endpoint.starts_with("unix:") {
             self.pin_local_endpoint(&endpoint)?;
+        } else if endpoint.starts_with("http://") {
+            return Err("refusing unencrypted http:// Docker endpoint".into());
+        } else if endpoint.starts_with("tcp://")
+            && self
+                .env
+                .get("DOCKER_TLS_VERIFY")
+                .is_none_or(|v| v.trim().is_empty() || v.trim() == "0")
+        {
+            return Err(
+                "refusing unencrypted tcp:// Docker endpoint without DOCKER_TLS_VERIFY".into(),
+            );
         }
         Ok(())
     }

@@ -148,6 +148,7 @@ pub(crate) async fn list_signals(
 /// slug or a missing/blank `title`, 409 if the slug already has a ticket,
 /// `201` with the created ticket's summary JSON (same shape as a list row).
 pub(crate) async fn create_ticket(
+    Extension(writes): Extension<crate::read_work::WriteWork>,
     State(server): State<Arc<ServerState>>,
     body: Bytes,
 ) -> Result<impl IntoResponse, ApiError> {
@@ -177,21 +178,21 @@ pub(crate) async fn create_ticket(
         .map_err(|e| ApiError::bad_request(format!("invalid ticket slug '{slug}': {e}")))?;
 
     let repo_root = server.host.repo_root().clone();
-    let summary = tokio::task::spawn_blocking(move || -> Result<Value, ApiError> {
-        let path = Ticket::scaffold(
-            &repo_root,
-            &slug,
-            &title,
-            goal.as_deref(),
-            context.as_deref(),
-        )?;
-        let ticket = Ticket::load(&path).map_err(|e| {
-            ApiError::internal(format!("failed to parse scaffolded ticket '{slug}': {e}"))
-        })?;
-        Ok(ticket_summary_json(&repo_root, &ticket))
-    })
-    .await
-    .map_err(|e| ApiError::internal(format!("create ticket task panicked: {e}")))??;
+    let summary = writes
+        .run(move || -> Result<Value, ApiError> {
+            let path = Ticket::scaffold(
+                &repo_root,
+                &slug,
+                &title,
+                goal.as_deref(),
+                context.as_deref(),
+            )?;
+            let ticket = Ticket::load(&path).map_err(|e| {
+                ApiError::internal(format!("failed to parse scaffolded ticket '{slug}': {e}"))
+            })?;
+            Ok(ticket_summary_json(&repo_root, &ticket))
+        })
+        .await?;
 
     Ok((StatusCode::CREATED, Json(summary)))
 }

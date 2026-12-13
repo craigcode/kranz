@@ -165,7 +165,7 @@
         "src/closure.rs": "2008243add8ac242fad14e79626ba4fcf3eac2eed72666ae9f9936bad163714a",
         "src/collections/list.rs": "53887e634a8dc22fd79ad7d38f9e914d06a013061831f5e4bd2ba9095c668220",
         "src/collections/mod.rs": "0a6967d4d9f22bcfa6dcc35b2ce4f26ce1cc82f83111812ab0815f4b33e2c81f",
-        "src/collections/ptr_slice.rs": "7e359ed29ae436358199d0e0dcbcbc7b1d1ff5c9cf1463a9fc1282f6dd79eed5",
+        "src/collections/ptr_slice.rs": "c52ceacb6c872b883c9ab57efc80ea63b58ca757c802ac8034cf694122d2befe",
         "src/collections/slice.rs": "64d450ea2799db681a2d8d505bcac94c9f3a9ab0e52deb8c7ad0eada7d9b15a8",
         "src/collections/slist.rs": "15b7ae76a09001e2df9c43feed8f28e06385d6032d53010358e58eb4a693e54b",
         "src/collections/strv.rs": "e519528d5006592cf682be0ddca09a7eb2b5997115df28184b19e81881c03f03",

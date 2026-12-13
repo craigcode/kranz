@@ -326,8 +326,9 @@ async fn cmd_exec_with_backend(
             // with the escalation reason on stderr for the CI log.
             eprintln!(
                 "kranz exec: the planner escalated — it can produce a plan but believes it \
-                 is likely WRONG. Reframe {} and re-run:\n  {reason}",
-                file.display()
+                 is likely WRONG. Reframe {} and re-run:\n  {}",
+                file.display(),
+                kranz_engine::presentation::visible(&reason)
             );
             println!(
                 "kranz exec {mission_id} WRONG-PLAN cost=${:.2} branch=-",

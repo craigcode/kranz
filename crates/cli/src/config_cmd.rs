@@ -431,15 +431,20 @@ fn write_layer(path: &Path, tree: &serde_json::Map<String, Value>) -> Result<()>
     let file_name = path
         .file_name()
         .ok_or_else(|| anyhow!("config path {} has no file name", path.display()))?;
-    let tmp = path.with_file_name(format!("{}.tmp", file_name.to_string_lossy()));
+    let tmp = path.with_file_name(format!(
+        "{}.kranz-config.{}.{}.tmp",
+        file_name.to_string_lossy(),
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
     let text = format!(
         "{}\n",
         serde_json::to_string_pretty(&Value::Object(tree.clone()))?
     );
-    {
+    let write_res = (|| -> Result<()> {
         use std::io::Write as _;
         let mut options = std::fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
+        options.write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt as _;
@@ -448,8 +453,6 @@ fn write_layer(path: &Path, tree: &serde_json::Map<String, Value>) -> Result<()>
         let mut file = options
             .open(&tmp)
             .with_context(|| format!("creating {}", tmp.display()))?;
-        // `mode` only applies when the open CREATES the file; a tmp left by a
-        // crashed write keeps its old bits, so set them explicitly too.
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
@@ -460,10 +463,25 @@ fn write_layer(path: &Path, tree: &serde_json::Map<String, Value>) -> Result<()>
             .with_context(|| format!("writing {}", tmp.display()))?;
         file.sync_data()
             .with_context(|| format!("syncing {}", tmp.display()))?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
     }
-    std::fs::rename(&tmp, path)
-        .with_context(|| format!("renaming {} over {}", tmp.display(), path.display()))?;
-    Ok(())
+    match std::fs::rename(&tmp, path) {
+        Ok(()) => Ok(()),
+        Err(_) if cfg!(windows) && path.exists() => {
+            std::fs::remove_file(path)
+                .with_context(|| format!("removing {} before Windows replace", path.display()))?;
+            std::fs::rename(&tmp, path)
+                .with_context(|| format!("renaming {} over {}", tmp.display(), path.display()))
+        }
+        Err(err) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(err).with_context(|| format!("renaming {} over {}", tmp.display(), path.display()))
+        }
+    }
 }
 
 /// Set `dotted` inside the object tree, creating intermediate objects as

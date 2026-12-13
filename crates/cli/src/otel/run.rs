@@ -39,7 +39,10 @@ pub async fn run_otel(
     from_start: bool,
 ) -> Result<i32> {
     let scope_desc = mission_scope.as_deref().unwrap_or("all missions");
-    eprintln!("kranz otel: exporting spans to {endpoint} ({scope_desc}, from-start={from_start})");
+    let display_endpoint = kranz_engine::scrub::scrub(&endpoint);
+    eprintln!(
+        "kranz otel: exporting spans to {display_endpoint} ({scope_desc}, from-start={from_start})"
+    );
 
     let exporter = build_exporter(&endpoint)?;
     let mut cursors: HashMap<String, MissionCursor> = HashMap::new();
@@ -90,8 +93,12 @@ async fn poll_mission(
             let events = EventLog::read_events(&events_path)?;
             let last_seq = events.last().map(|e| e.seq).unwrap_or(0);
             let spans = map_mission(&events);
-            let exported: HashSet<[u8; 8]> = spans.iter().map(|s| s.span_id).collect();
-            super::emit::export_spans(exporter, spans).await;
+            let span_ids: Vec<[u8; 8]> = spans.iter().map(|s| s.span_id).collect();
+            let exported: HashSet<[u8; 8]> = if super::emit::export_spans(exporter, spans).await {
+                span_ids.into_iter().collect()
+            } else {
+                HashSet::new()
+            };
             cursors.insert(
                 mission_id.to_string(),
                 MissionCursor {
@@ -133,10 +140,12 @@ async fn poll_mission(
         .into_iter()
         .filter(|s| !cursor.exported.contains(&s.span_id))
         .collect();
-    for span in &spans {
-        cursor.exported.insert(span.span_id);
+    let span_ids: Vec<[u8; 8]> = spans.iter().map(|s| s.span_id).collect();
+    if super::emit::export_spans(exporter, spans).await {
+        for span_id in span_ids {
+            cursor.exported.insert(span_id);
+        }
     }
-    super::emit::export_spans(exporter, spans).await;
     Ok(())
 }
 
@@ -192,7 +201,8 @@ mod tests {
         append(&events_path, 1, 0, created_kind());
         append(&events_path, 2, 10, EventKind::MissionCompleted {});
 
-        let exporter = build_exporter("http://127.0.0.1:1/v1/traces").unwrap();
+        let endpoint = spawn_ok_otlp_collector().await;
+        let exporter = build_exporter(&endpoint).unwrap();
         let mut cursors: HashMap<String, MissionCursor> = HashMap::new();
 
         poll_mission(tmp.path(), "m-01", false, &exporter, &mut cursors)
@@ -214,6 +224,22 @@ mod tests {
         );
     }
 
+    async fn spawn_ok_otlp_collector() -> String {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                    .await;
+            }
+        });
+        format!("http://{addr}/v1/traces")
+    }
+
     #[tokio::test]
     async fn live_mode_exports_spans_whose_open_and_close_both_arrive_during_tail() {
         let tmp = tempfile::tempdir().unwrap();
@@ -223,7 +249,8 @@ mod tests {
 
         append(&events_path, 1, 0, created_kind());
 
-        let exporter = build_exporter("http://127.0.0.1:1/v1/traces").unwrap();
+        let endpoint = spawn_ok_otlp_collector().await;
+        let exporter = build_exporter(&endpoint).unwrap();
         let mut cursors: HashMap<String, MissionCursor> = HashMap::new();
 
         // First sighting: seeds at seq 1, nothing to replay.
@@ -288,7 +315,8 @@ mod tests {
         append(&events_path, 1, 0, created_kind());
         append(&events_path, 2, 10, EventKind::MissionCompleted {});
 
-        let exporter = build_exporter("http://127.0.0.1:1/v1/traces").unwrap();
+        let endpoint = spawn_ok_otlp_collector().await;
+        let exporter = build_exporter(&endpoint).unwrap();
         let mut cursors: HashMap<String, MissionCursor> = HashMap::new();
 
         poll_mission(tmp.path(), "m-01", true, &exporter, &mut cursors)
@@ -306,6 +334,27 @@ mod tests {
             cursor.exported.len(),
             1,
             "the already-closed root span should be replayed and exported"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_export_does_not_mark_span_exported() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = MissionPaths::new(tmp.path(), "m-01");
+        std::fs::create_dir_all(paths.mission_dir()).unwrap();
+        let events_path = paths.events_file();
+
+        append(&events_path, 1, 0, created_kind());
+        append(&events_path, 2, 10, EventKind::MissionCompleted {});
+
+        let exporter = build_exporter("http://127.0.0.1:1/v1/traces").unwrap();
+        let mut cursors: HashMap<String, MissionCursor> = HashMap::new();
+        poll_mission(tmp.path(), "m-01", true, &exporter, &mut cursors)
+            .await
+            .unwrap();
+        assert!(
+            cursors.get("m-01").unwrap().exported.is_empty(),
+            "unreachable collector must not mark spans exported"
         );
     }
 
@@ -339,7 +388,8 @@ mod tests {
             },
         );
 
-        let exporter = build_exporter("http://127.0.0.1:1/v1/traces").unwrap();
+        let endpoint = spawn_ok_otlp_collector().await;
+        let exporter = build_exporter(&endpoint).unwrap();
         let mut cursors: HashMap<String, MissionCursor> = HashMap::new();
         poll_mission(tmp.path(), "m-01", true, &exporter, &mut cursors)
             .await

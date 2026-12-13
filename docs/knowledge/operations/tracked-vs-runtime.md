@@ -2,7 +2,7 @@
 title: Tracked vs runtime files
 owner: human
 freshness: check-on-touch
-last_verified: 2026-12-12
+last_verified: 2026-12-13
 verified_against:
   - AGENTS.md
   - crates/engine/src/workspace_contract.rs
@@ -12,6 +12,12 @@ verified_against:
   - crates/engine/src/hook_status.rs
   - crates/engine/src/migrate_state.rs
 ---
+
+Rechecked 2026-12-13 (UTC) by an agent under the human-note rule in
+`CONVENTIONS.md`, against `crates/engine/src/hook_status.rs` (hook-status
+reads and atomic writes now pin `.kranz/hook-status/<mission>` no-follow
+with unique temp files). The tracked and runtime file lists in this note
+are unchanged.
 
 Rechecked 2026-12-12 (UTC) by an agent under the human-note rule in
 `CONVENTIONS.md`. The ticket notes and hook status records now use

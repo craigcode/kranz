@@ -503,25 +503,39 @@ fn atomic_write(path: &Path, bytes: &[u8], private: bool) -> Result<()> {
         std::process::id(),
         uuid::Uuid::new_v4().simple()
     ));
-    {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
+    let write_res = (|| -> Result<()> {
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(if private { 0o600 } else { 0o644 });
+        }
+        let mut file = options
             .open(&tmp)
             .with_context(|| format!("creating temporary file {}", tmp.display()))?;
         file.write_all(bytes)
             .with_context(|| format!("writing temporary file {}", tmp.display()))?;
         file.sync_data()
             .with_context(|| format!("syncing temporary file {}", tmp.display()))?;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = fs::metadata(path)
-            .map(|metadata| metadata.permissions().mode())
-            .unwrap_or(if private { 0o600 } else { 0o644 });
-        fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))
-            .with_context(|| format!("setting permissions on {}", tmp.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = if private {
+                0o600
+            } else {
+                fs::metadata(path)
+                    .map(|metadata| metadata.permissions().mode())
+                    .unwrap_or(0o644)
+            };
+            file.set_permissions(fs::Permissions::from_mode(mode))
+                .with_context(|| format!("setting permissions on {}", tmp.display()))?;
+        }
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
     }
     // POSIX rename replaces; on Windows the destination must be removed first
     // (same pattern as crates/engine ticket/queue atomic writes).

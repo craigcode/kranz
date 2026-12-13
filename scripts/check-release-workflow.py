@@ -22,7 +22,12 @@ sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_WORKFLOW = ROOT / ".github" / "workflows" / "release.yml"
 
-CACHE_USES_PREFIXES = ("Swatinem/rust-cache", "actions/cache")
+CACHE_USES_PREFIXES = (
+    "swatinem/rust-cache",
+    "actions/cache",
+    "taiki-e/cache-cargo-install-action",
+    "mozilla-actions/sccache-action",
+)
 CACHE_KEYS = ("cache:", "cache-dependency-path:")
 
 
@@ -49,7 +54,7 @@ def find_cache_restores(path: Path) -> list[str]:
             value = uses_value[len("uses:"):].strip()
             if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
                 value = value[1:-1]
-            if value.startswith(CACHE_USES_PREFIXES):
+            if value.lower().startswith(CACHE_USES_PREFIXES):
                 findings.append(
                     f"{path}:{lineno}: {code} restores a cache; "
                     "release builds must start clean"

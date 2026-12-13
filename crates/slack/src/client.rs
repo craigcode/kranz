@@ -40,6 +40,7 @@ impl SlackClient {
     pub fn new(cfg: &crate::config::SlackConfig) -> Result<Self> {
         Ok(Self {
             http: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
                 .connect_timeout(std::time::Duration::from_secs(10))
                 .timeout(std::time::Duration::from_secs(30))
                 .build()
@@ -81,6 +82,7 @@ impl SlackClient {
         blocks: &[Value],
         ephemeral: bool,
     ) -> Result<()> {
+        validate_slack_response_url(response_url)?;
         let payload = serde_json::json!({
             "response_type": if ephemeral { "ephemeral" } else { "in_channel" },
             // Explicit: a block_actions response_url must never silently
@@ -105,6 +107,7 @@ impl SlackClient {
     /// approve buttons: the plan-review card becomes an outcome card, so a
     /// second tap has nothing to tap.
     pub async fn replace_original(&self, response_url: &str, blocks: &[Value]) -> Result<()> {
+        validate_slack_response_url(response_url)?;
         let payload = serde_json::json!({
             "replace_original": true,
             "response_type": "in_channel",
@@ -229,6 +232,31 @@ impl SlackClient {
 }
 
 /// Surface a Slack `{ "ok": false, "error": "…" }` body as a Rust error.
+fn validate_slack_response_url(raw: &str) -> Result<()> {
+    let parsed =
+        reqwest::Url::parse(raw).map_err(|e| anyhow!("invalid Slack response_url: {e}"))?;
+    if parsed.scheme() != "https" {
+        return Err(anyhow!("refusing non-HTTPS Slack response_url"));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(anyhow!("refusing Slack response_url with userinfo"));
+    }
+    if parsed.port().is_some() {
+        return Err(anyhow!("refusing Slack response_url with explicit port"));
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| anyhow!("Slack response_url missing host"))?
+        .to_ascii_lowercase();
+    let is_slack = host == "hooks.slack.com" || host.ends_with(".slack.com");
+    if !is_slack {
+        return Err(anyhow!(
+            "refusing Slack response_url with non-Slack host '{host}'"
+        ));
+    }
+    Ok(())
+}
+
 fn check_ok(body: &Value, method: &str) -> Result<()> {
     if body.get("ok").and_then(Value::as_bool) == Some(true) {
         return Ok(());

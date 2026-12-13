@@ -20,6 +20,14 @@ export function setMutationToken(token: string): void {
   }
 }
 
+export function clearMutationToken(): void {
+  try {
+    sessionStorage.removeItem(TOKEN_KEY)
+  } catch {
+    // Privacy modes can disable storage.
+  }
+}
+
 export function mutationToken(): string | null {
   try {
     const stored = sessionStorage.getItem(TOKEN_KEY)
@@ -56,7 +64,10 @@ export class HttpKranzApi implements KranzApi {
     const response = await this.fetchImpl(`${this.base}${path}`, {
       ...init, headers, signal: AbortSignal.timeout(8_000), redirect: 'error',
     })
-    if (!response.ok) throw await responseError(response)
+    if (!response.ok) {
+      if (response.status === 401) clearMutationToken()
+      throw await responseError(response)
+    }
     const contentType = response.headers.get('content-type') ?? ''
     if (!contentType.includes('application/json')) {
       throw new ApiError(response.status, 'Kranz returned a non-JSON response')

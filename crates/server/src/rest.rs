@@ -1074,7 +1074,8 @@ pub(crate) async fn post_control(
             )));
                 }
             }
-            let command: ControlCommand = serde_json::from_slice(&body)
+            let obj = crate::request_json::parse_json_object(&body)?;
+            let command: ControlCommand = serde_json::from_value(serde_json::Value::Object(obj))
                 .map_err(|e| ApiError::bad_request(format!("invalid ControlCommand body: {e}")))?;
             if matches!(command, ControlCommand::ResolvePermission { .. }) {
                 return Err(ApiError::bad_request(

@@ -14,7 +14,7 @@ use crate::git_ops::GitRepo;
 use cap_std::fs::Dir;
 
 use serde::Serialize;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path};
 
 /// Hard cap (bytes) on the rendered knowledge block — D-C / ticket.
 pub const KNOWLEDGE_INJECT_MAX_BYTES: usize = 4096;
@@ -186,13 +186,49 @@ impl RefreshReport {
 /// [`GitRepo::path_changed_since`] when the repo is git and the note has
 /// `last_verified`.
 pub fn refresh_knowledge(repo_root: &Path) -> RefreshReport {
-    let vault = repo_root.join("docs").join("knowledge");
+    let vault_path = repo_root.join("docs").join("knowledge");
     let git = GitRepo::open(repo_root).map_err(|err| err.to_string());
     let mut findings = Vec::new();
-    if !vault.is_dir() {
-        return RefreshReport { findings };
-    }
-    for source in collect_notes_for_refresh(repo_root, &vault) {
+    let root = match Dir::open_ambient_dir(repo_root, cap_std::ambient_authority()) {
+        Ok(dir) => dir,
+        Err(_) => return RefreshReport { findings },
+    };
+    let docs_path = repo_root.join("docs");
+    let docs = match crate::paths::open_real_subdir(&root, "docs", &docs_path, false) {
+        Ok(dir) => dir,
+        Err(crate::error::EngineError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
+            return RefreshReport { findings };
+        }
+        Err(err) => {
+            findings.push(refresh_problem(
+                "docs/knowledge".into(),
+                "Knowledge vault".into(),
+                RefreshVerdict::ProbeFailed {
+                    target: "docs/knowledge".into(),
+                    error: err.to_string(),
+                },
+            ));
+            return RefreshReport { findings };
+        }
+    };
+    let vault = match crate::paths::open_real_subdir(&docs, "knowledge", &vault_path, false) {
+        Ok(dir) => dir,
+        Err(crate::error::EngineError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
+            return RefreshReport { findings };
+        }
+        Err(err) => {
+            findings.push(refresh_problem(
+                "docs/knowledge".into(),
+                "Knowledge vault".into(),
+                RefreshVerdict::ProbeFailed {
+                    target: "docs/knowledge".into(),
+                    error: err.to_string(),
+                },
+            ));
+            return RefreshReport { findings };
+        }
+    };
+    for source in collect_notes_for_refresh(repo_root, &vault, &vault_path) {
         match source {
             RefreshSource::Note(note) => findings.push(refresh_one(&note, repo_root, &git)),
             RefreshSource::Finding(finding) => findings.push(finding),
@@ -459,66 +495,121 @@ enum RefreshSource {
 /// All notes, including stale, unverified, and malformed sources (refresh must
 /// report anything it cannot inspect). Still skips `CONVENTIONS.md` (format
 /// doc, not a fact note).
-fn collect_notes_for_refresh(repo_root: &Path, vault: &Path) -> Vec<RefreshSource> {
+fn collect_notes_for_refresh(
+    repo_root: &Path,
+    vault: &Dir,
+    vault_path: &Path,
+) -> Vec<RefreshSource> {
     let mut out = Vec::new();
-    let walker = match walkdir_md(vault) {
-        Ok(walker) => walker,
-        Err(err) => {
-            return vec![RefreshSource::Finding(refresh_problem(
-                "docs/knowledge".into(),
-                "Knowledge vault".into(),
-                RefreshVerdict::ProbeFailed {
-                    target: "docs/knowledge".into(),
-                    error: err.to_string(),
-                },
-            ))];
-        }
-    };
-    for path in walker {
-        let name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or_default();
-        if name.eq_ignore_ascii_case("CONVENTIONS.md") {
-            continue;
-        }
-        let rel_path = path
-            .strip_prefix(repo_root)
-            .unwrap_or(&path)
-            .to_string_lossy()
-            .replace('\\', "/");
-        let title = path
-            .file_stem()
-            .and_then(|stem| stem.to_str())
-            .unwrap_or("knowledge note")
-            .to_string();
-        let text = match std::fs::read_to_string(&path) {
-            Ok(text) => text,
+    let mut entries_left = 4096usize;
+    fn visit(
+        dir: &Dir,
+        path: &Path,
+        root: &Path,
+        out: &mut Vec<RefreshSource>,
+        entries_left: &mut usize,
+    ) {
+        let entries = match dir.entries() {
+            Ok(entries) => entries,
             Err(err) => {
+                let rel = path
+                    .strip_prefix(root)
+                    .unwrap_or(path)
+                    .to_string_lossy()
+                    .replace('\\', "/");
                 out.push(RefreshSource::Finding(refresh_problem(
-                    rel_path.clone(),
-                    title,
+                    rel.clone(),
+                    "Knowledge vault".into(),
                     RefreshVerdict::ProbeFailed {
-                        target: rel_path,
+                        target: rel,
                         error: err.to_string(),
                     },
                 )));
-                continue;
+                return;
             }
         };
-        let Some(note) = parse_note(&path, repo_root, &text) else {
-            out.push(RefreshSource::Finding(refresh_problem(
-                rel_path,
-                title,
-                RefreshVerdict::InvalidMetadata {
-                    field: "frontmatter".into(),
-                    value: None,
-                },
-            )));
-            continue;
-        };
-        out.push(RefreshSource::Note(note));
+        let mut items: Vec<_> = entries.flatten().collect();
+        items.sort_by_key(|e| e.file_name());
+        for entry in items {
+            if *entries_left == 0 {
+                return;
+            }
+            *entries_left -= 1;
+            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            let full = path.join(&name);
+            let rel_path = full
+                .strip_prefix(root)
+                .unwrap_or(&full)
+                .to_string_lossy()
+                .replace('\\', "/");
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                if full
+                    .strip_prefix(root)
+                    .is_ok_and(|p| p.components().count() < 32)
+                {
+                    match crate::paths::open_real_subdir(dir, &name, &full, false) {
+                        Ok(child) => visit(&child, &full, root, out, entries_left),
+                        Err(err) => out.push(RefreshSource::Finding(refresh_problem(
+                            rel_path.clone(),
+                            name,
+                            RefreshVerdict::ProbeFailed {
+                                target: rel_path,
+                                error: err.to_string(),
+                            },
+                        ))),
+                    }
+                }
+                continue;
+            }
+            if name.eq_ignore_ascii_case("CONVENTIONS.md") {
+                continue;
+            }
+            if !name.to_ascii_lowercase().ends_with(".md") {
+                continue;
+            }
+            let title = full
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .unwrap_or("knowledge note")
+                .to_string();
+            let text = match crate::paths::read_regular_file_under(
+                dir,
+                Path::new(&name),
+                MAX_NOTE_BYTES,
+            ) {
+                Ok(text) => text,
+                Err(err) => {
+                    out.push(RefreshSource::Finding(refresh_problem(
+                        rel_path.clone(),
+                        title,
+                        RefreshVerdict::ProbeFailed {
+                            target: rel_path,
+                            error: err.to_string(),
+                        },
+                    )));
+                    continue;
+                }
+            };
+            let Some(note) = parse_note(&full, root, &text) else {
+                out.push(RefreshSource::Finding(refresh_problem(
+                    rel_path,
+                    title,
+                    RefreshVerdict::InvalidMetadata {
+                        field: "frontmatter".into(),
+                        value: None,
+                    },
+                )));
+                continue;
+            };
+            out.push(RefreshSource::Note(note));
+        }
     }
+    visit(vault, vault_path, repo_root, &mut out, &mut entries_left);
     out
 }
 
@@ -529,31 +620,6 @@ fn refresh_problem(rel_path: String, title: String, verdict: RefreshVerdict) -> 
         freshness: "unknown".into(),
         verdicts: vec![verdict],
     }
-}
-
-fn walkdir_md(vault: &Path) -> std::io::Result<Vec<PathBuf>> {
-    let mut files = Vec::new();
-    fn walk(dir: &Path, files: &mut Vec<PathBuf>) -> std::io::Result<()> {
-        for entry in std::fs::read_dir(dir)? {
-            let entry = entry?;
-            let path = entry.path();
-            let ft = entry.file_type()?;
-            if ft.is_dir() {
-                walk(&path, files)?;
-            } else if ft.is_file()
-                && path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case("md"))
-            {
-                files.push(path);
-            }
-        }
-        Ok(())
-    }
-    walk(vault, &mut files)?;
-    files.sort();
-    Ok(files)
 }
 
 fn parse_note(path: &Path, repo_root: &Path, text: &str) -> Option<KnowledgeNote> {

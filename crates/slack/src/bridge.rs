@@ -194,7 +194,7 @@ impl SharedThreads {
         match &self.store {
             ThreadStore::Legacy { inner, .. } => inner
                 .lock()
-                .unwrap()
+                .unwrap_or_else(|e| e.into_inner())
                 .thread_ts(mission_id)
                 .map(str::to_string),
             ThreadStore::Catalog {
@@ -205,7 +205,7 @@ impl SharedThreads {
                 ..
             } => inner
                 .lock()
-                .unwrap()
+                .unwrap_or_else(|e| e.into_inner())
                 .thread_for(repo_id, mission_id, team_id, channel_id)
                 .map(str::to_string),
         }
@@ -217,7 +217,7 @@ impl SharedThreads {
     pub(crate) fn set(&self, mission_id: &str, thread_ts: &str) {
         match &self.store {
             ThreadStore::Legacy { repo_root, inner } => {
-                let mut guard = inner.lock().unwrap();
+                let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
                 guard.set(mission_id, thread_ts);
                 if let Err(error) = guard.save(repo_root) {
                     tracing::warn!(%error, "failed to persist slack thread map");
@@ -230,7 +230,7 @@ impl SharedThreads {
                 team_id,
                 channel_id,
             } => {
-                let mut guard = inner.lock().unwrap();
+                let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
                 guard.set(team_id, channel_id, thread_ts, repo_id, mission_id);
                 if let Err(error) = guard.save(path) {
                     tracing::warn!(%error, "failed to persist slack thread affinity");
@@ -245,7 +245,7 @@ impl ThreadLookup for SharedThreads {
         match &self.store {
             ThreadStore::Legacy { inner, .. } => inner
                 .lock()
-                .unwrap()
+                .unwrap_or_else(|e| e.into_inner())
                 .mission_for_thread(thread_ts)
                 .map(str::to_string),
             ThreadStore::Catalog {
@@ -256,7 +256,7 @@ impl ThreadLookup for SharedThreads {
                 ..
             } => inner
                 .lock()
-                .unwrap()
+                .unwrap_or_else(|e| e.into_inner())
                 .target_for(team_id, channel_id, thread_ts)
                 .filter(|target| target.repo_id == *repo_id)
                 .map(|target| target.mission_id.clone()),
@@ -280,7 +280,7 @@ impl SharedAffinities {
     ) -> Option<RepoMissionId> {
         self.inner
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .target_for(team_id, channel_id, thread_ts)
             .cloned()
     }
@@ -295,7 +295,7 @@ impl SharedAffinities {
         channel_id: &str,
     ) -> Result<usize> {
         let legacy = ThreadMap::load(repo_root)?;
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut imported = 0;
         for (mission_id, thread_ts) in legacy.entries() {
             if guard.target_for(team_id, channel_id, thread_ts).is_none() {
@@ -2807,8 +2807,32 @@ pub(crate) fn scaffold_ticket(repo_root: &Path, title: &str) -> Result<()> {
             if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
+    let safe_title: String = kranz_engine::scrub::scrub(title)
+        .chars()
+        .map(|c| {
+            if c == '\r' || c == '\n' || c.is_control() {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect::<String>()
+        .trim()
+        .to_string();
+    let needs_quote = safe_title.is_empty()
+        || safe_title.contains(": ")
+        || safe_title.ends_with(':')
+        || safe_title.contains(" #")
+        || safe_title.starts_with([
+            '-', '?', '[', ']', '{', '}', '>', '|', '*', '&', '!', '%', '@', '`', '\'', '"', '#',
+        ]);
+    let yaml_title = if needs_quote {
+        serde_json::to_string(&safe_title).unwrap_or_else(|_| "\"ticket\"".into())
+    } else {
+        safe_title
+    };
     let body = format!(
-        "---\ntitle: {title}\npriority: 2\nschedule: once\n---\n\n\
+        "---\ntitle: {yaml_title}\npriority: 2\nschedule: once\n---\n\n\
          ## Goal\n<one paragraph — becomes the mission goal>\n\n\
          ## Context\n<filled from the Slack thread>\n\n\
          ## Scoping answers\n- Test command: \n- Conventions: \n- Out of scope: \n\n\

@@ -87,18 +87,23 @@ pub fn build_exporter(endpoint: &str) -> Result<OtlpSpanExporter> {
     Ok(exporter)
 }
 
-/// Export `spans` as a single batch through `exporter`. Logs and returns on
-/// export error — a sidecar tailing the mission log must never panic.
-pub async fn export_spans(exporter: &OtlpSpanExporter, spans: Vec<MissionSpan>) {
+/// Export `spans` as a single batch through `exporter`. Returns `true` when the
+/// batch was exported (or empty) and `false` on error so the caller can retry
+/// on a later tick instead of permanently dropping spans.
+pub async fn export_spans(exporter: &OtlpSpanExporter, spans: Vec<MissionSpan>) -> bool {
     if spans.is_empty() {
-        return;
+        return true;
     }
 
     let batch: Vec<SpanData> = spans.iter().map(to_span_data).collect();
 
     use opentelemetry_sdk::trace::SpanExporter;
-    if let Err(err) = exporter.export(batch).await {
-        tracing::warn!(error = %err, "kranz otel: failed to export spans, continuing");
+    match exporter.export(batch).await {
+        Ok(()) => true,
+        Err(err) => {
+            tracing::warn!(error = %err, "kranz otel: failed to export spans, will retry");
+            false
+        }
     }
 }
 

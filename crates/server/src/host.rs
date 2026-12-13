@@ -379,16 +379,18 @@ impl MissionHost {
         self.lifecycle.run(move || work(&host)).await
     }
 
-    /// Called only from blocking workers. Serialize first discovery while
-    /// allowing a later request to retry a failed discovery.
+    /// Called only from blocking workers. Never hold the backend mutex across
+    /// subprocess discovery so a panic during discovery cannot poison it.
     fn backend(&self, configured: Option<&str>) -> Result<Arc<dyn AgentBackend>, ApiError> {
-        let mut backend = self.backend.lock().expect("backend lock");
-        if let Some(backend) = &*backend {
-            return Ok(Arc::clone(backend));
+        {
+            let backend = self.backend.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(backend) = &*backend {
+                return Ok(Arc::clone(backend));
+            }
         }
         let discovered: Arc<dyn AgentBackend> = Arc::new(ClaudeBackend::discover(configured)?);
-        *backend = Some(Arc::clone(&discovered));
-        Ok(discovered)
+        let mut backend = self.backend.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(Arc::clone(backend.get_or_insert(discovered)))
     }
 
     // -----------------------------------------------------------------------
@@ -1425,10 +1427,14 @@ impl MissionHost {
     }
 
     fn set_pending_plan(&self, id: &str, plan: Option<Plan>) {
-        let map = self.missions.lock().expect("missions registry lock");
-        if let Some(HostedMission::Planning { pending_plan, .. }) = map.get(id) {
-            *pending_plan.lock().expect("pending plan lock") = plan;
-        }
+        let pending = {
+            let map = self.missions.lock().unwrap_or_else(|e| e.into_inner());
+            match map.get(id) {
+                Some(HostedMission::Planning { pending_plan, .. }) => Arc::clone(pending_plan),
+                _ => return,
+            }
+        };
+        *pending.lock().unwrap_or_else(|e| e.into_inner()) = plan;
     }
 
     /// Approve the currently parked plan for an explicit untargeted command

@@ -699,13 +699,25 @@ impl<T: TransparentPtrType> PtrSlice<T> {
     /// Reserves at least this much additional capacity.
     #[allow(clippy::int_plus_one)]
     pub fn reserve(&mut self, additional: usize) {
+        let required = self
+            .len
+            .checked_add(additional)
+            .and_then(|n| n.checked_add(1))
+            .expect("capacity overflow");
         // Nothing new to reserve as there's still enough space
-        if self.len + additional + 1 <= self.capacity {
+        if required <= self.capacity {
             return;
         }
 
-        let new_capacity =
-            usize::next_power_of_two(std::cmp::max(self.len + additional, MIN_SIZE) + 1);
+        let new_capacity = std::cmp::max(
+            self.len
+                .checked_add(additional)
+                .expect("capacity overflow"),
+            MIN_SIZE,
+        )
+        .checked_add(1)
+        .and_then(usize::checked_next_power_of_two)
+        .expect("capacity overflow");
         assert_ne!(new_capacity, 0);
         assert!(new_capacity > self.capacity);
 
@@ -753,23 +765,23 @@ impl<T: TransparentPtrType> PtrSlice<T> {
     /// Removes all items from the slice.
     #[inline]
     pub fn clear(&mut self) {
-        unsafe {
-            if mem::needs_drop::<T>() {
-                for i in 0..self.len {
-                    ptr::drop_in_place::<T>(self.ptr.as_ptr().add(i) as *mut T);
-                }
-            }
-
-            self.len = 0;
-        }
+        self.truncate(0);
     }
 
     // rustdoc-stripper-ignore-next
     /// Clones and appends all elements in `slice` to the slice.
     #[inline]
     pub fn extend_from_slice(&mut self, other: &[T]) {
+        if other.is_empty() {
+            return;
+        }
         // Nothing new to reserve as there's still enough space
-        if self.len + other.len() + 1 > self.capacity {
+        if self
+            .len
+            .checked_add(other.len())
+            .and_then(|n| n.checked_add(1))
+            .map_or(true, |required| required > self.capacity)
+        {
             self.reserve(other.len());
         }
 
@@ -777,12 +789,11 @@ impl<T: TransparentPtrType> PtrSlice<T> {
             for item in other {
                 ptr::write(self.ptr.as_ptr().add(self.len) as *mut T, item.clone());
                 self.len += 1;
+                ptr::write(
+                    self.ptr.as_ptr().add(self.len),
+                    Ptr::from(ptr::null_mut::<<T as GlibPtrDefault>::GlibType>()),
+                );
             }
-
-            ptr::write(
-                self.ptr.as_ptr().add(self.len),
-                Ptr::from(ptr::null_mut::<<T as GlibPtrDefault>::GlibType>()),
-            );
         }
     }
 
@@ -794,7 +805,11 @@ impl<T: TransparentPtrType> PtrSlice<T> {
         assert!(index <= self.len);
 
         // Nothing new to reserve as there's still enough space
-        if self.len + 1 + 1 > self.capacity {
+        if self
+            .len
+            .checked_add(2)
+            .map_or(true, |required| required > self.capacity)
+        {
             self.reserve(1);
         }
 
@@ -821,7 +836,11 @@ impl<T: TransparentPtrType> PtrSlice<T> {
     #[inline]
     pub fn push(&mut self, item: T) {
         // Nothing new to reserve as there's still enough space
-        if self.len + 1 + 1 > self.capacity {
+        if self
+            .len
+            .checked_add(2)
+            .map_or(true, |required| required > self.capacity)
+        {
             self.reserve(1);
         }
 
@@ -1035,6 +1054,9 @@ impl<T: TransparentPtrType> IntoGlibPtr<*mut <T as GlibPtrDefault>::GlibType> fo
 
 impl<T: TransparentPtrType> From<super::Slice<T>> for PtrSlice<T> {
     fn from(value: super::Slice<T>) -> Self {
+        if value.is_empty() {
+            return PtrSlice::new();
+        }
         let len = value.len();
         let capacity = value.capacity();
         unsafe {
