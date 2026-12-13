@@ -27,6 +27,8 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Fail on stale or unverifiable knowledge
         run: cargo run --locked --package kranz -- knowledge-refresh
+      - name: Test the domain lint workflow against local Git fixtures
+        run: PATH="$PWD/target/debug:$PATH" python3 scripts/test-domain-lint-workflow.py
 
   supply-chain:
     runs-on: ubuntu-latest
