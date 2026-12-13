@@ -218,6 +218,8 @@ jobs:
             appcontainer_windows::tests::self_test_worktree_supports_git_configuration_validation \
             appcontainer_windows::tests::gitlink_aliases_never_receive_generic_metadata_denies \
             appcontainer_windows::tests::boundary_parent_rejects_package_delete_child_grants \
+            appcontainer_windows::tests::local_acl_writes_preserve_inheritance_and_leave_existing_children_untouched \
+            appcontainer_windows::tests::boundary_cleanup_prefers_intact_inheritance_over_new_explicit_duplicates \
             appcontainer_windows::tests::boundary_baseline_survives_a_late_joiner_and_preserves_explicit_rules \
             appcontainer_windows::tests::boundary_marker_without_shared_baseline_fails_closed \
             appcontainer_windows::tests::sealed_acl_boundaries_survive_either_lease_order_and_restore_inheritance \

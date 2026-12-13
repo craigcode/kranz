@@ -1350,9 +1350,6 @@ fn insert_ace(
         0
     };
     let size = std::mem::offset_of!(ACCESS_ALLOWED_ACE, SidStart) + sid.len();
-    let len = u16::try_from(acl.len() + size).map_err(|_| {
-        EngineError::Backend("AppContainer DACL would exceed the Win32 ACL size limit".to_string())
-    })?;
     let mut ace = vec![kind as u8, flags];
     ace.extend((size as u16).to_le_bytes());
     ace.extend(mask.to_le_bytes());
@@ -1363,6 +1360,13 @@ fn insert_ace(
             "invalid AppContainer trustee SID".to_string(),
         ));
     }
+    insert_ordinary_ace(acl, index, &ace)
+}
+
+fn insert_ordinary_ace(acl: &mut Vec<u8>, index: usize, ace: &[u8]) -> Result<()> {
+    let len = u16::try_from(acl.len() + ace.len()).map_err(|_| {
+        EngineError::Backend("AppContainer DACL would exceed the Win32 ACL size limit".to_string())
+    })?;
     acl.resize(usize::from(len), 0);
     acl[2..4].copy_from_slice(&len.to_le_bytes());
     // SAFETY: the validated ACL now has room for this complete ordinary ACE.
@@ -1372,7 +1376,7 @@ fn insert_ace(
             ACE_REVISION(u32::from(acl[0])),
             index as u32,
             ace.as_ptr().cast(),
-            size as u32,
+            ace.len() as u32,
         )
     }
     .map_err(|error| EngineError::Backend(format!("failed to insert AppContainer ACE: {error}")))
@@ -1627,7 +1631,7 @@ fn dacl_entries(bytes: &[u8]) -> Result<Vec<(usize, usize)>> {
     Ok(result)
 }
 
-fn restore_inherited_ace_flags(current: &mut [u8], original: &[u8]) -> Result<()> {
+fn restore_inherited_ace_flags(current: &mut Vec<u8>, original: &[u8]) -> Result<()> {
     let inherited = INHERITED_ACE.0 as u8;
     let current_entries = dacl_entries(current)?;
     let mut original_entries = dacl_entries(original)?;
@@ -1663,6 +1667,56 @@ fn restore_inherited_ace_flags(current: &mut [u8], original: &[u8]) -> Result<()
         if let Some(current_offset) = converted {
             matched.insert(current_offset);
             current[current_offset + 1] |= inherited;
+        }
+    }
+    restore_folded_inherited_aces(current, original)
+}
+
+// A protected ACL rewrite can fold an inherited ACE into its identical
+// explicit twin. Restore only redundant copies. Preserve the current explicit
+// rules and leave ambiguous edits (including reordered inheritance) alone.
+fn restore_folded_inherited_aces(current: &mut Vec<u8>, original: &[u8]) -> Result<()> {
+    fn entries(acl: &[u8]) -> Result<Vec<&[u8]>> {
+        Ok(dacl_entries(acl)?
+            .into_iter()
+            .map(|(offset, size)| &acl[offset..offset + size])
+            .collect())
+    }
+    let before = entries(original)?;
+    let now = entries(current)?;
+    let inherited = INHERITED_ACE.0 as u8;
+    let explicit = |ace: &&[u8]| ace[1] & inherited == 0;
+    let old_start = before.iter().take_while(|ace| explicit(ace)).count();
+    let start = now.iter().take_while(|ace| explicit(ace)).count();
+    let old = &before[old_start..];
+    let remaining = &now[start..];
+    if old.len() <= remaining.len() || old.iter().chain(remaining).any(explicit) {
+        return Ok(());
+    }
+    let mut insertions = Vec::new();
+    let mut next = 0;
+    for &ace in old {
+        if remaining.get(next) == Some(&ace) {
+            next += 1;
+            continue;
+        }
+        // Never reconstruct a removed trustee or infer permissions from a
+        // changed mask. Only INHERITED_ACE may differ between the two forms.
+        let mut twin = ace.to_vec();
+        twin[1] &= !inherited;
+        if ordinary_ace(ace)?.is_none()
+            || !before[..old_start].contains(&twin.as_slice())
+            || !now[..start].contains(&twin.as_slice())
+            || remaining.contains(&ace)
+        {
+            return Ok(());
+        }
+        insertions.push((start + next, ace));
+    }
+    if next == remaining.len() {
+        // Insert backwards so each index still refers to the original gap.
+        for (index, ace) in insertions.into_iter().rev() {
+            insert_ordinary_ace(current, index, ace)?;
         }
     }
     Ok(())
@@ -5027,6 +5081,40 @@ mod tests {
         let mut converted = fixture_dacl(&[explicit, explicit]);
         restore_inherited_ace_flags(&mut converted, &current).unwrap();
         assert_eq!(converted, current);
+
+        let guests = string_sid("S-1-5-32-546", "Guests").unwrap();
+        let deny = (1, 0, FILE_GENERIC_WRITE.0, guests.as_slice());
+        let peer = (
+            0,
+            INHERITED_ACE.0 as u8,
+            FILE_GENERIC_READ.0,
+            guests.as_slice(),
+        );
+        let original = fixture_dacl(&[explicit, inherited, peer]);
+        let mut folded = fixture_dacl(&[deny, explicit, peer]);
+        restore_inherited_ace_flags(&mut folded, &original).unwrap();
+        assert_eq!(folded, fixture_dacl(&[deny, explicit, inherited, peer]));
+
+        let changed = (0, 0, FILE_GENERIC_EXECUTE.0, sid.as_slice());
+        for mut edited in [
+            fixture_dacl(&[deny, peer]),
+            fixture_dacl(&[deny, changed, peer]),
+            fixture_dacl(&[
+                deny,
+                explicit,
+                (
+                    0,
+                    INHERITED_ACE.0 as u8,
+                    FILE_GENERIC_EXECUTE.0,
+                    sid.as_slice(),
+                ),
+                peer,
+            ]),
+        ] {
+            let expected = edited.clone();
+            restore_inherited_ace_flags(&mut edited, &original).unwrap();
+            assert_eq!(edited, expected);
+        }
     }
 
     #[test]
@@ -5253,6 +5341,36 @@ mod tests {
         }
         assert!(system_inheritance.contains(&false));
         assert!(system_inheritance.contains(&true));
+        // A local change on an unsealed directory must preserve both SYSTEM
+        // entries independently of the shared boundary restoration logic.
+        {
+            let _guard = DaclMutationGuard::acquire().unwrap();
+            let mut sid = string_sid("S-1-15-2-1-2-3-4-5-6-8", "local").unwrap();
+            apply_acl_change(
+                &AclChange {
+                    path: authority.clone(),
+                    permissions: FILE_GENERIC_EXECUTE.0,
+                    inherit: false,
+                    mode: AclMode::Grant,
+                },
+                PSID(sid.as_mut_ptr().cast()),
+                baseline.handle.0,
+            )
+            .unwrap();
+            let applied = snapshot_dacl(&authority).unwrap();
+            assert_ne!(applied.acl, baseline.acl);
+            assert_eq!(applied.protected, baseline.protected);
+            assert_eq!(applied.inheritance, baseline.inheritance);
+            let (others, recursive) =
+                dacl_without_sid(applied.acl.as_ref().unwrap(), &sid).unwrap();
+            assert!(!recursive);
+            assert_eq!(others, acl);
+            remove_sid_aces(&baseline, &sid).unwrap();
+            let restored = snapshot_dacl(&authority).unwrap();
+            assert_eq!(restored.acl, baseline.acl);
+            assert_eq!(restored.protected, baseline.protected);
+            assert_eq!(restored.inheritance, baseline.inheritance);
+        }
         let expected = snapshot_dacl(&expected).unwrap();
         let prepare = || {
             let (name, sid) = create_profile(false).unwrap();
