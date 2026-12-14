@@ -16,6 +16,33 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+#[cfg(target_os = "macos")]
+#[test]
+fn launch_handoff_restores_operator_home_and_preserves_cli_arguments() {
+    let root = tempfile::tempdir().unwrap();
+    let operator = root.path().join("operator space");
+    fs::create_dir(&operator).unwrap();
+    fs::write(operator.join("config.json"), r#"{"maxRespawns":7}"#).unwrap();
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_kranz"));
+    cmd.env_clear()
+        .current_dir(root.path())
+        .env("HOME", root.path())
+        .env("KRANZ_HOME", operator)
+        .env("KRANZ_FIXTURE_PADDING", "a".repeat(48000))
+        .args(["config", "show", "--global"]);
+    let output = cmd.output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let config: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(config["maxRespawns"], 7);
+    let invalid = cmd.env("KRANZ_LAUNCH_FD", "malformed").output().unwrap();
+    assert!(!invalid.status.success());
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("invalid launch environment"));
+}
+
 #[test]
 fn licenses_travel_with_the_binary_outside_a_source_checkout() {
     let dir = tempfile::tempdir().unwrap();

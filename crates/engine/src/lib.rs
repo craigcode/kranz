@@ -68,6 +68,8 @@ pub mod hook_status;
 pub mod hooks;
 pub mod judgement;
 pub mod knowledge;
+#[cfg(target_os = "macos")]
+pub mod launch_env;
 pub mod lesson_checks;
 pub mod lessons;
 pub mod live_permission;

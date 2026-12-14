@@ -1439,48 +1439,11 @@ impl ClaudeSession {
         }
     }
 
-    /// Kill the child and reap it, best-effort; also closes stdin and joins
-    /// the stderr capture task.
-    ///
-    /// Unix: the child was spawned as the leader of its own process group
-    /// (`process_group(0)` in [`ClaudeBackend::start`]), so SIGKILL is sent
-    /// to the whole group via `kill(-pid, SIGKILL)` — tool subprocesses
-    /// (test runners, builds) die with the CLI. A first group kill can race
-    /// a concurrent `fork` inside the group (the mid-fork child misses the
-    /// signal), so after reaping the leader — membership is stable then —
-    /// the group is swept with a second SIGKILL. When the group kill fails
-    /// (e.g. the child is already reaped), the direct `start_kill` is the
-    /// fallback.
-    ///
-    /// Windows: the child was assigned to a kill-on-close Job Object at spawn
-    /// (see [`ClaudeBackend::start`]). `TerminateJobObject` kills every process
-    /// in the job — the CLI and its whole tool-child tree — then the child is
-    /// reaped. If job setup had failed (`job == None`) this degrades to the
-    /// old direct-child `start_kill`. The Job Object block compiles and is
-    /// validated only on windows-latest CI, never on the dev host.
+    /// Stop the session tree before releasing the process group ID.
     async fn kill_child(&mut self) {
         self.stdin = None;
         #[cfg(unix)]
-        {
-            // `id()` is None once the child has been reaped; the leader's
-            // pid doubles as the group id (`process_group(0)` at spawn).
-            let pgid = self
-                .child
-                .id()
-                .and_then(|pid| i32::try_from(pid).ok())
-                .filter(|pid| *pid > 0);
-            let group_killed = matches!(pgid, Some(pgid) if crate::process_tree::kill_tree(pgid));
-            if !group_killed {
-                let _ = self.child.start_kill();
-            }
-            let _ = self.child.wait().await;
-            if group_killed {
-                if let Some(pgid) = pgid {
-                    // Sweep stragglers that raced the first kill mid-fork.
-                    let _ = kill_group(pgid);
-                }
-            }
-        }
+        crate::process_tree::abort_session(&mut self.child).await;
         #[cfg(windows)]
         {
             // Kill the whole tree via the job; fall back to the direct child
@@ -1501,20 +1464,16 @@ impl ClaudeSession {
             let _ = self.child.start_kill();
             let _ = self.child.wait().await;
         }
-        if let Some(task) = self.stderr_task.take() {
-            let _ = task.await;
-        }
+        crate::process_tree::drain_session_stderr(self.stderr_task.take()).await;
     }
 
     /// stdout hit EOF: reap the child and classify the exit.
     async fn finish_at_eof(&mut self) {
         self.stdin = None;
-        let status = self.child.wait().await;
+        let status = crate::process_tree::wait_for_session(&mut self.child).await;
         // The stderr pipe closes with the process, so the capture task is
         // about to finish; join it before reading the buffer.
-        if let Some(task) = self.stderr_task.take() {
-            let _ = task.await;
-        }
+        crate::process_tree::drain_session_stderr(self.stderr_task.take()).await;
         let mut exit = match status {
             Ok(status) if status.success() && self.saw_result => SessionExit::Completed,
             Ok(status) => SessionExit::Failed(format!(
@@ -1565,7 +1524,12 @@ impl AgentSession for ClaudeSession {
             if self.exit.is_some() {
                 return Ok(None);
             }
-            let line = match self.lines.next_line().await {
+            let line = match crate::process_tree::next_session_line(
+                &mut self.child,
+                &mut self.lines,
+            )
+            .await
+            {
                 Ok(Some(line)) => line,
                 Ok(None) => {
                     self.finish_at_eof().await;
@@ -1637,7 +1601,7 @@ impl AgentSession for ClaudeSession {
     async fn abort(&mut self) -> Result<()> {
         // Whether the process had already exited on its own before we killed
         // it (an abort after natural completion keeps Completed).
-        let already_exited = matches!(self.child.try_wait(), Ok(Some(_)));
+        let already_exited = crate::process_tree::session_already_exited(&mut self.child);
         self.kill_child().await;
         self.cleanup_sandbox().await?;
         if self.saw_success_result && already_exited {

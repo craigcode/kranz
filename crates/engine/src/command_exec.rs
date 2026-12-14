@@ -590,7 +590,7 @@ impl GateSandbox {
             Self::Seatbelt { .. } => self.wrap_shell(command, env),
             Self::Bubblewrap { inputs } => Ok(WrappedCommand {
                 program: "bwrap".into(),
-                args: crate::sandbox::bubblewrap_args(
+                args: crate::sandbox::bubblewrap_command_args(
                     inputs,
                     std::path::Path::new("/bin/sh"),
                     &[
@@ -600,6 +600,7 @@ impl GateSandbox {
                         cwd.display().to_string(),
                         command.into(),
                     ],
+                    Some(cwd),
                 )?,
                 container_name: None,
                 raw_tail: None,
@@ -1929,30 +1930,7 @@ impl Drop for ControlChild {
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) async fn control_leader_exited(pid: u32) -> std::io::Result<()> {
     loop {
-        let exited = {
-            // SAFETY: zeroed siginfo_t is a valid output buffer. WNOWAIT
-            // observes our owned child and retains its zombie/PID for group
-            // kill. Keep siginfo_t's platform pointers out of async state.
-            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-            let result = unsafe {
-                libc::waitid(
-                    libc::P_PID,
-                    pid as libc::id_t,
-                    &mut info,
-                    libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-                )
-            };
-            if result != 0 {
-                let error = std::io::Error::last_os_error();
-                if error.kind() != std::io::ErrorKind::Interrupted {
-                    return Err(error);
-                }
-                false
-            } else {
-                unsafe { info.si_pid() != 0 }
-            }
-        };
-        if exited {
+        if crate::process_tree::leader_has_exited(pid)? {
             return Ok(());
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -4098,79 +4076,10 @@ esac
     #[cfg(unix)]
     static GATE_SANDBOX_WRAP_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-    #[cfg(target_os = "macos")]
-    fn gate_wrap_sandbox_exec_can_apply() -> bool {
-        let found = std::process::Command::new("which")
-            .arg("sandbox-exec")
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false);
-        if !found {
-            crate::test_capability::skip(
-                crate::test_capability::capability::SANDBOX_EXEC,
-                "sandbox-exec not found on this host",
-            );
-            return false;
-        }
-        let smoke = std::process::Command::new("sandbox-exec")
-            .arg("-p")
-            .arg("(version 1)\n(allow default)\n")
-            .arg("/usr/bin/true")
-            .output();
-        match smoke {
-            Ok(output) if output.status.success() => true,
-            Ok(output) => {
-                eprintln!(
-                    "sandbox-exec cannot apply a smoke profile on this host; skipping: {}",
-                    String::from_utf8_lossy(&output.stderr)
-                );
-                false
-            }
-            Err(e) => {
-                eprintln!("sandbox-exec smoke probe failed; skipping: {e}");
-                false
-            }
-        }
-    }
-
     #[cfg(target_os = "linux")]
-    fn gate_wrap_bwrap_can_apply() -> bool {
-        if !crate::sandbox::command_available("bwrap") {
-            crate::test_capability::skip(
-                crate::test_capability::capability::BWRAP,
-                "bwrap not found on this host",
-            );
-            return false;
-        }
-        let smoke = std::process::Command::new("bwrap")
-            .args([
-                "--die-with-parent",
-                "--ro-bind",
-                "/",
-                "/",
-                "--dev",
-                "/dev",
-                "--proc",
-                "/proc",
-                "--",
-                "/bin/true",
-            ])
-            .output();
-        match smoke {
-            Ok(output) if output.status.success() => true,
-            Ok(output) => {
-                eprintln!(
-                    "bwrap cannot apply a smoke sandbox on this host; skipping: {}",
-                    String::from_utf8_lossy(&output.stderr)
-                );
-                false
-            }
-            Err(e) => {
-                eprintln!("bwrap smoke probe failed; skipping: {e}");
-                false
-            }
-        }
-    }
+    use crate::sandbox::bwrap_can_apply as gate_wrap_bwrap_can_apply;
+    #[cfg(target_os = "macos")]
+    use crate::sandbox::sandbox_exec_can_apply as gate_wrap_sandbox_exec_can_apply;
 
     /// Whether THIS host can apply the resolved gate wrap (the enforcement
     /// tests skip where it cannot — CI linux runners may lack bwrap).
@@ -5222,8 +5131,24 @@ esac
             "do not attempt removal of a different ID"
         );
 
-        // Even a zero exit must fail with structured evidence when the
-        // daemon cannot confirm removal. A new posture starts healthy.
+        // An unconfirmed guest also blocks a fresh posture. Its durable
+        // receipt must never authorize removing a different container ID.
+        let retry = run_contract_command_timed(
+            &scratch,
+            "true",
+            Duration::from_secs(10),
+            &env,
+            &make_sandbox(),
+            &shell,
+        )
+        .await;
+        assert!(retry.could_not_start.is_some());
+        assert!(!fixture.path().join("create.args").exists());
+        assert!(!fixture.path().join("rm.args").exists());
+        // Simulate the operator resolving the mismatch. Recovery may now
+        // confirm absence. Even a new command with a zero exit must fail
+        // if its own cleanup cannot be confirmed.
+        std::fs::remove_file(&owned).unwrap();
         std::fs::write(fixture.path().join("success"), "").unwrap();
         let fresh = make_sandbox();
         let zero = run_contract_command_timed(

@@ -16,6 +16,102 @@
 //! found here. An OS-level boundary (a pid namespace, a job object) is what
 //! closes that; on macOS there is none to use.
 
+use tokio::process::Child;
+
+/// Observe the leader without releasing its PID. A process group can
+/// outlive the CLI, and its numeric ID can be reused after we reap it.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) fn leader_has_exited(pid: u32) -> std::io::Result<bool> {
+    // SAFETY: zeroed siginfo_t is a valid output buffer. WNOWAIT leaves
+    // our owned child unreaped even if its exit status is available.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let result = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid as libc::id_t,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    if result != 0 {
+        let error = std::io::Error::last_os_error();
+        if error.kind() == std::io::ErrorKind::Interrupted {
+            return Ok(false);
+        }
+        return Err(error);
+    }
+    Ok(unsafe { info.si_pid() != 0 })
+}
+
+/// Used only to classify an abort racing a successful result. On the
+/// native sandbox hosts, cleanup still needs the unreaped leader.
+pub(crate) fn session_already_exited(child: &mut Child) -> bool {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if let Some(pid) = child.id() {
+        return leader_has_exited(pid).unwrap_or(false);
+    }
+    matches!(child.try_wait(), Ok(Some(_)))
+}
+
+/// A tool can inherit stdout and hold it open after the CLI exits.
+/// Observe the leader alongside the read, preserving buffered events.
+pub(crate) async fn next_session_line(
+    child: &mut Child,
+    lines: &mut crate::stream_bounds::BoundedLines<tokio::process::ChildStdout>,
+) -> std::io::Result<Option<String>> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if let Some(pid) = child.id() {
+        let line = lines.next_line();
+        tokio::pin!(line);
+        tokio::select! {
+            biased;
+            exited = crate::command_exec::control_leader_exited(pid) => {
+                exited?;
+                crate::backend_claude::kill_group(pid as i32);
+                return tokio::time::timeout(std::time::Duration::from_secs(5), line)
+                    .await
+                    .map_err(|_| std::io::Error::other("session stdout remained open after group cleanup"))?;
+            }
+            result = &mut line => return result,
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let _ = child;
+    lines.next_line().await
+}
+
+/// Sweep same-group tools even if they closed their pipes before exit.
+/// An abort also walks still-linked descendants while the leader is live.
+pub(crate) async fn wait_for_session(
+    child: &mut Child,
+) -> std::io::Result<std::process::ExitStatus> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if let Some(pid) = child.id() {
+        crate::command_exec::control_leader_exited(pid).await?;
+        crate::backend_claude::kill_group(pid as i32);
+    }
+    child.wait().await
+}
+
+#[cfg(unix)]
+pub(crate) async fn abort_session(child: &mut Child) {
+    crate::backend_claude::kill_unreaped_group(child);
+    let _ = child.start_kill();
+    let _ = wait_for_session(child).await;
+}
+
+pub(crate) async fn drain_session_stderr(task: Option<tokio::task::JoinHandle<()>>) {
+    if let Some(mut task) = task {
+        if tokio::time::timeout(std::time::Duration::from_secs(5), &mut task)
+            .await
+            .is_err()
+        {
+            task.abort();
+            tracing::warn!("session stderr remained open after group cleanup");
+        }
+    }
+}
+
 /// Descendants found per pass are stopped before the next pass, so a tree
 /// that keeps forking converges; this bounds the passes regardless.
 #[cfg(unix)]
@@ -159,6 +255,49 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         false
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn session_exit_cleans_background_tools_before_reaping() {
+        use crate::stream_bounds::BoundedLines;
+        use std::time::Duration;
+        // Exercise both EOF orderings, including a tool holding the pipe.
+        for redirect in ["", ">/dev/null"] {
+            let mut child = tokio::process::Command::new("/bin/sh")
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .process_group(0)
+                .args(["-c", &format!("sleep 15 {redirect} & echo $!; exit 7")])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            let mut lines = BoundedLines::new(child.stdout.take().unwrap());
+            let tool = next_session_line(&mut child, &mut lines)
+                .await
+                .unwrap()
+                .unwrap()
+                .parse::<i32>()
+                .unwrap();
+            let eof = tokio::time::timeout(
+                Duration::from_secs(3),
+                next_session_line(&mut child, &mut lines),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert!(eof.is_none());
+            let pid = child.id().unwrap();
+            crate::command_exec::control_leader_exited(pid)
+                .await
+                .unwrap();
+            assert!(session_already_exited(&mut child));
+            assert_eq!(child.id(), Some(pid));
+            assert_eq!(wait_for_session(&mut child).await.unwrap().code(), Some(7));
+            assert!(gone_within(tool, Duration::from_secs(3)));
+        }
     }
 
     /// Audit M11: a descendant that starts its own session leaves the

@@ -67,11 +67,12 @@ use windows::Win32::Security::{
     WELL_KNOWN_SID_TYPE,
 };
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, GetFileInformationByHandle, ReadFile, BY_HANDLE_FILE_INFORMATION, DELETE,
-    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
-    FILE_DELETE_CHILD, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_READ_DATA, FILE_SHARE_DELETE,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, READ_CONTROL, WRITE_DAC, WRITE_OWNER,
+    CreateFileW, GetFileInformationByHandle, GetFinalPathNameByHandleW, GetLongPathNameW, ReadFile,
+    BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_DELETE_CHILD, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+    FILE_NAME_NORMALIZED, FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    OPEN_EXISTING, READ_CONTROL, WRITE_DAC, WRITE_OWNER,
 };
 use windows::Win32::System::Console::{
     GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
@@ -259,6 +260,7 @@ unsafe impl Send for DaclSnapshot {}
 #[derive(Debug)]
 struct BoundaryBaseline {
     originally_protected: bool,
+    preserve_protection: bool,
     acl: Vec<u8>,
     _mapping: OwnedHandle,
 }
@@ -366,6 +368,11 @@ impl AppContainerLease {
                     .boundary_protection
                     .get(&comparable_path(&snapshot.path))
                 {
+                    // A post-crash lease cannot reconstruct inherited ACEs.
+                    // Leave the verified seal and all pre-existing rules intact.
+                    if original.preserve_protection {
+                        continue;
+                    }
                     if let Err(error) = restore_boundary_inheritance(
                         snapshot,
                         original.originally_protected,
@@ -1556,11 +1563,22 @@ fn retain_boundary_baseline(
     })?;
     let existed = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
     let mapping = OwnedHandle(mapping);
-    if existed != prior.is_some() {
+    if existed && prior.is_none() {
         return Err(EngineError::Backend(
-            "AppContainer boundary baseline and lease markers disagree; orphan ACL recovery is required"
-                .to_string(),
+            "AppContainer boundary baseline has no matching lease marker".to_string(),
         ));
+    }
+    // The last host process can die with the deny marker still present.
+    // prepare_acl_boundary verified the protected object and its descendants.
+    // Reuse that stricter state without claiming ownership of any old ACE.
+    if !existed && prior.is_some() {
+        if !snapshot.protected {
+            return Err(EngineError::Backend(
+                "AppContainer boundary with a stale lease is unprotected".to_string(),
+            ));
+        }
+        tracing::warn!(path = %snapshot.path.display(),
+            "retaining protected AppContainer boundary after loss of its volatile baseline");
     }
     let access = if existed {
         FILE_MAP_READ
@@ -1575,12 +1593,13 @@ fn retain_boundary_baseline(
         )));
     }
     let view = BoundaryView(view);
-    let (originally_protected, acl) = if existed {
+    let (originally_protected, preserve_protection, acl) = if existed {
         let bytes =
             unsafe { std::slice::from_raw_parts(view.0.Value.cast::<u8>(), BOUNDARY_STATE_SIZE) };
         let len = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
         if &bytes[..4] != b"KAC1"
             || bytes[4] > 1
+            || bytes[5] > 1
             || len < std::mem::size_of::<ACL>()
             || len > BOUNDARY_STATE_SIZE - BOUNDARY_STATE_HEADER
             || Some(bytes[4] != 0) != prior
@@ -1597,7 +1616,7 @@ fn retain_boundary_baseline(
                 "invalid boundary baseline DACL".to_string(),
             ));
         }
-        (bytes[4] != 0, acl)
+        (bytes[4] != 0, bytes[5] != 0, acl)
     } else {
         let acl = snapshot
             .acl
@@ -1605,16 +1624,22 @@ fn retain_boundary_baseline(
             .expect("boundary inspection rejects null DACLs");
         let mut bytes = vec![0u8; BOUNDARY_STATE_HEADER + acl.len()];
         bytes[..4].copy_from_slice(b"KAC1");
-        bytes[4] = u8::from(snapshot.protected);
+        // Keep the original marker bit consistent for overlapping leases.
+        // The next reserved byte prevents any of them restoring inheritance
+        // from a baseline captured only after the crash.
+        let original = prior.unwrap_or(snapshot.protected);
+        bytes[4] = u8::from(original);
+        bytes[5] = u8::from(prior.is_some());
         bytes[8..12].copy_from_slice(&(acl.len() as u32).to_le_bytes());
         bytes[BOUNDARY_STATE_HEADER..].copy_from_slice(acl);
         unsafe {
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), view.0.Value.cast::<u8>(), bytes.len());
         }
-        (snapshot.protected, acl.clone())
+        (original, prior.is_some(), acl.clone())
     };
     Ok(BoundaryBaseline {
         originally_protected,
+        preserve_protection,
         acl,
         _mapping: mapping,
     })
@@ -1972,7 +1997,7 @@ fn resolve_installed_rustup_toolchain(
     env: &HashMap<String, String>,
 ) -> Option<PathBuf> {
     find_on_path(Path::new("cargo"), env)?;
-    let rustup = find_on_path(Path::new("rustup"), env)?;
+    let rustup = direct_toolchain_path(&find_on_path(Path::new("rustup"), env)?)?;
     let rustup_home = env_value_ci(env, "RUSTUP_HOME").map(PathBuf::from)?;
     let output = std::process::Command::new(&rustup)
         .args(["which", "cargo"])
@@ -1992,8 +2017,8 @@ fn resolve_installed_rustup_toolchain(
         return None;
     }
     let cargo = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
-    let cargo = std::fs::canonicalize(&cargo).ok()?;
-    let toolchains = std::fs::canonicalize(rustup_home.join("toolchains")).ok()?;
+    let cargo = direct_toolchain_path(&cargo)?;
+    let toolchains = direct_toolchain_path(&rustup_home.join("toolchains"))?;
     if !path_contains(&toolchains, &cargo) {
         tracing::warn!(
             cargo = %cargo.display(),
@@ -2071,11 +2096,67 @@ fn prepare_redirected_profile_temp(
     Ok(temp)
 }
 
+// The contained PATH includes writable workspace directories. A well-known
+// tool name there does not authorize its symlink target, a junction's target
+// or a grant to either target's parent. Skip redirected spellings at discovery.
+fn direct_toolchain_path(path: &Path) -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    if !path.is_absolute() {
+        return None;
+    }
+    let canonical = std::fs::canonicalize(path).ok()?;
+    if comparable_path(path) == comparable_path(&canonical) {
+        return Some(canonical);
+    }
+    // Hosted Windows temp directories often use an 8.3 alias. Expanding
+    // short names alone must account for the entire spelling difference.
+    if !path.as_os_str().to_string_lossy().contains('~') {
+        return None;
+    }
+    let short = wide(path.as_os_str());
+    let mut long = vec![0u16; 32768];
+    // SAFETY: short is NUL-terminated and the output slice owns its buffer.
+    let len = unsafe { GetLongPathNameW(PCWSTR(short.as_ptr()), Some(&mut long)) } as usize;
+    if len == 0 || len >= long.len() {
+        return None;
+    }
+    let expanded = PathBuf::from(OsString::from_wide(&long[..len]));
+    (comparable_path(&expanded) == comparable_path(&canonical)).then_some(canonical)
+}
+
+// Discovery precedes the ACL batch. Check the actual pinned handle, too, so
+// replacing an ancestor between discovery and open cannot redirect a grant.
+fn verify_grant_target(snapshot: &DaclSnapshot) -> Result<()> {
+    use std::os::windows::ffi::OsStringExt;
+    let mut path = vec![0u16; 32768];
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    let handle = snapshot.handle.0;
+    unsafe { GetFileInformationByHandle(handle, &mut info) }.map_err(|error| {
+        EngineError::Backend(format!(
+            "failed to inspect AppContainer grant target: {error}"
+        ))
+    })?;
+    let len =
+        unsafe { GetFinalPathNameByHandleW(handle, &mut path, FILE_NAME_NORMALIZED) } as usize;
+    if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
+        || len == 0
+        || len >= path.len()
+        || comparable_path(&PathBuf::from(OsString::from_wide(&path[..len])))
+            != comparable_path(&snapshot.path)
+    {
+        return Err(EngineError::Backend(format!(
+            "AppContainer read grant target {} changed or is redirected",
+            snapshot.path.display()
+        )));
+    }
+    Ok(())
+}
+
 fn push_entry_point(files: &mut Vec<PathBuf>, path: &Path) {
     if !path.is_file() {
         return;
     }
-    let Ok(canon) = std::fs::canonicalize(path) else {
+    let Some(canon) = direct_toolchain_path(path) else {
         return;
     };
     if system_managed_path(&canon) {
@@ -2448,7 +2529,7 @@ fn read_roots(
     if let Some(path) = env_value_ci(env, "PATH") {
         roots.extend(std::env::split_paths(path).filter_map(|entry| {
             (entry.is_dir() && caller_owned_path(&entry, cwd))
-                .then(|| std::fs::canonicalize(entry).ok())
+                .then(|| direct_toolchain_path(&entry))
                 .flatten()
         }));
     }
@@ -2468,7 +2549,7 @@ fn read_roots(
     }
     if let Some(rustup) = env_value_ci(env, "RUSTUP_HOME").map(PathBuf::from) {
         if rustup.is_dir() {
-            if let Ok(root) = std::fs::canonicalize(rustup) {
+            if let Some(root) = direct_toolchain_path(&rustup) {
                 roots.push(root);
             }
         }
@@ -2478,7 +2559,7 @@ fn read_roots(
     // existing descendants receive an explicit read/execute-only grant.
     if let Some(root) = rustup_toolchain
         .filter(|toolchain| toolchain.is_dir())
-        .and_then(|toolchain| std::fs::canonicalize(toolchain).ok())
+        .and_then(direct_toolchain_path)
     {
         roots.push(root);
     }
@@ -2486,7 +2567,7 @@ fn read_roots(
         for name in ["bin", "registry", "git"] {
             let root = cargo.join(name);
             if root.exists() {
-                if let Ok(root) = std::fs::canonicalize(root) {
+                if let Some(root) = direct_toolchain_path(&root) {
                     roots.push(root);
                 }
             }
@@ -3135,7 +3216,10 @@ fn prepare_launch_for_lease(
             lease
                 .original_dacls
                 .push(snapshot_for(&change.path, scope)?);
-            lease.snapshot_indices.insert(key, index);
+            lease.snapshot_indices.insert(key.clone(), index);
+        }
+        if change.mode == AclMode::Grant && change.permissions != WRITABLE_ROOT_ACCESS {
+            verify_grant_target(&lease.original_dacls[lease.snapshot_indices[&key]])?;
         }
     }
     for change in &changes {
@@ -5545,7 +5629,7 @@ mod tests {
     }
 
     #[test]
-    fn boundary_marker_without_shared_baseline_fails_closed() {
+    fn boundary_marker_without_shared_baseline_preserves_verified_seal() {
         let root = tempfile::tempdir().unwrap();
         let authority = root.path().join(".kranz");
         std::fs::create_dir(&authority).unwrap();
@@ -5558,11 +5642,24 @@ mod tests {
             // disappears but its protected marker remains on the object.
             orphan.boundary_protection.clear();
         }
-        let (name, sid) = create_profile(false).unwrap();
-        let mut next = new_lease(name, None);
-        let _guard = DaclMutationGuard::acquire().unwrap();
-        assert!(prepare_acl_boundary(&mut next, sid.0, &authority, 0).is_err());
-        assert!(snapshot_dacl(&authority).unwrap().protected);
+        let before = snapshot_dacl(&authority).unwrap();
+        let mut leases = Vec::new();
+        for _ in 0..2 {
+            let (name, sid) = create_profile(false).unwrap();
+            let mut next = new_lease(name, None);
+            let _guard = DaclMutationGuard::acquire().unwrap();
+            prepare_acl_boundary(&mut next, sid.0, &authority, 0).unwrap();
+            assert!(next.boundary_protection[&comparable_path(&authority)].preserve_protection);
+            leases.push(next);
+        }
+        leases.remove(0).cleanup().unwrap();
+        leases.remove(0).cleanup().unwrap();
+        let after = snapshot_dacl(&authority).unwrap();
+        assert!(after.protected);
+        assert_eq!(after.acl, before.acl);
+        let mut lost = snapshot_dacl(&authority).unwrap();
+        lost.protected = false;
+        assert!(retain_boundary_baseline(&lost, Some(false)).is_err());
     }
 
     #[test]
@@ -5996,6 +6093,44 @@ mod tests {
             }
         }
         unreachable!("the final fixture attempt returns or panics");
+    }
+
+    #[test]
+    fn toolchain_discovery_skips_redirected_files_and_directories() {
+        use std::os::windows::fs::{symlink_dir, symlink_file};
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path().canonicalize().unwrap();
+        let work = base.join("work");
+        let tools = base.join("tools");
+        std::fs::create_dir(&work).unwrap();
+        std::fs::create_dir(&tools).unwrap();
+        let tool = tools.join("node.exe");
+        std::fs::write(&tool, b"fixture").unwrap();
+        let mut snapshot = snapshot_dacl(&tool).unwrap();
+        verify_grant_target(&snapshot).unwrap();
+        snapshot.path = work.join("node.exe");
+        assert!(verify_grant_target(&snapshot).is_err());
+        if let Err(error) = symlink_file(&tool, &snapshot.path) {
+            if error.raw_os_error() == Some(1314) {
+                return; // This host lacks symlink privilege.
+            }
+            panic!("failed to set up file symlink: {error}");
+        }
+        let redirected = work.join("bin");
+        symlink_dir(&tools, &redirected).unwrap();
+        let env = HashMap::from([
+            (
+                "PATH".to_string(),
+                std::env::join_paths([&work, &redirected])
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+            ("PATHEXT".to_string(), ".EXE".to_string()),
+        ]);
+        assert!(direct_toolchain_path(&redirected).is_none());
+        assert!(resolve_nonsystem_path_files(Path::new("node"), &env).is_empty());
+        assert!(toolchain_entry_points(&env).is_empty());
     }
 
     #[test]

@@ -39,6 +39,12 @@ fn main() -> ExitCode {
 
 #[cfg(not(windows))]
 fn main() -> ExitCode {
+    // SAFETY: first operation in main, before starting application threads.
+    #[cfg(target_os = "macos")]
+    if let Err(error) = unsafe { kranz_engine::launch_env::initialize() } {
+        eprintln!("kranz: cannot protect the process environment: {error}");
+        std::process::exit(1);
+    }
     main_inner()
 }
 

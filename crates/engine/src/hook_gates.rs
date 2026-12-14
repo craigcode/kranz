@@ -84,7 +84,8 @@
 //!   ([`crate::backend_claude::scratch_home_root`]), which every process
 //!   sandbox tier keeps writable (Seatbelt's `write_allowlist`, bwrap's
 //!   `--bind` set), and the host `kranz` binary is executable there
-//!   (Seatbelt `allow process*`, bwrap whole-fs ro-bind). A CONTAINER
+//!   (Seatbelt process-exec and bubblewrap's explicit binary mount).
+//!   A CONTAINER
 //!   sandbox whose image lacks the host kranz binary cannot exec the guard:
 //!   the hook then errors non-blocking and enforcement stays engine-side.
 //! - The record file is SESSION-WRITABLE evidence, like a worker report: a
