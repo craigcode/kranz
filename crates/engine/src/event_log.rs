@@ -281,9 +281,34 @@ fn rollback_result(
 /// Reading the witnesses first means they can only ever be BEHIND (or equal
 /// to) the log this call goes on to read, never spuriously ahead of it.
 pub fn read_events_checked(paths: &MissionPaths) -> Result<Vec<Event>> {
+    Ok(read_checked_log(paths)?.events)
+}
+
+/// Only locally authenticated events may authorize cross-mission planning
+/// input. Ordinary replay can still read legacy or imported logs chain-only.
+/// Use the parser's actual key and seal floor, never a separate preflight.
+pub(crate) fn read_authenticated_events(paths: &MissionPaths) -> Result<Vec<Event>> {
+    let mut log = read_checked_log(paths)?;
+    let floor = log.authenticated_from.ok_or_else(|| {
+        EngineError::LogCorruption("local event authentication is unavailable".into())
+    })?;
+    if log
+        .events
+        .first()
+        .is_none_or(|e| e.mission_id != paths.mission_id)
+    {
+        return Err(EngineError::LogCorruption(
+            "unexpected mission for authenticated log".into(),
+        ));
+    }
+    log.events.retain(|event| event.seq >= floor);
+    Ok(log.events)
+}
+
+fn read_checked_log(paths: &MissionPaths) -> Result<ParsedLog> {
     let (witness_seq, witness) = read_witnesses(paths);
-    let events = EventLog::read_events(&paths.events_file())?;
-    let log_last_seq = events.last().map(|e| e.seq).unwrap_or(0);
+    let log = EventLog::parse_log(&paths.events_file())?;
+    let log_last_seq = log.events.last().map(|e| e.seq).unwrap_or(0);
     rollback_result(
         paths,
         log_last_seq,
@@ -292,7 +317,7 @@ pub fn read_events_checked(paths: &MissionPaths) -> Result<Vec<Event>> {
         "read",
         "serving it would report the rolled-back state as current.",
     )?;
-    Ok(events)
+    Ok(log)
 }
 
 /// Validate the full history and its rollback witnesses before applying a
@@ -379,6 +404,8 @@ struct ParsedLog {
     /// even if the key becomes unreadable rather than silently downgrading a
     /// log every reader would then refuse.
     saw_mac: bool,
+    /// First sequence requiring a MAC actually verified in this read.
+    authenticated_from: Option<u64>,
 }
 
 /// Single-writer, append-only handle on a mission's `events.jsonl`.
@@ -1256,6 +1283,8 @@ impl EventLog {
             terminated,
             last_hash,
             saw_mac,
+            authenticated_from: (key.is_some() && saw_mac && seal_floor != u64::MAX)
+                .then_some(seal_floor),
         })
     }
 
@@ -2728,6 +2757,29 @@ mod tests {
         let mut line = serde_json::to_string(&event).unwrap();
         line.push('\n');
         line
+    }
+
+    #[test]
+    fn lesson_authentication_requires_local_key_even_when_replay_accepts_the_chain() {
+        let source = tempfile::tempdir().unwrap();
+        let paths = MissionPaths::new(source.path(), "m-example");
+        let mut log =
+            EventLog::acquire(&paths, "m-example", Duration::ZERO, LockForce::No).unwrap();
+        log.append(EventKind::MissionCompleted {}).unwrap();
+        log.flush().unwrap();
+        drop(log);
+        assert_eq!(read_authenticated_events(&paths).unwrap().len(), 1);
+
+        // Simulate a repository copy with its seal floor and no signing key.
+        // Ordinary diagnostic replay should stay available after key loss.
+        let copy = tempfile::tempdir().unwrap();
+        let imported = MissionPaths::new(copy.path(), "m-example");
+        std::fs::create_dir_all(imported.mission_dir()).unwrap();
+        std::fs::copy(paths.events_file(), imported.events_file()).unwrap();
+        crate::paths::record_seal_floor(copy.path(), "m-example", 1).unwrap();
+        assert!(crate::paths::load_authority_key(copy.path()).is_none());
+        assert_eq!(read_events_checked(&imported).unwrap().len(), 1);
+        assert!(read_authenticated_events(&imported).is_err());
     }
 
     #[test]

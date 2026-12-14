@@ -176,6 +176,68 @@ retains the authorized provider attempts and their limits.
 
 ## Boundary
 
+### Scope of native process containment
+
+The Docker qualification below applies only to the selected ACP profiles.
+Native process sandboxes can also wrap engine gates and supported CLI
+sessions. Their guarantees differ from Docker's worker namespace.
+
+- On macOS, Seatbelt permits process execution and forks, scopes process
+  information to the same sandbox and excludes `kern.procargs` from its
+  sysctl read rule. A compiled profile does not prove that macOS subjects
+  every process query to those filters. Keep launch secrets out of ambient
+  environments and use a separate account or isolated host when unrelated
+  same-user processes hold sensitive data.
+- The macOS CLI and desktop entry points replace their process image
+  before starting application threads. A private anonymous socket carries
+  the launch environment into the replacement process, which restores it
+  for the operator. Only a descriptor number is passed in its exec
+  environment. The receiving process closes the descriptor before starting
+  work and refuses malformed or oversized input. Child environment allowlists
+  still apply. This narrows exposure of the long-lived host. It cannot
+  protect the original launch window, command-line arguments, other
+  same-user processes or custom applications embedding the engine.
+- Seatbelt still allows broad filesystem reads. It denies standard operator
+  stores for SSH, AWS, Azure, Kubernetes, GnuPG, Git and GitHub credentials,
+  gcloud, Docker config, npm config, netrc and the named Claude and Codex
+  credential files. These rules cover the account home, the launch home
+  and resolved store targets present when the policy is built. It also
+  denies Kranz token, grant key, config and local vocabulary filenames
+  directly under `.kranz` across checkouts, including files created later.
+  For disposable validation and merge gates, the cross-checkout filename
+  rule excludes a fresh, empty `tmp` directory inside the gate's own
+  scratch so programs can create synthetic fixtures. Explicit authority
+  and credential denies still apply there. Reusable scratch and agent
+  sessions have no such exception.
+  Secrets in alternate files, hard links or other locations may remain
+  accessible. A backend's explicit session-private seed remains readable.
+- On Linux, bubblewrap starts with a private root on both `fs` and
+  `fs+net`. It imports system runtime paths, selected toolchains and
+  caches, the agent and hook executables, the launch home's regular `.gitconfig`,
+  the mission inputs and required Git metadata. The host home, shared
+  temporary directories and unrelated checkouts stay outside this view.
+  A working directory or session scratch under `/tmp` remains available
+  through its own mount. Blanket home and shared temporary root grants
+  are refused. Unlisted tools and adjacent support files outside the
+  imported paths may be unavailable. Treat imported inputs and explicit
+  `extraWrite` roots as readable, including nested projects and pathname
+  sockets. Keep them free of credentials, sensitive Git configuration and
+  service sockets. The `fs` tier retains IP access and the host's abstract
+  Unix socket namespace.
+- On macOS and Linux, the native Claude, Codex, Droid, Cursor and Kimi
+  launchers observe exit without reaping the leader, then stop remaining
+  members of its process group before releasing its PID. Abort also walks
+  live parent links. A process that detaches from the group and loses its
+  parent link can escape this cleanup. The native launchers have no
+  equivalent of the ACP guest supervisor's process namespace.
+
+Policy tests check both filesystem tiers. A macOS fixture checks synthetic
+credential files and sibling checkout authority. On Linux with working
+bubblewrap, the private-root fixture checks an actual temporary socket,
+synthetic credentials and a sibling token alongside successful checkout
+reads and scratch writes. The argument tests alone cannot establish a
+working Linux mount boundary.
+
 ### Host trust and DNS prerequisite
 
 Filtered container egress now requires a stable Docker daemon version of at

@@ -894,6 +894,56 @@ pub(crate) fn cargo_cache_write_deny_paths() -> Vec<PathBuf> {
     paths
 }
 
+/// Credential stores outside the explicit, session-private provider seed.
+/// Include the account home as well as the launch HOME (which may have
+/// been relocated), and protect existing symlink targets independently.
+fn operator_credential_paths() -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    for home in [
+        crate::agent_env::operator_home(),
+        std::env::var_os("HOME").map(PathBuf::from),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|home| home.is_absolute())
+    {
+        for rel in [
+            ".ssh",
+            ".aws",
+            ".azure",
+            ".kube",
+            ".gnupg",
+            ".netrc",
+            ".git-credentials",
+            ".config/git/credentials",
+            ".config/gh",
+            ".config/gcloud",
+            ".docker/config.json",
+            ".npmrc",
+            ".codex/auth.json",
+            ".claude/.credentials.json",
+        ] {
+            paths.push(home.join(rel));
+        }
+    }
+    if let Some(dir) = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+    {
+        for rel in ["git/credentials", "gh", "gcloud"] {
+            paths.push(dir.join(rel));
+        }
+    }
+    if let Some(dir) = std::env::var_os("GH_CONFIG_DIR")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+    {
+        paths.push(dir);
+    }
+    paths.extend(paths.clone().iter().map(|path| absolutize(path)));
+    sorted_dedup(paths)
+}
+
 /// Authority files a sandboxed session must never read, even under the broad
 /// read allow: a read of `serve.token` IS mutation authority over `kranz
 /// serve` (loopback is reachable from every sandbox tier), `serve.read.token`
@@ -1975,23 +2025,56 @@ pub(crate) fn try_generate_profile(
     inputs: &SandboxInputs,
     proxy_port: Option<u16>,
 ) -> crate::error::Result<String> {
+    build_profile(inputs, proxy_port, None)
+}
+
+/// A fresh gate's private TMPDIR starts empty. Programs there can create
+/// synthetic repository files without exposing any other checkout. Never
+/// derive this exception from a child environment or follow a redirected
+/// tmp directory. Reused scratch and all sessions keep the full deny.
+pub(crate) fn fresh_gate_profile(inputs: &SandboxInputs) -> crate::error::Result<String> {
+    let home = &inputs.tmpdir;
+    let canonical = home.canonicalize()?;
+    let tmp = canonical.join("tmp");
+    if !home.symlink_metadata()?.is_dir()
+        || !tmp.symlink_metadata()?.is_dir()
+        || !crate::session_scratch::dir_is_private_to_this_user(home)
+        || !crate::session_scratch::dir_is_private_to_this_user(&tmp)
+        || tmp.to_str().is_none()
+        || tmp.read_dir()?.next().is_some()
+    {
+        return Err(crate::error::EngineError::Config(
+            "expected an empty, private gate temporary directory".into(),
+        ));
+    }
+    build_profile(inputs, None, Some(&tmp))
+}
+
+fn build_profile(
+    inputs: &SandboxInputs,
+    proxy_port: Option<u16>,
+    gate_tmp: Option<&Path>,
+) -> crate::error::Result<String> {
     let write_paths = write_allowlist(inputs);
 
     let mut profile = String::new();
     profile.push_str("(version 1)\n");
     profile.push_str("(deny default)\n");
     profile.push('\n');
-    profile.push_str("(allow process*)\n");
+    // Executing tools does not require blanket access to process info.
+    // These filters are defense in depth. Keep secrets out of the engine's
+    // launch environment even on hosts that accept both SBPL filters.
+    profile.push_str("(allow process-exec process-fork)\n");
+    profile.push_str("(allow process-info* (target same-sandbox))\n");
     profile.push_str("(allow signal (target self))\n");
-    profile.push_str("(allow sysctl-read)\n");
+    profile.push_str("(allow sysctl-read (require-not (sysctl-name-prefix \"kern.procargs\")))\n");
     profile.push_str("(allow mach-lookup)\n");
     profile.push_str("(allow mach-register)\n");
     profile.push_str("(allow iokit-open)\n");
     profile.push('\n');
     // Reads stay broad: Seatbelt cannot usefully express "toolchain + dyld +
     // locale" without a long allowlist that still breaks `/bin/sh` redirects.
-    // Secrecy is not the fs-tier promise — write containment is — with ONE
-    // carve-out: the authority material below.
+    // The authority rules below also cover operator credential stores.
     profile.push_str("(allow file-read*)\n");
     profile.push('\n');
     // Serve tokens, the repo config, the plaintext lint vocabulary, the
@@ -2321,6 +2404,43 @@ pub(crate) fn try_generate_profile(
         profile.push_str(")\n");
     }
 
+    // Neither the temporary directory nor its private parent may be
+    // replaced while the profile is live. All explicit denies still apply.
+    if let Some(tmp) = gate_tmp {
+        for path in tmp.ancestors().take(2) {
+            profile.push_str(&format!(
+                "(deny file-write-unlink (literal \"{}\"))\n",
+                escape_sbpl_literal(path)
+            ));
+        }
+    }
+    // Cover other checkouts too, including tokens created after launch.
+    // Case classes handle case-insensitive volumes without relying on an
+    // inline regex flag the Seatbelt compiler may not support.
+    profile.push_str("(deny file-read* file-write*\n");
+    for path in operator_credential_paths() {
+        profile.push_str(&format!("  (subpath \"{}\")\n", escape_sbpl_literal(&path)));
+    }
+    for name in KRANZ_AUTHORITY_FILES {
+        let mut pattern = String::new();
+        for ch in format!(".kranz/{name}").chars() {
+            match ch {
+                '.' => pattern.push_str("[.]"),
+                'a'..='z' => pattern.push_str(&format!("[{ch}{}]", ch.to_ascii_uppercase())),
+                _ => pattern.push(ch),
+            }
+        }
+        let filter = format!("(regex #\"/{pattern}$\")");
+        match gate_tmp {
+            Some(tmp) => profile.push_str(&format!(
+                "  (require-all {filter} (require-not (subpath \"{}\")))\n",
+                escape_sbpl_literal(tmp)
+            )),
+            None => profile.push_str(&format!("  {filter}\n")),
+        }
+    }
+    profile.push_str(")\n");
+
     Ok(profile)
 }
 
@@ -2410,42 +2530,141 @@ fn control_socket_masks(
     out
 }
 
-/// Build the bubblewrap argv tail for running `binary args` under the resolved
-/// sandbox. The caller uses program `bwrap` and passes this vector as args.
-///
-/// Write scope mirrors the Seatbelt profile: the whole filesystem is bound
-/// read-only, then `session_cwd`, the session-private scratch `tmpdir`, and
-/// each `extra_write` entry are bound writable — the mission dir and the
-/// shared system temp root are NOT writable (ticket sandbox-writable-scope).
-/// Mission metadata that an rw ancestor bind would otherwise cover (checkout
-/// mode) is masked back out, the bwrap analogue of the profile's write deny;
-/// the operator's real Cargo registry/git caches get explicit stacked
-/// ro-binds for the same reason (13th-pass review — they stay readable, a
-/// linked cache is the session's registry, but never writable).
-///
-/// Mandatory validator containment (ticket `validator-mandatory-containment`
-/// — the bwrap analogue of the profile's validator read-deny block): when
-/// [`SandboxInputs::validator_read_deny_roots`] is non-empty, each top-level
-/// source-tree entry of those roots ([`validator_read_deny_entries`]) is
-/// masked — directories shadowed by an empty tmpfs, files by a `/dev/null`
-/// ro-bind — so the whole-fs ro-bind no longer exposes the real checkout's
-/// contents. The `.git`/`.kranz` carve-outs stay (git needs the shared
-/// object store; the snapshot lives under `.kranz`). The root's own
-/// directory LISTING stays visible on both tiers (names, never contents):
-/// bwrap cannot close it without masking the carve-outs, and the Seatbelt
-/// side declines to (a literal deny on the root breaks `mkdir -p` under
-/// the snapshot). `/dev/null` needs no allow here — the bwrap argv mounts
-/// a real `/dev` (`--dev /dev`).
+/// Start with bubblewrap's empty root. A read-only host root still makes
+/// pathname sockets connectable and exposes every other checkout. Import
+/// the system runtime, selected toolchains and this mission's own inputs.
+fn bubblewrap_read_roots(
+    inputs: &SandboxInputs,
+    binary: &Path,
+    control_cwd: Option<&Path>,
+    writable: &[PathBuf],
+) -> crate::error::Result<Vec<PathBuf>> {
+    let mut roots: Vec<PathBuf> = [
+        "/usr",
+        "/bin",
+        "/sbin",
+        "/lib",
+        "/lib32",
+        "/lib64",
+        "/libx32",
+        "/etc",
+        "/sys",
+        "/nix/store",
+        "/opt/hostedtoolcache",
+        "/var/cache/fontconfig",
+        "/run/systemd/resolve",
+        "/run/resolvconf",
+        "/run/NetworkManager/resolv.conf",
+    ]
+    .iter()
+    .map(PathBuf::from)
+    .collect();
+    if let Some(home) = operator_cargo_home() {
+        roots.push(home.join("bin"));
+    }
+    let mut toolchain = std::collections::HashMap::new();
+    crate::agent_env::extend_noncredential_toolchain_env(&mut toolchain);
+    if let Some(rustup) = toolchain.get("RUSTUP_HOME") {
+        roots.push(PathBuf::from(rustup));
+    }
+    if let Some(npm) = toolchain.get("NPM_CONFIG_CACHE") {
+        roots.push(Path::new(npm).join("_cacache"));
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        // Merge gates need git identity lookup.
+        let gitconfig = PathBuf::from(home).join(".gitconfig");
+        if std::fs::symlink_metadata(&gitconfig).is_ok_and(|meta| meta.is_file()) {
+            roots.push(gitconfig);
+        }
+    }
+    // An agent installed outside /usr needs its executable, never an
+    // implicit grant to every file next to it.
+    let executable = if binary.is_absolute() {
+        Some(binary.to_path_buf())
+    } else if binary.components().count() == 1 {
+        std::env::var_os("PATH").and_then(|path| {
+            std::env::split_paths(&path)
+                .filter(|p| p.is_absolute())
+                .map(|dir| dir.join(binary))
+                .find(|p| p.is_file())
+        })
+    } else {
+        None
+    };
+    if let Some(path) = executable.filter(|path| path.is_file()) {
+        roots.push(path);
+    }
+    // Native session hook commands refer to the current executable by
+    // absolute path, including developer installs outside /usr. Gate
+    // shells do not need a grant to this binary.
+    if binary != Path::new("/bin/sh") {
+        roots.extend(std::env::current_exe());
+    }
+    for cwd in std::iter::once(inputs.session_cwd.as_path()).chain(control_cwd) {
+        roots.extend(external_git_common_dirs(cwd, writable));
+    }
+    roots.extend(control_cwd.map(absolutize));
+    for root in &inputs.validator_read_deny_roots {
+        roots.push(absolutize(root).join(".git"));
+    }
+    for (kranz, _, _) in repo_kranz_dirs(inputs) {
+        roots.push(absolutize(&kranz));
+    }
+    roots.extend(cargo_cache_write_deny_paths());
+    let denied = operator_credential_paths();
+    let shared = ["/tmp", "/var/tmp", "/run", "/home"].map(|path| absolutize(Path::new(path)));
+    roots.retain(|root| root.is_absolute() && root.exists());
+    for root in roots.iter().chain(writable) {
+        let resolved = absolutize(root);
+        if shared.iter().any(|path| path.starts_with(&resolved))
+            || denied
+                .iter()
+                .any(|path| resolved.starts_with(path) || path.starts_with(&resolved))
+        {
+            return Err(crate::error::EngineError::Config(format!(
+                "sandbox mount {} overlaps host credentials or a shared namespace",
+                root.display()
+            )));
+        }
+    }
+    roots.retain(|root| !writable.iter().any(|w| root.starts_with(w)));
+    let roots = sorted_dedup(roots);
+    Ok(roots
+        .iter()
+        .filter(|root| {
+            !roots
+                .iter()
+                .any(|other| *root != other && root.starts_with(other))
+        })
+        .cloned()
+        .collect())
+}
+
+/// Build the bubblewrap argv tail for a native agent or gate. Start with
+/// read-only system and mission inputs, then restore explicit writable
+/// roots, enforce authority masks and close the private mountpoint tree.
 pub fn bubblewrap_args(
     inputs: &SandboxInputs,
     binary: &Path,
     args: &[String],
 ) -> crate::error::Result<Vec<String>> {
+    bubblewrap_command_args(inputs, binary, args, None)
+}
+
+pub(crate) fn bubblewrap_command_args(
+    inputs: &SandboxInputs,
+    binary: &Path,
+    args: &[String],
+    control_cwd: Option<&Path>,
+) -> crate::error::Result<Vec<String>> {
+    let writable = write_allowlist(inputs);
+    let read_roots = bubblewrap_read_roots(inputs, binary, control_cwd, &writable)?;
     let mut out = vec![
         "--die-with-parent".to_string(),
-        "--ro-bind".to_string(),
-        "/".to_string(),
-        "/".to_string(),
+        "--dir".to_string(),
+        "/tmp".to_string(),
+        "--dir".to_string(),
+        "/var/tmp".to_string(),
         "--dev".to_string(),
         "/dev".to_string(),
         "--proc".to_string(),
@@ -2489,15 +2708,19 @@ pub fn bubblewrap_args(
     if inputs.enforce == crate::types::SandboxEnforce::FsNet {
         out.push("--unshare-net".to_string());
     }
+    for root in &read_roots {
+        let path = root.display().to_string();
+        out.extend(["--ro-bind-try".to_string(), path.clone(), path]);
+    }
     // Before the write binds, so a path the operator made writable under a
     // masked directory is bound back over the mask.
     out.extend(control_socket_masks(
         crate::agent_env::operator_home().as_deref(),
         current_uid(),
-        &write_allowlist(inputs),
+        &writable,
         &probe_host_path,
     ));
-    for path in write_allowlist(inputs) {
+    for path in &writable {
         let path = path.display().to_string();
         out.push("--bind".to_string());
         out.push(path.clone());
@@ -2523,9 +2746,9 @@ pub fn bubblewrap_args(
         }
     }
     // The bwrap analogue of the profile's shared-Cargo-cache write deny
-    // (13th-pass review, P1 — cargo_cache_write_deny_paths): the `/`
-    // ro-bind already mounts the real caches read-only, but an rw bind
-    // covering an ancestor (an extraWrite of $HOME) would silently
+    // (13th-pass review, P1 — cargo_cache_write_deny_paths): the
+    // read roots already mount the real caches read-only, but an rw bind
+    // covering an ancestor of the cache would silently
     // re-widen them — stack an explicit ro-bind OVER each cache dir
     // present at spawn (later binds win; the destination must exist,
     // hence the is_dir filter). The dir stays READABLE — a linked cache
@@ -2538,16 +2761,14 @@ pub fn bubblewrap_args(
     // see `cache_ro_bind_survives_writable_ancestor_under_home_mask`):
     // when `session_cwd`, `tmpdir`, or an `extraWrite` root is itself an
     // ANCESTOR of the Cargo cache, nothing below can leave it rw.
-    // - `session_cwd`/`tmpdir`: the private-root rebind loop under each
+    // - The private-root rebind loop under each
     //   authority mask (below) re-stacks every entry of `restored_denies` —
     //   which includes these two cache dirs — as a `--ro-bind` immediately
     //   after its `--bind` of the rebound root. Host-source binds replace
     //   nested mounts, so that re-stack, not this one, is the last bind
     //   touching the cache whenever a rebound private root is its ancestor.
-    // - `extraWrite`: those roots are never rebound rw after a mask — only
-    //   `session_cwd`/`tmpdir` are — so the only rw bind of an extraWrite
-    //   ancestor is the write_allowlist one at the very top of this
-    //   function, strictly BEFORE this cache ro-bind block.
+    // - A narrow extraWrite under a promoted ancestor such as HOME
+    //   is restored in the same loop, with the same deny re-stack.
     // - Either way, `$CARGO_HOME` is always an authority mask root too
     //   (its `credentials.toml` is read-denied — authority_read_deny_paths),
     //   and masks are walked ancestor-first (BTreeSet path order), so even
@@ -2598,6 +2819,12 @@ pub fn bubblewrap_args(
         let abs = lexical_absolute(path);
         masked_files.contains(&abs) || masked_dirs.iter().any(|d| abs.starts_with(d))
     };
+    let visible = |path: &Path| {
+        read_roots
+            .iter()
+            .chain(&writable)
+            .any(|root| path.starts_with(root))
+    };
     let git_mount_nodes = git_metadata_mount_nodes(inputs);
     for node in &git_mount_nodes {
         let node = node.display().to_string();
@@ -2618,7 +2845,9 @@ pub fn bubblewrap_args(
                 .filter(|path| path.is_file() && !path.is_symlink()),
         )
         .chain(git_writes.dirs.iter().filter(|path| path.is_dir()))
-        .filter(|path| !is_masked(path))
+        // A write restriction can narrow a visible input, never justify
+        // importing an unrelated host file through an indirect Git path.
+        .filter(|path| !is_masked(path) && !path.is_symlink() && visible(&absolutize(path)))
         .map(|path| lexical_absolute(path).display().to_string())
         .collect();
     for bind in &write_ro_binds {
@@ -2647,7 +2876,23 @@ pub fn bubblewrap_args(
         .iter()
         .map(|path| absolutize(path))
         .collect();
-    let authority_masks = authority_directory_masks(inputs);
+    let mut authority_masks = authority_directory_masks(inputs);
+    // A mask can be promoted to HOME or a shared temp root when a
+    // protected directory is absent. Rebinding every ordinary sibling
+    // there would recreate the host exposure the empty root just closed.
+    // Restore the specific inputs below such an ancestor, never their
+    // parent (which can contain other projects or sockets).
+    for mask in &mut authority_masks {
+        if !visible(&mask.path) {
+            mask.visible_entries = read_roots
+                .iter()
+                .chain(&writable)
+                .filter(|root| root.starts_with(&mask.path) && !is_masked(root))
+                .cloned()
+                .collect();
+        }
+    }
+    let private_roots = [absolutize(&inputs.session_cwd), absolutize(&inputs.tmpdir)];
     for mask in &authority_masks {
         let display = mask.path.display().to_string();
         out.extend(["--tmpfs".to_string(), display.clone()]);
@@ -2673,12 +2918,16 @@ pub fn bubblewrap_args(
             }
         }
         out.extend(["--remount-ro".to_string(), display]);
-        // A snapshot or session-private scratch under .kranz remains writable.
-        // Later (deeper) masks still hide its own authority directories.
-        for private in [&inputs.session_cwd, &inputs.tmpdir] {
-            let private = absolutize(private);
-            if private != mask.path
+        // Always restore private roots. An ancestor mask outside the
+        // imported tree (e.g. HOME when .cargo is absent) must also
+        // restore narrow extraWrite grants. Never do this through a
+        // mission or credential mask inside an imported tree.
+        let promoted = !visible(&mask.path);
+        for private in &writable {
+            if (promoted || private_roots.contains(private))
+                && private != &mask.path
                 && private.starts_with(&mask.path)
+                && !is_masked(private)
                 && !authority_dirs
                     .iter()
                     .any(|denied| private.starts_with(denied))
@@ -2687,7 +2936,7 @@ pub fn bubblewrap_args(
                 out.extend(["--bind".to_string(), path.clone(), path.clone()]);
                 for node in git_mount_nodes
                     .iter()
-                    .filter(|node| node.starts_with(&private))
+                    .filter(|node| node.starts_with(private))
                 {
                     let node = node.display().to_string();
                     out.extend(["--bind".to_string(), node.clone(), node]);
@@ -2708,7 +2957,7 @@ pub fn bubblewrap_args(
                     .chain(&write_ro_binds)
                     .filter_map(|denied| {
                         let denied_path = Path::new(denied);
-                        if denied_path.starts_with(&private) {
+                        if denied_path.starts_with(private) {
                             Some(denied)
                         } else if private.starts_with(denied_path) {
                             Some(&path)
@@ -2725,7 +2974,7 @@ pub fn bubblewrap_args(
     }
     // The bwrap analogue of the profile's validator read-deny block (ticket
     // validator-mandatory-containment — see the fn doc): shadow each real
-    // source-tree entry so the whole-fs ro-bind stops exposing it. Dirs get
+    // source-tree entry even when a checkout was granted explicitly. Dirs get
     // an empty tmpfs (the existing control/-shadow idiom), files a
     // /dev/null ro-bind (the authority-mask idiom). Entries were enumerated
     // from the live fs and exist at spawn; later binds win, and this block
@@ -2734,6 +2983,18 @@ pub fn bubblewrap_args(
     // set, so the snapshot and the shared git dir stay as their binds left
     // them.
     for entry in validator_read_deny_entries(inputs)? {
+        // The source is normally absent from the private root. Creating
+        // a redundant placeholder below an already sealed ancestor would
+        // fail at startup. Keep masks for overlapping mounts in either
+        // direction and keep the fallible enumeration unconditional.
+        if !visible(&entry.path)
+            && !read_roots
+                .iter()
+                .chain(&writable)
+                .any(|root| root.starts_with(&entry.path))
+        {
+            continue;
+        }
         let display = entry.path.display().to_string();
         if entry.is_dir {
             out.push("--tmpfs".to_string());
@@ -2744,6 +3005,9 @@ pub fn bubblewrap_args(
             out.push(display);
         }
     }
+    // Seal the private root after creating nested mountpoints. This leaves
+    // explicit bind mounts writable, never the guest /tmp or /var/tmp.
+    out.extend(["--remount-ro".to_string(), "/".to_string()]);
     out.push("--chdir".to_string());
     out.push(absolutize(&inputs.session_cwd).display().to_string());
     out.push("--".to_string());
@@ -2758,6 +3022,57 @@ pub fn write_profile_file(dir: &Path, profile: &str) -> std::io::Result<PathBuf>
     let path = dir.join(format!("kranz-sandbox-{}.sb", uuid::Uuid::new_v4()));
     std::fs::write(&path, profile)?;
     Ok(path)
+}
+
+// Gate and sandbox tests share the same admission check. A tool on
+// PATH that cannot start a sandbox is missing for capability purposes.
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+fn sandbox_smoke(capability: &str, smoke: std::io::Result<std::process::Output>) -> bool {
+    let reason = match smoke {
+        Ok(output) if output.status.success() => return true,
+        Ok(output) => {
+            let detail = String::from_utf8_lossy(&output.stderr);
+            if detail.contains("sandbox_apply") {
+                format!("SKIP-UNDER-WRAP (gate-sandbox-supervision-dogfood): {detail}")
+            } else {
+                format!("sandbox smoke failed ({}): {detail}", output.status)
+            }
+        }
+        Err(error) => format!("sandbox smoke could not start: {error}"),
+    };
+    crate::test_capability::skip(capability, &reason);
+    false
+}
+
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) fn sandbox_exec_can_apply() -> bool {
+    sandbox_smoke(
+        crate::test_capability::capability::SANDBOX_EXEC,
+        std::process::Command::new("sandbox-exec")
+            .args(["-p", "(version 1)\n(allow default)\n", "/usr/bin/true"])
+            .output(),
+    )
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn bwrap_can_apply() -> bool {
+    sandbox_smoke(
+        crate::test_capability::capability::BWRAP,
+        std::process::Command::new("bwrap")
+            .args([
+                "--die-with-parent",
+                "--ro-bind",
+                "/",
+                "/",
+                "--dev",
+                "/dev",
+                "--proc",
+                "/proc",
+                "--",
+                "/bin/true",
+            ])
+            .output(),
+    )
 }
 
 #[cfg(test)]
@@ -3031,82 +3346,6 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     static SANDBOX_EXEC_TEST_LOCK: Mutex<()> = Mutex::new(());
-
-    #[cfg(target_os = "macos")]
-    fn sandbox_exec_can_apply() -> bool {
-        let found = std::process::Command::new("which")
-            .arg("sandbox-exec")
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false);
-        if !found {
-            crate::test_capability::skip(
-                crate::test_capability::capability::SANDBOX_EXEC,
-                "sandbox-exec not found on this host",
-            );
-            return false;
-        }
-
-        let smoke = std::process::Command::new("sandbox-exec")
-            .arg("-p")
-            .arg("(version 1)\n(allow default)\n")
-            .arg("/usr/bin/true")
-            .output();
-        match smoke {
-            Ok(output) if output.status.success() => true,
-            Ok(output) => {
-                eprintln!(
-                    "sandbox-exec cannot apply a smoke profile on this host; skipping: {}",
-                    String::from_utf8_lossy(&output.stderr)
-                );
-                false
-            }
-            Err(e) => {
-                eprintln!("sandbox-exec smoke probe failed; skipping: {e}");
-                false
-            }
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    fn bwrap_can_apply() -> bool {
-        if !command_available("bwrap") {
-            crate::test_capability::skip(
-                crate::test_capability::capability::BWRAP,
-                "bwrap not found on this host",
-            );
-            return false;
-        }
-
-        let smoke = std::process::Command::new("bwrap")
-            .args([
-                "--die-with-parent",
-                "--ro-bind",
-                "/",
-                "/",
-                "--dev",
-                "/dev",
-                "--proc",
-                "/proc",
-                "--",
-                "/bin/true",
-            ])
-            .output();
-        match smoke {
-            Ok(output) if output.status.success() => true,
-            Ok(output) => {
-                eprintln!(
-                    "bwrap cannot apply a smoke sandbox on this host; skipping: {}",
-                    String::from_utf8_lossy(&output.stderr)
-                );
-                false
-            }
-            Err(e) => {
-                eprintln!("bwrap smoke probe failed; skipping: {e}");
-                false
-            }
-        }
-    }
 
     fn inputs(
         session_cwd: &Path,
@@ -3385,15 +3624,20 @@ mod tests {
                 .unwrap_or_else(|| {
                     panic!("expected a rw rebind of the writable ancestor: {args:?}")
                 });
-            if layout.inputs.extra_write.is_empty() {
-                // tmpdir/session_cwd: the writable ancestor is a private root
-                // rebound inside the mask walk, after the step-2 cache
-                // ro-bind — the precondition the open question is about.
-                assert!(
-                    ancestor_rw > first_cache_ro,
-                    "the ancestor rebind must follow the step-2 cache ro-bind: {args:?}"
-                );
-            }
+            // This includes a narrow extraWrite below the promoted
+            // HOME mask. It must survive as writable while both caches
+            // below it end up read-only.
+            assert!(
+                ancestor_rw > first_cache_ro,
+                "the ancestor rebind must follow the step-2 cache ro-bind: {args:?}"
+            );
+            let final_ancestor_bind = args
+                .windows(3)
+                .rev()
+                .find(|w| w[0].contains("bind") && layout.writable_ancestor.starts_with(&w[2]))
+                .unwrap();
+            assert_eq!(final_ancestor_bind[0], "--bind");
+            assert_eq!(final_ancestor_bind[2], ancestor_abs);
 
             for cache in [&registry, &git_cache] {
                 if let Some(violation) = cache_bind_order_violation(&args, cache) {
@@ -3422,6 +3666,10 @@ mod tests {
 
         assert!(profile.contains("(version 1)"));
         assert!(profile.contains("(deny default)"));
+        assert!(!profile.contains("(allow process*)"));
+        assert!(!profile.contains("(allow sysctl-read)"));
+        assert!(profile.contains("(allow process-info* (target same-sandbox))"));
+        assert!(profile.contains("(require-not (sysctl-name-prefix \"kern.procargs\"))"));
         assert!(profile.contains("(allow file-read*)"));
         assert!(profile.contains("(allow file-write* (literal \"/dev/null\"))"));
         // `fs` must allow network so the sandboxed agent can reach its API.
@@ -3532,6 +3780,144 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn fresh_gate_tmp_rejects_redirected_or_preexisting_contents() {
+        let root = tempfile::tempdir().unwrap();
+        let scratch = root.path().join("home");
+        let tmp = scratch.join("tmp");
+        let peer = root.path().join("other");
+        std::fs::create_dir(&peer).unwrap();
+        std::fs::create_dir(&scratch).unwrap();
+        let policy = inputs(root.path(), &root.path().join("mission"), &scratch, vec![]);
+        std::os::unix::fs::symlink(&peer, &tmp).unwrap();
+        assert!(fresh_gate_profile(&policy).is_err());
+        std::fs::remove_file(&tmp).unwrap();
+        std::fs::create_dir(&tmp).unwrap();
+        std::fs::write(tmp.join("preexisting"), "fixture").unwrap();
+        assert!(fresh_gate_profile(&policy).is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn fresh_gate_tmp_allows_only_its_own_fixtures() {
+        let _guard = SANDBOX_EXEC_TEST_LOCK.lock().unwrap();
+        if !sandbox_exec_can_apply() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = absolutize(dir.path());
+        let repo = root.join("repo");
+        let mission = repo.join(".kranz/missions/m-test");
+        let scratch = root.join("scratch");
+        let tmp = scratch.join("tmp");
+        let peer = root.join("other/.kranz/serve.token");
+        std::fs::create_dir_all(&mission).unwrap();
+        std::fs::create_dir_all(&tmp).unwrap();
+        let policy = inputs(&repo, &mission, &scratch, vec![]);
+        let gate = fresh_gate_profile(&policy).unwrap();
+        let session = generate_profile(&policy);
+        // Created after profile generation. A symlink inside the fixture
+        // directory must never allow access to a different repository.
+        std::fs::create_dir_all(peer.parent().unwrap()).unwrap();
+        std::fs::write(&peer, "fixture").unwrap();
+        let alias = tmp.join("alias");
+        std::os::unix::fs::symlink(&peer, &alias).unwrap();
+        let fixture = tmp.join("project/.kranz/config.json");
+        std::fs::create_dir_all(fixture.parent().unwrap()).unwrap();
+        for (profile, action) in [(&gate, "gate"), (&session, "session")] {
+            let out = std::process::Command::new("/usr/bin/sandbox-exec")
+                .env_clear()
+                .args([
+                    "-p",
+                    profile,
+                    "/bin/sh",
+                    "-c",
+                    r#"
+                    if [ "$1" = gate ]; then
+                        printf fixture > "$2" || exit 1
+                        test "$(/bin/cat "$2")" = fixture || exit 2
+                    else
+                        /bin/cat "$2" && exit 3
+                    fi
+                    /bin/cat "$3" && exit 4
+                    /bin/cat "$4" && exit 5
+                    exit 0
+                "#,
+                    "test",
+                    action,
+                ])
+                .arg(&fixture)
+                .arg(&peer)
+                .arg(&alias)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{action}: {out:?}");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn sandbox_denies_operator_files_and_other_repository_authority() {
+        let _guard = SANDBOX_EXEC_TEST_LOCK.lock().unwrap();
+        if !sandbox_exec_can_apply() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = absolutize(dir.path());
+        let home = root.join("operator");
+        let repo = root.join("session");
+        let scratch = root.join("scratch");
+        let mission = repo.join(".kranz/missions/m-test");
+        std::fs::create_dir_all(&mission).unwrap();
+        std::fs::create_dir_all(&scratch).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        let alias_target = root.join("credential-store");
+        std::fs::create_dir(&alias_target).unwrap();
+        std::os::unix::fs::symlink(&alias_target, home.join(".ssh")).unwrap();
+        let profile = {
+            let _env = crate::agent_env::EnvTestGuard::engage(&[("HOME", home.to_str().unwrap())]);
+            generate_profile(&inputs(&repo, &mission, &scratch, vec![home.clone()]))
+        };
+        let mut protected = vec![
+            alias_target.join("fixture"),
+            home.join(".aws/credentials"),
+            home.join(".config/gh/hosts.yml"),
+            home.join(".netrc"),
+        ];
+        for name in KRANZ_AUTHORITY_FILES {
+            protected.push(root.join("other/.kranz").join(name));
+        }
+        protected.push(root.join("third/.KRANZ/SeRvE.Token"));
+        for path in &protected {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "fixture").unwrap();
+        }
+        let output = std::process::Command::new("/usr/bin/sandbox-exec")
+            .env_clear()
+            .args([
+                "-p",
+                &profile,
+                "/bin/sh",
+                "-c",
+                r#"printf witness > "$1/witness" || exit 2; shift
+                   for file in "$@"; do
+                       if /bin/cat "$file"; then exit 3; fi
+                       if printf changed > "$file"; then exit 4; fi
+                   done; exit 0"#,
+                "test",
+            ])
+            .arg(&repo)
+            .args(&protected)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(repo.join("witness").exists());
+        for path in protected {
+            assert_eq!(std::fs::read_to_string(path).unwrap(), "fixture");
+        }
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn sandbox_checkout_denies_authority_writes_and_future_sibling_inboxes() {
@@ -3562,7 +3948,10 @@ mod tests {
         if !probe.status.success()
             && String::from_utf8_lossy(&probe.stderr).contains("sandbox_apply")
         {
-            eprintln!("SKIP-UNDER-WRAP: nested sandbox unavailable");
+            crate::test_capability::skip(
+                crate::test_capability::capability::SANDBOX_EXEC,
+                "SKIP-UNDER-WRAP (gate-sandbox-supervision-dogfood): nested sandbox unavailable",
+            );
             return;
         }
         assert!(probe.status.success(), "{probe:?}");
@@ -3639,7 +4028,10 @@ mod tests {
         if !probe.status.success()
             && String::from_utf8_lossy(&probe.stderr).contains("sandbox_apply")
         {
-            eprintln!("SKIP-UNDER-WRAP: nested sandbox unavailable");
+            crate::test_capability::skip(
+                crate::test_capability::capability::SANDBOX_EXEC,
+                "SKIP-UNDER-WRAP (gate-sandbox-supervision-dogfood): nested sandbox unavailable",
+            );
             return;
         }
         for script in [
@@ -3709,7 +4101,10 @@ mod tests {
         if !probe.status.success()
             && String::from_utf8_lossy(&probe.stderr).contains("sandbox_apply")
         {
-            eprintln!("SKIP-UNDER-WRAP: nested sandbox unavailable");
+            crate::test_capability::skip(
+                crate::test_capability::capability::SANDBOX_EXEC,
+                "SKIP-UNDER-WRAP (gate-sandbox-supervision-dogfood): nested sandbox unavailable",
+            );
             return;
         }
         let listen = |path: &Path| {
@@ -3791,7 +4186,10 @@ mod tests {
                 "test"])
             .arg(&session).arg(&authority).output().unwrap();
         if String::from_utf8_lossy(&output.stderr).contains("sandbox_apply") {
-            eprintln!("SKIP-UNDER-WRAP: nested sandbox unavailable");
+            crate::test_capability::skip(
+                crate::test_capability::capability::SANDBOX_EXEC,
+                "SKIP-UNDER-WRAP (gate-sandbox-supervision-dogfood): nested sandbox unavailable",
+            );
             return;
         }
         assert!(output.status.success(), "{output:?}");
@@ -4201,7 +4599,11 @@ mod tests {
         }
         let home = tempfile::tempdir().unwrap();
         let home_path = std::fs::canonicalize(home.path()).unwrap();
-        for case in [AncestorCase::Tmpdir, AncestorCase::Session] {
+        for case in [
+            AncestorCase::Tmpdir,
+            AncestorCase::Session,
+            AncestorCase::ExtraWrite,
+        ] {
             let layout = home_mask_cache_ancestor_layout(&home_path, case);
             let _env = crate::agent_env::EnvTestGuard::engage(&[
                 ("HOME", home_path.to_str().unwrap()),
@@ -4483,14 +4885,14 @@ mod tests {
                 path.display()
             );
         }
-        // The mission dir is bound read-only via the whole-fs ro-bind only —
-        // never re-bound writable.
+        // The mission dir is never re-bound writable.
         let mission_abs = absolutize(mission.path());
         assert!(
             !joined.contains(&format!("--bind {0} {0}", mission_abs.display())),
             "bubblewrap args must not rw-bind the mission dir: {args:?}"
         );
-        assert!(joined.contains("--ro-bind / /"));
+        assert!(!joined.contains("--ro-bind / /"));
+        assert!(joined.contains("--remount-ro / --chdir"));
         assert!(joined.ends_with("/usr/bin/claude --print"));
     }
 
@@ -5984,6 +6386,93 @@ mod tests {
         );
     }
 
+    /// Verify the mount plan on Unix, then run it on Linux. Both cwd
+    /// and scratch are nested below the same private root that must hide
+    /// nearby sockets. HOME is also an authority-mask ancestor.
+    #[cfg(unix)]
+    #[test]
+    fn sandbox_bwrap_private_root_hides_sockets_credentials_and_other_projects() {
+        if crate::agent_env::isolated_global_home_test(
+            "sandbox::tests::sandbox_bwrap_private_root_hides_sockets_credentials_and_other_projects",
+        ) {
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        #[cfg(not(target_os = "linux"))]
+        let dir = tempfile::tempdir().unwrap();
+        let root = absolutize(dir.path());
+        let home = root.join("operator");
+        let repo = home.join("projects/one");
+        let mission = repo.join(".kranz/missions/m-test");
+        let scratch = root.join("scratch");
+        let neighbor = home.join("projects/two/.kranz/serve.token");
+        let socket = root.join("s");
+        let protected = [
+            home.join(".ssh/key-fixture"),
+            home.join(".aws/credentials"),
+            home.join(".config/gh/hosts.yml"),
+            home.join(".netrc"),
+            neighbor,
+        ];
+        for path in &protected {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "fixture").unwrap();
+        }
+        std::fs::create_dir_all(&mission).unwrap();
+        std::fs::create_dir_all(&scratch).unwrap();
+        std::fs::write(repo.join("positive-control"), "fixture").unwrap();
+        #[cfg(target_os = "linux")]
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let _env = crate::agent_env::EnvTestGuard::engage(&[("HOME", home.to_str().unwrap())]);
+        let mut policy = inputs(&repo, &mission, &scratch, vec![]);
+        let binary = Path::new("/bin/sh");
+        for enforce in [
+            crate::types::SandboxEnforce::Fs,
+            crate::types::SandboxEnforce::FsNet,
+        ] {
+            policy.enforce = enforce;
+            let mut command = vec![
+                "-c".into(),
+                probe_script(
+                    r#"test "$(cat positive-control)" = fixture && printf ok > "$1/witness" && (shift; for path in "$@"; do test ! -e "$path" || exit 1; done)"#,
+                ),
+                "test".into(),
+                scratch.display().to_string(),
+            ];
+            let hidden = protected.iter().chain([&socket]);
+            command.extend(hidden.clone().map(|path| path.display().to_string()));
+            let args = bubblewrap_args(&policy, binary, &command).unwrap();
+            for path in hidden {
+                assert!(
+                    !args
+                        .windows(3)
+                        .take_while(|w| w[0] != "--")
+                        .any(|w| w[0].contains("bind") && path.starts_with(&w[1])),
+                    "unexpected host mount over {}",
+                    path.display()
+                );
+            }
+            #[cfg(target_os = "linux")]
+            if bwrap_can_apply() {
+                let output = run_wrap_probe("bwrap", &args);
+                assert_wrap_probe("private root controls", WrapProbe::Visible, &output);
+                assert_eq!(
+                    std::fs::read_to_string(scratch.join("witness")).unwrap(),
+                    "ok"
+                );
+            }
+        }
+        for grant in [home.clone(), home.join(".ssh"), PathBuf::from("/tmp")] {
+            policy.extra_write = vec![grant];
+            assert!(
+                bubblewrap_args(&policy, binary, &[]).is_err(),
+                "unexpected grant: {:?}",
+                policy.extra_write
+            );
+        }
+    }
+
     /// Audit SBX-1 on a real bwrap: a socket in the per-user runtime
     /// directory exists on the host and is gone inside the wrap, on both
     /// tiers. Skips where that directory is absent or not ours to write.
@@ -6093,9 +6582,11 @@ mod tests {
         let kranz = home.path().join(".kranz");
         let mission = repo.path().join(".kranz/missions/m-mask-race");
         std::fs::create_dir_all(&mission).unwrap();
-        let transient_dir = home.path().join("temporary-cache");
-        let transient_file = home.path().join("temporary-note");
-        let public = home.path().join("public.txt");
+        // Use the permitted mission namespace. Arbitrary HOME entries
+        // never enter the guest, even when they still exist at launch.
+        let transient_dir = mission.join("temporary-cache");
+        let transient_file = mission.join("temporary-note");
+        let public = mission.join("public.txt");
         let authority_path = repo.path().join(".kranz/serve.token");
         let late_authority_path = kranz.join("serve.read.token");
         let writable = repo.path().join("result.txt");
@@ -6125,11 +6616,9 @@ mod tests {
         .unwrap();
         for path in [&transient_dir, &transient_file] {
             let path = absolutize(path).display().to_string();
-            assert!(args.windows(3).any(|part| {
-                matches!(part[0].as_str(), "--ro-bind" | "--ro-bind-try")
-                    && part[1] == path
-                    && part[2] == path
-            }));
+            assert!(args
+                .windows(3)
+                .any(|part| { part[0] == "--ro-bind-try" && part[1] == path && part[2] == path }));
         }
         // Deterministically reproduce deletion between enumeration and mount
         // setup, while also creating authority that the private view must hide.
@@ -6286,7 +6775,12 @@ mod tests {
         std::os::unix::fs::symlink(&config_target, repo.path().join(".kranz/config.json")).unwrap();
         let _env =
             crate::agent_env::EnvTestGuard::engage(&[("HOME", home.path().to_str().unwrap())]);
-        let inputs = inputs(repo.path(), &mission, tmp.path(), vec![home.path().into()]);
+        let mut inputs = inputs(repo.path(), &mission, tmp.path(), vec![home.path().into()]);
+        // A blanket HOME grant includes operator credentials and is now
+        // refused before launch. Exercise authority masks under the normal
+        // narrow grant, including a link under the writable checkout.
+        assert!(bubblewrap_args(&inputs, Path::new("/bin/sh"), &[]).is_err());
+        inputs.extra_write.clear();
 
         let probe_read =
             |context: &str, expected: WrapProbe, path: &Path| -> std::process::Output {
@@ -6340,7 +6834,11 @@ mod tests {
         );
         assert!(!String::from_utf8_lossy(&output.stdout).contains("secret"));
 
-        for (command, path) in [("cat", &config_target), ("rm", &alias)] {
+        for (command, path) in [
+            ("cat", &config_target),
+            ("rm", &alias),
+            ("rm", &repo.path().join(".kranz/config.json")),
+        ] {
             let args = bubblewrap_args(
                 &inputs,
                 Path::new("/bin/sh"),
@@ -6733,14 +7231,21 @@ mod tests {
     fn validator_containment_bwrap_masks_source_tree_and_keeps_carveouts() {
         let (_dir, root, snapshot, mission) = validator_containment_fixture();
         let scratch = tempfile::tempdir().unwrap();
-        let args = bubblewrap_args(
-            &validator_containment_inputs(&root, &snapshot, &mission, scratch.path()),
-            Path::new("/usr/bin/claude"),
-            &[],
-        )
-        .unwrap();
-        let joined = args.join(" ");
+        let inputs = validator_containment_inputs(&root, &snapshot, &mission, scratch.path());
+        let binary = Path::new("/usr/bin/claude");
+        let args = bubblewrap_args(&inputs, binary, &[]).unwrap();
+        let git = absolutize(&root.join(".git")).display().to_string();
+        assert!(args
+            .windows(3)
+            .any(|w| w[0] == "--ro-bind-try" && w[1] == git && w[2] == git));
+        assert!(!args
+            .windows(3)
+            .any(|w| w[0].contains("bind") && absolutize(&root).starts_with(&w[1])));
 
+        // If the checkout is also a read-only input, verify the explicit
+        // masks continue to close it while leaving .git available.
+        let args = bubblewrap_command_args(&inputs, binary, &[], Some(&root)).unwrap();
+        let joined = args.join(" ");
         let src = absolutize(&root.join("src")).display().to_string();
         assert!(
             args.windows(2).any(|w| w[0] == "--tmpfs" && w[1] == src),
@@ -7358,7 +7863,7 @@ mod tests {
             String::from_utf8_lossy(&snap_read.stdout).contains("tracked"),
             "the snapshot's own copy reads fine"
         );
-        // Writes outside the snapshot fail (the whole fs is ro-bound); the
+        // Writes outside the snapshot fail (the guest root is sealed); the
         // snapshot and the git plumbing behave like the Seatbelt side.
         let snapshot_path = snapshot.display().to_string();
         let events_path = mission.join("events.jsonl").display().to_string();

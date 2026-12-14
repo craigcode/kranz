@@ -957,6 +957,53 @@ impl GitRepo {
         Ok(format!("{scoped}heads-count: {count}\n"))
     }
 
+    /// Delivery is pinned to a commit, not to the set of every branch and
+    /// tag on the host. Still watch HEAD's attachment, this mission's refs
+    /// and *all* replacement objects, even if the checked-out files match.
+    pub(crate) fn final_gate_refs(&self, mission: &crate::types::Mission) -> Result<String> {
+        let attachment = self.run(&["rev-parse", "--symbolic-full-name", "HEAD"])?;
+        let refs = self.run(&[
+            "for-each-ref",
+            "--format=%(refname) %(objectname) %(symref)",
+            &format!("refs/heads/{}", mission.mission_branch),
+            &format!("refs/heads/kranz/wt/{}", mission.id),
+            &format!("refs/heads/kranz/pool/{}", mission.id),
+            &format!("refs/tags/kranz/{}", mission.id),
+            "refs/replace",
+        ])?;
+        Ok(format!("{attachment}{refs}"))
+    }
+
+    /// Ask Git to parse both local scopes. Include execution, transport,
+    /// checkout, index and object interpretation settings, regardless of the
+    /// hardened handle's own overrides. Unrelated branch tracking, UI state,
+    /// identity and comments can change while a gate is running.
+    pub(crate) fn final_gate_config(&self) -> Result<String> {
+        const PROTECTED: &str = "^(alias|core|extensions|include|includeif|filter|merge|diff|\
+            interactive|commit|gpg|credential|protocol|http|url|remote|\
+            push|fetch|submodule|uploadpack|receive|transfer|fsck|safe|index|checkout|\
+            sparse|worktree|maintenance|gc|pager|difftool|mergetool|rebase|sequence|\
+            tar|mailmap|trace2|bundle|feature)\\.|^user\\.signingkey$";
+        let out = self.spawn_git(
+            &[
+                "config",
+                "--no-includes",
+                "--null",
+                "--get-regexp",
+                PROTECTED,
+            ]
+            .map(OsString::from),
+            UserConfig::Ignored,
+            ExecFlags::None,
+        )?;
+        match out.status.code() {
+            Some(0) => String::from_utf8(out.stdout)
+                .map_err(|_| EngineError::Git("cannot verify non-UTF-8 Git settings".into())),
+            Some(1) => Ok(String::new()),
+            _ => Err(EngineError::Git("cannot verify local Git settings".into())),
+        }
+    }
+
     /// Name of the currently checked-out branch (`"HEAD"` when detached).
     pub fn current_branch(&self) -> Result<String> {
         Ok(self
@@ -1460,8 +1507,9 @@ impl GitRepo {
         let findings = self.secret_scan_range(Some(base_sha), base_sha, tip)?;
         Ok((!findings.is_empty()).then(|| {
             format!(
-                "secret scan found {} finding(s) in {base_sha}..{tip}; add a fingerprint to {} on \
-                 the base branch only for a reviewed false positive:\n{}",
+                "secret scan found {} finding(s) in {base_sha}..{tip}. This approval pins its allowlist. \
+                 Rotate exposed credentials. Start a fresh mission from a clean base. Add a \
+                 fingerprint to {} on the base before approval only for a reviewed false positive.\n{}",
                 findings.len(),
                 scrub::SECRET_ALLOWLIST_PATH,
                 scrub::format_findings(&findings)

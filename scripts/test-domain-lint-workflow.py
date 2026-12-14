@@ -55,7 +55,7 @@ class DomainLintWorkflowTests(unittest.TestCase):
         reader = step.split("run: |\n", 1)[1].split("\n  report:", 1)[0]
         env = dict(self.env, GITHUB_SERVER_URL=self.root.as_uri(), GITHUB_REPOSITORY="proposal",
                    GITHUB_EVENT_NAME=event, RUNNER_TEMP=str(self.root), PR_NUMBER="17",
-                   PR_HEAD_SHA=sha, EVENT_SHA=sha if event == "push" else self.clean)
+                   PR_HEAD_SHA=sha, TRUSTED_SHA=self.clean, EVENT_SHA=sha if event == "push" else self.clean)
         result = subprocess.run(["bash", "-e", "-c", textwrap.dedent(reader)],
                                 cwd=self.trusted, env=env, capture_output=True, text=True)
         stop, *body, resume = result.stdout.splitlines()
@@ -96,6 +96,41 @@ class DomainLintWorkflowTests(unittest.TestCase):
         shutil.copyfile(waiver, self.trusted / ".kranz/domain-allowlist")
         reviewed = self.scan(head)
         self.assertEqual(reviewed.returncode, 0, reviewed.stderr)
+
+    def test_history_includes_side_branches_even_if_tip_is_clean(self):
+        initial = self.git("branch", "--show-current")
+        self.git("checkout", "-qb", "side")
+        (self.repo / "temporary").write_text(CANARY)
+        self.commit()
+        (self.repo / "temporary").unlink()
+        self.commit()
+        self.git("checkout", "-q", initial)
+        self.git("merge", "--no-ff", "--quiet", "-m", "merge fixture", "side")
+        self.git("update-ref", "refs/pull/17/head", "HEAD")
+        for event in ("pull_request_target", "push"):
+            result = self.scan(self.git("rev-parse", "HEAD"), event)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertEqual(json.loads(result.stdout)["findings"][0]["path"], "temporary")
+
+    def test_same_blob_needs_its_own_waiver_at_an_earlier_path(self):
+        (self.repo / "early").write_text(CANARY)
+        self.commit()
+        (self.repo / "early").rename(self.repo / "late")
+        head = self.commit()
+        initial = self.scan(head)
+        self.assertEqual(initial.returncode, 1, initial.stderr)
+        finding, = json.loads(initial.stdout)["findings"]
+        self.assertEqual(finding["path"], "late")
+        (self.trusted / ".kranz/domain-allowlist").write_text(finding["fingerprint"] + "\n")
+        result = self.scan(head)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["findings"][0]["path"], "early")
+
+    def test_pr_base_cannot_select_the_trusted_policy(self):
+        for path in (WORKFLOW, WORKFLOW.with_name("secret-scan.yml")):
+            workflow = path.read_text()
+            self.assertNotIn("pull_request.base.sha", workflow)
+            self.assertIn("github.sha", workflow)
 
     def test_rejects_paths_that_alias_a_waiver_after_normalization(self):
         # The linter converts backslashes to slashes in waiver paths.

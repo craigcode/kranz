@@ -2,7 +2,7 @@
 title: Inviolable invariants
 owner: agent
 freshness: check-on-touch
-last_verified: 2026-12-13
+last_verified: 2026-12-14
 verified_against:
   - crates/engine/src/build_output.rs
   - crates/engine/src/config.rs
@@ -49,6 +49,13 @@ verified_against:
   - crates/engine/src/reducer.rs
   - crates/engine/src/events.rs
 ---
+
+Rechecked 2026-12-14 (UTC) against the gate, sandbox and log changes.
+A detached command checkout excludes worker build residue. Approval and
+revision decisions pin the plan records. The original deliverable checks
+still run before final assertions. Strict lesson receipt verification adds
+no field to the public event or type contracts. See
+[local sandbox limits](../../acp-containment.md) for platform coverage.
 
 Rechecked 2026-12-13 (UTC). The new private `request_json` module in
 the server validates JSON object requests. Authentication, approval

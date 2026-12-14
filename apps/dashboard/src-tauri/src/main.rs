@@ -2,6 +2,12 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 fn main() {
+    // SAFETY: first operation in main, before starting application threads.
+    #[cfg(target_os = "macos")]
+    if let Err(error) = unsafe { kranz_engine::launch_env::initialize() } {
+        eprintln!("kranz: cannot protect the process environment: {error}");
+        std::process::exit(1);
+    }
     // The embedded server runs missions in this process, so on Windows the
     // AppContainer launcher re-enters the desktop executable just as the CLI
     // launcher re-enters `kranz.exe`. Route the trusted private argv before

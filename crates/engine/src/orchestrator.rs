@@ -546,6 +546,7 @@ impl MissionEngine {
         let routing_summary = task_class
             .as_deref()
             .map(|task_class| config::route_task_class_executor(&mut cfg, Some(task_class)).1);
+        config::validate_session_limits(&cfg)?;
 
         let mission_id = format!("m-{}", &uuid::Uuid::new_v4().simple().to_string()[..6]);
         let paths = MissionPaths::new(&repo_root, &mission_id);
@@ -1191,6 +1192,13 @@ impl MissionEngine {
             };
             role_cfg.model = config::effective_model(role, kind, &role_cfg.model);
             role_cfg.backend = Some(kind.as_str().to_string());
+            if kind != BackendKind::Claude {
+                // Claude-only defaults must not appear in an uncapped prompt.
+                role_cfg.max_turns = None;
+                role_cfg.max_budget_usd = None;
+            } else if requested != BackendKind::Claude {
+                restore_claude_limits(role_cfg, role);
+            }
         };
 
         match requested {
@@ -1371,6 +1379,10 @@ impl MissionEngine {
         }
         let mut cfg = self.state.config.clone();
         cfg.worker.backend = Some(spec.backend.clone());
+        if kind != BackendKind::Claude {
+            cfg.worker.max_turns = None;
+            cfg.worker.max_budget_usd = None;
+        }
         cfg.worker.model = config::effective_model(Role::Worker, kind, &spec.model);
         let backend = self.resolve_kind_backend(kind, Role::Worker)?;
         Ok(SelectedBackend {
@@ -1393,6 +1405,9 @@ impl MissionEngine {
             Role::ValidatorScrutiny => &mut cfg.validator_scrutiny,
             Role::ValidatorFunctional => &mut cfg.validator_functional,
         };
+        if role_cfg.backend.as_deref().is_some_and(|b| b != "claude") {
+            restore_claude_limits(role_cfg, role);
+        }
         role_cfg.model = fallback_model.to_string();
         role_cfg.backend = Some("claude".into());
         cfg
@@ -1779,7 +1794,7 @@ impl MissionEngine {
                     &policy,
                     &lint_root,
                     &self.paths.mission_dir(),
-                    &scratch,
+                    crate::command_exec::GateHome::Existing(&scratch),
                     &self.paths.runs_dir(),
                 ) {
                     Ok(resolution) => {
@@ -1911,6 +1926,7 @@ impl MissionEngine {
             &gate_reports,
             &self.state.config.worker_candidates,
         );
+        let plan_json = serde_json::to_string_pretty(&plan)?;
         // research.md (repo-knowledge-store slice 1): the evidence the
         // orchestrator emitted with the plan, committed beside plan.md.
         let research_md = self
@@ -1926,7 +1942,7 @@ impl MissionEngine {
                 if let Some(parent) = plan_file.parent() {
                     std::fs::create_dir_all(parent)?;
                 }
-                std::fs::write(&plan_file, serde_json::to_string_pretty(&plan)?)?;
+                std::fs::write(&plan_file, &plan_json)?;
                 let plan_md = wt_paths.plan_md_file();
                 std::fs::write(&plan_md, &plan_md_body)?;
                 // Browsable catalog: date + goal-as-title + link per mission.
@@ -1965,7 +1981,7 @@ impl MissionEngine {
             if let Some(parent) = primary_plan.parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            std::fs::write(&primary_plan, serde_json::to_string_pretty(&plan)?)?;
+            std::fs::write(&primary_plan, &plan_json)?;
             std::fs::write(self.paths.plan_md_file(), &plan_md_body)?;
             // Do NOT write missions/index.md on the primary: that catalog is
             // tracked on main in repos with merged missions, and a primary
@@ -1981,7 +1997,7 @@ impl MissionEngine {
             if let Some(parent) = plan_file.parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            std::fs::write(&plan_file, serde_json::to_string_pretty(&plan)?)?;
+            std::fs::write(&plan_file, &plan_json)?;
             let plan_md = self.paths.plan_md_file();
             std::fs::write(&plan_md, &plan_md_body)?;
             let index = self.paths.missions_dir().join("index.md");
@@ -2010,6 +2026,8 @@ impl MissionEngine {
         // this exact number (M1): recomputing it later would compare actual
         // cost against a value recalibrated on a since-changed corpus/config.
         self.persist_approved_estimate(&estimate)?;
+
+        self.pin_plan_records(&plan_json, &plan_md_body)?;
 
         // The consent pin lands immediately before plan.approved (D-B/D-E):
         // contract validated → provider pinned → plan approved.
@@ -2841,6 +2859,7 @@ impl MissionEngine {
             &[],
             &self.state.config.worker_candidates,
         );
+        let plan_json = serde_json::to_string_pretty(plan)?;
         let revised_md_body = render_revised_plan_markdown(plan, &self.state.mission, &[], &[]);
         let research_md = self
             .pending_research
@@ -2853,7 +2872,7 @@ impl MissionEngine {
         if let Some(parent) = plan_file.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(&plan_file, serde_json::to_string_pretty(plan)?)?;
+        std::fs::write(&plan_file, &plan_json)?;
         std::fs::write(&plan_md, &plan_md_body)?;
         std::fs::write(&revised_md, &revised_md_body)?;
         let index = active_paths.missions_dir().join("index.md");
@@ -2888,7 +2907,7 @@ impl MissionEngine {
             if let Some(parent) = primary_plan_file.parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            std::fs::write(&primary_plan_file, serde_json::to_string_pretty(plan)?)?;
+            std::fs::write(&primary_plan_file, &plan_json)?;
             std::fs::write(self.paths.plan_md_file(), &plan_md_body)?;
             std::fs::write(
                 self.paths.mission_dir().join("revised-plan.md"),
@@ -2898,6 +2917,7 @@ impl MissionEngine {
                 std::fs::write(self.paths.research_file(), body)?;
             }
         }
+        self.pin_plan_records(&plan_json, &plan_md_body)?;
         self.pending_research = None;
         Ok(())
     }
@@ -3194,6 +3214,7 @@ impl MissionEngine {
     /// the primary checkout still sees them, without the primary ever leaving
     /// its starting branch.
     pub async fn run(&mut self) -> Result<MissionStatus> {
+        config::validate_session_limits(&self.state.config)?;
         if self.state.mission.status == MissionStatus::Planning {
             return Err(EngineError::InvalidState(
                 "cannot run a mission whose plan is not approved".to_string(),
@@ -3605,13 +3626,16 @@ impl MissionEngine {
                     }
                 }
                 ControlCommand::ConfigChange { patch } => {
-                    if let Err(e) = preview_config_patch(&self.state.config, &patch) {
-                        // Invalid patch: warn and fall through to the delete —
-                        // re-processing it forever would only spam the log.
-                        tracing::warn!(error = %e, "skipping invalid config patch");
-                        self.emit_decision(&format!("config change ignored: {e}"), None)?;
-                    } else {
-                        self.emit(EventKind::ConfigChanged { patch })?;
+                    match preview_config_patch(&self.state.config, &patch) {
+                        Err(e) => {
+                            // Invalid patch: warn and fall through to the delete —
+                            // re-processing it forever would only spam the log.
+                            tracing::warn!(error = %e, "skipping invalid config patch");
+                            self.emit_decision(&format!("config change ignored: {e}"), None)?;
+                        }
+                        Ok(patch) => {
+                            self.emit(EventKind::ConfigChanged { patch })?;
+                        }
                     }
                 }
                 ControlCommand::Msg { text, interrupt } => {
@@ -4492,8 +4516,10 @@ impl MissionEngine {
                         reason: format!(
                             "feature-range secret scan for {} found {} unwaived finding(s). \
                              A follow-up commit cannot remove findings from history or extend \
-                             the approval-pinned allowlist. Review the original commits before \
-                             retrying:\n{rendered}",
+                             the approval-pinned allowlist. Review the original commits locally. \
+                             Rotate any exposed credential. Abandon this mission and start a fresh \
+                             mission from a clean base. For a reviewed false positive, update the \
+                             base allowlist before the new approval.\n{rendered}",
                             feature.id,
                             findings.len()
                         ),
@@ -6227,13 +6253,17 @@ impl MissionEngine {
     // -----------------------------------------------------------------------
 
     /// The cleared env contract `command` assertions run with
-    /// (agent-env-clear): a per-mission scratch HOME under the gitignored
-    /// `runs/` dir, the minimal allowlist, toolchain caches, and exactly the
+    /// (agent-env-clear): a per-stage scratch HOME, the minimal allowlist,
+    /// toolchain caches, and exactly the
     /// operator's `contractEnvPassthrough` names — ambient secrets never
     /// reach a contract command. The passthrough application is recorded as
     /// a decision (names only, never values) so the escape hatch is always
     /// audible in the event log.
-    fn contract_command_env(&mut self, base_sha: Option<&str>) -> Result<HashMap<String, String>> {
+    fn contract_command_env(
+        &mut self,
+        scratch: &Path,
+        base_sha: Option<&str>,
+    ) -> Result<HashMap<String, String>> {
         let passthrough = self.state.config.contract_env_passthrough.clone();
         if !passthrough.is_empty() {
             self.emit_decision(
@@ -6245,9 +6275,8 @@ impl MissionEngine {
                 )),
             )?;
         }
-        let scratch = self.paths.runs_dir().join("contract-home");
         Ok(crate::agent_env::contract_command_env(
-            &scratch,
+            scratch,
             base_sha,
             &passthrough,
         ))
@@ -6256,9 +6285,8 @@ impl MissionEngine {
     /// The sandbox posture engine-run gate commands execute under (ticket
     /// engine-gates-sandbox-wrapped): the worker role's resolved wrap —
     /// process profile or, with `provider: container`, the mission container
-    /// (ticket container-gate-wrapper) — with the gate's cwd (`root`, the
-    /// active tree) as the writable root and the mission's
-    /// `runs/contract-home` as the private scratch — the same shape the
+    /// (ticket container-gate-wrapper) — with the fresh checkout as the
+    /// writable root and a per-stage private scratch — the same shape the
     /// contract env already points HOME/TMPDIR/CARGO_HOME at, so no env
     /// change is needed on this path. `enforce: off` resolves to
     /// [`crate::command_exec::GateSandbox::Disabled`], today's exact
@@ -6266,12 +6294,15 @@ impl MissionEngine {
     /// is audible in the event log. Resolution failures (linux without
     /// `bwrap`, an unsupported platform, `provider: container` with no
     /// runtime on PATH) fail closed, mirroring session resolution.
-    fn gate_sandbox(&mut self, root: &std::path::Path) -> Result<crate::command_exec::GateSandbox> {
+    fn gate_sandbox(
+        &mut self,
+        snapshot: &validator_snapshot::GateSnapshot,
+    ) -> Result<crate::command_exec::GateSandbox> {
         let resolution = crate::command_exec::resolve_gate_sandbox(
             &crate::command_exec::worker_gate_sandbox(&self.state.config)?,
-            root,
+            snapshot.path(),
             &self.paths.mission_dir(),
-            &self.paths.runs_dir().join("contract-home"),
+            crate::command_exec::GateHome::Fresh(snapshot.home()),
             &self.paths.runs_dir(),
         )?;
         match &resolution.note {
@@ -6752,9 +6783,11 @@ impl MissionEngine {
         let contract_results = if roles.contains(&Role::ValidatorFunctional) {
             let contract = due_contract.clone();
             let base_sha = self.state.mission.base_sha.clone();
-            let root = self.active_root().to_path_buf();
-            let env = self.contract_command_env(base_sha.as_deref())?;
-            let mut gate_sandbox = self.gate_sandbox(&root)?;
+            let source = self.active_repo();
+            let snapshot = validator_snapshot::GateSnapshot::create(source, &source.head_sha()?)?;
+            let root = snapshot.path().to_path_buf();
+            let env = self.contract_command_env(snapshot.home(), base_sha.as_deref())?;
+            let mut gate_sandbox = self.gate_sandbox(&snapshot)?;
             let shell = self.contract_shell(&root, &gate_sandbox);
             self.emit_decision(
                 "contract commands run under the resolved contract shell",
@@ -6960,6 +6993,14 @@ impl MissionEngine {
             }
 
             gate_sandbox.cleanup()?;
+            if let Err(error) = snapshot.verify() {
+                self.emit(EventKind::MilestoneBlocked {
+                    block_context: Some(BlockContext::engine(BlockCause::ContractBug)),
+                    milestone_id,
+                    reason: format!("validation could not verify command checkout: {error}"),
+                })?;
+                return Ok(());
+            }
             combined
         } else {
             None
@@ -8114,10 +8155,12 @@ impl MissionEngine {
     /// is downgraded to a warning and the caller proceeds to emit
     /// `mission.completed` regardless. `extra_paths` (e.g. a captured lesson
     /// + its index) are folded into the same report commit when present.
-    fn write_mission_report(&mut self, extra_paths: Option<Vec<PathBuf>>) {
-        if let Err(e) = self.try_write_mission_report(extra_paths) {
-            tracing::warn!(error = %e, "mission report failed; completing the mission without it");
-        }
+    fn write_mission_report(&mut self, extra_paths: Option<Vec<PathBuf>>) -> Option<String> {
+        self.try_write_mission_report(extra_paths)
+            .map_err(|error| {
+                tracing::warn!(%error, "mission report failed; completing the mission without it");
+            })
+            .ok()
     }
 
     /// Fallible body of [`Self::write_mission_report`]: render `report.md`
@@ -8132,7 +8175,7 @@ impl MissionEngine {
     /// and committed there, never in the primary tree. A human-readable
     /// report.md twin is also written (untracked) to the primary runtime dir
     /// so it stays readable without leaving the primary checkout.
-    fn try_write_mission_report(&mut self, extra_paths: Option<Vec<PathBuf>>) -> Result<()> {
+    fn try_write_mission_report(&mut self, extra_paths: Option<Vec<PathBuf>>) -> Result<String> {
         // Flush buffered stream deltas so the replayed history is complete.
         self.log.flush()?;
         let events = EventLog::read_events(&self.paths.events_file())?;
@@ -8214,7 +8257,7 @@ impl MissionEngine {
             &format!("[kranz] mission report for {}", self.state.mission.id),
             &metadata,
         );
-        self.active_repo().commit_paths(&commit, &message)?;
+        let tip = self.active_repo().commit_paths(&commit, &message)?;
 
         if self.state.config.isolation() == WorkerIsolation::Worktree {
             let primary_report = self.paths.mission_dir().join("report.md");
@@ -8223,26 +8266,18 @@ impl MissionEngine {
             }
             std::fs::write(&primary_report, &report)?;
         }
-        Ok(())
+        Ok(tip)
     }
 
     // -----------------------------------------------------------------------
     // Planning-seed context (lessons + knowledge)
     // -----------------------------------------------------------------------
 
-    /// Provenance-filtered lessons MANIFEST for a planning seed: only lessons
-    /// whose file was ADDED (in the current branch's reachable history) by a
-    /// `[kranz] mission report` commit carrying a matching `Kranz-Mission`
-    /// trailer reach the prompt. This keeps a worker-dropped or otherwise
-    /// arbitrary file in `.kranz/lessons/` from injecting text into a future
-    /// planner. Bodies are no longer inlined here (see the ticket
-    /// lessons-manifest-body-split); a mechanically pre-selected few arrive
-    /// through a separate path. The git check runs per listed lesson, bounded
-    /// to the manifest cap — negligible at planning frequency.
+    /// The manifest orders candidates only. Authenticate the exact bytes
+    /// to be rendered against a completed local mission before injection.
     fn render_lessons_for_planning(&self) -> Option<String> {
-        let repo = &self.repo;
-        crate::lessons::render_lessons_manifest(&self.paths.repo_root, &|filename: &str| {
-            lesson_provenance_clean(repo, filename)
+        crate::lessons::render_verified_manifest(&self.paths.repo_root, &|filename, body| {
+            lesson_provenance_clean(&self.repo, filename, body)
         })
     }
 
@@ -9583,6 +9618,14 @@ fn legacy_mission_worktree_path(mission_id: &str) -> PathBuf {
 // Pure helpers
 // ---------------------------------------------------------------------------
 
+/// Falling back from an uncapped backend must not disable Claude's bounds.
+fn restore_claude_limits(config: &mut crate::types::RoleConfig, role: Role) {
+    let defaults = MissionConfig::default();
+    let limits = defaults.role(role);
+    config.max_turns = config.max_turns.or(limits.max_turns);
+    config.max_budget_usd = config.max_budget_usd.or(limits.max_budget_usd);
+}
+
 fn role_label(role: Role) -> &'static str {
     match role {
         Role::Orchestrator => "orchestrator",
@@ -9909,11 +9952,14 @@ fn write_kranz_gitignore(paths: &MissionPaths) -> Result<()> {
 /// Pre-flight a `config.changed` patch: the merged result must deserialize
 /// and validate, or the event must not be appended (the reducer would poison
 /// every future fold of the log).
-fn preview_config_patch(current: &MissionConfig, patch: &serde_json::Value) -> Result<()> {
+fn preview_config_patch(
+    current: &MissionConfig,
+    patch: &serde_json::Value,
+) -> Result<serde_json::Value> {
     // PatchSource::Inbox: this is the drain path, and the control inbox is an
     // unauthenticated filesystem channel — consent-bearing keys are refused
     // here even though an operator surface may set them (audit C1).
-    config::apply_validated_patch_from(current, patch, config::PatchSource::Inbox).map(|_| ())
+    config::validated_change(current, patch, config::PatchSource::Inbox).map(|(_, patch)| patch)
 }
 
 // ---------------------------------------------------------------------------
@@ -10603,14 +10649,15 @@ pub(crate) mod tests {
             .expect("approve");
         let pinned = engine.state.mission.standards_manifest.clone().unwrap();
 
-        // No edit: the surface stays silent.
+        // Approval recorded the plan digests. With no pack edit, the
+        // standards check must add no further decision.
+        let decisions = engine.state.recent_decisions.clone();
         engine
             .surface_standards_branch_edit()
             .expect("surface sweep");
-        assert!(
-            engine.state.recent_decisions.is_empty(),
-            "no note without an edit: {:?}",
-            engine.state.recent_decisions
+        assert_eq!(
+            engine.state.recent_decisions, decisions,
+            "a clean standards check must stay silent"
         );
 
         // The mission branch rewrites the pack: retire the enforced RFC.
@@ -14051,6 +14098,8 @@ pub(crate) mod tests {
             disk_floor_bytes: Some(0),
             ..MissionConfig::default()
         };
+        cfg.worker.max_turns = None;
+        cfg.worker.max_budget_usd = None;
         cfg.worker.backend = Some("local".to_string());
         cfg.worker.base_url = Some("http://localhost:8080".to_string());
         cfg.worker.context_budget = Some(8192);
@@ -14081,6 +14130,16 @@ pub(crate) mod tests {
             engine.state.executor_tier(),
             ExecutorTier::Frontier,
             "escalation must flip the executor tier"
+        );
+        assert_eq!(
+            engine.state.config.worker.max_turns,
+            MissionConfig::default().worker.max_turns
+        );
+        // A later explicit removal must survive subsequent selections.
+        engine.state.config.worker.max_turns = None;
+        assert_eq!(
+            engine.select_backend(Role::Worker).cfg.worker.max_turns,
+            None
         );
         assert_eq!(engine.state.mission.milestones[0].fix_cycles, 0);
         assert_ne!(
@@ -16284,6 +16343,7 @@ pub(crate) mod tests {
             "-m",
             &format!("[kranz] mission report for {id}\n\nKranz-Mission: {id}"),
         ]);
+        crate::judgement::seal_test_lesson(root, id, &format!("{first_line}\n"));
     }
 
     fn streaming_seed(spec: &SessionSpec) -> &str {

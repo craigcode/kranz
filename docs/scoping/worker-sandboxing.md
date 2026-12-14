@@ -113,7 +113,10 @@ All of it asks the agent nicely. None of it constrains the process.
   Rust commands pin the already-installed active standard rustup toolchain by
   absolute path, grant that protected root read/execute directly, and prefer
   its real binaries over the rustup proxy, with auto-install disabled; the
-  operator's `RUSTUP_HOME` remains read-only. The launcher also pre-creates
+  operator's `RUSTUP_HOME` remains read-only. Discovery skips redirected
+  Node, npm and Rust paths, including tools reached through directory
+  junctions. Before granting access, Kranz checks the final path of the open
+  handle against the discovered path. The launcher also pre-creates
   Windows' package-private `AC/Temp` under the redirected, scratch-owned
   `LOCALAPPDATA`, refusing any redirect outside the writable roots.
   The same launcher wraps workers, validators, and engine-run gates, and
@@ -139,8 +142,14 @@ All of it asks the agent nicely. None of it constrains the process.
   restores those flags without replacing unrelated explicit operator rules.
   This avoids duplicating permissions that Windows temporarily converts to
   explicit entries while inheritance is blocked. A crashed lease can leave
-  the boundary protected. If its volatile baseline is missing, subsequent
-  launches fail closed and require operator recovery of the orphan ACLs.
+  a protected boundary with markers and no volatile baseline. A new lease
+  can reuse it only after verifying protection, consistent markers and the
+  existing package rights on the boundary and its descendants. Overlapping
+  leases share the instruction to preserve protection. They remove only
+  their own rules and leave the earlier markers and inheritance seal in
+  place. Lost protection, conflicting markers, unexpected ACEs or excessive
+  access still block launch. The trusted launch plan is created outside the
+  child-writable session scratch directory.
   Grants that contain or sit inside other authority directories, validator
   source roots, shared Git metadata, or shared Cargo caches are refused before
   ACL mutation. Shared Git metadata remains read-only on this provider.
@@ -195,13 +204,22 @@ All of it asks the agent nicely. None of it constrains the process.
   separate seam from model/CLI selection.
 - **Shipped (v1)**: per-role `sandbox.provider: "container"` (default
   `"process"`) plus optional `sandbox.image`. With `enforce: "off"` nothing
-  changes; with `"fs"`/`"fs+net"` the session spawn is wrapped in
-  `<runtime> run` (`crates/engine/src/sandbox_container.rs`). Runtime
+  changes. With `"fs"`/`"fs+net"`, Kranz prepares the mount and network
+  policy in `crates/engine/src/sandbox_container.rs`. Runtime
   detection walks PATH in preference order docker → podman → nerdctl →
   Apple `container`; `provider: "container"` with no runtime on PATH fails
   closed, same contract as tiers 1–2. The release-supported host is Linux.
   macOS and Windows fail closed even when a runtime is found; macOS operators
   use the native Seatbelt `process` provider.
+- Native sessions and container gates create a stopped guest, check its full
+  ID against a random owner label and publish a locked receipt before
+  starting it by ID. An interrupted create can leave a stopped guest.
+  A host crash after start can leave a guest running **until recovery**.
+  The next native session or gate using the same scratch root, runtime
+  binary and daemon selection recovers unlocked receipts. It checks both
+  label and full ID before removal and confirms absence before retiring the
+  receipt. A mismatch or failed inventory keeps the receipt and blocks the
+  launch. Other live owners keep their locks and are skipped.
 - Write policy: the container root fs is `--read-only`; the writable set is
   exactly the declared mounts — session worktree (rw), mission dir (ro),
   the scratch tmpdir (rw, also `HOME`/`TMPDIR` inside), and each
@@ -328,8 +346,11 @@ there that the step that made them removes when it finishes:
 `kranz-controls-<uuid>` (gate and contract-control scratch),
 `kranz-acp-owned-*` and `kranz-acp-profile-*` (ACP worker state), and
 `kranz-mount-proof-*` and `kranz-mount-ledger-*` (the container mount check).
-After a crash you may find one of those too. Nothing in them is needed once no
-`kranz` process is running.
+After a crash, keep container ledgers until the daemon confirms the guests
+are gone. Native sessions and gates keep their receipts in a private
+`kranz-native-v1-<uid>-<digest>` directory under the scratch root, outside
+writable mounts. Each file is named for the owner label and contains only
+the full container ID. The directory can remain empty between runs.
 
 | Directory | What it is | When Kranz removes it |
 | --- | --- | --- |

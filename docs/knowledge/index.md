@@ -2,7 +2,7 @@
 title: Kranz knowledge vault — index
 owner: mixed
 freshness: live
-last_verified: 2026-12-13
+last_verified: 2026-12-14
 verified_against:
   - docs/scoping/repo-knowledge-store.md
   - crates/engine/src/knowledge.rs
@@ -10,6 +10,10 @@ verified_against:
   - docs/knowledge/decisions/skill-capture-boundary.md
   - .kranz/tickets/repo-knowledge-refresh-drift.md
 ---
+
+Rechecked 2026-12-14 (UTC) against the updated lesson and skill capture notes.
+The map still points to the same reviewed surfaces. The planning reader
+requires a verified local mission receipt for lesson text.
 
 Rechecked 2026-12-13 (UTC) against `crates/engine/src/knowledge.rs` and
 `docs/knowledge/decisions/skill-capture-boundary.md` (`refresh_knowledge`

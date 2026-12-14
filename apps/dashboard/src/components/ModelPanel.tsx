@@ -18,7 +18,6 @@ interface RoleSelectionPatch {
   backend?: AgentBackend;
   model?: string;
   effort?: string;
-  allowBelowDefaultWorkerModel?: boolean;
 }
 
 const ROLE_ROWS: { key: ConfigRoleKey; label: string }[] = [
@@ -43,19 +42,18 @@ function RoleEditor(props: {
   roleKey: ConfigRoleKey;
   label: string;
   config: RoleConfig;
-  allowBelowDefaultWorkerModel: boolean;
   applying: boolean;
   onApply: (selection: RoleSelectionPatch) => void;
   onCancel: () => void;
 }) {
   // Untouched fields follow incoming config changes. Only explicit edits
-  // belong in the patch, including an explicit false for the worker opt-in.
+  // belong in the patch. Operator consent cannot travel through this inbox.
   const [changes, setChanges] = useState<RoleSelectionPatch>({});
   const backend = changes.backend ?? props.config.backend ?? 'claude';
   const model = changes.model ?? props.config.model;
   const effort = changes.effort ?? props.config.reasoningEffort;
-  const allowBelowDefaultWorkerModel =
-    changes.allowBelowDefaultWorkerModel ?? props.allowBelowDefaultWorkerModel;
+  const capped = props.config.maxTurns != null || props.config.maxBudgetUsd != null;
+  const currentBackend = props.config.backend ?? 'claude';
   const hasChanges = Object.keys(changes).length > 0;
   return (
     <div className="role-editor">
@@ -63,13 +61,18 @@ function RoleEditor(props: {
         backend
         <select
           value={backend}
+          disabled={props.roleKey === 'orchestrator'}
           onChange={(e) => {
             setChanges({ ...changes, backend: e.target.value as AgentBackend });
           }}
           aria-label={`${props.label} backend`}
         >
           {BACKEND_OPTIONS.map((option) => (
-            <option key={option} value={option}>
+            <option
+              key={option}
+              value={option}
+              disabled={capped && option !== 'claude' && option !== currentBackend}
+            >
               {option}
             </option>
           ))}
@@ -104,17 +107,17 @@ function RoleEditor(props: {
           ))}
         </select>
       </label>
-      {props.roleKey === 'worker' && (
-        <label className="role-editor-optin">
-          <input
-            type="checkbox"
-            checked={allowBelowDefaultWorkerModel}
-            onChange={(e) => {
-              setChanges({ ...changes, allowBelowDefaultWorkerModel: e.target.checked });
-            }}
-          />
-          allow a below-default worker model for this mission
-        </label>
+      {capped && (
+        <div className="role-editor-note dim">
+          Only Claude enforces session turn and spending limits. Configure another backend
+          without these limits before starting a new mission.
+        </div>
+      )}
+      {(props.roleKey === 'orchestrator' || props.roleKey === 'worker') && (
+        <div className="role-editor-note dim">
+          {props.roleKey === 'worker' ? 'The worker model floor' : 'The orchestrator backend'} is
+          controlled by operator configuration.
+        </div>
       )}
       <div className="role-editor-note dim">applies to next spawn</div>
       <div className="role-editor-actions">
@@ -173,9 +176,6 @@ function MissionModels({ missionId }: { missionId: string | null }) {
     if (selection.effort !== undefined) rolePatch.reasoningEffort = selection.effort;
     const patch: Record<string, unknown> = {};
     if (Object.keys(rolePatch).length > 0) patch[key] = rolePatch;
-    if (key === 'worker' && selection.allowBelowDefaultWorkerModel !== undefined) {
-      patch.allowBelowDefaultWorkerModel = selection.allowBelowDefaultWorkerModel;
-    }
     try {
       await sendControl({ kind: 'config-change', patch });
       if (useKranzStore.getState().missionId !== missionAtSubmit) return;
@@ -217,7 +217,6 @@ function MissionModels({ missionId }: { missionId: string | null }) {
                   label={label}
                   roleKey={key}
                   config={rc}
-                  allowBelowDefaultWorkerModel={config.allowBelowDefaultWorkerModel}
                   applying={applying === key}
                   onApply={(selection) => void apply(key, selection)}
                   onCancel={() => setEditing(null)}

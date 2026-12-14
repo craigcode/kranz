@@ -10,6 +10,27 @@ still exclude each other. It reads `.kranz/merge-gates.json` and
 policy: a mission branch may change its copy for a future merge, but cannot
 weaken or waive the checks judging its own code.
 
+## Recovering from a secret scan refusal
+
+Keep the affected branch local. Review the reported paths and fingerprints
+privately. Revoke or rotate any exposed credential. A later deletion leaves
+the original commit in history.
+
+- For a feature blocked on committed history, abandon the affected mission
+  with `kranz abandon <id>` after securing any needed work. Start a fresh
+  mission from a clean base and reimplement the reviewed changes without
+  importing the affected commits. For a confirmed false positive, review
+  and commit the exact fingerprint on the base before approving the new plan.
+  Feature checks, explicit pushes and PR handoff use the approval-time policy.
+- For an already complete mission refused at local merge, a confirmed false
+  positive can be reviewed on the live base. Commit the exact fingerprint to
+  `.kranz/secret-allowlist` there, then inspect the reported policy change
+  and accept its exact digest on retry. Leave genuine findings blocked.
+- If the scanner could not read history, restore the missing Git objects and
+  rerun the scan from a complete checkout before deciding how to proceed.
+
+## Gate configuration
+
 ```json
 {
   "gates": [

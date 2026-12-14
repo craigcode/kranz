@@ -38,8 +38,6 @@
 use crate::backend::{
     AgentBackend, AgentEvent, AgentSession, PromptMode, SessionExit, SessionSpec,
 };
-#[cfg(unix)]
-use crate::backend_claude::kill_group;
 #[cfg(windows)]
 use crate::backend_claude::win_job;
 use crate::cost;
@@ -690,29 +688,10 @@ impl KimiSession {
         }
     }
 
-    /// Kill the child and reap it, best-effort; also joins the stderr capture
-    /// task. Mirrors `backend_claude::ClaudeSession::kill_child` exactly:
-    /// unix process-group SIGKILL (with a post-reap sweep for stragglers that
-    /// raced a mid-fork), windows kill-on-close Job Object.
+    /// Stop the session tree before releasing the process group ID.
     async fn kill_child(&mut self) {
         #[cfg(unix)]
-        {
-            let pgid = self
-                .child
-                .id()
-                .and_then(|pid| i32::try_from(pid).ok())
-                .filter(|pid| *pid > 0);
-            let group_killed = matches!(pgid, Some(pgid) if crate::process_tree::kill_tree(pgid));
-            if !group_killed {
-                let _ = self.child.start_kill();
-            }
-            let _ = self.child.wait().await;
-            if group_killed {
-                if let Some(pgid) = pgid {
-                    let _ = kill_group(pgid);
-                }
-            }
-        }
+        crate::process_tree::abort_session(&mut self.child).await;
         #[cfg(windows)]
         {
             match &self.job {
@@ -728,16 +707,12 @@ impl KimiSession {
             let _ = self.child.start_kill();
             let _ = self.child.wait().await;
         }
-        if let Some(task) = self.stderr_task.take() {
-            let _ = task.await;
-        }
+        crate::process_tree::drain_session_stderr(self.stderr_task.take()).await;
     }
 
     async fn finish_at_eof(&mut self) {
-        let status = self.child.wait().await;
-        if let Some(task) = self.stderr_task.take() {
-            let _ = task.await;
-        }
+        let status = crate::process_tree::wait_for_session(&mut self.child).await;
+        crate::process_tree::drain_session_stderr(self.stderr_task.take()).await;
         let exit = match status {
             Ok(status) if status.success() && self.saw_result => SessionExit::Completed,
             Ok(status) => SessionExit::Failed(format!(
@@ -781,7 +756,12 @@ impl AgentSession for KimiSession {
             if self.exit.is_some() {
                 return Ok(None);
             }
-            let line = match self.lines.next_line().await {
+            let line = match crate::process_tree::next_session_line(
+                &mut self.child,
+                &mut self.lines,
+            )
+            .await
+            {
                 Ok(Some(line)) => line,
                 Ok(None) => {
                     self.finish_at_eof().await;
@@ -814,7 +794,7 @@ impl AgentSession for KimiSession {
     }
 
     async fn abort(&mut self) -> Result<()> {
-        let already_exited = matches!(self.child.try_wait(), Ok(Some(_)));
+        let already_exited = crate::process_tree::session_already_exited(&mut self.child);
         self.kill_child().await;
         if self.saw_success_result && already_exited {
             self.exit = Some(SessionExit::Completed);

@@ -49,6 +49,26 @@ pub fn parse_backend(raw: Option<&str>) -> std::result::Result<BackendKind, Stri
     }
 }
 
+/// A ticket budget is an explicit instruction, even if its value happens
+/// to equal Claude's built-in session budget.
+pub fn config_for_ticket(
+    mut cfg: MissionConfig,
+    ticket: &crate::ticket::Ticket,
+) -> Result<MissionConfig> {
+    if let Some(budget) = ticket.max_budget_usd {
+        let backend = cfg.backend_kind(Role::Orchestrator);
+        if backend != BackendKind::Claude {
+            return Err(unsupported_limit(
+                "orchestrator",
+                backend.as_str(),
+                "maxBudgetUsd",
+            ));
+        }
+        cfg.orchestrator.max_budget_usd = Some(budget);
+    }
+    Ok(cfg)
+}
+
 /// Deterministically map a ticket's `task-class` frontmatter to an executor
 /// tier. Literal table only — no heuristics: `execution-class` (case- and
 /// whitespace-insensitive) routes to [`ExecutorTier::Local`]; every other
@@ -826,12 +846,21 @@ pub fn validate_claude_binary(cfg: &MissionConfig, repo_root: &Path) -> Result<(
 /// offending path. The project layer is additionally held to the
 /// operator-only key rule ([`check_project_layer_keys`]).
 pub fn load(repo_root: &Path) -> Result<MissionConfig> {
+    load_for_create(repo_root, None)
+}
+
+/// Merge a mission creation request while explicit operator limits are
+/// still distinguishable from inherited Claude defaults.
+pub fn load_for_create(
+    repo_root: &Path,
+    request: Option<&serde_json::Value>,
+) -> Result<MissionConfig> {
     let mut layers: Vec<(PathBuf, Layer)> = Vec::new();
     if let Some(global) = paths::global_config() {
         layers.push((global, Layer::Global));
     }
     layers.push((paths::project_config(repo_root), Layer::Project));
-    let mut cfg = load_layers_with_roles(&layers)?;
+    let mut cfg = compose_layers(&layers, request)?;
     // The operator's default floor. Applied here, not in
     // `MissionConfig::default()`, so only a config loaded for a real run
     // carries it.
@@ -862,8 +891,16 @@ pub fn load_layers(layers: &[PathBuf]) -> Result<MissionConfig> {
 /// repository-owned layer that names the binary kranz executes, the endpoint
 /// it POSTs prompts to, a credential, or a containment escape.
 pub fn load_layers_with_roles(layers: &[(PathBuf, Layer)]) -> Result<MissionConfig> {
+    compose_layers(layers, None)
+}
+
+fn compose_layers(
+    layers: &[(PathBuf, Layer)],
+    request: Option<&serde_json::Value>,
+) -> Result<MissionConfig> {
     let mut merged = serde_json::to_value(MissionConfig::default())?;
 
+    let mut supplied = serde_json::json!({});
     for (path, layer) in layers {
         let text = match std::fs::read_to_string(path) {
             Ok(text) => text,
@@ -895,14 +932,88 @@ pub fn load_layers_with_roles(layers: &[(PathBuf, Layer)]) -> Result<MissionConf
             check_project_layer_keys(&patch, &merged, path)?;
         }
 
+        deep_merge(&mut supplied, &patch);
         deep_merge(&mut merged, &patch);
     }
 
+    if let Some(patch) = request {
+        if !patch.is_object() {
+            return Err(EngineError::Config("'config' must be a JSON object".into()));
+        }
+        deep_merge(&mut supplied, patch);
+        deep_merge(&mut merged, patch);
+    }
+    resolve_session_limits(&mut merged, &supplied)?;
     let cfg: MissionConfig = serde_json::from_value(merged).map_err(|e| {
         EngineError::Config(format!("merged configuration does not deserialize: {e}"))
     })?;
     validate_build_output_dirs(&cfg.build_output_dirs)?;
     Ok(cfg)
+}
+
+/// Limits compiled into the Claude role defaults apply only to Claude.
+/// Preserve the distinction between an omitted default and an explicit cap
+/// (even one equal to the default) across global/project composition. Config
+/// edits use this same check before replacing the operator's file.
+pub fn resolve_session_limits(
+    merged: &mut serde_json::Value,
+    supplied: &serde_json::Value,
+) -> Result<()> {
+    for name in ROLE_KEYS {
+        let pool = merged["workerCandidates"]
+            .as_array()
+            .filter(|c| name == "worker" && !c.is_empty());
+        let unsupported = if let Some(candidates) = pool {
+            candidates
+                .iter()
+                .find_map(|candidate| candidate["backend"].as_str().filter(|b| *b != "claude"))
+        } else {
+            merged[name]["backend"].as_str().filter(|b| *b != "claude")
+        };
+        // A ticket or the base branch routing table can select the local
+        // endpoint later. Reject explicit limits before their provenance
+        // is lost, while keeping Claude defaults for frontier work.
+        let can_route_local = name == "worker"
+            && pool.is_none()
+            && merged[name]["baseUrl"].is_string()
+            && merged[name]["contextBudget"].is_number();
+        let Some(backend) = unsupported.or(can_route_local.then_some("local routing")) else {
+            continue;
+        };
+        for key in ["maxTurns", "maxBudgetUsd"] {
+            if !supplied[name][key].is_null() {
+                return Err(unsupported_limit(name, backend, key));
+            }
+        }
+        // Keep Claude's defaults on a mixed pool's Claude candidates.
+        if unsupported.is_some()
+            && pool.is_none_or(|cs| !cs.iter().any(|c| c["backend"] == "claude"))
+        {
+            if let Some(role) = merged[name].as_object_mut() {
+                role.remove("maxTurns");
+                role.remove("maxBudgetUsd");
+            }
+        }
+    }
+    Ok(())
+}
+
+// A pool replaces worker.backend. A role cap must hold on every candidate.
+fn uncapped_backend(cfg: &MissionConfig, role: Role) -> Option<&str> {
+    if role == Role::Worker && !cfg.worker_candidates.is_empty() {
+        cfg.worker_candidates
+            .iter()
+            .map(|c| c.backend.as_str())
+            .find(|b| *b != "claude")
+    } else {
+        cfg.role(role).backend.as_deref().filter(|b| *b != "claude")
+    }
+}
+
+fn unsupported_limit(role: &str, backend: &str, key: &str) -> EngineError {
+    EngineError::Config(format!(
+        "{role}.{key} cannot be enforced by {backend}. Select Claude or remove the limit explicitly before using this backend"
+    ))
 }
 
 /// Recursively merge `patch` into `base`: objects merge key-wise, everything
@@ -1085,13 +1196,71 @@ pub fn apply_validated_patch_from(
     patch: &serde_json::Value,
     source: PatchSource,
 ) -> Result<MissionConfig> {
+    validated_change(current, patch, source).map(|(config, _)| config)
+}
+
+/// Record the actual limits alongside a return to Claude. Historical events
+/// remain unchanged, and replay needs no knowledge of today's defaults.
+pub(crate) fn validated_change(
+    current: &MissionConfig,
+    patch: &serde_json::Value,
+    source: PatchSource,
+) -> Result<(MissionConfig, serde_json::Value)> {
     let mut value = serde_json::to_value(current)?;
     check_runtime_patch(patch, &value, source)?;
-    deep_merge(&mut value, patch);
+    let mut patch = patch.clone();
+    for key in ROLE_KEYS {
+        let Some(change) = patch
+            .get_mut(key)
+            .and_then(serde_json::Value::as_object_mut)
+        else {
+            continue;
+        };
+        if change
+            .get("backend")
+            .is_some_and(|b| b.is_null() || b == "claude")
+            && value[key]["backend"]
+                .as_str()
+                .is_some_and(|b| b != "claude")
+        {
+            let defaults = serde_json::to_value(MissionConfig::default())?;
+            for limit in ["maxTurns", "maxBudgetUsd"] {
+                if value[key][limit].is_null() && !defaults[key][limit].is_null() {
+                    change
+                        .entry(limit)
+                        .or_insert_with(|| defaults[key][limit].clone());
+                }
+            }
+        }
+    }
+    deep_merge(&mut value, &patch);
     let merged: MissionConfig = serde_json::from_value(value)
         .map_err(|e| EngineError::Config(format!("patch produces invalid config: {e}")))?;
     validate(&merged)?;
-    Ok(merged)
+    // Require explicit removal when switching a capped role. Unrelated
+    // patches must remain possible on older missions and mixed pools.
+    for (key, role) in ROLE_KEYS.into_iter().zip([
+        Role::Orchestrator,
+        Role::Worker,
+        Role::ValidatorScrutiny,
+        Role::ValidatorFunctional,
+    ]) {
+        let entry = &patch[key];
+        let backend = merged.backend_kind(role);
+        let pool = role == Role::Worker && !merged.worker_candidates.is_empty();
+        let Some(name) = uncapped_backend(&merged, role) else {
+            continue;
+        };
+        let changed = !pool && backend != current.backend_kind(role);
+        let effective = merged.role(role);
+        if (changed || !entry["maxTurns"].is_null()) && effective.max_turns.is_some() {
+            return Err(unsupported_limit(key, name, "maxTurns"));
+        }
+        if (changed || !entry["maxBudgetUsd"].is_null()) && effective.max_budget_usd.is_some() {
+            return Err(unsupported_limit(key, name, "maxBudgetUsd"));
+        }
+    }
+    Ok((merged, patch))
 }
 
 /// The host of an `http(s)://` URL, or `""` when the string is not a clean
@@ -1138,6 +1307,32 @@ fn host_is_loopback(host: &str) -> bool {
         || host
             .parse::<std::net::IpAddr>()
             .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Check typed overrides after task routing and before resuming old work.
+/// Layered input additionally checks explicit values equal to defaults.
+pub(crate) fn validate_session_limits(cfg: &MissionConfig) -> Result<()> {
+    let defaults = MissionConfig::default();
+    for (role, name) in [
+        (Role::Orchestrator, "orchestrator"),
+        (Role::Worker, "worker"),
+        (Role::ValidatorScrutiny, "validatorScrutiny"),
+        (Role::ValidatorFunctional, "validatorFunctional"),
+    ] {
+        let role_cfg = cfg.role(role);
+        if let Some(backend) = uncapped_backend(cfg, role) {
+            let default = defaults.role(role);
+            if role_cfg.max_turns.is_some() && role_cfg.max_turns != default.max_turns {
+                return Err(unsupported_limit(name, backend, "maxTurns"));
+            }
+            if role_cfg.max_budget_usd.is_some()
+                && role_cfg.max_budget_usd != default.max_budget_usd
+            {
+                return Err(unsupported_limit(name, backend, "maxBudgetUsd"));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Validate invariants the engine relies on (plan §6). Returns
@@ -1322,6 +1517,7 @@ pub fn validate(cfg: &MissionConfig) -> Result<()> {
         }
     }
 
+    validate_session_limits(cfg)?;
     for (role, name) in [
         (Role::Orchestrator, "orchestrator"),
         (Role::Worker, "worker"),
@@ -1579,6 +1775,85 @@ pub fn validate_build_output_dirs(dirs: &[String]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ticket_budget_cannot_be_ignored_even_when_equal_to_the_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let path =
+            crate::ticket::Ticket::scaffold(dir.path(), "budget", "Budget", Some("Goal"), None)
+                .unwrap();
+        let mut ticket = crate::ticket::Ticket::load(&path).unwrap();
+        let mut cfg = MissionConfig::default();
+        ticket.max_budget_usd = cfg.orchestrator.max_budget_usd;
+        assert!(config_for_ticket(cfg.clone(), &ticket).is_ok());
+        cfg.orchestrator.backend = Some("codex".to_owned());
+        assert!(config_for_ticket(cfg, &ticket)
+            .unwrap_err()
+            .to_string()
+            .contains("maxBudgetUsd"));
+    }
+
+    #[test]
+    fn explicitly_requested_session_limits_require_a_capable_backend() {
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let global = dir.path().join("global.json");
+        let project = dir.path().join("project.json");
+        let layers = [
+            (global.clone(), Layer::Global),
+            (project.clone(), Layer::Project),
+        ];
+        for backend in ["codex", "droid", "cursor", "acp", "kimi", "local"] {
+            std::fs::write(&project, json!({"worker":{"backend": backend}}).to_string()).unwrap();
+            std::fs::write(&global, "{}").unwrap();
+            let cfg = load_layers_with_roles(&layers).unwrap();
+            assert_eq!(cfg.worker.max_turns, None);
+            assert_eq!(cfg.worker.max_budget_usd, None);
+            for patch in [
+                json!({"worker":{"maxTurns":50}}),
+                json!({"worker":{"maxBudgetUsd":10.0}}),
+            ] {
+                std::fs::write(&global, patch.to_string()).unwrap();
+                let msg = load_layers_with_roles(&layers).unwrap_err().to_string();
+                assert!(msg.contains("cannot be enforced"), "{msg}");
+                assert!(apply_validated_patch(&cfg, &patch).is_err());
+            }
+        }
+        std::fs::write(&project, json!({"workerCandidates":[{"backend":"claude","model":"opus"},{"backend":"codex","model":"gpt-5-codex"}]}).to_string()).unwrap();
+        assert!(load_layers_with_roles(&layers)
+            .unwrap_err()
+            .to_string()
+            .contains("worker.maxBudgetUsd"));
+        let cfg = MissionConfig::default();
+        assert!(apply_validated_patch(&cfg, &json!({"worker":{"backend":"codex"}})).is_err());
+        let uncapped = apply_validated_patch(
+            &cfg,
+            &json!({"worker":{"backend":"codex","maxTurns":null,"maxBudgetUsd":null}}),
+        )
+        .unwrap();
+        assert!(uncapped.worker.max_turns.is_none() && uncapped.worker.max_budget_usd.is_none());
+        let (restored, patch) = validated_change(
+            &uncapped,
+            &json!({"worker":{"backend":"claude"}}),
+            PatchSource::Inbox,
+        )
+        .unwrap();
+        assert_eq!(restored.worker.max_turns, cfg.worker.max_turns);
+        assert_eq!(patch["worker"]["maxBudgetUsd"], 10.0);
+        assert_eq!(patch["worker"]["maxTurns"], 50);
+        std::fs::write(&project, "{}").unwrap();
+        for request in [
+            json!({"worker":{"baseUrl":"http://127.0.0.1:8080","contextBudget":8192}}),
+            json!({"worker":{"backend":"codex"}}),
+        ] {
+            let error = compose_layers(&layers, Some(&request)).unwrap_err();
+            assert!(error.to_string().contains("worker.maxBudgetUsd"));
+        }
+        let mut routed = cfg;
+        routed.worker.max_turns = Some(3);
+        routed.worker.backend = Some("local".into());
+        assert!(validate_session_limits(&routed).is_err());
+    }
 
     #[test]
     fn default_planning_idle_release_minutes_is_30() {
@@ -3282,7 +3557,7 @@ mod tests {
             serde_json::json!({"diskFloorBytes":0}),
             serde_json::json!({"buildOutputMarginBytes":123}),
             serde_json::json!({"allowBelowDefaultWorkerModel":true}),
-            serde_json::json!({"orchestrator":{"backend":"codex"}}),
+            serde_json::json!({"orchestrator":{"backend":"codex","maxBudgetUsd":null}}),
         ] {
             assert!(
                 apply_validated_patch_from(&cfg, &patch, PatchSource::Inbox).is_err(),

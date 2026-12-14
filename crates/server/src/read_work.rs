@@ -64,6 +64,9 @@ pub(crate) struct RepoWork {
 pub(crate) struct WriteWork {
     mutations: ReadWork,
     pub(crate) handoffs: ReadWork,
+    // The run capability is checked inside the job. Reserve operator capacity
+    // even when every incoming status signal is invalid.
+    pub(crate) hook_status: ReadWork,
 }
 
 impl Default for WriteWork {
@@ -71,6 +74,7 @@ impl Default for WriteWork {
         Self {
             mutations: ReadWork::new(4),
             handoffs: ReadWork::new(2),
+            hook_status: ReadWork::new(2),
         }
     }
 }

@@ -1,6 +1,8 @@
 //! One contained process per evaluation. Docker is the trusted host control
 //! plane; only the explicitly assembled inputs/checker/scratch mounts cross
 //! into the untrusted process. Mission stages share this contained runner.
+mod native_ledger;
+
 use super::{artifacts, evidence::FrozenEvidence, protocol::*};
 use crate::command_exec::evaluator_io::{self, Output};
 use crate::pack::evaluator::PinnedRegistration;
@@ -113,7 +115,7 @@ impl DockerEvaluator {
     // Freeze the selected daemon before create. A local socket is pinned
     // directly. For a remote context preserve the named context's TLS/SSH
     // material and never follow a later change of the default context.
-    pub(crate) async fn freeze_context(&mut self) -> Result<(), String> {
+    pub(crate) async fn freeze_context(&mut self) -> Result<String, String> {
         let explicit = self
             .env
             .get("DOCKER_HOST")
@@ -163,7 +165,7 @@ impl DockerEvaluator {
                 "refusing unencrypted tcp:// Docker endpoint without DOCKER_TLS_VERIFY".into(),
             );
         }
-        Ok(())
+        Ok(endpoint)
     }
 
     pub(crate) fn pinned_endpoint(&self) -> Option<&str> {
@@ -313,6 +315,7 @@ impl DockerEvaluator {
             armed: false,
             creation_finished: false,
             cleanup_error: None,
+            lease: None,
         };
         let execution = async {
             prepare(&root, &mount_nonce, registration, evidence)?;
@@ -578,6 +581,7 @@ pub(crate) struct ContainerGuard {
     armed: bool,
     creation_finished: bool,
     cleanup_error: Option<std::sync::Arc<std::sync::OnceLock<String>>>,
+    lease: Option<native_ledger::Lease>,
 }
 impl ContainerGuard {
     /// Native agent clients can disappear independently of their daemon
@@ -612,9 +616,19 @@ impl ContainerGuard {
             env: spec.runtime.client_env(),
             pinned_endpoint: None,
         };
-        if spec.runtime == crate::sandbox_container::ContainerRuntime::Docker {
-            client.freeze_context().await?;
-        }
+        let endpoint = if spec.runtime == crate::sandbox_container::ContainerRuntime::Docker {
+            Some(client.freeze_context().await?)
+        } else {
+            None
+        };
+        let ledger = native_ledger::directory(
+            &crate::sandbox_container::scratch_root_base(),
+            &crate::sandbox::write_allowlist(inputs),
+            &client,
+            endpoint.as_deref(),
+        )
+        .map_err(|e| format!("cannot prepare native container recovery: {e}"))?;
+        native_ledger::recover(&ledger, &client).await?;
         let owner = uuid::Uuid::new_v4().simple().to_string();
         let name = spec
             .name
@@ -639,6 +653,7 @@ impl ContainerGuard {
             armed: true,
             creation_finished: false,
             cleanup_error,
+            lease: None,
         };
         let mut create_client = guard.client.clone();
         if let Some(payload) = payload {
@@ -663,6 +678,12 @@ impl ContainerGuard {
         {
             return Err("container ownership could not be confirmed".into());
         }
+        // The daemon cannot start this guest until the caller receives its
+        // start argv. Persist the verified receipt before crossing that line.
+        guard.lease = Some(
+            native_ledger::Lease::publish(&ledger, &guard.owner, &id)
+                .map_err(|e| format!("cannot record native container ownership: {e}"))?,
+        );
         Ok((
             guard,
             vec![
@@ -687,6 +708,16 @@ impl ContainerGuard {
             return Err(error);
         }
         self.armed = false;
+        self.clear_lease()
+    }
+    fn clear_lease(&mut self) -> Result<(), String> {
+        if let Some(lease) = self.lease.take() {
+            if let Err(error) = lease.clear() {
+                let message = format!("cannot retire native container receipt: {error}");
+                self.record_cleanup_error(&message);
+                return Err(message);
+            }
+        }
         Ok(())
     }
     fn record_cleanup_error(&self, error: &str) {
@@ -745,6 +776,8 @@ impl Drop for ContainerGuard {
             Ok(handle) => {
                 if !handle.join().unwrap_or(false) {
                     self.record_cleanup_error("cancelled gate needs operator recovery");
+                } else if let Err(error) = self.clear_lease() {
+                    tracing::error!(%error, "failed to retire native container receipt");
                 }
             }
             Err(error) => {
@@ -1184,6 +1217,7 @@ mod endpoint_tests {
             armed: true,
             creation_finished: true,
             cleanup_error: None,
+            lease: None,
         };
         drop(guard);
         // Because Drop joins the cleanup thread, `removed_marker` must already

@@ -99,14 +99,33 @@ impl CheckoutFingerprint {
     /// source must not hang or exhaust the engine mid-detection — anything
     /// unusual reads as a stable refusal marker, which is itself drift).
     pub fn capture(repo: &GitRepo) -> Result<Self> {
+        Self::capture_for(repo, None)
+    }
+
+    /// Final gates hold only mission-specific refs and relevant Git
+    /// configuration stable. Validators still use the broader tripwire.
+    pub(crate) fn capture_final(repo: &GitRepo, mission: &crate::types::Mission) -> Result<Self> {
+        Self::capture_for(repo, Some(mission))
+    }
+
+    fn capture_for(repo: &GitRepo, mission: Option<&crate::types::Mission>) -> Result<Self> {
         let verification = repo.with_hooks_disabled()?;
         let common = verification.git_common_dir()?;
+        let config = bounded_metadata_read(&common.join("config"));
+        let git_config = match mission {
+            Some(_) if !config.starts_with("SUSPECT:") => verification.final_gate_config()?,
+            _ => config,
+        };
+        let git_refs = match mission {
+            Some(mission) => verification.final_gate_refs(mission)?,
+            None => verification.for_each_ref()?,
+        };
         Ok(CheckoutFingerprint {
             head: verification.head_sha()?,
             status: verification.porcelain_status()?,
-            git_config: bounded_metadata_read(&common.join("config")),
+            git_config,
             git_hooks: hook_listing(&common.join("hooks")),
-            git_refs: verification.for_each_ref()?,
+            git_refs,
             index_flags: verification.ls_files_v()?,
             info_exclude: bounded_metadata_read(&common.join("info").join("exclude")),
         })

@@ -2,7 +2,7 @@
 title: Slack /kranz command surface
 owner: agent
 freshness: check-on-touch
-last_verified: 2026-12-13
+last_verified: 2026-12-14
 verified_against:
   - crates/slack/src/catalog.rs
   - crates/slack/src/inbound.rs
@@ -20,6 +20,14 @@ verified_against:
   - crates/engine/src/event_log.rs
   - 'command: cargo test -p kranz-slack'
 ---
+
+Rechecked 2026-12-14 (UTC) against `format.rs`, `outbound.rs` and `bridge.rs`.
+The `plan.approved` notification records a committed plan. A parked ticket
+draft still needs review on its ticket or dashboard. Live pending-plan
+reviews retain their identity-bound buttons. Grants and declared authority
+use literal text with emoji conversion disabled. Ambiguous or incomplete
+targets cannot be approved on these cards. A backend change cannot discard
+existing session limits silently.
 
 Rechecked 2026-12-13 (UTC). The CLI bridge now awaits the shared
 host's bounded workers for parked plan identity, release and ticket

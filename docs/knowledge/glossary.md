@@ -2,7 +2,7 @@
 title: Glossary
 owner: mixed
 freshness: check-on-touch
-last_verified: 2026-12-13
+last_verified: 2026-12-14
 verified_against:
   - crates/engine/src/build_output.rs
   - crates/engine/src/git_ops.rs
@@ -32,6 +32,11 @@ verified_against:
   - crates/slack/src/format.rs
   - AGENTS.md
 ---
+
+Rechecked 2026-12-14 (UTC) against the gate, approval, and hook-status changes.
+A grant remains bound to its request. Status signals retain their per-run
+capability and have separate blocking capacity. A committed plan notice
+does not authorize dispatch. The event and mission terminology is unchanged.
 
 Rechecked 2026-12-13 (UTC). Server cleanup keeps the event log's writer
 record in place while closing handles and renaming a mission directory.

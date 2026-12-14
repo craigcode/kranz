@@ -350,6 +350,39 @@ pub fn remove(repo_root: &Path, mission_id: &str) -> bool {
     removed
 }
 
+/// Draft recovery needs positive evidence of absence. Include in-flight
+/// claims, and fail if an entry cannot be inspected (including a concurrent
+/// rename). The ordinary best-effort queue listing intentionally skips both.
+pub(crate) fn has_queued_or_claimed_draft(
+    repo_root: &Path,
+    mission_id: &str,
+    slug: &str,
+) -> Result<bool> {
+    use crate::paths::{open_real_subdir, read_regular_file_under};
+    let repo = cap_std::fs::Dir::open_ambient_dir(repo_root, cap_std::ambient_authority())?;
+    let kranz = open_real_subdir(&repo, ".kranz", &repo_root.join(".kranz"), false)?;
+    let dir = match open_real_subdir(&kranz, "queue", &queue_dir(repo_root), false) {
+        Ok(dir) => dir,
+        Err(EngineError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(false);
+        }
+        Err(error) => return Err(error),
+    };
+    for entry in dir.entries()? {
+        let name = entry?.file_name();
+        let text = name.to_string_lossy();
+        if !text.ends_with(".json") && !text.contains(".json.claimed.") {
+            continue;
+        }
+        let entry: QueueEntry =
+            serde_json::from_str(&read_regular_file_under(&dir, Path::new(&name), 64 * 1024)?)?;
+        if entry.mission_id == mission_id || entry.ticket_slug.as_deref() == Some(slug) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Whether `mission_id` is currently queued.
 pub fn contains(repo_root: &Path, mission_id: &str) -> bool {
     list(repo_root).iter().any(|e| e.mission_id == mission_id)

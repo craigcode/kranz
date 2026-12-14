@@ -17,7 +17,78 @@ const PRINTED_NOTHING_NOTE: &str = "the command printed nothing on stdout or std
      output may have been captured by the command itself (for example out=$(...) or \
      grep -q); see gates.md for a visible form.";
 
+const PLAN_RECORD_PIN: &str = "approved plan.json and plan.md digests (SHA-256)";
+
+fn plan_record_digests(json: &[u8], markdown: &[u8]) -> String {
+    use crate::standards_waiver::sha256_hex;
+    format!("{} {}", sha256_hex(json), sha256_hex(markdown))
+}
+
 impl MissionEngine {
+    /// Seal the exact engine-rendered bytes, including approval-time estimates
+    /// and lint evidence that cannot be reconstructed from today's settings.
+    pub(super) fn pin_plan_records(&mut self, json: &str, markdown: &str) -> Result<()> {
+        self.emit_decision(
+            PLAN_RECORD_PIN,
+            Some(plan_record_digests(json.as_bytes(), markdown.as_bytes())),
+        )
+    }
+
+    /// Read the committed records, never the primary checkout's convenience
+    /// copies. Only pins preceding an actual approval can authorize a change.
+    fn verify_plan_records(&mut self, tip: &str) -> Result<()> {
+        self.log.flush()?;
+        let events = EventLog::read_events(self.log.events_path())?;
+        let mut pending = None;
+        let mut approved = None;
+        for event in &events {
+            match &event.kind {
+                EventKind::OrchestratorDecision {
+                    summary, detail, ..
+                } if summary == PLAN_RECORD_PIN => {
+                    pending = detail.as_deref();
+                }
+                EventKind::PlanApproved { plan, .. } | EventKind::PlanRevised { plan, .. } => {
+                    approved = Some((plan, pending.take()));
+                }
+                _ => {}
+            }
+        }
+        let Some((plan, pin)) = approved else {
+            return Err(EngineError::InvalidState(
+                "missing approved plan in event log".into(),
+            ));
+        };
+        let repo = self.active_repo();
+        let record = |name: &str| -> Result<Vec<u8>> {
+            let path = format!(".kranz/missions/{}/{name}", self.state.mission.id);
+            let entries = repo.ls_tree_recursive(tip, &path)?;
+            if !matches!(entries.as_slice(), [entry] if entry.path == path && entry.mode == "100644" && entry.kind == "blob")
+            {
+                return Err(EngineError::InvalidState(format!(
+                    "expected regular approved {name}"
+                )));
+            }
+            repo.show_file(tip, &path)?
+                .ok_or_else(|| EngineError::InvalidState(format!("missing approved {name}")))
+        };
+        let json = record("plan.json")?;
+        let matches = if let Some(pin) = pin {
+            plan_record_digests(&json, &record("plan.md")?) == pin
+        } else {
+            // Legacy approvals have a structured plan but no digest for the
+            // Markdown rendering. Do not invent authority from a Git subject.
+            serde_json::to_value(serde_json::from_slice::<Plan>(&json)?)?
+                == serde_json::to_value(plan)?
+        };
+        if !matches {
+            return Err(EngineError::InvalidState(
+                "committed plan records differ from the sealed approval".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) fn block_reviewer_independence(
         &mut self,
         milestone_id: &str,
@@ -99,8 +170,10 @@ impl MissionEngine {
         // against its own FIRST parent (`commit_changed_paths`), never the
         // previous range entry — chaining interleaves merge parents and can
         // fail a genuine meta commit's path check, inflating the count.
-        let reviewed_checkout =
-            validator_integrity::CheckoutFingerprint::capture(self.active_repo())?;
+        let reviewed_checkout = validator_integrity::CheckoutFingerprint::capture_final(
+            self.active_repo(),
+            &self.state.mission,
+        )?;
         let commits = self
             .active_repo()
             .commits_between(&base, &reviewed_checkout.head)?;
@@ -251,13 +324,15 @@ impl MissionEngine {
         // (minimal allowlist + scratch HOME + toolchain caches + any
         // contractEnvPassthrough names) — ambient secrets never reach them.
         let gate_base_sha = self.state.mission.base_sha.clone();
-        let env = self.contract_command_env(gate_base_sha.as_deref())?;
+        let snapshot =
+            validator_snapshot::GateSnapshot::create(self.active_repo(), &reviewed_checkout.head)?;
+        let env = self.contract_command_env(snapshot.home(), gate_base_sha.as_deref())?;
         // engine-gates-sandbox-wrapped: the same commands then run under the
         // resolved worker sandbox profile (a no-op Disabled wrap when
         // enforce == off). Resolved ONCE for the whole final gate — every
         // assertion below shares the gate tree + contract scratch shape.
-        let gate_root = self.active_root().to_path_buf();
-        let mut gate_sandbox = self.gate_sandbox(&gate_root)?;
+        let gate_root = snapshot.path().to_path_buf();
+        let mut gate_sandbox = self.gate_sandbox(&snapshot)?;
         let contract_shell = self.contract_shell(&gate_root, &gate_sandbox);
         self.emit_decision(
             "contract commands run under the resolved contract shell",
@@ -348,7 +423,7 @@ impl MissionEngine {
             }
 
             gate_sandbox.check_cleanup()?;
-            if !self.verify_after_gate(&reviewed_checkout, &mut gate_sandbox)? {
+            if !self.verify_after_gate(&reviewed_checkout, &snapshot, &mut gate_sandbox)? {
                 return Ok(Some(MissionStatus::Blocked));
             }
             let command_outcome = Some(crate::command_output::command_outcome(
@@ -592,7 +667,7 @@ impl MissionEngine {
             let (ok, output) =
                 run_shell_command_sandboxed(&gate_root, &decl.command, &env, &gate_sandbox).await;
             gate_sandbox.check_cleanup()?;
-            if !self.verify_after_gate(&reviewed_checkout, &mut gate_sandbox)? {
+            if !self.verify_after_gate(&reviewed_checkout, &snapshot, &mut gate_sandbox)? {
                 return Ok(Some(MissionStatus::Blocked));
             }
             let rule_ids = gate_rule_ids.remove(&decl.id).unwrap_or_default();
@@ -602,6 +677,7 @@ impl MissionEngine {
             );
         }
         gate_sandbox.cleanup()?;
+        drop(snapshot);
         // A valid pin cannot leave a gate id unresolved (checker_binding
         // resolved against this same list). Treat any corrupt duplicate or
         // hand-edited pin conservatively anyway.
@@ -1102,8 +1178,14 @@ impl MissionEngine {
     fn verify_after_gate(
         &mut self,
         before: &validator_integrity::CheckoutFingerprint,
+        snapshot: &validator_snapshot::GateSnapshot,
         sandbox: &mut crate::command_exec::GateSandbox,
     ) -> Result<bool> {
+        if let Err(error) = snapshot.verify() {
+            sandbox.cleanup()?;
+            self.block_final_drift(format!("cannot verify command checkout: {error}"))?;
+            return Ok(false);
+        }
         let verified = self.check_final_review_checkout(before);
         if !matches!(verified, Ok(true)) {
             sandbox.cleanup()?;
@@ -1123,7 +1205,10 @@ impl MissionEngine {
         let detail = if !before.status.trim().is_empty() {
             "the reviewed checkout has uncommitted changes; checkpoint them before review".into()
         } else {
-            match validator_integrity::CheckoutFingerprint::capture(self.active_repo()) {
+            match validator_integrity::CheckoutFingerprint::capture_final(
+                self.active_repo(),
+                &self.state.mission,
+            ) {
                 Ok(after) => match before.drift(&after) {
                     Some(drift) => drift.summary(),
                     None => match self.active_repo().is_clean_tracked_strict() {
@@ -1192,10 +1277,20 @@ impl MissionEngine {
         {
             return Ok(MissionStatus::Blocked);
         }
+        if let Err(error) = self.verify_plan_records(&reviewed_checkout.head) {
+            self.block_final_drift(format!("cannot validate approved plan records: {error}"))?;
+            return Ok(MissionStatus::Blocked);
+        }
         let lesson = box_future(|| self.prepare_lesson()).await;
         if !self.check_final_review_checkout(reviewed_checkout)? {
             return Ok(MissionStatus::Blocked);
         }
+        // Bind prepared bytes, never text read back from a worker-writable path.
+        let prepared_digest = lesson
+            .as_ref()
+            .ok()
+            .and_then(Option::as_ref)
+            .map(|lesson| crate::standards_waiver::sha256_hex(lesson.body.as_bytes()));
         let lesson_paths = lesson
             .and_then(|lesson| {
                 lesson
@@ -1219,9 +1314,11 @@ impl MissionEngine {
         let mut allowed = lesson_paths.clone().unwrap_or_default();
         allowed.push(paths.report_file());
         allowed.push(paths.missions_dir().join("index.md"));
-        self.write_mission_report(lesson_paths);
+        let lesson_digest = prepared_digest.filter(|_| lesson_paths.is_some());
+        let report_tip = self.write_mission_report(lesson_paths);
         let repo = self.active_repo();
-        let candidate = validator_integrity::CheckoutFingerprint::capture(repo)?;
+        let candidate =
+            validator_integrity::CheckoutFingerprint::capture_final(repo, &self.state.mission)?;
         let tip = &candidate.head;
         let branch = &self.state.mission.mission_branch;
         if repo.branch_tip(branch)? != *tip
@@ -1255,6 +1352,20 @@ impl MissionEngine {
         if self.repo.branch_tip(&self.state.mission.mission_branch)? != *tip {
             self.block_final_drift("mission branch moved before sealing".into())?;
             return Ok(MissionStatus::Blocked);
+        }
+        if let Some(digest) = lesson_digest
+            .filter(|_| report_tip.as_ref() == Some(tip) && tip != &reviewed_checkout.head)
+        {
+            let path = format!(".kranz/lessons/{}.md", self.state.mission.id);
+            if self
+                .active_repo()
+                .show_file(tip, &path)
+                .ok()
+                .flatten()
+                .is_some_and(|blob| crate::standards_waiver::sha256_hex(&blob) == digest)
+            {
+                self.emit_decision(crate::judgement::LESSON_DIGEST_DECISION, Some(digest))?;
+            }
         }
         self.emit_decision(
             &format!("{}{tip}", crate::merge::VALIDATED_TIP_DECISION),
@@ -1378,6 +1489,34 @@ mod tests {
             })
             .unwrap();
         Some((dir, engine))
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn final_gate_build_starts_without_worker_ignored_files_and_discards_its_own() {
+        let command = "test -f delivered.txt && test ! -e target/worker-file && \
+                       mkdir -p target && echo built > target/check-file";
+        let Some((_dir, mut engine)) = failed_output_final_engine(command, None) else {
+            return;
+        };
+        let repo = engine.active_repo();
+        let exclude = repo.git_common_dir().unwrap().join("info/exclude");
+        std::fs::write(exclude, "target/\n").unwrap();
+        let target = repo.root().join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("worker-file"), "fixture").unwrap();
+        let before = repo.list_worktrees().unwrap().len();
+        assert_eq!(
+            engine.final_gate().await.unwrap(),
+            Some(MissionStatus::Complete)
+        );
+        assert_eq!(
+            std::fs::read(target.join("worker-file")).unwrap(),
+            b"fixture"
+        );
+        assert!(!target.join("check-file").exists());
+        assert_eq!(engine.active_repo().list_worktrees().unwrap().len(), before);
+        engine.teardown_mission_worktree();
     }
 
     #[cfg(unix)]

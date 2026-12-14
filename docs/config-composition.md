@@ -20,6 +20,28 @@ none is left silent. The regression tests pinning each verdict carry the
 this audit found **zero unmitigated fail-opens** — each surface below links
 its proving test.
 
+## Session limits and runtime changes
+
+Claude enforces `maxBudgetUsd` and `maxTurns` per session. Its built-in
+defaults do not imply a spending or turn limit on Codex, Droid, Cursor,
+Kimi, ACP or local sessions. An explicit limit on an unsupported role or
+mixed dispatch pool is a configuration error, including an inherited limit
+from the global file and a budget on a ticket for a non-Claude planner.
+A worker with both `baseUrl` and `contextBudget` can route tasks to a local
+endpoint. Omit those endpoint settings when explicit limits must hold
+across all routes. Claude defaults return when a local task escalates to
+Claude. A subsequent operator patch still takes precedence.
+
+If the limit is required, choose Claude. Review the cost implications before
+choosing an uncapped backend. Switching a capped role through a runtime
+patch requires explicit removal of both applicable limits. The dashboard
+keeps capped roles on Claude.
+
+Keep hook settings in the operator's global configuration. The server
+checks dashboard changes as control inbox input. Choosing a non-Claude
+orchestrator and overriding the worker model floor require operator
+configuration. Retuning a supported model or reasoning effort stays available.
+
 ## The two global composition rules
 
 1. **Layered config arrays replace wholesale; safety floors are compiled

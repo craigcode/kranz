@@ -590,7 +590,7 @@ impl GateSandbox {
             Self::Seatbelt { .. } => self.wrap_shell(command, env),
             Self::Bubblewrap { inputs } => Ok(WrappedCommand {
                 program: "bwrap".into(),
-                args: crate::sandbox::bubblewrap_args(
+                args: crate::sandbox::bubblewrap_command_args(
                     inputs,
                     std::path::Path::new("/bin/sh"),
                     &[
@@ -600,6 +600,7 @@ impl GateSandbox {
                         cwd.display().to_string(),
                         command.into(),
                     ],
+                    Some(cwd),
                 )?,
                 container_name: None,
                 raw_tail: None,
@@ -1035,6 +1036,14 @@ fn container_gate_note(enforce: crate::types::SandboxEnforce) -> String {
     )
 }
 
+/// Only engine-created, disposable homes can contain a gate's private
+/// temporary fixtures. Workspace, control and approval homes can be reused.
+#[derive(Clone, Copy)]
+pub(crate) enum GateHome<'a> {
+    Existing(&'a std::path::Path),
+    Fresh(&'a std::path::Path),
+}
+
 /// Resolve the sandbox posture for one engine-run gate execution context.
 ///
 /// `gate_cwd` is the gate's working directory AND the profile's writable
@@ -1042,9 +1051,8 @@ fn container_gate_note(enforce: crate::types::SandboxEnforce) -> String {
 /// [`crate::sandbox::SandboxInputs::session_cwd`] slot so the writable-root
 /// computation (`target/` and everything else a build writes lives under the
 /// gate tree) is REUSED, never re-rolled. `scratch_home` is the gate's
-/// private writable scratch: the mission's `runs/contract-home` for
-/// validation/final gates (the contract env already points
-/// HOME/TMPDIR/CARGO_HOME there), a per-run temp root for merge gates.
+/// writable scratch. Validation uses a snapshot home and merge gates
+/// allocate a fresh temporary directory for every command.
 /// `profile_dir` is where the Seatbelt profile file is written (gitignored
 /// scratch — `runs/` for the engine paths, the per-run scratch for merges).
 /// Mission metadata write-denies and authority read-denies come from
@@ -1053,7 +1061,7 @@ pub(crate) fn resolve_gate_sandbox(
     sandbox_cfg: &crate::types::SandboxConfig,
     gate_cwd: &std::path::Path,
     mission_dir: &std::path::Path,
-    scratch_home: &std::path::Path,
+    scratch_home: GateHome<'_>,
     profile_dir: &std::path::Path,
 ) -> crate::error::Result<GateSandboxResolution> {
     let runtime = crate::sandbox_container::detect();
@@ -1128,7 +1136,7 @@ fn resolve_gate_sandbox_target(
     sandbox_cfg: &crate::types::SandboxConfig,
     gate_cwd: &std::path::Path,
     mission_dir: &std::path::Path,
-    scratch_home: &std::path::Path,
+    scratch_home: GateHome<'_>,
     profile_dir: &std::path::Path,
     target_os: &str,
     bwrap_available: bool,
@@ -1136,6 +1144,10 @@ fn resolve_gate_sandbox_target(
     container_mount_proof: Option<crate::sandbox_container::MountProof>,
 ) -> crate::error::Result<GateSandboxResolution> {
     use crate::types::{SandboxEnforce, SandboxProvider};
+    let home = scratch_home;
+    let scratch_home = match home {
+        GateHome::Existing(path) | GateHome::Fresh(path) => path,
+    };
     let disabled = |note: Option<String>| {
         Ok(GateSandboxResolution {
             sandbox: GateSandbox::Disabled,
@@ -1268,10 +1280,12 @@ fn resolve_gate_sandbox_target(
                     // per-user and shared; see prewarm's doc).
                     #[cfg(target_os = "macos")]
                     prewarm_xcrun_cache_outside_sandbox();
-                    // The session profile PLUS the gate-specific extras (see
-                    // [`gate_profile_extras`]) — appended, never edited in,
-                    // so the session generator stays untouched.
-                    let mut profile = crate::sandbox::generate_profile(&inputs);
+                    let mut profile = match home {
+                        GateHome::Existing(_) => {
+                            crate::sandbox::try_generate_profile(&inputs, None)?
+                        }
+                        GateHome::Fresh(_) => crate::sandbox::fresh_gate_profile(&inputs)?,
+                    };
                     let dev = cfg!(target_os = "macos").then_some(std::path::Path::new("/dev"));
                     profile.push_str(&gate_profile_extras(dev)?);
                     let profile_path = crate::sandbox::write_profile_file(profile_dir, &profile)?;
@@ -1929,30 +1943,7 @@ impl Drop for ControlChild {
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) async fn control_leader_exited(pid: u32) -> std::io::Result<()> {
     loop {
-        let exited = {
-            // SAFETY: zeroed siginfo_t is a valid output buffer. WNOWAIT
-            // observes our owned child and retains its zombie/PID for group
-            // kill. Keep siginfo_t's platform pointers out of async state.
-            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-            let result = unsafe {
-                libc::waitid(
-                    libc::P_PID,
-                    pid as libc::id_t,
-                    &mut info,
-                    libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-                )
-            };
-            if result != 0 {
-                let error = std::io::Error::last_os_error();
-                if error.kind() != std::io::ErrorKind::Interrupted {
-                    return Err(error);
-                }
-                false
-            } else {
-                unsafe { info.si_pid() != 0 }
-            }
-        };
-        if exited {
+        if crate::process_tree::leader_has_exited(pid)? {
             return Ok(());
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -2568,6 +2559,12 @@ pub fn run_bounded_gate_command_sandboxed(
     (code == Some(0), output)
 }
 
+fn fresh_merge_scratch() -> std::io::Result<tempfile::TempDir> {
+    let scratch = tempfile::Builder::new().prefix("kranz-gate-").tempdir()?;
+    std::fs::create_dir(scratch.path().join("tmp"))?;
+    Ok(scratch)
+}
+
 /// The production sandboxed merge-gate runner with its exact child exit
 /// status retained. Normal callers need only the stable bool/output API
 /// above; the Windows production receipt keeps the status so a native CI
@@ -2580,20 +2577,18 @@ pub(crate) fn run_bounded_gate_command_sandboxed_with_code(
     if !policy.enforces_on_this_host() {
         return run_bounded_gate_command_with_code(cwd, command);
     }
-    let scratch =
-        std::env::temp_dir().join(format!("kranz-gate-{}", uuid::Uuid::new_v4().simple()));
-    if std::fs::create_dir_all(scratch.join("tmp")).is_err() {
-        return (
-            None,
-            format!(
-                "could not create the gate's sandbox scratch at {}",
-                scratch.display()
-            ),
-        );
-    }
+    let owner = match fresh_merge_scratch() {
+        Ok(scratch) => scratch,
+        Err(err) => {
+            return (
+                None,
+                format!("could not create the gate's sandbox scratch: {err}"),
+            )
+        }
+    };
+    let scratch = owner.path().to_path_buf();
     let cargo_home = crate::agent_env::cache_only_cargo_home(scratch.as_path());
     if !cargo_home.is_dir() {
-        let _ = std::fs::remove_dir_all(&scratch);
         return (
             None,
             format!(
@@ -2608,7 +2603,6 @@ pub(crate) fn run_bounded_gate_command_sandboxed_with_code(
     {
         Ok(runtime) => runtime,
         Err(error) => {
-            let _ = std::fs::remove_dir_all(&scratch);
             return (None, format!("failed to create gate runtime: {error}"));
         }
     };
@@ -2616,12 +2610,11 @@ pub(crate) fn run_bounded_gate_command_sandboxed_with_code(
         &policy.sandbox,
         cwd,
         &policy.mission_dir,
-        &scratch,
+        GateHome::Fresh(&scratch),
         &scratch,
     ) {
         Ok(resolution) => resolution,
         Err(error) => {
-            let _ = std::fs::remove_dir_all(&scratch);
             return (
                 None,
                 format!("could not resolve the gate sandbox (failing closed): {error}"),
@@ -2649,13 +2642,11 @@ pub(crate) fn run_bounded_gate_command_sandboxed_with_code(
         &resolution.sandbox,
     ));
     if let Err(error) = resolution.sandbox.cleanup() {
-        let _ = std::fs::remove_dir_all(&scratch);
         return (
             None,
             format!("gate sandbox cleanup failed closed after command execution: {error}"),
         );
     }
-    let _ = std::fs::remove_dir_all(&scratch);
     (code, output)
 }
 
@@ -3591,7 +3582,7 @@ esac
             &fs_sandbox_config(crate::types::SandboxEnforce::FsNet),
             scratch.path(),
             &mission,
-            scratch.path(),
+            GateHome::Existing(scratch.path()),
             scratch.path(),
         )
         .unwrap()
@@ -4098,79 +4089,10 @@ esac
     #[cfg(unix)]
     static GATE_SANDBOX_WRAP_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-    #[cfg(target_os = "macos")]
-    fn gate_wrap_sandbox_exec_can_apply() -> bool {
-        let found = std::process::Command::new("which")
-            .arg("sandbox-exec")
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false);
-        if !found {
-            crate::test_capability::skip(
-                crate::test_capability::capability::SANDBOX_EXEC,
-                "sandbox-exec not found on this host",
-            );
-            return false;
-        }
-        let smoke = std::process::Command::new("sandbox-exec")
-            .arg("-p")
-            .arg("(version 1)\n(allow default)\n")
-            .arg("/usr/bin/true")
-            .output();
-        match smoke {
-            Ok(output) if output.status.success() => true,
-            Ok(output) => {
-                eprintln!(
-                    "sandbox-exec cannot apply a smoke profile on this host; skipping: {}",
-                    String::from_utf8_lossy(&output.stderr)
-                );
-                false
-            }
-            Err(e) => {
-                eprintln!("sandbox-exec smoke probe failed; skipping: {e}");
-                false
-            }
-        }
-    }
-
     #[cfg(target_os = "linux")]
-    fn gate_wrap_bwrap_can_apply() -> bool {
-        if !crate::sandbox::command_available("bwrap") {
-            crate::test_capability::skip(
-                crate::test_capability::capability::BWRAP,
-                "bwrap not found on this host",
-            );
-            return false;
-        }
-        let smoke = std::process::Command::new("bwrap")
-            .args([
-                "--die-with-parent",
-                "--ro-bind",
-                "/",
-                "/",
-                "--dev",
-                "/dev",
-                "--proc",
-                "/proc",
-                "--",
-                "/bin/true",
-            ])
-            .output();
-        match smoke {
-            Ok(output) if output.status.success() => true,
-            Ok(output) => {
-                eprintln!(
-                    "bwrap cannot apply a smoke sandbox on this host; skipping: {}",
-                    String::from_utf8_lossy(&output.stderr)
-                );
-                false
-            }
-            Err(e) => {
-                eprintln!("bwrap smoke probe failed; skipping: {e}");
-                false
-            }
-        }
-    }
+    use crate::sandbox::bwrap_can_apply as gate_wrap_bwrap_can_apply;
+    #[cfg(target_os = "macos")]
+    use crate::sandbox::sandbox_exec_can_apply as gate_wrap_sandbox_exec_can_apply;
 
     /// Whether THIS host can apply the resolved gate wrap (the enforcement
     /// tests skip where it cannot — CI linux runners may lack bwrap).
@@ -4248,7 +4170,7 @@ esac
             &off,
             repo.path(),
             &mission,
-            scratch.path(),
+            GateHome::Existing(scratch.path()),
             scratch.path(),
             "macos",
             false,
@@ -4265,7 +4187,7 @@ esac
             &fs,
             repo.path(),
             &mission,
-            scratch.path(),
+            GateHome::Existing(scratch.path()),
             scratch.path(),
             "macos",
             false,
@@ -4327,7 +4249,7 @@ esac
             &fs,
             repo.path(),
             &mission,
-            scratch.path(),
+            GateHome::Existing(scratch.path()),
             scratch.path(),
             "linux",
             true,
@@ -4348,7 +4270,7 @@ esac
             &fs,
             repo.path(),
             &mission,
-            scratch.path(),
+            GateHome::Existing(scratch.path()),
             scratch.path(),
             "linux",
             false,
@@ -4363,7 +4285,7 @@ esac
             &fs,
             repo.path(),
             &mission,
-            scratch.path(),
+            GateHome::Existing(scratch.path()),
             scratch.path(),
             "windows",
             false,
@@ -4386,7 +4308,7 @@ esac
             &fs,
             repo.path(),
             &mission,
-            scratch.path(),
+            GateHome::Existing(scratch.path()),
             scratch.path(),
             "solaris",
             false,
@@ -4566,7 +4488,7 @@ esac
             &container(crate::types::SandboxEnforce::Fs),
             repo.path(),
             &mission,
-            scratch.path(),
+            GateHome::Existing(scratch.path()),
             scratch.path(),
             "linux",
             false,
@@ -4595,7 +4517,7 @@ esac
             &container(crate::types::SandboxEnforce::Fs),
             repo.path(),
             &mission,
-            scratch.path(),
+            GateHome::Existing(scratch.path()),
             scratch.path(),
             "macos",
             false,
@@ -4615,7 +4537,7 @@ esac
             &container(crate::types::SandboxEnforce::Fs),
             repo.path(),
             &mission,
-            scratch.path(),
+            GateHome::Existing(scratch.path()),
             scratch.path(),
             "macos",
             false,
@@ -4638,7 +4560,7 @@ esac
                 &container(crate::types::SandboxEnforce::Fs),
                 repo.path(),
                 &mission,
-                scratch.path(),
+                GateHome::Existing(scratch.path()),
                 scratch.path(),
                 target_os,
                 false,
@@ -4672,7 +4594,7 @@ esac
             &imaged,
             repo.path(),
             &mission,
-            scratch.path(),
+            GateHome::Existing(scratch.path()),
             scratch.path(),
             "linux",
             false,
@@ -4691,7 +4613,7 @@ esac
             &container(crate::types::SandboxEnforce::Fs),
             repo.path(),
             &mission,
-            scratch.path(),
+            GateHome::Existing(scratch.path()),
             scratch.path(),
             "linux",
             false,
@@ -4719,7 +4641,7 @@ esac
             &egress,
             repo.path(),
             &mission,
-            scratch.path(),
+            GateHome::Existing(scratch.path()),
             scratch.path(),
             "linux",
             false,
@@ -4736,7 +4658,7 @@ esac
             &container(crate::types::SandboxEnforce::FsNet),
             repo.path(),
             &mission,
-            scratch.path(),
+            GateHome::Existing(scratch.path()),
             scratch.path(),
             "linux",
             false,
@@ -4755,7 +4677,7 @@ esac
             &container(crate::types::SandboxEnforce::Off),
             repo.path(),
             &mission,
-            scratch.path(),
+            GateHome::Existing(scratch.path()),
             scratch.path(),
             "macos",
             false,
@@ -4788,7 +4710,7 @@ esac
                 &process,
                 repo.path(),
                 &mission,
-                scratch.path(),
+                GateHome::Existing(scratch.path()),
                 scratch.path(),
                 "windows",
                 false,
@@ -4815,7 +4737,7 @@ esac
                 &container,
                 repo.path(),
                 &mission,
-                scratch.path(),
+                GateHome::Existing(scratch.path()),
                 scratch.path(),
                 "windows",
                 false,
@@ -4849,8 +4771,14 @@ esac
         let scratch = tempfile::tempdir().unwrap();
         let cfg = fs_sandbox_config(crate::types::SandboxEnforce::Fs);
         let resolve = || {
-            resolve_gate_sandbox(&cfg, repo.path(), &mission, scratch.path(), scratch.path())
-                .unwrap()
+            resolve_gate_sandbox(
+                &cfg,
+                repo.path(),
+                &mission,
+                GateHome::Existing(scratch.path()),
+                scratch.path(),
+            )
+            .unwrap()
         };
 
         // Per-resolution state, never a global counter: a process-wide
@@ -4922,7 +4850,7 @@ esac
             &policy.sandbox,
             repo.path(),
             &mission,
-            scratch.path(),
+            GateHome::Existing(scratch.path()),
             scratch.path(),
             "linux",
             false,
@@ -4967,7 +4895,7 @@ esac
             &crate::types::SandboxConfig::default(),
             dir.path(),
             dir.path(),
-            dir.path(),
+            GateHome::Existing(dir.path()),
             dir.path(),
         )
         .unwrap();
@@ -5222,8 +5150,24 @@ esac
             "do not attempt removal of a different ID"
         );
 
-        // Even a zero exit must fail with structured evidence when the
-        // daemon cannot confirm removal. A new posture starts healthy.
+        // An unconfirmed guest also blocks a fresh posture. Its durable
+        // receipt must never authorize removing a different container ID.
+        let retry = run_contract_command_timed(
+            &scratch,
+            "true",
+            Duration::from_secs(10),
+            &env,
+            &make_sandbox(),
+            &shell,
+        )
+        .await;
+        assert!(retry.could_not_start.is_some());
+        assert!(!fixture.path().join("create.args").exists());
+        assert!(!fixture.path().join("rm.args").exists());
+        // Simulate the operator resolving the mismatch. Recovery may now
+        // confirm absence. Even a new command with a zero exit must fail
+        // if its own cleanup cannot be confirmed.
+        std::fs::remove_file(&owned).unwrap();
         std::fs::write(fixture.path().join("success"), "").unwrap();
         let fresh = make_sandbox();
         let zero = run_contract_command_timed(
@@ -5291,7 +5235,7 @@ esac
             &fs_sandbox_config(crate::types::SandboxEnforce::Fs),
             repo.path(),
             &mission,
-            scratch.path(),
+            GateHome::Existing(scratch.path()),
             scratch.path(),
         )
         .unwrap();
@@ -5462,7 +5406,7 @@ esac
             &fs_sandbox_config(crate::types::SandboxEnforce::Fs),
             repo.path(),
             &mission,
-            scratch.path(),
+            GateHome::Existing(scratch.path()),
             scratch.path(),
         )
         .unwrap();
@@ -5568,7 +5512,7 @@ esac
             &fs_sandbox_config(crate::types::SandboxEnforce::Fs),
             repo.path(),
             &mission,
-            scratch.path(),
+            GateHome::Existing(scratch.path()),
             scratch.path(),
         )
         .unwrap();
@@ -5701,9 +5645,7 @@ esac
         // the wall clock differs (see the doc above). The suite log lands
         // in the scratch via a plain redirect — never a pipe, so the bare
         // cargo exit code is what gets asserted.
-        let scratch =
-            std::env::temp_dir().join(format!("kranz-gate-{}", uuid::Uuid::new_v4().simple()));
-        std::fs::create_dir_all(scratch.join("tmp")).unwrap();
+        let scratch = fresh_merge_scratch().unwrap().keep();
         let cargo_home = crate::agent_env::cache_only_cargo_home(scratch.as_path());
         assert!(
             cargo_home.is_dir(),
@@ -5717,7 +5659,7 @@ esac
             &fs_sandbox_config(crate::types::SandboxEnforce::Fs),
             &repo_root,
             &mission,
-            &scratch,
+            GateHome::Fresh(&scratch),
             &scratch,
         )
         .expect("the fixture's gate sandbox resolves on a host that applied the smoke profile");
@@ -5887,7 +5829,7 @@ esac
             &fs_sandbox_config(crate::types::SandboxEnforce::Fs),
             repo.path(),
             &mission,
-            scratch.path(),
+            GateHome::Existing(scratch.path()),
             scratch.path(),
         )
         .unwrap();
@@ -6208,7 +6150,7 @@ esac
             &container_cfg,
             repo.path(),
             &mission,
-            scratch.path(),
+            GateHome::Existing(scratch.path()),
             scratch.path(),
         )
         .unwrap();
@@ -6403,7 +6345,7 @@ esac
             &fs_sandbox_config(crate::types::SandboxEnforce::FsNet),
             repo.path(),
             &mission,
-            scratch.path(),
+            GateHome::Existing(scratch.path()),
             scratch.path(),
         )
         .expect("fs+net must resolve to bubblewrap on the proof host");

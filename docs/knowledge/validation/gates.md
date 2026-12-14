@@ -2,11 +2,13 @@
 title: Mission gates and deterministic safety nets
 owner: agent
 freshness: check-on-touch
-last_verified: 2026-12-13
+last_verified: 2026-12-14
 verified_against:
   - crates/engine/src/build_output.rs
   - crates/engine/src/config.rs
   - crates/engine/src/git_ops.rs
+  - crates/engine/src/validator_snapshot.rs
+  - crates/engine/src/validator_integrity.rs
   - crates/engine/src/disk_footprint.rs
   - crates/engine/src/contract_standard_gates.rs
   - crates/engine/src/report_render.rs
@@ -753,13 +755,40 @@ fails the mission the same way if what remains is also empty. Both checks run
 FIRST, before any contract assertion — a green contract can never override an
 empty deliverable ([AGENTS.md](../../../AGENTS.md) rule 8).
 
+## Where command checks run
+
+Each milestone validation round, final gate and external check stage
+starts with a fresh detached checkout of the candidate commit and its
+own scratch home. Contract commands, terminal sessions and pack gates
+within a stage share that checkout. The engine discards it after use.
+Worker build output, ignored data, untracked tools and files left by an
+earlier stage are absent. If a check needs generated dependencies, have
+the stage build them from committed inputs. Provisioning and readiness
+still run in the worker workspace. The engine does not replay provisioning
+hooks to populate a command checkout.
+
+After each final command and pack gate the engine checks the disposable
+tree and the reviewed checkout. A changed commit, tracked edits, new
+nonignored files or hidden index flags invalidate the evidence even if a
+later command could undo the change. The reviewed checkout must preserve
+its HEAD attachment, mission branch, milestone tags, mission pool and
+worktree refs, replacement refs, hooks, exclusions and execution-sensitive
+Git settings. An unrelated branch, tag or identity setting can change
+without invalidating final review. A validator session retains its broader
+metadata checks.
+
+At completion, the committed `plan.json` and `plan.md` must match the
+SHA-256 digests recorded at approval or the latest approved revision.
+Older approvals without digests support comparison of the structured
+JSON plan only.
+
 ## Final-gate judgement (diff against the pinned base)
 
 Once all milestones complete, `final_gate()` runs the mission's
 `validation_contract`:
 
 - **`command` assertions** are engine-run via `run_contract_command_timed` in
-  `active_root()` with the sanitized `contract_command_env(base_sha)`, which exports
+  the detached gate checkout with a sanitized environment that exports
   `KRANZ_BASE_SHA` set to the sha pinned at approval (never the live base
   branch). When enforcement is enabled, the resolved worker sandbox also wraps
   the gate. Qualified ACP profiles derive an offline gate policy with the same
