@@ -417,7 +417,7 @@ fn run_case(
         &policy,
         &scratch,
         &paths.mission_dir(),
-        &scratch,
+        crate::command_exec::GateHome::Existing(&scratch),
         &profiles,
     )?
     .sandbox;

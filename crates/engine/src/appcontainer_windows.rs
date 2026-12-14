@@ -4609,7 +4609,7 @@ mod tests {{
         &sandbox_config,
         &worktree,
         &mission,
-        &gate_home,
+        crate::command_exec::GateHome::Existing(&gate_home),
         &gate_home,
     )?
     .sandbox;

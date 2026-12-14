@@ -204,6 +204,11 @@ sessions. Their guarantees differ from Docker's worker namespace.
   and resolved store targets present when the policy is built. It also
   denies Kranz token, grant key, config and local vocabulary filenames
   directly under `.kranz` across checkouts, including files created later.
+  For disposable validation and merge gates, the cross-checkout filename
+  rule excludes a fresh, empty `tmp` directory inside the gate's own
+  scratch so programs can create synthetic fixtures. Explicit authority
+  and credential denies still apply there. Reusable scratch and agent
+  sessions have no such exception.
   Secrets in alternate files, hard links or other locations may remain
   accessible. A backend's explicit session-private seed remains readable.
 - On Linux, bubblewrap starts with a private root on both `fs` and

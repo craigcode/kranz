@@ -2025,6 +2025,36 @@ pub(crate) fn try_generate_profile(
     inputs: &SandboxInputs,
     proxy_port: Option<u16>,
 ) -> crate::error::Result<String> {
+    build_profile(inputs, proxy_port, None)
+}
+
+/// A fresh gate's private TMPDIR starts empty. Programs there can create
+/// synthetic repository files without exposing any other checkout. Never
+/// derive this exception from a child environment or follow a redirected
+/// tmp directory. Reused scratch and all sessions keep the full deny.
+pub(crate) fn fresh_gate_profile(inputs: &SandboxInputs) -> crate::error::Result<String> {
+    let home = &inputs.tmpdir;
+    let canonical = home.canonicalize()?;
+    let tmp = canonical.join("tmp");
+    if !home.symlink_metadata()?.is_dir()
+        || !tmp.symlink_metadata()?.is_dir()
+        || !crate::session_scratch::dir_is_private_to_this_user(home)
+        || !crate::session_scratch::dir_is_private_to_this_user(&tmp)
+        || tmp.to_str().is_none()
+        || tmp.read_dir()?.next().is_some()
+    {
+        return Err(crate::error::EngineError::Config(
+            "expected an empty, private gate temporary directory".into(),
+        ));
+    }
+    build_profile(inputs, None, Some(&tmp))
+}
+
+fn build_profile(
+    inputs: &SandboxInputs,
+    proxy_port: Option<u16>,
+    gate_tmp: Option<&Path>,
+) -> crate::error::Result<String> {
     let write_paths = write_allowlist(inputs);
 
     let mut profile = String::new();
@@ -2374,6 +2404,16 @@ pub(crate) fn try_generate_profile(
         profile.push_str(")\n");
     }
 
+    // Neither the temporary directory nor its private parent may be
+    // replaced while the profile is live. All explicit denies still apply.
+    if let Some(tmp) = gate_tmp {
+        for path in tmp.ancestors().take(2) {
+            profile.push_str(&format!(
+                "(deny file-write-unlink (literal \"{}\"))\n",
+                escape_sbpl_literal(path)
+            ));
+        }
+    }
     // Cover other checkouts too, including tokens created after launch.
     // Case classes handle case-insensitive volumes without relying on an
     // inline regex flag the Seatbelt compiler may not support.
@@ -2390,7 +2430,14 @@ pub(crate) fn try_generate_profile(
                 _ => pattern.push(ch),
             }
         }
-        profile.push_str(&format!("  (regex #\"/{pattern}$\")\n"));
+        let filter = format!("(regex #\"/{pattern}$\")");
+        match gate_tmp {
+            Some(tmp) => profile.push_str(&format!(
+                "  (require-all {filter} (require-not (subpath \"{}\")))\n",
+                escape_sbpl_literal(tmp)
+            )),
+            None => profile.push_str(&format!("  {filter}\n")),
+        }
     }
     profile.push_str(")\n");
 
@@ -3730,6 +3777,82 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fresh_gate_tmp_rejects_redirected_or_preexisting_contents() {
+        let root = tempfile::tempdir().unwrap();
+        let scratch = root.path().join("home");
+        let tmp = scratch.join("tmp");
+        let peer = root.path().join("other");
+        std::fs::create_dir(&peer).unwrap();
+        std::fs::create_dir(&scratch).unwrap();
+        let policy = inputs(root.path(), &root.path().join("mission"), &scratch, vec![]);
+        std::os::unix::fs::symlink(&peer, &tmp).unwrap();
+        assert!(fresh_gate_profile(&policy).is_err());
+        std::fs::remove_file(&tmp).unwrap();
+        std::fs::create_dir(&tmp).unwrap();
+        std::fs::write(tmp.join("preexisting"), "fixture").unwrap();
+        assert!(fresh_gate_profile(&policy).is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn fresh_gate_tmp_allows_only_its_own_fixtures() {
+        let _guard = SANDBOX_EXEC_TEST_LOCK.lock().unwrap();
+        if !sandbox_exec_can_apply() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = absolutize(dir.path());
+        let repo = root.join("repo");
+        let mission = repo.join(".kranz/missions/m-test");
+        let scratch = root.join("scratch");
+        let tmp = scratch.join("tmp");
+        let peer = root.join("other/.kranz/serve.token");
+        std::fs::create_dir_all(&mission).unwrap();
+        std::fs::create_dir_all(&tmp).unwrap();
+        let policy = inputs(&repo, &mission, &scratch, vec![]);
+        let gate = fresh_gate_profile(&policy).unwrap();
+        let session = generate_profile(&policy);
+        // Created after profile generation. A symlink inside the fixture
+        // directory must never allow access to a different repository.
+        std::fs::create_dir_all(peer.parent().unwrap()).unwrap();
+        std::fs::write(&peer, "fixture").unwrap();
+        let alias = tmp.join("alias");
+        std::os::unix::fs::symlink(&peer, &alias).unwrap();
+        let fixture = tmp.join("project/.kranz/config.json");
+        std::fs::create_dir_all(fixture.parent().unwrap()).unwrap();
+        for (profile, action) in [(&gate, "gate"), (&session, "session")] {
+            let out = std::process::Command::new("/usr/bin/sandbox-exec")
+                .env_clear()
+                .args([
+                    "-p",
+                    profile,
+                    "/bin/sh",
+                    "-c",
+                    r#"
+                    if [ "$1" = gate ]; then
+                        printf fixture > "$2" || exit 1
+                        test "$(/bin/cat "$2")" = fixture || exit 2
+                    else
+                        /bin/cat "$2" && exit 3
+                    fi
+                    /bin/cat "$3" && exit 4
+                    /bin/cat "$4" && exit 5
+                    exit 0
+                "#,
+                    "test",
+                    action,
+                ])
+                .arg(&fixture)
+                .arg(&peer)
+                .arg(&alias)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{action}: {out:?}");
         }
     }
 

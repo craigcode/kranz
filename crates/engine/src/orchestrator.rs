@@ -1794,7 +1794,7 @@ impl MissionEngine {
                     &policy,
                     &lint_root,
                     &self.paths.mission_dir(),
-                    &scratch,
+                    crate::command_exec::GateHome::Existing(&scratch),
                     &self.paths.runs_dir(),
                 ) {
                     Ok(resolution) => {
@@ -6302,7 +6302,7 @@ impl MissionEngine {
             &crate::command_exec::worker_gate_sandbox(&self.state.config)?,
             snapshot.path(),
             &self.paths.mission_dir(),
-            snapshot.home(),
+            crate::command_exec::GateHome::Fresh(snapshot.home()),
             &self.paths.runs_dir(),
         )?;
         match &resolution.note {

@@ -452,7 +452,7 @@ pub(crate) async fn run_workspace_command(
         &policy.sandbox,
         cwd,
         &policy.mission_dir,
-        &policy.home,
+        crate::command_exec::GateHome::Existing(&policy.home),
         &policy.mission_dir.join("runs"),
     )?;
     let outcome = crate::command_exec::run_shell_command_sandboxed_with_code(

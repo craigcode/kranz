@@ -74,6 +74,12 @@ does not inherit the worker's ignored files or build directory. Check
 the candidate revision, index and tracked files again after execution.
 A separate checkout alone cannot contain arbitrary code.
 
+On macOS, a disposable gate can create synthetic repository fixtures under
+its own `TMPDIR`. Only the gate's new, empty `tmp` directory is outside
+the cross-checkout filename rule. Explicit credential and mission denies
+still apply. Normal sessions, reused gate homes and sibling repositories
+remain covered. Never place real credentials in a gate's temporary files.
+
 Validation rounds, final gates and merge gates execute worker-authored
 code. When `sandbox.enforce != off`, wrap commands in the resolved worker
 sandbox (`command_exec::GateSandbox` and `run_bounded_gate_command_sandboxed`).
