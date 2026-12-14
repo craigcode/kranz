@@ -102,6 +102,30 @@ def strip_yaml_comment(raw: str) -> str:
     return raw.rstrip()
 
 
+def multiline_quote(line: str) -> bool:
+    """Refuse a quoted key or value that would change the next line's context."""
+    node = re.sub(r"^(?:-\s+)+", "", line.lstrip())
+    for key in (True, False):
+        if node.startswith(("'", '"')):
+            # YAML doubles single quotes and uses backslash escapes in double quotes.
+            pattern = r"'(?:[^']|'')*'" if node[0] == "'" else r'"(?:[^"\\]|\\.)*"'
+            match = re.match(pattern, node)
+            if not match:
+                return True
+            rest = node[match.end():].lstrip()
+            if not key or not rest.startswith(":"):
+                return bool(rest) and not rest.startswith("#")
+            node = rest[1:].lstrip()
+        elif key:
+            # Only a separator starts a value. Quotes inside plain text,
+            # expressions and shell commands have no YAML significance.
+            parts = re.split(r":\s+", node, maxsplit=1)
+            if len(parts) == 1:
+                break
+            node = parts[1]
+    return False
+
+
 def unquote_yaml_scalar(raw: str) -> str:
     value = strip_yaml_comment(raw).strip()
     if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
@@ -351,6 +375,10 @@ def extract_workflow_uses(path: Path) -> tuple[list[tuple[int, str]], list[str]]
             continue
 
         uncommented = strip_yaml_comment(raw_line)
+
+        if multiline_quote(uncommented):
+            errors.append(f"{path}:{lineno}: multiline or malformed quoted YAML is forbidden")
+            continue
 
         if NODE_PROPERTY_RE.match(uncommented):
             errors.append(
@@ -619,6 +647,17 @@ jobs:
             )
             _, errors = verify_workflows(allowlist_path, wf)
             self.assertEqual(errors, [])
+
+    def test_multiline_quoted_nodes_require_single_line_spelling(self) -> None:
+        for node in ['name: "first', "name: 'first", '"name": "first', "'first", '"first\\"']:
+            with self.subTest(node=node), tempfile.TemporaryDirectory() as tmp:
+                allowlist, wf = self._write_fixture(
+                    Path(tmp), f"- uses: actions/checkout@{self.SHA_A}\n- {node}\n  second\n",
+                )
+                _, errors = verify_workflows(allowlist, wf)
+                self.assertTrue(any("multiline" in error for error in errors), errors)
+        for node in ["name: builder's check", "name: 'it''s safe'", r'name: "a \"quote\""']:
+            self.assertFalse(multiline_quote(node), node)
 
     def test_rejects_flow_mapping_and_verified_allowed(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

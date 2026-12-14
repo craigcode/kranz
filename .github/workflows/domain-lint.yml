@@ -1,7 +1,7 @@
 name: domain-lint
 
 on:
-  # Load the workflow from the base. A PR must never supply its own linter,
+  # Load the workflow from the default branch. A PR must never supply its own linter,
   # denylist or waivers. Do not add workflow_dispatch on arbitrary refs.
   pull_request_target:
     types: [opened, synchronize, reopened, ready_for_review]
@@ -34,11 +34,12 @@ jobs:
 
   domain-lint:
     needs: pending
+    timeout-minutes: 30
     # Still scan pushes and Dependabot PRs when the status job is skipped.
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     env:
-      TRUSTED_SHA: ${{ github.event_name == 'pull_request_target' && github.event.pull_request.base.sha || github.event.before }}
+      TRUSTED_SHA: ${{ github.event_name == 'pull_request_target' && github.sha || github.event.before }}
     steps:
       - name: Require a trusted base
         shell: bash
@@ -71,6 +72,7 @@ jobs:
           import os
           from pathlib import Path
           import re
+          import shutil
           import subprocess
           import tempfile
 
@@ -100,61 +102,83 @@ jobs:
                   return subprocess.check_output(["git", *args], env=env)
 
               url = f'{event["GITHUB_SERVER_URL"]}/{event["GITHUB_REPOSITORY"]}.git'
-              git("fetch", "--no-tags", "--no-recurse-submodules", "--depth=1", url, ref)
+              base = event["TRUSTED_SHA"]
+              if not re.fullmatch(r"[0-9a-f]{40}", base):
+                  raise SystemExit("Missing or invalid trusted SHA")
+              git("fetch", "--no-tags", "--no-recurse-submodules", url, ref, base)
               if git("rev-parse", "FETCH_HEAD^{commit}").decode().strip() != sha:
                   raise SystemExit("Fetched head does not match event SHA")
 
-              # Populate only the index, so tracked files remain in scope even
-              # when the proposal adds ignore rules. No checkout filters run.
-              git("read-tree", sha)
-              policies = (".kranz/domain-denylist.json", ".kranz/domain-allowlist")
-              (data / ".kranz").mkdir(parents=True)
-              for policy in policies:
-                  source = Path(policy)
-                  if source.is_symlink() or source.parent.is_symlink():
-                      raise SystemExit("Expected regular trusted policy files")
-                  if policy == policies[0] or source.exists():
-                      (data / policy).write_bytes(source.read_bytes())
+              # Include both sides of merges and their resolution. Always lint
+              # the tip, even for an empty range. Keep only one tree on disk.
+              commits = git("rev-list", "--topo-order", f"{base}..{sha}").decode().splitlines()
+              # Scan the full tip first. With fixed policy each (path, blob)
+              # has the same verdict in every tree. A rename needs a fresh
+              # verdict because waivers are path-scoped.
+              seen = set()
+              tip_result = None
+              for revision in commits or [sha]:
+                  # Populate only the index, so tracked files remain in scope even
+                  # when the proposal adds ignore rules. No checkout filters run.
+                  git("read-tree", revision)
+                  policies = (".kranz/domain-denylist.json", ".kranz/domain-allowlist")
+                  (data / ".kranz").mkdir(parents=True)
+                  for policy in policies:
+                      source = Path(policy)
+                      if source.is_symlink() or source.parent.is_symlink():
+                          raise SystemExit("Expected regular trusted policy files")
+                      if policy == policies[0] or source.exists():
+                          (data / policy).write_bytes(source.read_bytes())
 
-              # Only regular blobs become non-executable files. Neither links
-              # nor export-ignore/export-subst attributes can redirect reads.
-              entries = git("ls-tree", "-rzl", sha).split(b"\0")
-              with subprocess.Popen(["git", "cat-file", "--batch"], env=env,
-                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE) as cat:
-                  for entry in entries:
-                      if not entry:
-                          continue
-                      meta, raw = entry.split(b"\t", 1)
-                      mode, kind, oid, size = meta.split()
-                      if mode in (b"120000", b"160000"):
-                          continue
-                      if mode not in (b"100644", b"100755") or kind != b"blob":
-                          raise SystemExit("Unexpected tree entry")
-                      name = raw.decode("utf-8")
-                      if "\\" in name or any(p in ("", ".", "..", ".git") for p in name.lower().split("/")):
-                          raise SystemExit("Unsafe tree path")
-                      # Match MAX_FILE_BYTES in crates/engine/src/domain_lint.rs.
-                      if name in policies or int(size) > 8 * 1024 * 1024:
-                          continue
-                      cat.stdin.write(oid + b"\n")
-                      cat.stdin.flush()
-                      if cat.stdout.readline().split() != [oid, kind, size]:
-                          raise SystemExit("Unexpected Git blob header")
-                      blob = cat.stdout.read(int(size))
-                      if len(blob) != int(size) or cat.stdout.read(1) != b"\n":
-                          raise SystemExit("Incomplete Git blob")
-                      dest = data / name
-                      dest.parent.mkdir(parents=True, exist_ok=True)
-                      with dest.open("xb") as out:
-                          out.write(blob)
-                  cat.stdin.close()
-                  if cat.wait():
-                      raise SystemExit("Git blob reader failed")
+                  # Only regular blobs become non-executable files. Neither links
+                  # nor export-ignore/export-subst attributes can redirect reads.
+                  entries = git("ls-tree", "-rzl", revision).split(b"\0")
+                  with subprocess.Popen(["git", "cat-file", "--batch"], env=env,
+                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE) as cat:
+                      for entry in entries:
+                          if not entry:
+                              continue
+                          meta, raw = entry.split(b"\t", 1)
+                          mode, kind, oid, size = meta.split()
+                          if mode in (b"120000", b"160000"):
+                              continue
+                          if mode not in (b"100644", b"100755") or kind != b"blob":
+                              raise SystemExit("Unexpected tree entry")
+                          name = raw.decode("utf-8")
+                          if "\\" in name or any(p in ("", ".", "..", ".git") for p in name.lower().split("/")):
+                              raise SystemExit("Unsafe tree path")
+                          # Match MAX_FILE_BYTES in crates/engine/src/domain_lint.rs.
+                          if name in policies or int(size) > 8 * 1024 * 1024:
+                              continue
+                          if (raw, oid) in seen:
+                              continue
+                          seen.add((raw, oid))
+                          cat.stdin.write(oid + b"\n")
+                          cat.stdin.flush()
+                          if cat.stdout.readline().split() != [oid, kind, size]:
+                              raise SystemExit("Unexpected Git blob header")
+                          blob = cat.stdout.read(int(size))
+                          if len(blob) != int(size) or cat.stdout.read(1) != b"\n":
+                              raise SystemExit("Incomplete Git blob")
+                          dest = data / name
+                          dest.parent.mkdir(parents=True, exist_ok=True)
+                          with dest.open("xb") as out:
+                              out.write(blob)
+                      cat.stdin.close()
+                      if cat.wait():
+                          raise SystemExit("Git blob reader failed")
 
-              env["GIT_WORK_TREE"] = str(data)
-              result = subprocess.run(["target/debug/kranz", "--repo", data, "domain-lint", "--json"],
-                                      env=env)
-              raise SystemExit(result.returncode)
+                  result = subprocess.run(["target/debug/kranz", "--repo", data, "domain-lint", "--json"],
+                                          env=dict(env, GIT_WORK_TREE=str(data)), stdout=subprocess.PIPE)
+                  if result.returncode:
+                      print(result.stdout.decode(), end="")
+                      raise SystemExit(result.returncode)
+                  if revision == sha:
+                      tip_result = result.stdout
+                  shutil.rmtree(data)
+              if tip_result is None:
+                  raise SystemExit("Missing tip lint result")
+              print(tip_result.decode(), end="")
           PY
 
   report:
