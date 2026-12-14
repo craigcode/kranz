@@ -141,30 +141,35 @@ impl PlanAuthority {
                 true,
             ));
         }
-        let item = |raw: &str| {
-            let shown = kranz_engine::presentation::visible(raw.trim())
-                .replace(['\n', '\r'], "\\n")
-                .replace('`', "'");
-            format!("\n• `{}`", escape_mrkdwn(&shown))
-        };
-        let mut body = String::from("*Granted on approval* (no further prompt)");
+        let item = |raw: &str| format!("\n• {}", kranz_engine::presentation::visible(raw));
+        let mut body = String::from("Granted on approval (no further prompt)");
         if !self.command_grants.is_empty() {
-            body.push_str("\n_Commands — each is a prefix:_");
+            body.push_str("\nCommands (each is a prefix)");
             self.command_grants
                 .iter()
                 .for_each(|g| body.push_str(&item(g)));
         }
         if self.touch_set.is_empty() {
             body.push_str(
-                "\n_Write paths:_ none declared. The plan does not limit which files the \
+                "\nWrite paths — none declared. The plan does not limit which files the \
                  mission may change.",
             );
         } else {
-            body.push_str("\n_Write paths — glob patterns:_");
+            body.push_str("\nWrite paths (glob patterns)");
             self.touch_set.iter().for_each(|t| body.push_str(&item(t)));
         }
         if body.chars().count() <= MAX_FIELD {
-            return Some((section(&body), true));
+            let clear = self
+                .command_grants
+                .iter()
+                .chain(&self.touch_set)
+                .all(|g| clear_target(g));
+            if !clear {
+                body.push_str(
+                    "\nReview ambiguous targets in the dashboard. Approval is unavailable here.",
+                );
+            }
+            return Some((literal_section(&body), clear));
         }
         Some((
             section(&format!(
@@ -206,6 +211,7 @@ pub struct PlanReady {
 /// How a mission was already dispatched when its plan card posted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlanDispatch {
+    Committed,
     Queued,
     Running,
 }
@@ -586,6 +592,18 @@ const MAX_FIELD: usize = 2500;
 /// target read at a glance.
 const MAX_GRANT_SHOWN: usize = 500;
 const MAX_GRANT_BLANK_RUN: usize = 8;
+fn clear_target(target: &str) -> bool {
+    !target.is_empty()
+        && target.trim() == target
+        && !target
+            .chars()
+            .any(|c| c.is_control() || kranz_engine::presentation::ambiguous(c))
+        && !target
+            .as_bytes()
+            .windows(MAX_GRANT_BLANK_RUN)
+            .any(|w| w.iter().all(u8::is_ascii_whitespace))
+}
+
 /// Slack rejects a button whose `value` exceeds 2000 characters.
 const MAX_BUTTON_VALUE: usize = 2000;
 
@@ -759,20 +777,21 @@ fn push_dashboard_button(blocks: &mut Vec<Value>, dashboard_url: Option<&str>, m
     }
 }
 
-/// Plan-ready announcement for the `plan.approved` event (plan committed on
-/// the mission branch, awaiting human queue/start). Header says "ready for
-/// review" — not "approved" — because this fires when the *engine* accepts
-/// the plan (draft park or interactive approve), before the operator queues
-/// it. Carries **Approve & start** / **Approve & queue** so the draft path
-/// has the same affordances as [`build_plan_review`]. Re-queue is a no-op
-/// ([`kranz_engine::queue::enqueue`]); stale second taps after interactive
-/// approve are refused by [`crate::approve_flow::approve_flow`]'s state guards. When
-/// `dashboard_url` is set, an "Open in dashboard" deep-link is appended.
+/// A committed plan notification may represent a parked ticket draft.
+/// Keep queue/start approval on the live plan review and ticket surfaces.
 pub fn build_plan_ready(p: &PlanReady, dashboard_url: Option<&str>) -> Vec<Value> {
     let milestones = milestone_bullets(&p.milestone_titles);
 
     let mut blocks = vec![
-        header(&format!("Plan ready for review — {}", p.mission_id)),
+        header(&format!(
+            "{} — {}",
+            if p.dispatched.is_some() {
+                "Plan recorded"
+            } else {
+                "Plan ready for review"
+            },
+            p.mission_id
+        )),
         section(&format!("*Goal*\n{}", clip(&escape_mrkdwn(&p.goal)))),
         section(&format!("*Milestones*\n{}", clip(milestones.trim_end()))),
         context(&format!(
@@ -789,6 +808,7 @@ pub fn build_plan_ready(p: &PlanReady, dashboard_url: Option<&str>) -> Vec<Value
     }
     if let Some(dispatch) = p.dispatched {
         blocks.push(context(match dispatch {
+            PlanDispatch::Committed => "Plan recorded. For a ticket draft, review and queue it from the ticket or dashboard.",
             PlanDispatch::Queued => "This plan is already approved and queued. Nothing to do here.",
             PlanDispatch::Running => {
                 "This plan is already approved and has started. Nothing to do here."
@@ -964,7 +984,7 @@ pub fn build_grant_ready(g: &GrantReady, dashboard_url: Option<&str>) -> Vec<Val
     // it, with nothing hidden: a target that would be clipped, that carries
     // hidden or reordering characters, or that Slack cannot carry in a button
     // keeps Deny but offers no Approve (audit M7).
-    let shown = escape_mrkdwn(&kranz_engine::presentation::visible(g.command.trim()));
+    let shown = kranz_engine::presentation::visible(&g.command);
     let hidden = g.command.chars().any(kranz_engine::presentation::ambiguous);
     // A decision is matched to the parked request by its exact target, so a
     // value Slack cannot carry gets no button at all, Deny included.
@@ -972,17 +992,15 @@ pub fn build_grant_ready(g: &GrantReady, dashboard_url: Option<&str>) -> Vec<Val
     // Long text and runs of blank space are where a client folds or pushes
     // the tail of a target out of view, so those are approved in the
     // dashboard, which shows the whole target before its button.
-    let padded = g
-        .command
-        .trim()
-        .as_bytes()
-        .windows(MAX_GRANT_BLANK_RUN)
-        .any(|w| w.iter().all(u8::is_ascii_whitespace));
-    let complete = carried && !padded && shown.chars().count() <= MAX_GRANT_SHOWN;
+    let complete = carried && clear_target(&g.command) && shown.chars().count() <= MAX_GRANT_SHOWN;
     let mut blocks = vec![
         header(&format!("Grant requested — {}", g.mission_id)),
         section(blurb),
-        section(&format!("{field_label}\n{}", clip(&shown))),
+        literal_section(&format!(
+            "{}\n{}",
+            field_label.trim_matches('*'),
+            clip(&shown)
+        )),
         context(&format!(
             "milestone `{}` · mission `{}`",
             g.milestone_id, g.mission_id
@@ -1001,7 +1019,7 @@ pub fn build_grant_ready(g: &GrantReady, dashboard_url: Option<&str>) -> Vec<Val
         let why = if hidden {
             "It contains hidden or control characters, shown above as `\\u` escapes."
         } else {
-            "It is too long, or too padded with blank space, to show reliably here."
+            "It is too long or has ambiguous spacing or line breaks to show reliably here."
         };
         let next = if carried {
             "review the full target in the dashboard, or deny it here"
@@ -2230,6 +2248,13 @@ fn header(text: &str) -> Value {
     json!({ "type": "header", "text": { "type": "plain_text", "text": clip_to(text, MAX_HEADER) } })
 }
 
+fn literal_section(text: &str) -> Value {
+    json!({
+        "type": "section",
+        "text": { "type": "plain_text", "text": text, "emoji": false }
+    })
+}
+
 fn section(mrkdwn: &str) -> Value {
     json!({ "type": "section", "text": { "type": "mrkdwn", "text": mrkdwn } })
 }
@@ -2382,6 +2407,30 @@ mod tests {
             values.contains(&"m-42:7:command:gc audit --deep"),
             "button value round-trips: {values:?}"
         );
+    }
+
+    #[test]
+    fn grant_uses_literal_command_and_unchanged_button_value() {
+        let command = "echo `path` *x* ~y~ <z> & :wave:";
+        let blocks = build_grant_ready(
+            &GrantReady {
+                mission_id: "m-42".into(),
+                milestone_id: "ms-1".into(),
+                kind: kranz_engine::types::GrantKind::Command,
+                command: command.into(),
+                request_seq: 7,
+            },
+            None,
+        );
+        let target = &blocks[2]["text"];
+        assert_eq!(target["type"], "plain_text");
+        assert_eq!(target["emoji"], false);
+        assert_eq!(target["text"], format!("Blocked command\n{command}"));
+        assert_eq!(
+            all_buttons(&blocks)[0]["value"],
+            format!("m-42:7:command:{command}")
+        );
+        assert_eq!(grant_ids("echo ok ".into()).1, vec![DENY_GRANT_ACTION_ID]);
     }
 
     fn grant_ids(command: String) -> (String, Vec<String>) {
@@ -3500,13 +3549,11 @@ mod tests {
         let text = serde_json::to_string(&ready).unwrap();
         assert!(text.contains("Granted on approval"), "{text}");
         assert!(text.contains("cargo metadata"), "{text}");
-        assert!(
-            text.contains("&lt;!channel&gt;"),
-            "mentions are escaped: {text}"
-        );
+        assert_eq!(ready[3]["text"]["type"], "plain_text");
+        assert!(text.contains("<!channel> `x`"), "{text}");
         assert!(text.contains("\\\\u202e"), "bidi is made visible: {text}");
-        assert!(text.contains("• `**`"), "{text}");
-        assert!(has_action(&ready, APPROVE_ACTION_ID));
+        assert!(text.contains("• **"), "{text}");
+        assert!(!has_action(&ready, APPROVE_ACTION_ID));
 
         let revision = build_revision_ready(
             &RevisionReady {
@@ -3522,7 +3569,7 @@ mod tests {
         assert!(serde_json::to_string(&revision)
             .unwrap()
             .contains("cargo metadata"));
-        assert!(has_action(&revision, APPROVE_REVISION_ACTION_ID));
+        assert!(!has_action(&revision, APPROVE_REVISION_ACTION_ID));
     }
 
     /// Audit M25: a card for a plan already queued or started says so and
@@ -3530,6 +3577,7 @@ mod tests {
     #[test]
     fn plan_card_for_a_dispatched_mission_offers_no_approve_buttons() {
         for (dispatch, phrase) in [
+            (PlanDispatch::Committed, "Plan recorded"),
             (PlanDispatch::Queued, "already approved and queued"),
             (PlanDispatch::Running, "already approved and has started"),
         ] {

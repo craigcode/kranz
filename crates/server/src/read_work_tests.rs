@@ -303,6 +303,31 @@ async fn read_work_ws_busy_poll_preserves_cursor_and_revalidates_corrupt_prefix(
     server.abort();
 }
 
+#[tokio::test]
+async fn hook_status_routes_use_only_their_own_budget() {
+    let tmp = tempfile::tempdir().unwrap();
+    let writes = WriteWork::default();
+    let app = app_with_writes(tmp.path(), ReadWork::new(1), writes.clone());
+    let _busy = writes
+        .hook_status
+        .permits
+        .clone()
+        .try_acquire_many_owned(2)
+        .unwrap();
+    let request = Request::post("/api/hook-status")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            r#"{"missionId":"m-1","runId":"run-1","signal":"running","token":"fixture"}"#,
+        ))
+        .unwrap();
+    assert_eq!(
+        app.oneshot(request).await.unwrap().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(writes.mutations.permits.available_permits(), 4);
+    assert!(writes.run(|| Ok(())).await.is_ok());
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn slow_pr_handoff_leaves_mutations_health_and_reads_available() {
     let tmp = tempfile::tempdir().unwrap();
@@ -310,6 +335,7 @@ async fn slow_pr_handoff_leaves_mutations_health_and_reads_available() {
     let writes = WriteWork {
         mutations: ReadWork::new(1),
         handoffs: ReadWork::new(1),
+        hook_status: ReadWork::new(1),
     };
     let app = app_with_writes(tmp.path(), ReadWork::new(1), writes.clone());
     let (release, task) = hold(writes.handoffs.clone()).await;

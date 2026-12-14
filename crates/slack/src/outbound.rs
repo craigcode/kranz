@@ -146,7 +146,12 @@ pub fn classify(event: &Event, state: &MissionState, repo_root: &Path) -> Option
             milestone_titles: plan.milestones.iter().map(|m| m.title.clone()).collect(),
             assertion_count: plan.validation_contract.len(),
             plan_identity: crate::format::plan_identity(plan),
-            dispatched: plan_dispatch(repo_root, &state.mission.id),
+            // A PlanApproved event has already consumed the parked plan.
+            // Only the live planning response can offer bound approval.
+            dispatched: Some(
+                plan_dispatch(repo_root, &state.mission.id)
+                    .unwrap_or(crate::format::PlanDispatch::Committed),
+            ),
         })),
 
         EventKind::PlanRevisionProposed {
@@ -401,6 +406,7 @@ mod tests {
         let Outbound::PlanReady(p) = out else {
             panic!("wrong variant")
         };
+        assert_eq!(p.dispatched, Some(crate::format::PlanDispatch::Committed));
         assert_eq!(p.mission_id, "m-1");
         assert_eq!(p.milestone_titles, vec!["Token bucket".to_string()]);
         assert_eq!(p.assertion_count, 1);

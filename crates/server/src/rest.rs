@@ -965,6 +965,7 @@ pub(crate) async fn post_hook_status(
     Json(body): Json<kranz_engine::hook_status::SignalPost>,
 ) -> Result<impl IntoResponse, ApiError> {
     writes
+        .hook_status
         .run(move || {
             use kranz_engine::hook_status::RecordRejection;
             match kranz_engine::hook_status::record_signal(
