@@ -366,6 +366,9 @@ pub struct ReservedDraft {
     pub(crate) mission_id: String,
     pub(crate) goal: String,
     previous: StatusFile,
+    // Distinct from the short status-update lock. A reservation can outlive
+    // its engine during cancellation, until rollback completes.
+    _owner: std::fs::File,
 }
 
 impl ReservedDraft {
@@ -1026,17 +1029,22 @@ impl Ticket {
     /// Lock a stable sibling inode because each status update replaces the
     /// sidecar. The leading dot excludes the lock from ticket slug scans.
     pub(crate) fn lock_status(repo_root: &Path, slug: &str) -> Result<std::fs::File> {
+        Self::lock_ticket(repo_root, slug, "draft", std::time::Duration::from_secs(10))
+    }
+
+    fn lock_ticket(
+        repo_root: &Path,
+        slug: &str,
+        kind: &str,
+        wait: std::time::Duration,
+    ) -> Result<std::fs::File> {
         Self::ensure_valid_slug(slug)?;
         let repo = cap_std::fs::Dir::open_ambient_dir(repo_root, cap_std::ambient_authority())?;
         let kranz =
             crate::paths::open_real_subdir(&repo, ".kranz", &repo_root.join(".kranz"), true)?;
         let tickets =
             crate::paths::open_real_subdir(&kranz, "tickets", &Self::tickets_dir(repo_root), true)?;
-        crate::paths::acquire_runtime_lock(
-            &tickets,
-            &format!(".draft-{slug}.status"),
-            std::time::Duration::from_secs(10),
-        )
+        crate::paths::acquire_runtime_lock(&tickets, &format!(".{kind}-{slug}.status"), wait)
     }
 
     /// Path of the ticket markdown for a slug.
@@ -1140,10 +1148,25 @@ impl Ticket {
     /// Check hosted and CLI draft admission before starting a planner.
     pub fn ensure_draftable(&self, repo: &Path) -> Result<()> {
         let state = Self::read_state(repo, &self.slug);
+        if state == TicketState::Drafting {
+            let occupied = || {
+                EngineError::InvalidState(format!(
+                    "ticket '{}' is Drafting and has no verifiably inactive planning mission",
+                    self.slug
+                ))
+            };
+            let id = Self::mission_for(repo, &self.slug)
+                .filter(|id| crate::paths::MissionPaths::is_safe_id(id))
+                .ok_or_else(occupied)?;
+            let paths = crate::paths::MissionPaths::new(repo, id);
+            if crate::event_log::lock_holder_is_alive(&paths.lock_file()) {
+                return Err(occupied());
+            }
+            self.check_interrupted_draft(&paths)?;
+        }
         if matches!(
             state,
-            TicketState::Drafting
-                | TicketState::Queued
+            TicketState::Queued
                 | TicketState::Running
                 | TicketState::Done
                 | TicketState::Superseded
@@ -1157,6 +1180,33 @@ impl Ticket {
         self.ensure_recorded_signal_consent(repo)
     }
 
+    // A dead writer alone does not make a draft safe to retry. The last
+    // engine could have approved a plan or enqueued it before updating the
+    // ticket. Use the checked event history rather than the cached snapshot.
+    fn check_interrupted_draft(&self, paths: &crate::paths::MissionPaths) -> Result<()> {
+        let events = crate::event_log::read_events_checked(paths)?;
+        let state = crate::reducer::fold(&events)?;
+        if state.mission.id != paths.mission_id
+            || state.mission.goal != self.mission_goal()
+            || state.mission.status != crate::types::MissionStatus::Planning
+            || events.iter().any(|event| {
+                event.mission_id != paths.mission_id
+                    || matches!(event.kind, crate::events::EventKind::PlanApproved { .. })
+            })
+            || crate::queue::has_queued_or_claimed_draft(
+                &paths.repo_root,
+                &paths.mission_id,
+                &self.slug,
+            )?
+        {
+            return Err(EngineError::InvalidState(format!(
+                "ticket '{}' is Drafting but {} is not its unqueued, unapproved planning mission",
+                self.slug, paths.mission_id
+            )));
+        }
+        Ok(())
+    }
+
     /// Read all input before atomically publishing the draft and mission link.
     pub fn reserve_draft(self, repo: &Path, mission_id: &str) -> Result<ReservedDraft> {
         Self::ensure_valid_slug(&self.slug)?;
@@ -1167,12 +1217,45 @@ impl Ticket {
         // CLI and hosted drafts can race across processes. Serialize the
         // final check and publication, then release before planner startup.
         let _guard = Self::lock_status(repo, &self.slug)?;
+        // Never wait while holding the status lock. A live reservation
+        // may need that lock to finish or roll back.
+        let owner = Self::lock_ticket(repo, &self.slug, "reserve", std::time::Duration::ZERO)
+            .map_err(|error| match error {
+                EngineError::LockHeld(_) => EngineError::InvalidState(format!(
+                    "ticket '{}' already has an active draft",
+                    self.slug
+                )),
+                other => other,
+            })?;
         self.ensure_draftable(repo)?;
         let previous = Self::read_status_file(repo, &self.slug).unwrap_or(StatusFile {
             state: TicketState::New,
             note: None,
             mission_id: None,
         });
+        // Close the preflight/resume race. Only an ordinary, unforced
+        // writer acquisition can replace a dead engine. Hold both locks
+        // until the new mission link is durable.
+        let _prior_writer = if previous.state == TicketState::Drafting {
+            let id = previous
+                .mission_id
+                .as_deref()
+                .filter(|id| crate::paths::MissionPaths::is_safe_id(id) && *id != mission_id)
+                .ok_or_else(|| EngineError::InvalidState("invalid prior draft owner".into()))?;
+            let paths = crate::paths::MissionPaths::new(repo, id);
+            let writer = crate::event_log::EventLog::acquire(
+                &paths,
+                id,
+                std::time::Duration::ZERO,
+                crate::event_log::LockForce::No,
+            )?;
+            self.check_interrupted_draft(&paths)?;
+            tracing::warn!(slug = %self.slug, previous = id, replacement = mission_id,
+                "retrying an interrupted draft");
+            Some(writer)
+        } else {
+            None
+        };
         Self::write_status_file(
             repo,
             &self.slug,
@@ -1188,6 +1271,7 @@ impl Ticket {
             mission_id: mission_id.to_owned(),
             goal,
             previous,
+            _owner: owner,
         })
     }
 
@@ -2106,6 +2190,128 @@ fn bullet_item(line: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn planning_log(repo: &Path, ticket: &Ticket, id: &str) -> crate::event_log::EventLog {
+        let paths = crate::paths::MissionPaths::new(repo, id);
+        let mut log = crate::event_log::EventLog::acquire(
+            &paths,
+            id,
+            std::time::Duration::ZERO,
+            crate::event_log::LockForce::No,
+        )
+        .unwrap();
+        log.append(crate::events::EventKind::MissionCreated {
+            goal: ticket.mission_goal(),
+            base_branch: "main".into(),
+            mission_branch: format!("kranz/mission-{id}"),
+            config: crate::types::MissionConfig::default(),
+        })
+        .unwrap();
+        log.flush().unwrap();
+        log
+    }
+
+    #[test]
+    fn interrupted_draft_retry_checks_writer_and_reservation_before_rebinding() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        let slug = "interrupted";
+        let path = Ticket::scaffold(repo, slug, "Title", Some("Goal"), None).unwrap();
+        let ticket = Ticket::load(&path).unwrap();
+        let paths = crate::paths::MissionPaths::new(repo, "m-old");
+        let live = planning_log(repo, &ticket, "m-old");
+        Ticket::record_mission(repo, slug, "m-old").unwrap();
+        assert!(ticket.ensure_draftable(repo).is_err());
+        assert!(ticket.clone().reserve_draft(repo, "m-new").is_err());
+        drop(live);
+
+        std::fs::write(paths.lock_file(), "unreadable holder\n").unwrap();
+        assert!(ticket.clone().reserve_draft(repo, "m-new").is_err());
+        // A reused PID with a different process identity is provably stale.
+        std::fs::write(
+            paths.lock_file(),
+            format!("{}\n1\nstale-holder\n", std::process::id()),
+        )
+        .unwrap();
+        ticket.ensure_draftable(repo).unwrap();
+        let next = planning_log(repo, &ticket, "m-new");
+        let retry = ticket.clone().reserve_draft(repo, "m-new").unwrap();
+        assert_eq!(Ticket::mission_for(repo, slug).as_deref(), Some("m-new"));
+        drop(next);
+        // The reservation is still live even if engine teardown runs first.
+        assert!(ticket.clone().reserve_draft(repo, "m-other").is_err());
+        drop(retry);
+        assert_eq!(Ticket::mission_for(repo, slug).as_deref(), Some("m-old"));
+        ticket.ensure_draftable(repo).unwrap();
+        let retry = ticket.reserve_draft(repo, "m-new").unwrap();
+        Ticket::write_state(repo, slug, TicketState::Review, None).unwrap();
+        drop(retry);
+        assert_eq!(Ticket::mission_for(repo, slug).as_deref(), Some("m-new"));
+        assert_eq!(Ticket::read_state(repo, slug), TicketState::Review);
+    }
+
+    #[test]
+    fn interrupted_draft_refuses_unverified_queued_and_approved_missions() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        let slug = "interrupted";
+        let path = Ticket::scaffold(repo, slug, "Title", Some("Goal"), None).unwrap();
+        let ticket = Ticket::load(&path).unwrap();
+        let refuse = || {
+            assert!(ticket.ensure_draftable(repo).is_err());
+            assert!(ticket.clone().reserve_draft(repo, "m-other").is_err());
+            assert_eq!(Ticket::read_state(repo, slug), TicketState::Drafting);
+        };
+        for id in ["../outside", "m-missing"] {
+            Ticket::record_mission(repo, slug, id).unwrap();
+            refuse();
+        }
+        let mut other = ticket.clone();
+        other.goal = "Different goal".into();
+        drop(planning_log(repo, &other, "m-unrelated"));
+        Ticket::record_mission(repo, slug, "m-unrelated").unwrap();
+        refuse();
+        drop(planning_log(repo, &ticket, "m-queued"));
+        Ticket::record_mission(repo, slug, "m-queued").unwrap();
+        crate::queue::enqueue(
+            repo,
+            crate::queue::QueueEntry {
+                mission_id: "m-queued".into(),
+                ticket_slug: Some(slug.into()),
+                priority: 1,
+                seq: 0,
+            },
+        )
+        .unwrap();
+        refuse();
+        let claim = crate::queue::claim_front(repo).unwrap();
+        assert!(crate::queue::list(repo).is_empty());
+        refuse();
+        crate::queue::finish_claim(claim);
+        let damaged = crate::queue::queue_dir(repo).join("broken.json");
+        std::fs::write(&damaged, b"{").unwrap();
+        refuse();
+        std::fs::remove_file(damaged).unwrap();
+        ticket.ensure_draftable(repo).unwrap();
+        let mut approved = planning_log(repo, &ticket, "m-approved");
+        approved
+            .append(crate::events::EventKind::PlanApproved {
+                plan: serde_json::from_value(serde_json::json!({
+                    "goal": ticket.mission_goal(), "validationContract": [], "milestones": []
+                }))
+                .unwrap(),
+                base_sha: None,
+            })
+            .unwrap();
+        approved.flush().unwrap();
+        drop(approved);
+        Ticket::record_mission(repo, slug, "m-approved").unwrap();
+        refuse();
+        assert_eq!(
+            Ticket::mission_for(repo, slug).as_deref(),
+            Some("m-approved")
+        );
+    }
 
     #[test]
     fn concurrent_draft_reservations_have_one_owner_and_restore_prior_review() {

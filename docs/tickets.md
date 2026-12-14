@@ -528,6 +528,21 @@ What each step really does:
   automatic: claims are atomic file renames, and dead dispatchers' claims
   are recovered on the next run.
 
+### Retrying an interrupted draft
+
+After upgrading, a ticket left in DRAFTING by a crash can be retried with
+`kranz draft <slug>`. The hosted draft route applies the same checks. Kranz
+checks the linked mission's event history against the ticket goal and
+requires a planning mission with no active writer, pending reservation,
+plan approval or queue entry. A successful retry creates a fresh mission
+and keeps the earlier log for review. If the retry fails before publication,
+the ticket keeps its previous mission link.
+
+If Kranz refuses the retry, check the linked mission and queue before
+continuing. An active or uncertain lock, changed goal, missing or damaged
+history, or an already approved plan needs operator review. Leave the
+status and lock files intact while investigating.
+
 ### Reshaping a parked draft
 
 A parked draft (REVIEW) already has an **approved** mission, so neither
