@@ -475,18 +475,6 @@ fn load_ticket(repo: &Path, slug: &str) -> Result<Ticket> {
     Ok(Ticket::load(&path)?)
 }
 
-/// Apply a ticket's per-ticket budget override to the orchestrator role, so
-/// draft spend is bounded by the ticket's `maxBudgetUsd` when it sets one.
-fn config_for_ticket(
-    mut cfg: kranz_engine::types::MissionConfig,
-    ticket: &Ticket,
-) -> kranz_engine::types::MissionConfig {
-    if let Some(budget) = ticket.max_budget_usd {
-        cfg.orchestrator.max_budget_usd = Some(budget);
-    }
-    cfg
-}
-
 /// Builds the message printed for a parked draft (`DraftOutcome::ParkedForReview`).
 ///
 /// The mission is already APPROVED, so the reshape commands that require
@@ -556,7 +544,10 @@ pub async fn cmd_draft(
     }
     let ticket = load_ticket(&repo, slug)?;
     ticket.ensure_draftable(&repo)?;
-    let cfg = config_for_ticket(load_config(&repo, dangerously_allow_all)?, &ticket);
+    let cfg = kranz_engine::config::config_for_ticket(
+        load_config(&repo, dangerously_allow_all)?,
+        &ticket,
+    )?;
     let backend = build_backend(&cfg)?;
 
     // Remember where the operator was: parking the plan checks out the

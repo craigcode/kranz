@@ -53,7 +53,7 @@ use kranz_engine::planning::plan_identity;
 use kranz_engine::queue;
 use kranz_engine::ticket::Ticket;
 use kranz_engine::timestamp::Timestamp;
-use kranz_engine::types::{MissionConfig, MissionStatus, Plan, TokenUsage, WorkerIsolation};
+use kranz_engine::types::{MissionStatus, Plan, TokenUsage, WorkerIsolation};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::panic::AssertUnwindSafe;
@@ -428,24 +428,8 @@ impl MissionHost {
         goal: &str,
         config_patch: Option<&Value>,
     ) -> Result<MissionEngine, ApiError> {
-        let mut cfg = config::load(&self.repo_root)?;
-        if let Some(patch) = config_patch {
-            if !patch.is_object() {
-                return Err(ApiError::bad_request("'config' must be a JSON object"));
-            }
-            let mut merged = serde_json::to_value(&cfg)
-                .map_err(|e| ApiError::internal(format!("config does not serialize: {e}")))?;
-            config::deep_merge(&mut merged, patch);
-            cfg = serde_json::from_value(merged).map_err(|e| {
-                ApiError::bad_request(format!("'config' patch does not deserialize: {e}"))
-            })?;
-        }
+        let cfg = config::load_for_create(&self.repo_root, config_patch)?;
         config::validate(&cfg)?;
-        // `config::load` checked the layered files' `claudeBinary`; a request
-        // patch can replace it afterwards, and it names the program this host
-        // is about to execute (audit M22).
-        config::validate_claude_binary(&cfg, &self.repo_root)?;
-
         let backend = self.backend(cfg.claude_binary.as_deref())?;
         MissionEngine::create(backend, self.repo_root.clone(), goal, cfg).map_err(ApiError::from)
     }
@@ -557,7 +541,7 @@ impl MissionHost {
         // Reject invalid notes before creating a planning mission. The
         // reservation rechecks inputs after backend setup.
         kranz_engine::ticket_notes::draft_context(&repo_root, slug)?;
-        let cfg = config_for_ticket(config::load(&repo_root)?, &ticket);
+        let cfg = config::config_for_ticket(config::load(&repo_root)?, &ticket)?;
         let backend = self.backend(cfg.claude_binary.as_deref())?;
         let engine =
             MissionEngine::create(backend, repo_root.clone(), &ticket.mission_goal(), cfg)?;
@@ -1017,7 +1001,9 @@ impl MissionHost {
                 "refusing to merge without a valid repo gate suite: {detail}"
             ))),
             MergeReport::SecretScanFailed { findings } => Err(ApiError::unprocessable(format!(
-                "secret scan failed; add a fingerprint to {} only for a reviewed false positive:\n{}",
+                "secret scan failed. Rotate any exposed credential and rebuild from a clean base. \
+                 For a reviewed false positive only, add its fingerprint to {} on the base branch, \
+                 review the policy change and retry the merge with its exact digest.\n{}",
                 kranz_engine::scrub::SECRET_ALLOWLIST_PATH,
                 kranz_engine::scrub::format_findings(&findings)
             ))),
@@ -1053,21 +1039,18 @@ impl MissionHost {
                 // mission log best-effort — the mission is Complete, so no
                 // engine should hold the log lock; a held lock downgrades to
                 // a server-log warning, never to a silent 4xx.
-                if let Err(error) = EventLog::acquire(
-                    &paths,
-                    id,
-                    std::time::Duration::ZERO,
-                    LockForce::No,
-                )
-                .and_then(|mut log| {
-                    log.append(kranz_engine::events::EventKind::StandardsDrifted {
-                        approved_digest: approved_digest.clone(),
-                        current_digest: current_digest.clone(),
-                        surface: "merge".to_string(),
-                        changed_rules: changed_rules.clone(),
-                    })
-                    .map(|_| ())
-                }) {
+                if let Err(error) =
+                    EventLog::acquire(&paths, id, std::time::Duration::ZERO, LockForce::No)
+                        .and_then(|mut log| {
+                            log.append(kranz_engine::events::EventKind::StandardsDrifted {
+                                approved_digest: approved_digest.clone(),
+                                current_digest: current_digest.clone(),
+                                surface: "merge".to_string(),
+                                changed_rules: changed_rules.clone(),
+                            })
+                            .map(|_| ())
+                        })
+                {
                     tracing::warn!(mission = %id, %error, "standards.drifted event could not be appended; the merge refusal stands");
                 }
                 Err(ApiError::unprocessable(format!(
@@ -1086,9 +1069,7 @@ impl MissionHost {
                 checker,
                 output,
             } => Err(ApiError::unprocessable(kranz_engine::scrub::scrub(
-                &format!(
-                    "Flight Rules merge checker refused {rule_id} ({checker}):\n{output}"
-                ),
+                &format!("Flight Rules merge checker refused {rule_id} ({checker}):\n{output}"),
             ))),
         }
     }
@@ -2275,16 +2256,6 @@ fn exit_code_for(status: MissionStatus) -> i32 {
         MissionStatus::Blocked => 2,
         _ => 1,
     }
-}
-
-/// Apply a ticket's per-ticket budget override to the orchestrator role
-/// (mirrors `kranz_cli::backlog::config_for_ticket`), so draft spend is
-/// bounded by the ticket's `maxBudgetUsd` when it sets one.
-fn config_for_ticket(mut cfg: MissionConfig, ticket: &Ticket) -> MissionConfig {
-    if let Some(budget) = ticket.max_budget_usd {
-        cfg.orchestrator.max_budget_usd = Some(budget);
-    }
-    cfg
 }
 
 /// [`DraftOutcome`] as protocol camelCase JSON (the engine type is a plain
@@ -3513,6 +3484,14 @@ mod tests {
         };
         let backend: Arc<dyn AgentBackend> = Arc::new(MockBackend::new());
         let host = MissionHost::with_backend(root, backend);
+
+        let patch = json!({"worker":{"backend":"codex","maxTurns":50}});
+        let err = host
+            .create("ship it", Some(&patch))
+            .await
+            .expect_err("explicit cap");
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        assert!(err.message.contains("worker.maxTurns"));
 
         // 9 is out of the 1..=8 range config::validate allows (M3), so the
         // create must be rejected as a bad request. (2..=8 is now valid — it

@@ -624,6 +624,12 @@ pub fn apply(state: &mut MissionState, event: &Event) -> Result<()> {
         }
 
         EventKind::TierEscalated { milestone_id, .. } => {
+            // Apply the frontier defaults at the transition so a later
+            // operator patch, including an explicit null, still wins.
+            let defaults = MissionConfig::default().worker;
+            let worker = &mut state.config.worker;
+            worker.max_turns = worker.max_turns.or(defaults.max_turns);
+            worker.max_budget_usd = worker.max_budget_usd.or(defaults.max_budget_usd);
             state.config.worker.backend = None;
             state.config.worker.base_url = None;
             state.config.worker.context_budget = None;

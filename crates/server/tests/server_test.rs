@@ -1302,7 +1302,7 @@ async fn control_post_enqueues_a_valid_backend_selection() {
                 .header("content-type", "application/json")
                 .header(kranz_server::TOKEN_HEADER, TEST_TOKEN)
                 .body(Body::from(
-                    r#"{"kind":"config-change","patch":{"worker":{"backend":"codex","model":"gpt-5-codex"}}}"#,
+                    r#"{"kind":"config-change","patch":{"worker":{"backend":"codex","model":"gpt-5-codex","maxTurns":null,"maxBudgetUsd":null}}}"#,
                 ))
                 .unwrap(),
         )

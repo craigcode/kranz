@@ -51,9 +51,16 @@ The primary source/ref must remain unchanged until the explicit local merge.
 | Worker deadline | 120 seconds from feature dispatch, including adapter startup; a silent peer does not get the longer mission budget |
 | Mission run | 240 seconds, including permission and validation waits |
 | Overall fixture | 480 seconds for setup, run, local merge and export; external process supervisor must cap at 600 seconds |
-| Dollar cap | None; time/session bounds do not cap provider billing or underlying HTTP requests |
+| Provider turns and spend | No enforced limit on internal turns, HTTP requests or provider billing |
 | Model | Adapter default, recorded when reported; neither model selection nor absent cost is fabricated |
 | Network | Existing exact profile allowlist; no expansion or automatic image pull |
+
+The current fixture omits `worker.maxTurns` and `worker.maxBudgetUsd`.
+ACP cannot enforce these settings, so validation rejects explicit caps.
+The former four-turn value had no effect. The single worker, single
+permission for the exact command, no-retry rule and deadlines above still
+apply. Each changed runner needs a fresh preparation and separate approval.
+Previous receipts cover only the executables used for those attempts.
 
 `--prepare` reads no credential bytes and starts no adapter. Its manifest pins
 the runner executable, full plan, configuration, credential source path and
@@ -108,8 +115,8 @@ accepts the intended file and rejects different bytes in the qualified image.
 
 The [projected receipts](../compatibility/acp/governed-worker-attempts-v1.json)
 retain all three attempts, private artifact hashes and the runner executable digest
-for each preparation. Raw transcripts and exports stay private. The current
-source hashes describe the corrected runner, not the earlier Claude executable.
+for each preparation. Raw transcripts and exports stay private. The recorded
+source hashes describe the corrected runner at the time of those attempts.
 
 Codex passed in 25.451 seconds: one live worker, one delivered permission, the
 fixed file and report, host checkpoint, validation, four consumed external gate

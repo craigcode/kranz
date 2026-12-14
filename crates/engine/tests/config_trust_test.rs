@@ -701,7 +701,7 @@ fn inbox_patches_may_retune_the_mission_but_not_grant_consent() {
     // role`, Slack `/kranz config`, the dashboard's role selection).
     for patch in [
         json!({ "maxFixCyclesPerMilestone": 4 }),
-        json!({ "worker": { "backend": "codex", "model": "gpt-5-codex" } }),
+        json!({ "worker": { "backend": "codex", "model": "gpt-5-codex", "maxTurns": null, "maxBudgetUsd": null } }),
         json!({ "orchestrator": { "reasoningEffort": "max" } }),
     ] {
         apply_validated_patch_from(&cfg, &patch, PatchSource::Inbox)

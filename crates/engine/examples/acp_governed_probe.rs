@@ -75,8 +75,11 @@ fn configuration(provider: &str, credential_file: PathBuf) -> Result<MissionConf
         ..Default::default()
     };
     cfg.worker.backend = Some("acp".into());
+    // The ACP adapter cannot enforce native CLI turn or spend limits.
+    // The fixture enforces its own single dispatch, exact command, one
+    // permission, no repair or retry, and the reviewed wall deadlines.
     cfg.worker.max_budget_usd = None;
-    cfg.worker.max_turns = Some(4);
+    cfg.worker.max_turns = None;
     cfg.worker.acp_profile = Some(Box::new(AcpWorkerProfile {
         id: id.into(),
         credential_file,
@@ -807,6 +810,13 @@ mod tests {
         assert!(!root.join("attempt.json").exists());
         let p = consume(&root, digest.as_str()).unwrap();
         assert_eq!(p.worker_sessions, 1);
+        assert_eq!(
+            (p.worker_seconds, p.mission_seconds, p.overall_seconds),
+            (120, 240, 480)
+        );
+        assert_eq!(p.hard_dollar_cap, None);
+        assert_eq!(p.config.worker.max_budget_usd, None);
+        assert_eq!(p.config.worker.max_turns, None);
         assert_eq!(p.config.max_respawns, 0);
         assert_eq!(p.config.max_fix_cycles_per_milestone, 1);
         assert!(consume(&root, digest.as_str()).is_err());
@@ -824,7 +834,7 @@ mod tests {
             return;
         }
         let tmp = tempfile::tempdir().unwrap();
-        for mutation in 0..4 {
+        for mutation in 0..7 {
             let root = tmp.path().join(format!("batch-{mutation}"));
             prepare("claude", &tmp.path().join("absent-auth.json"), &root).unwrap();
             let path = root.join("preparation.json");
@@ -835,6 +845,9 @@ mod tests {
                 1 => value["config"]["maxRespawns"] = json!(1),
                 2 => value["plan"]["touchSet"] = json!(["unapproved.txt"]),
                 3 => value["executableDigest"] = json!(Digest::of(b"unrelated runner")),
+                4 => value["config"]["worker"]["maxTurns"] = json!(4),
+                5 => value["config"]["worker"]["maxBudgetUsd"] = json!(2.0),
+                6 => value["workerSeconds"] = json!(121),
                 _ => unreachable!(),
             }
             let bytes = serde_json::to_vec(&value).unwrap();

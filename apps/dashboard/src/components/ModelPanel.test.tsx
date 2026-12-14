@@ -67,7 +67,26 @@ beforeEach(() => {
 });
 
 describe('ModelPanel', () => {
-  it('queues a backend-aware patch and keeps the worker opt-in explicit', async () => {
+  it('keeps consent-only settings out of control inbox patches', () => {
+    render(<ModelPanel />);
+    fireEvent.click(screen.getByRole('button', { name: /Worker/ }));
+    expect(screen.queryByRole('checkbox')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: /Orchestrator/ }));
+    expect((screen.getByLabelText('Orchestrator backend') as HTMLSelectElement).disabled).toBe(true);
+    expect((screen.getByLabelText('Orchestrator model') as HTMLInputElement).disabled).toBe(false);
+  });
+
+  it('keeps session limits when editing a capped role', () => {
+    const state = missionState();
+    state.config.worker.maxTurns = 50;
+    useKranzStore.setState({ state });
+    render(<ModelPanel />);
+    fireEvent.click(screen.getByRole('button', { name: /Worker/ }));
+    expect((screen.getByRole('option', { name: 'codex' }) as HTMLOptionElement).disabled).toBe(true);
+    expect((screen.getByRole('option', { name: 'claude' }) as HTMLOptionElement).disabled).toBe(false);
+  });
+
+  it('queues a backend-aware worker patch', async () => {
     const sendControl = vi.fn().mockResolvedValue(undefined);
     useKranzStore.setState({ sendControl });
     render(<ModelPanel />);

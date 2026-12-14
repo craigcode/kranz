@@ -23,9 +23,8 @@
 //!   objects the removal left empty. Removing the last key leaves an empty
 //!   `{}` file (the file is never deleted). The dotted path gets the same
 //!   schema check as `set` (a typo'd key should say "unknown key", not "not
-//!   set"). Unset is NOT validity-gated: removal converges toward the
-//!   defaults, and gating it could deadlock (an invalid VALUE in one layer
-//!   would block its own removal). The schema-path gate cannot deadlock: an
+//!   set"). A removal must preserve a valid configuration. An already
+//!   invalid combination can be repaired one key at a time. The schema-path gate cannot deadlock: an
 //!   unknown key never affects validation in the first place.
 //! - `role <role> <model> [effort]` — the MID-MISSION path: enqueue a
 //!   `config-change` control command on a running mission (the CLI twin of
@@ -377,8 +376,14 @@ pub fn unset_key(layers: &Layers, global: bool, dotted: &str) -> Result<PathBuf>
     check_schema_path(dotted)?;
     let target = layers.target(global)?.to_path_buf();
     let mut tree = read_layer(&target)?;
+    // Unsetting must still be able to repair invalid configurations.
+    let was_valid = validate_candidate(layers, &target, &tree).is_ok();
     if !remove_dotted(&mut tree, dotted) {
         bail!("{dotted} is not set in {}", target.display());
+    }
+    if was_valid {
+        validate_candidate(layers, &target, &tree)
+            .with_context(|| format!("removing {dotted} would invalidate {}", target.display()))?;
     }
     write_layer(&target, &tree)?;
     Ok(target)
@@ -581,14 +586,17 @@ fn validate_merged(
     candidate: &serde_json::Map<String, Value>,
 ) -> Result<()> {
     let mut merged = serde_json::to_value(MissionConfig::default())?;
+    let mut supplied = serde_json::json!({});
     for path in layer_paths {
         let layer = if path.as_path() == target {
             Value::Object(candidate.clone())
         } else {
             Value::Object(read_layer(path)?)
         };
+        config::deep_merge(&mut supplied, &layer);
         config::deep_merge(&mut merged, &layer);
     }
+    config::resolve_session_limits(&mut merged, &supplied)?;
     let cfg: MissionConfig = serde_json::from_value(merged)
         .map_err(|e| anyhow!("merged configuration does not deserialize: {e}"))?;
     config::validate(&cfg)?;
@@ -1253,6 +1261,22 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn config_edit_ignores_a_legacy_temp_symlink() {
+        let tmp = TempDir::new().unwrap();
+        let layers = temp_layers(&tmp);
+        write_json(&layers.project, &json!({}));
+        let untouched = tmp.path().join("unrelated");
+        std::fs::write(&untouched, "fixture").unwrap();
+        let old_tmp = layers.project.with_extension("json.tmp");
+        std::os::unix::fs::symlink(&untouched, &old_tmp).unwrap();
+        set_key(&layers, false, "worker.model", "sonnet").unwrap();
+        assert_eq!(std::fs::read_to_string(untouched).unwrap(), "fixture");
+        assert!(old_tmp.is_symlink());
+        assert_eq!(read_json(&layers.project)["worker"]["model"], "sonnet");
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn set_replaces_the_file_via_rename_and_leaves_it_owner_only() {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
         let tmp = TempDir::new().unwrap();
@@ -1423,6 +1447,23 @@ mod tests {
     }
 
     // --- unset ------------------------------------------------------------------
+
+    #[test]
+    fn unset_cannot_expose_an_incompatible_inherited_cap() {
+        let tmp = TempDir::new().unwrap();
+        let layers = temp_layers(&tmp);
+        write_json(
+            layers.global.as_ref().unwrap(),
+            &json!({"worker":{"maxTurns":3}}),
+        );
+        write_json(
+            &layers.project,
+            &json!({"worker":{"backend":"codex", "maxTurns":null}}),
+        );
+        let before = std::fs::read(&layers.project).unwrap();
+        assert!(unset_key(&layers, false, "worker.maxTurns").is_err());
+        assert_eq!(std::fs::read(&layers.project).unwrap(), before);
+    }
 
     #[test]
     fn unset_removes_the_key_and_preserves_siblings() {

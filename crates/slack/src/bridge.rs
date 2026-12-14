@@ -3148,8 +3148,21 @@ mod tests {
     }
 
     fn seed_mission(repo_root: &Path, mission_id: &str, goal: &str) {
+        seed_with_config(
+            repo_root,
+            mission_id,
+            goal,
+            kranz_engine::types::MissionConfig::default(),
+        );
+    }
+
+    fn seed_with_config(
+        repo_root: &Path,
+        mission_id: &str,
+        goal: &str,
+        config: kranz_engine::types::MissionConfig,
+    ) {
         use kranz_engine::events::{Event, EventKind};
-        use kranz_engine::types::MissionConfig;
         let paths = MissionPaths::new(repo_root, mission_id);
         std::fs::create_dir_all(paths.mission_dir()).unwrap();
         let event = Event {
@@ -3160,7 +3173,7 @@ mod tests {
                 goal: goal.to_string(),
                 base_branch: "main".into(),
                 mission_branch: format!("kranz/mission-{mission_id}"),
-                config: MissionConfig::default(),
+                config,
             },
         };
         let line = serde_json::to_string(&event).unwrap();
@@ -4082,7 +4095,26 @@ mod tests {
     #[test]
     fn config_change_enqueues_a_valid_backend_selection() {
         let tmp = TempDir::new().unwrap();
-        seed_mission(tmp.path(), "m-backend", "goal");
+        seed_mission(tmp.path(), "m-capped", "goal");
+        let error = config_change(
+            tmp.path(),
+            Some("m-capped"),
+            "worker",
+            Some("codex"),
+            "gpt-5-codex",
+            None,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("cannot be enforced"));
+        assert!(
+            kranz_engine::control::drain(&MissionPaths::new(tmp.path(), "m-capped"))
+                .unwrap()
+                .is_empty()
+        );
+        let mut cfg = kranz_engine::types::MissionConfig::default();
+        cfg.worker.max_turns = None;
+        cfg.worker.max_budget_usd = None;
+        seed_with_config(tmp.path(), "m-backend", "goal", cfg);
         config_change(
             tmp.path(),
             Some("m-backend"),
