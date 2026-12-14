@@ -1685,6 +1685,20 @@ async fn lesson_check_capture_writes_sidecar_in_report_commit() {
         "the CHECK line must never pollute the committed lesson body: {lesson_body}"
     );
 
+    let paths = MissionPaths::new(&root, &mission_id);
+    let events = read_log(&paths);
+    let digest = kranz_engine::standards_waiver::sha256_hex(lesson_body.as_bytes());
+    assert!(
+        events.windows(3).any(|events| {
+            matches!(&events[0].kind,
+            EventKind::OrchestratorDecision { summary, detail: Some(pin), .. }
+                if summary == "committed cross-mission lesson (SHA-256)" && *pin == digest)
+                && kranz_engine::merge::validated_tip(&events[1..2]).is_some()
+                && matches!(events[2].kind, EventKind::MissionCompleted {})
+        }),
+        "completion must bind the exact prepared lesson to its validated report commit"
+    );
+
     let check_text = std::fs::read_to_string(
         root.join(".kranz")
             .join("lessons")
@@ -3050,9 +3064,8 @@ fn gate_block_reason(events: &[Event], milestone_id: &str) -> String {
 
 /// Happy path (D-C): bootstrap echoes into a marker, readiness checks it,
 /// and ONLY THEN does the first worker spawn — proven by the decision events
-/// preceding the first `worker.spawned`, by the marker the final gate's own
-/// command assertion re-checks in the execution cwd, and by the report's
-/// Workspace lines.
+/// preceding the first `worker.spawned`, the marker in the worker checkout,
+/// and the report's Workspace lines. Final commands use a fresh tree.
 #[tokio::test(flavor = "multi_thread")]
 async fn workspace_bootstrap_readiness_gate_runs_before_workers() {
     if !setup() {
@@ -3068,12 +3081,12 @@ async fn workspace_bootstrap_readiness_gate_runs_before_workers() {
         }"#,
     );
 
-    // The final gate's command assertion re-proves the marker is visible in
-    // the mission execution cwd (it runs engine-side in the same cwd).
+    // The positive readiness check above and the direct read below prove
+    // bootstrap ran. The ignored marker cannot be an input to final checks.
     let contract = vec![assertion(
         "a-1",
-        "the workspace marker exists",
-        Some(&file_exists_contract(".boot-marker")),
+        "final checks use a clean committed tree",
+        Some("test -f README.md && test ! -e .boot-marker"),
     )];
     let backend = Arc::new(MockBackend::with_scripts(vec![
         worker_pass(),
@@ -4016,12 +4029,12 @@ async fn golden_data_hooks_run_in_provision_order_before_workers() {
         }"#,
     );
 
-    // The final gate's command assertion re-proves the skew marker is
-    // visible in the mission execution cwd (it runs engine-side there).
+    // Check the skew marker in the worker checkout below. It must not
+    // contaminate the final command checkout.
     let contract = vec![assertion(
         "a-1",
-        "the skew check ran",
-        Some(&file_exists_contract(".data-skew-marker")),
+        "the final tree excludes provisioned data",
+        Some("test -f README.md && test ! -e .data-skew-marker"),
     )];
     let backend = Arc::new(MockBackend::with_scripts(vec![
         worker_pass(),
@@ -4042,6 +4055,8 @@ async fn golden_data_hooks_run_in_provision_order_before_workers() {
     let paths = engine.paths().clone();
     drop(engine);
 
+    let marker = std::fs::read_to_string(root.join(".data-skew-marker")).unwrap();
+    assert!(marker.contains("checked"), "{marker}");
     let events = read_log(&paths);
     assert_eq!(
         gate_decisions(&events, "workspace data:"),
@@ -6554,23 +6569,30 @@ async fn cancelling_pty_validation_stops_writes_before_mission_unlock() {
     );
     engine.approve_plan(simple_plan(1, contract)).unwrap();
     let paths = engine.paths().clone();
+    let repo = GitRepo::open(&root).unwrap();
     let mut run = Box::pin(engine.run());
-    let pid: i32 = tokio::select! {
+    let (pid, gate): (i32, String) = tokio::select! {
         status = &mut run => panic!("mission ended before cancellation: {status:?}"),
-        pid = async {
-            for _ in 0..1000 {
-                if let Ok(text) = std::fs::read_to_string(root.join("pty.pid")) {
-                    if let Ok(pid) = text.parse() { return pid; }
+        result = timeout(Duration::from_secs(15), async {
+            loop {
+                // The PTY now writes to a fresh linked checkout. Observe it
+                // there without granting the child access to the primary.
+                for tree in repo.list_worktrees().unwrap() {
+                    if let Ok(text) = std::fs::read_to_string(Path::new(&tree).join("pty.pid")) {
+                        if let Ok(pid) = text.parse() { return (pid, tree); }
+                    }
                 }
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            panic!("PTY validation did not start");
-        } => pid,
+        }) => result.expect("PTY validation did not start"),
     };
+    assert_ne!(Path::new(&gate), root);
+    assert!(!root.join("pty.pid").exists());
     let started = std::time::Instant::now();
     // This is the same future-drop path the CLI's SIGINT branch takes.
     drop(run);
     assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(!Path::new(&gate).exists(), "cancelled PTY checkout leaked");
     assert!(paths.lock_file().exists(), "the engine still owns its lock");
     assert!(
         unsafe { libc::kill(pid, 0) } != 0,
@@ -9936,7 +9958,16 @@ async fn run_sealed_plan_reseed_scenario(disk_plan_json: Option<&str>) -> (Strin
         .await
         .expect("run must not hang")
         .unwrap();
-    assert_eq!(status, MissionStatus::Complete);
+    // The orchestrator can still re-seed from the sealed plan, but cannot
+    // complete with a falsified plan record on the mission branch.
+    assert_eq!(
+        status,
+        if disk_plan_json.is_some() {
+            MissionStatus::Blocked
+        } else {
+            MissionStatus::Complete
+        }
+    );
 
     let specs = backend.started_specs();
     let streaming: Vec<_> = specs
@@ -13864,6 +13895,13 @@ async fn feature_range_scan_refuses_worker_committed_canary() {
             _ => None,
         })
         .expect("milestone.blocked is on the log");
+    assert!(
+        blocked
+            .1
+            .contains("start a fresh mission from a clean base"),
+        "{}",
+        blocked.1
+    );
     assert_eq!(
         blocked.0,
         Some(BlockContext::engine(BlockCause::SecretScan))

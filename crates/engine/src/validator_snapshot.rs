@@ -33,8 +33,8 @@
 //! sandbox can express it the real checkout is not even in the writable
 //! set. Only the verdict (PASS/FAIL/findings) crosses back; the snapshot is
 //! discarded after the round regardless of outcome (RAII, mirroring
-//! `preflight.rs`'s `DisposableWorktree` idiom). The deliverable gates and
-//! the out-of-contract sweep keep running against the REAL checkout.
+//! `preflight.rs`'s `DisposableWorktree` idiom). Command gates use the separate clean
+//! [`GateSnapshot`] below. The path sweep examines the real checkout.
 //!
 //! The snapshot is physical separation, NOT containment (13th-pass review,
 //! P1 — ticket `validator-mandatory-containment`): the worktree sits
@@ -73,6 +73,71 @@ use crate::error::{EngineError, Result};
 use crate::git_ops::GitRepo;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+
+/// Engine-run checks judge a committed candidate. Never seed this checkout
+/// from the worker's ignored files, build output or writable home. A stage
+/// can build dependencies once for its assertions, then drops the whole tree.
+pub(crate) struct GateSnapshot {
+    source: GitRepo,
+    _workspace: tempfile::TempDir,
+    root: PathBuf,
+    home: PathBuf,
+    revision: String,
+}
+
+impl GateSnapshot {
+    pub(crate) fn create(source: &GitRepo, revision: &str) -> Result<Self> {
+        let workspace = tempfile::Builder::new().prefix("kranz-gate-").tempdir()?;
+        let directory = std::fs::canonicalize(workspace.path())?;
+        let root = directory.join("candidate");
+        let home = directory.join("home");
+        std::fs::create_dir(&home)?;
+        let source = source.with_hooks_disabled()?;
+        source.add_detached_worktree(&root, revision)?;
+        let snapshot = Self {
+            source,
+            _workspace: workspace,
+            root,
+            home,
+            revision: revision.to_owned(),
+        };
+        snapshot.verify()?;
+        Ok(snapshot)
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.root
+    }
+
+    pub(crate) fn home(&self) -> &Path {
+        &self.home
+    }
+
+    /// A discarded edit still invalidates the evidence that came from it.
+    pub(crate) fn verify(&self) -> Result<()> {
+        let repo = GitRepo::open(&self.root)?;
+        if repo.head_sha()? != self.revision
+            || repo.current_branch()? != "HEAD"
+            || !repo.is_clean()?
+            || !repo.has_normal_index_entries()?
+        {
+            return Err(EngineError::InvalidState(
+                "command changed the detached gate checkout or its index".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for GateSnapshot {
+    fn drop(&mut self) {
+        if let Err(error) = self.source.remove_worktree(&self.root) {
+            tracing::warn!(%error, "could not deregister gate worktree");
+        }
+        // TempDir owns only this run's private directory. Never prune or
+        // force-remove other (possibly live) worktree registrations.
+    }
+}
 
 /// Above this size a PLAIN byte copy of `target/` costs more in wall clock
 /// and doubled disk than the cold rebuild it exists to avoid — with no

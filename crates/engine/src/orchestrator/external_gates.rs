@@ -67,9 +67,13 @@ impl MissionEngine {
         snapshot
             .verify_candidate(self.active_repo(), &self.state.mission.id)
             .map_err(driver::invalid)?;
-        let root = self.active_root().to_path_buf();
-        let env = self.contract_command_env(Some(&authority.base))?;
-        let mut sandbox = self.gate_sandbox(&root)?;
+        let gate = crate::validator_snapshot::GateSnapshot::create(
+            self.active_repo(),
+            &snapshot.identity.head,
+        )?;
+        let root = gate.path().to_path_buf();
+        let env = self.contract_command_env(gate.home(), Some(&authority.base))?;
+        let mut sandbox = self.gate_sandbox(&gate)?;
         let environment = Digest::of(&serde_json::to_vec(&(
             std::env::consts::OS,
             std::env::consts::ARCH,
@@ -117,6 +121,7 @@ impl MissionEngine {
                     consumed_user_messages: Some(0),
                 })?;
                 sandbox.check_cleanup()?;
+                gate.verify()?;
                 snapshot
                     .verify_candidate(self.active_repo(), &self.state.mission.id)
                     .map_err(driver::invalid)?;
@@ -193,6 +198,8 @@ impl MissionEngine {
         .await;
         sandbox.cleanup()?;
         checks_result?;
+        gate.verify()?;
+        drop(gate);
         let features = if milestone.is_none() {
             authority::accepted_features(self.active_repo(), &self.state, &events)?
         } else {

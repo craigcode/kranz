@@ -525,7 +525,11 @@ async fn reviewer_independence_steered_skip_and_replayed_completion_cannot_bypas
     assert_eq!(
         resumed
             .complete_mission(
-                &validator_integrity::CheckoutFingerprint::capture(resumed.active_repo()).unwrap()
+                &validator_integrity::CheckoutFingerprint::capture_final(
+                    resumed.active_repo(),
+                    &resumed.state.mission
+                )
+                .unwrap()
             )
             .await
             .unwrap(),
@@ -677,6 +681,101 @@ async fn reviewer_independence_legacy_no_policy_skip_keeps_existing_completion_b
     );
 }
 
+#[test]
+fn final_gate_fingerprint_distinguishes_ambient_work_from_mission_drift() {
+    use validator_integrity::CheckoutFingerprint;
+    let Some((_dir, _mock, engine)) = engine(MissionConfig::default(), vec![]) else {
+        return;
+    };
+    let repo = engine.active_repo();
+    let mission = &engine.state.mission;
+    let capture = || CheckoutFingerprint::capture_final(repo, mission).unwrap();
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .current_dir(repo.root())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+    };
+    let before = capture();
+    let strict = CheckoutFingerprint::capture(repo).unwrap();
+    git(&["branch", "kranz/mission-another-draft"]);
+    git(&["tag", "unrelated-fixture"]);
+    git(&["config", "branch.another.remote", "origin"]);
+    git(&["config", "user.name", "Fixture Operator"]);
+    assert_eq!(before, capture());
+    assert!(strict
+        .drift(&CheckoutFingerprint::capture(repo).unwrap())
+        .is_some());
+
+    git(&["config", "core.autocrlf", "false"]);
+    assert_ne!(before.git_config, capture().git_config);
+    let before_tag = capture();
+    git(&["tag", &format!("kranz/{}/ms-1", mission.id)]);
+    let before_switch = capture();
+    assert_ne!(before_tag.git_refs, before_switch.git_refs);
+    git(&["switch", "--detach"]);
+    assert_ne!(before_switch.git_refs, capture().git_refs);
+    let before_move = capture();
+    git(&["branch", "-f", &mission.mission_branch, "HEAD^"]);
+    assert_ne!(before_move.git_refs, capture().git_refs);
+}
+
+#[tokio::test]
+async fn final_gate_refuses_modified_approved_and_revised_records() {
+    for revision in [false, true] {
+        let Some((_dir, _mock, mut engine)) = engine(MissionConfig::default(), vec![]) else {
+            return;
+        };
+        if revision {
+            let mut revised = plan();
+            revised.milestones[0].features[0].spec = "approved correction".into();
+            revised.reviewer_independence = engine.state.mission.reviewer_independence;
+            engine
+                .emit(EventKind::PlanRevisionProposed {
+                    revision: 1,
+                    plan: revised,
+                    instructions: "update pending work".into(),
+                })
+                .unwrap();
+            engine.approve_pending_revision(1).unwrap();
+        }
+        deliver_feature(&mut engine, BackendKind::Codex, "gpt-5");
+        engine
+            .emit(EventKind::MilestoneCompleted {
+                milestone_id: "ms-1".into(),
+                tag: None,
+                tag_commit: None,
+                retagged_from: None,
+                stale_tag: None,
+            })
+            .unwrap();
+
+        let path = if revision {
+            engine.paths.plan_file()
+        } else {
+            engine.paths.plan_md_file()
+        };
+        let mut original = std::fs::read(&path).unwrap();
+        original.extend_from_slice(b" \n");
+        std::fs::write(&path, original).unwrap();
+        engine
+            .active_repo()
+            .commit_paths(&[&path], "changed plan record")
+            .unwrap();
+        assert_eq!(
+            engine.final_gate().await.unwrap(),
+            Some(MissionStatus::Blocked)
+        );
+        let events = EventLog::read_events(&engine.paths.events_file()).unwrap();
+        assert!(events.iter().any(|e| matches!(&e.kind,
+            EventKind::MilestoneBlocked { reason, .. } if reason.contains("committed plan records differ")
+        )));
+        assert!(crate::merge::validated_tip(&events).is_none());
+    }
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn default_policy_blocks_final_command_mutation() {
@@ -721,7 +820,8 @@ async fn default_policy_blocks_final_command_mutation() {
         );
         assert_eq!(
             std::fs::read_to_string(engine.paths.repo_root.join("delivered.txt")).unwrap(),
-            "changed by final gate\n"
+            "a real deliverable\n",
+            "command edits must be confined to disposable checkouts"
         );
         let events = EventLog::read_events(&engine.paths.events_file()).unwrap();
         assert!(crate::merge::validated_tip(&events).is_none());
@@ -763,7 +863,8 @@ async fn reviewer_independence_final_command_mutation_retires_review_across_resu
         );
         assert_eq!(
             std::fs::read_to_string(engine.paths.repo_root.join("delivered.txt")).unwrap(),
-            "changed by final gate\n"
+            "a real deliverable\n",
+            "command edits must be confined to disposable checkouts"
         );
         assert!(completion_result(&engine)
             .unwrap_err()
@@ -837,12 +938,16 @@ async fn reviewer_independence_pending_only_revision_preserves_completed_prefix_
     engine.validation_round(0).await.unwrap();
     approved.reviewer_independence = engine.state.mission.reviewer_independence;
     approved.milestones[1].features[0].spec = "revised pending specification".into();
+    // Exercise an actual approved revision: the log, plan records and
+    // approval digest must advance together before the mission resumes.
     engine
-        .emit(EventKind::PlanRevised {
+        .emit(EventKind::PlanRevisionProposed {
             revision: 1,
             plan: approved.clone(),
+            instructions: "revise pending work only".into(),
         })
         .unwrap();
+    engine.approve_pending_revision(1).unwrap();
     let events = EventLog::read_events(&engine.paths.events_file()).unwrap();
     check_completion(&engine.state, &events, Some("ms-1")).unwrap();
     engine

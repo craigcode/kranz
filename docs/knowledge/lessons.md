@@ -2,10 +2,13 @@
 title: Lessons — curated index
 owner: mixed
 freshness: check-on-touch
-last_verified: 2026-12-13
+last_verified: 2026-12-14
 verified_against:
   - .kranz/lessons/index.md
   - crates/engine/src/lessons.rs
+  - crates/engine/src/judgement.rs
+  - crates/engine/src/orchestrator/finalization.rs
+  - crates/engine/src/event_log.rs
   - crates/engine/src/lesson_checks.rs
   - AGENTS.md
   - docs/knowledge/decisions/inviolable-invariants.md
@@ -150,6 +153,19 @@ absorb it. Per the [scoping decision](../scoping/repo-knowledge-store.md)
 - Injected into planning via the engine's lessons channel, with its own byte
   budget, separate from the shipped ranked knowledge-vault block.
 
+## How planning verifies a lesson
+
+After the report commit, the engine records the SHA-256 digest of the
+prepared lesson in the local sealed event log alongside the validated
+commit and mission completion. Planning checks that the introducing
+commit matches that record and the file is still clean. It verifies and
+renders the same text, normalizing CRLF to LF. Index entries supply the
+order only. A missing or unreadable file contributes no text.
+
+Legacy lessons, edited files and lessons without a verifiable local
+receipt stay available for manual review. Planning omits them. A fresh
+clone with just the tracked files has no local receipts.
+
 ## Could a check catch it?
 
 Each captured lesson may have a companion record,
@@ -177,7 +193,7 @@ The record is a separate file, not a field inside the lesson or the index,
 so that writing or editing it can never change a lesson's bytes or its
 `index.md` line: provenance and the capped planning-injection budget stay
 exactly as before. The renderer that builds the planning-injection block
-(`render_lessons_manifest`) only ever reads `.md` names out of the index and
+(`render_verified_manifest`) only ever reads `.md` names out of the index and
 never looks at `.check` files.
 
 The orchestrator *proposes* a value at lesson capture: it ends its lesson

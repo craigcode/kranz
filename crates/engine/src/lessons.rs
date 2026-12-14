@@ -88,26 +88,6 @@ pub(crate) fn open_lessons_dir(repo_root: &Path, create: bool) -> Result<Dir> {
         .map_err(|_| unsafe_lessons_path(&repo_root.join(".kranz/lessons")))
 }
 
-/// The working-tree text of one lesson file, read through the same
-/// no-follow discipline the renderer uses, or `None` when it is absent or
-/// unreadable.
-///
-/// Exists so the provenance check ([`crate::judgement::lesson_provenance_clean`])
-/// can compare the bytes the renderer WILL read against the blob in the
-/// commit it verified. Provenance answers "which commit added this path";
-/// only this comparison answers "are these the bytes that commit carried"
-/// (audit H7).
-pub(crate) fn read_lesson_from_worktree(repo_root: &Path, filename: &str) -> Option<String> {
-    if filename.is_empty()
-        || filename.contains(['/', '\\'])
-        || Path::new(filename).components().count() != 1
-    {
-        return None;
-    }
-    let lessons = open_lessons_dir(repo_root, false).ok()?;
-    read_existing_regular(&lessons, filename).ok().flatten()
-}
-
 pub(crate) fn ensure_absent_or_regular(dir: &Dir, name: &str) -> Result<()> {
     match dir.symlink_metadata(name) {
         Ok(metadata) if metadata.file_type().is_file() => Ok(()),
@@ -190,35 +170,28 @@ fn unsafe_lessons_path(path: &Path) -> EngineError {
 /// lessons, plus the full body of the newest [`MAX_FULL_BODIES`] of them.
 /// `None` when no provenance-clean lesson survives.
 ///
-/// `is_provenance_clean` is called with each lesson's filename (`<id>.md`);
-/// the caller supplies the git-history check (was this file added by a
-/// `[kranz] mission report` commit for that mission?) so this module stays
-/// filesystem-only and unit-testable. That filter is what stops a
-/// worker-dropped or otherwise arbitrary file in `.kranz/lessons/` from
-/// injecting text into a future planner. Bodies are recency-selected (a
-/// mission has no touch_set at planning time to rank relevance against).
+/// The public filename filter remains available for display callers.
+/// Planning requires a verifier that also checks the body.
 pub fn render_lessons_manifest(
     repo_root: &Path,
     is_provenance_clean: &dyn Fn(&str) -> bool,
 ) -> Option<String> {
+    render_verified_manifest(repo_root, &|name, _| is_provenance_clean(name))
+}
+
+pub(crate) fn render_verified_manifest(
+    repo_root: &Path,
+    verify: &dyn Fn(&str, &str) -> bool,
+) -> Option<String> {
     let lessons = open_lessons_dir(repo_root, false).ok()?;
-    render_lessons_manifest_in_dir(&lessons, is_provenance_clean)
+    render_lessons_manifest_in_dir(&lessons, verify)
 }
 
 fn render_lessons_manifest_in_dir(
     lessons: &Dir,
-    is_provenance_clean: &dyn Fn(&str) -> bool,
+    verify: &dyn Fn(&str, &str) -> bool,
 ) -> Option<String> {
     let manifest = read_existing_regular(lessons, "index.md").ok()??;
-
-    let lines: Vec<&str> = manifest
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .collect();
-    if lines.is_empty() {
-        return None;
-    }
 
     struct Entry {
         filename: String,
@@ -231,29 +204,31 @@ fn render_lessons_manifest_in_dir(
     // is read for the newest few (recency-selected, since a mission has no
     // touch_set at planning time to rank relevance against).
     let mut entries: Vec<Entry> = Vec::new();
-    for line in lines.iter().rev() {
+    let mut seen = std::collections::HashSet::new();
+    for line in manifest.lines().rev().map(str::trim) {
         if entries.len() >= MAX_INDEX_ENTRIES {
             break;
         }
-        let Some((filename, summary)) = parse_manifest_line(line) else {
+        let Some((filename, _)) = parse_manifest_line(line) else {
             continue;
         };
-        if !is_provenance_clean(&filename) {
+        if !seen.insert(filename.clone()) {
             continue;
         }
-        let file_text = read_existing_regular(lessons, &filename).ok().flatten();
-        // Prefer the actual (provenance-checked) file's first line over the
-        // manifest summary, which a worker could have rewritten.
-        let first_line = file_text
-            .as_deref()
-            .and_then(first_nonempty_line)
-            .map(str::to_string)
-            .unwrap_or(summary);
-        let body = if entries.len() < MAX_FULL_BODIES {
-            file_text
-        } else {
-            None
+        // Never substitute an index summary for absent or unreadable text.
+        // Canonical LF matches prepared lessons across autocrlf checkouts.
+        let Ok(Some(text)) = read_existing_regular(lessons, &filename) else {
+            continue;
         };
+        let text = text.replace("\r\n", "\n");
+        let Some(first_line) = first_nonempty_line(&text) else {
+            continue;
+        };
+        if !verify(&filename, &text) {
+            continue;
+        }
+        let first_line = first_line.to_owned();
+        let body = (entries.len() < MAX_FULL_BODIES).then_some(text);
         entries.push(Entry {
             filename,
             first_line,
@@ -423,10 +398,7 @@ mod tests {
         symlink(&outside, lessons_dir.join("linked.md")).unwrap();
         std::fs::write(lessons_dir.join("index.md"), "- linked.md · fallback\n").unwrap();
 
-        let rendered =
-            render_lessons_manifest(dir.path(), &|_: &str| true).expect("summary remains safe");
-        assert!(rendered.contains("fallback"), "{rendered}");
-        assert!(!rendered.contains("LOCAL SECRET"), "{rendered}");
+        assert!(render_lessons_manifest(dir.path(), &|_| true).is_none());
     }
 
     #[cfg(unix)]
@@ -577,7 +549,7 @@ mod tests {
         std::fs::write(outside.path().join("evil.md"), "LOCAL SECRET\n").unwrap();
         symlink(outside.path(), &lessons_path).unwrap();
 
-        let rendered = render_lessons_manifest_in_dir(&lessons, &|_: &str| true).unwrap();
+        let rendered = render_lessons_manifest_in_dir(&lessons, &|_, _| true).unwrap();
 
         assert!(rendered.contains("SAFE LESSON"), "{rendered}");
         assert!(!rendered.contains("LOCAL SECRET"), "{rendered}");
@@ -684,6 +656,30 @@ mod tests {
         // When the predicate rejects everything, nothing is injected (not even
         // a bare header).
         assert!(render_lessons_manifest(dir.path(), &|_: &str| false).is_none());
+    }
+
+    #[test]
+    fn lesson_render_uses_only_the_verified_buffer_and_never_index_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write_lesson(root, "m-valid", "Approved", "Approved body");
+        let lessons = root.join(".kranz/lessons");
+        std::fs::write(
+            lessons.join("index.md"),
+            "- m-missing.md · fallback\n- m-valid.md · stale\n- m-valid.md · duplicate\n",
+        )
+        .unwrap();
+        let rendered = render_verified_manifest(root, &|name, text| {
+            assert_eq!(name, "m-valid.md");
+            assert_eq!(text, "Approved\nApproved body\n");
+            std::fs::write(lessons.join(name), "Later edit").unwrap();
+            true
+        })
+        .unwrap();
+        assert!(rendered.contains("Approved body"));
+        for absent in ["Later edit", "fallback", "stale", "duplicate"] {
+            assert!(!rendered.contains(absent));
+        }
     }
 
     #[test]

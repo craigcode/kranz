@@ -2,12 +2,13 @@
 title: Skill capture stays outside the harness
 owner: operator
 freshness: check-on-touch
-last_verified: 2026-12-13
+last_verified: 2026-12-14
 verified_against:
   - docs/knowledge/decisions/positioning-governance-evidence-layer.md
   - docs/roadmap.md
   - crates/engine/src/knowledge.rs
   - crates/engine/src/lessons.rs
+  - crates/engine/src/judgement.rs
   - .kranz/tickets/m5-skill-capture-positioning-decision.md
   - .kranz/tickets/training-corpus-export.md
 ---
@@ -111,12 +112,10 @@ directory — the human copies or a separate approved install step does.
 ## What this does not change
 
 - Lessons, knowledge injection, packs, Flight Rules, and corpus export
-  stay. They are evidence and governance, not skill capture. Being evidence is
-  a claim kranz has to hold up: a lesson's provenance check now compares the
-  working-tree bytes (`lessons::read_lesson_from_worktree`) against the blob in
-  the commit it verified, so a lesson whose content was overwritten after the
-  engine committed it is dropped rather than injected (the 2026-09-01
-  adversarial audit, H14).
+  remain part of evidence and governance. The planner checks a lesson's
+  text and introducing commit against the originating mission's locally
+  authenticated completion log. [Lesson verification](../lessons.md#how-planning-verifies-a-lesson)
+  describes what happens to older entries and edited files.
 - Dispatch adapters (`AgentBackend`) stay. They translate; they do not
   author prompt libraries.
 - Consumer CLIs may keep their own skills. Kranz does not manage them.

@@ -559,9 +559,8 @@ async fn checkout_mode_runs_worker_in_primary_root() {
 /// Workspace bootstrap + readiness gate (D-C) in worktree mode: the gate's
 /// commands run in the mission INTEGRATION WORKTREE — the execution cwd
 /// workers get — never in the primary checkout. The primary stays
-/// byte-untouched, and the mission completes only because the marker landed
-/// in the worktree (the final gate's command assertion re-checks it there,
-/// engine-side, in the same cwd).
+/// byte-untouched. Readiness requires the bootstrap marker in the worker
+/// tree, while the final gate must start without it.
 #[tokio::test(flavor = "multi_thread")]
 async fn workspace_gate_runs_bootstrap_in_the_integration_worktree() {
     let Some((_dir, root)) = mission_init_repo() else {
@@ -589,9 +588,9 @@ async fn workspace_gate_runs_bootstrap_in_the_integration_worktree() {
     let mut plan = one_feature_plan();
     plan.validation_contract = vec![Assertion {
         id: "a-1".into(),
-        statement: "the workspace marker exists".into(),
+        statement: "the isolated final tree excludes the bootstrap marker".into(),
         check: AssertionCheck::Command,
-        command: Some(file_exists_contract(".boot-marker")),
+        command: Some("test -f .kranz/workspace.json && test ! -e .boot-marker".into()),
         milestone: None,
         negative_control: None,
         timeout_secs: None,
@@ -612,12 +611,16 @@ async fn workspace_gate_runs_bootstrap_in_the_integration_worktree() {
         .await
         .expect("run must not hang")
         .unwrap();
-    assert_eq!(
-        status,
-        MissionStatus::Complete,
-        "completion PROVES bootstrap ran in the worktree: the final gate's \
-         the readiness check ran in the same execution cwd"
-    );
+    assert_eq!(status, MissionStatus::Complete);
+    let events = EventLog::read_events(&engine.paths().events_file()).unwrap();
+    let ready = events.iter().position(|event| matches!(&event.kind,
+        EventKind::OrchestratorDecision { summary, .. } if summary == "workspace readiness: 1/1 checks ok"
+    )).expect("the readiness command found the bootstrap marker");
+    let worker = events
+        .iter()
+        .position(|event| matches!(event.kind, EventKind::WorkerSpawned { .. }))
+        .unwrap();
+    assert!(ready < worker);
 
     // The marker never touched the primary checkout (the worktree holding it
     // is torn down at completion), and the primary never left main.
