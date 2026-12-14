@@ -38,16 +38,10 @@ repo, run it and hand me a branch."
 
 ### B. Persistent host — `kranz serve` on rented compute
 
-A long-lived `kranz serve` on Railway / Fly / a VPS, with a volume for `.kranz`
-so mission state (`events.jsonl`, `state.json`) survives restarts. Drive the
-full M2.5 lifecycle — create / plan / approve / start — from the browser (or
-Slack, §D) against a remote URL, with no local Kranz install. See
-[docs/handoff.md](handoff.md) for the local shape of that lifecycle and
-[docs/slack-management.md](slack-management.md) for the Slack surface.
-
-Platform fit (roadmap M6): Railway / Fly / VPS are the right shape. RunPod CPU
-pods only (the workload is API-bound, no GPU). AWS Lambda is a non-fit — these
-are hours-long stateful processes, not 15-minute stateless invocations.
+Use a host with private SSH access and persistent storage for the repository
+and `.kranz`. Connect the browser over a loopback tunnel (§4). A public
+HTTPS application URL is unsupported. Slack Socket Mode uses outbound
+connections and needs no public endpoint.
 
 ---
 
@@ -69,7 +63,7 @@ into the image** (see the TODO block in the [`Dockerfile`](../Dockerfile)).
 The `claude` CLI, Linux bubblewrap, and the mission's target toolchain (cargo /
 node / go / …) are **not** in the base image — they are deployment-specific
 layers. The checked-in image can host the API, but it cannot execute a normal
-Claude mission safely by itself. The Railway proof image must add the agent
+Claude mission safely by itself. The host image must add the agent
 CLI, the selected repository's toolchain, and the containment primitive, then
 prove that exact image digest before it is treated as a mission runner.
 
@@ -129,58 +123,35 @@ the deploy key or GitHub App to `kranz/*` at the provider as well.
 
 ---
 
-## 4. Persistent-host sketch (Railway first)
+## 4. Persistent host over SSH
 
-Goal: a browser-driven `kranz serve` on rented compute. Concretely:
-
-1. **Build & push a derived image** (see [`Dockerfile`](../Dockerfile)) with
-   the `claude` CLI, bubblewrap, and the target repository's toolchain. Pin the
-   resulting digest in the deployment receipt.
-2. **Attach a persistent volume at `/work`** and clone or restore the target
-   repository there. The Git checkout and `.kranz` runtime state must both
-   survive restarts; an empty volume is not a runnable host.
-3. **Run the server on the platform-assigned port**, optionally with Slack.
-   The generic fixed-port Docker equivalent is:
+1. On the remote host, install Kranz, the selected agent, the project toolchain
+   and the platform sandbox tools. Use a dedicated account and persistent
+   checkout. Keep credentials outside the repository.
+2. From that checkout, supply separate mutation and read tokens using the
+   host's secret store. Start the service on the remote loopback interface.
+   Add `--slack` only for a configured instance with its own Slack app.
 
    ```sh
-   docker run \
-     -e ANTHROPIC_API_KEY \
-     -e KRANZ_TOKEN -e KRANZ_READ_TOKEN \
-     -e KRANZ_SLACK_BOT_TOKEN -e KRANZ_SLACK_APP_TOKEN -e KRANZ_SLACK_CHANNEL \
-     -e KRANZ_SLACK_INSTANCE=cloud \
-     -v kranz-data:/work \
-     kranz-image \
-     serve --host 0.0.0.0 --insecure-lan --port 4560 --read-auth --slack
+   kranz serve --host 127.0.0.1 --port 4560 --read-auth
    ```
 
-   On Railway, configure the equivalent start command with `--port "$PORT"`
-   through the platform's shell/command configuration. `KRANZ_TOKEN` and
-   `KRANZ_READ_TOKEN` are read directly by Kranz, avoiding secret values in
-   the command line.
+3. From your workstation, open a local forward to the same port. Replace
+   `operator@host` with the SSH destination you have verified.
 
-   A `--slack` cloud host is a full Kranz instance on the Slack side: give it
-   **its own cloned Slack app** (its own tokens, its own slash-command name)
-   and a `KRANZ_SLACK_INSTANCE` label — one app per instance is the supported
-   topology, because Socket Mode load-balances inbound envelopes across a
-   single app's connections. The ephemeral shape (§1.A) is exempt: it runs no
-   bridge, so it is outbound-only and posting into a shared channel with a
-   run-id tag is safe. The simplest consolidated topology is to make the cloud
-   host the **only** Slack-connected instance. Details:
-   [docs/slack-management.md](slack-management.md) "Running multiple
-   instances".
+   ```sh
+   ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:4560:127.0.0.1:4560 operator@host
+   ```
 
-4. **Use the platform's TLS router.** `kranz serve` supports non-loopback
-   binding only with the explicit `--insecure-lan` acknowledgment. It still
-   has no TLS, so Railway's HTTPS router must be the only public path to the
-   container port. Do not expose the container port through a second raw TCP
-   endpoint.
-5. **Keep read and mutation authority separate.** Every `POST /api/…` must
-   carry `KRANZ_TOKEN` through `x-kranz-token`. Gated GETs and the WS upgrade
-   accept either authority, but browser/observer clients should receive only
-   `KRANZ_READ_TOKEN` (header or WS `?token=`). `/api/health` remains
-   unauthenticated for platform liveness checks. Off-loopback binding already
-   arms the read gate; `--read-auth` makes the intended posture explicit and
-   preserves it if the deployment is later moved behind a loopback proxy.
+4. Open `http://127.0.0.1:4560` on the workstation. Check `/api/health`,
+   then confirm a gated read fails without a token before using the dashboard.
+   Give observers only the read token and keep the mutation token with the
+   operator. Close the tunnel when finished.
+
+The server checks the Host header and browser Origin on HTTP and WebSocket
+requests. Public reverse-proxy hostnames and HTTPS origins do not fit these
+checks. Keep the checks and the browser headers intact. A platform with
+only a public router cannot host this browser setup.
 
 For the Slack control surface (thread-centric approve / steer, `/kranz`
 commands), an always-on `serve --slack` is the host — see
@@ -198,11 +169,9 @@ Transcripts are source code. Treat the whole surface as sensitive.
   either token, but mutations accept only `KRANZ_TOKEN`. Give dashboards and
   observing agents `KRANZ_READ_TOKEN`; reserve mutation authority for the
   operator. `/api/health` stays unauthenticated for liveness checks.
-- **Never expose the raw server.** `kranz serve` has no TLS. It must sit
-  **behind a reverse proxy that enforces TLS**. Use `--insecure-lan` only to
-  acknowledge the platform-internal non-loopback bind, not as permission to
-  publish a raw TCP port. A leaked dashboard URL without a token must reveal
-  nothing and mutate nothing (aside from `/api/health`) — that is the M6 bar.
+- **Keep the service private.** Kranz has no built-in TLS. Keep its port
+  off the public network and use the encrypted SSH tunnel above. The
+  `--insecure-lan` switch does not add transport encryption.
 - **Scope the push credential.** The deploy key / GitHub App must be able to
   push `kranz/*` and nothing else — no `main`, no force, no merges. The
   in-code guard in `push_mission_branch` backs this up but is not a substitute

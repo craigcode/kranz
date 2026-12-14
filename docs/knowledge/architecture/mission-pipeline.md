@@ -2,7 +2,7 @@
 title: Mission pipeline & event-sourced core
 owner: agent
 freshness: check-on-touch
-last_verified: 2026-12-13
+last_verified: 2026-12-14
 verified_against:
   - crates/engine/src/git_ops.rs
   - crates/engine/src/contract_standard_gates.rs
@@ -56,6 +56,13 @@ verified_against:
   - crates/engine/src/build_output.rs
   - crates/engine/src/config.rs
 ---
+
+Rechecked 2026-12-14 (UTC) against the orchestration and validation changes.
+Command checks use a clean candidate checkout and private home per stage.
+The approved and revised plan records carry digest checks. Final review
+tracks mission refs and execution-sensitive Git configuration while allowing
+unrelated work. Only lessons with local authenticated completion evidence
+can enter later planning prompts.
 
 Rechecked 2026-12-13 (UTC). The host reuses the ticket consent check
 inside its bounded blocking worker. Standards waiver approval validates the

@@ -29,23 +29,18 @@ Complete `docs/public-readiness.md`. In particular:
   and
 - no release tag already exists for the chosen version.
 
-The normal release checks require the existing secret scanner and committed
-domain policy. An additional confidentiality word list is optional; the owner
-selected no additional list through v0.5.0. No new secret is needed for that
-choice.
+Release verification requires the existing secret scanner, the committed
+domain policy and the operator's reviewed confidentiality list. Supply one
+case-sensitive UTF-8 literal per line in a private file outside the checkout
+(`KRANZ_PUBLIC_AUDIT_MARKERS_FILE`) or through `KRANZ_PUBLIC_AUDIT_MARKERS`.
+Blank lines and `#` comments are ignored. Configure the repository Actions
+secret `KRANZ_PUBLIC_AUDIT_MARKERS` with the same reviewed terms. The verify
+job runs before the protected publishing environment and needs access to
+the list there. Missing, empty or unreadable input blocks the release.
 
-If additional confidential names or phrases must be blocked, supply one
-case-sensitive UTF-8 literal per line
-in a file outside the checkout (`KRANZ_PUBLIC_AUDIT_MARKERS_FILE`), or through
-`KRANZ_PUBLIC_AUDIT_MARKERS`. Blank lines and `#` comments are ignored. Set
-`KRANZ_REQUIRE_OPERATOR_MARKERS=1` for both candidate audits; missing, empty or
-unreadable input fails. These checks print counts rather than vocabulary or
-matched content. The history check examines every reachable object, including
-deleted blobs, commit messages and identity headers, and refuses shallow history.
-Configure the repository Actions secret `KRANZ_PUBLIC_AUDIT_MARKERS` with the
-same reviewed vocabulary. When configured, the release workflow requires it to
-be nonempty and pass both audits. When absent, it explicitly skips only this
-additional scan. Gitleaks and the committed domain policy remain mandatory.
+The operator audit prints counts without disclosing vocabulary or matched
+content. History checks include deleted blobs, commit messages and identity
+headers, and refuse shallow history. Gitleaks remains mandatory.
 The domain policy has reviewed, path-specific exceptions; its private seed file
 is not interchangeable with a blanket confidentiality word list.
 
@@ -94,11 +89,9 @@ scripts/audit-public-tree.sh
 scripts/audit-public-history.sh
 ```
 
-If the owner adds a confidentiality word list, point
-`KRANZ_PUBLIC_AUDIT_MARKERS_FILE` at that reviewed file outside the checkout
-and set `KRANZ_REQUIRE_OPERATOR_MARKERS=1` for both audit commands. Routine
-public CI and the release workflow scan full history with Gitleaks regardless
-of whether an additional word list is configured.
+Run both candidate audits with `KRANZ_REQUIRE_OPERATOR_MARKERS=1` and the
+private input above. Without those settings a local run checks only the
+public rules and cannot establish release readiness.
 
 Run the full dashboard gate from `apps/dashboard` and the locked Tauri check
 from `apps/dashboard/src-tauri`, as described in `AGENTS.md`. The release pull

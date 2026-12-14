@@ -47,12 +47,9 @@ production distribution.
 - `scripts/audit-public-tree.sh` passes on the exact proposed public commit.
 - `scripts/audit-public-history.sh` passes with every branch, tag, and GitHub
   pull-request ref fetched.
-- The existing secret scan and committed domain-policy check pass. An
-  additional confidentiality word list is optional; the owner selected no
-  additional list through v0.5.0. If one is
-  configured, both audits must pass with
-  `KRANZ_REQUIRE_OPERATOR_MARKERS=1` and the matching reviewed
-  `KRANZ_PUBLIC_AUDIT_MARKERS` Actions secret.
+- The existing secret scan and committed domain-policy check pass. Both
+  candidate audits also pass with `KRANZ_REQUIRE_OPERATOR_MARKERS=1` and
+  the reviewed operator vocabulary.
 - Mission records, tickets, fixtures, and review documents have received a
   human confidentiality/licensing review; automated secret scans do not detect
   external-party identifiers, private prompts, or proprietary prose reliably.
@@ -139,10 +136,9 @@ silently become the supported distribution.
 - The repository Actions variable `KRANZ_PUBLIC_RELEASE_ENABLED` is `true`
   following that setup. Verify the protected release environment before every
   new release; do not remove its owner-review requirement.
-- If additional confidentiality terms are configured, the masked repository
-  secret `KRANZ_PUBLIC_AUDIT_MARKERS` contains the same newline-delimited terms
-  used locally. A configured but empty/invalid list fails closed. Without that
-  optional secret, releases still require the existing secret and domain checks.
+- The repository Actions secret `KRANZ_PUBLIC_AUDIT_MARKERS` contains the
+  same newline-delimited terms used locally. Release verification requires
+  a nonempty reviewed list for both source and history.
 - Private vulnerability reporting, Dependabot alerts/security updates, secret
   scanning, push protection, and code scanning are enabled where the current
   visibility/plan permits them.

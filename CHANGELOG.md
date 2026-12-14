@@ -9,6 +9,21 @@ Notable user-visible changes are documented here. This project follows
 
 ### Upgrade notes
 
+- Move `hooks.*` from the project's `.kranz/config.json` to the operator's
+  global config before upgrading. The engine rejects project hook settings.
+- Review session limits before switching backends. Explicit turn and budget
+  caps require Claude. The dashboard keeps operator-only settings out of
+  runtime patches. See [config composition](docs/config-composition.md).
+- After an interrupted draft, retry `kranz draft <slug>` only after the
+  original planner has stopped. The engine verifies ownership, planning
+  state and queue activity before reusing the ticket.
+- Contract checks now start from committed files in an isolated checkout.
+  Include setup in the approved checks if they need generated dependencies.
+  Previously captured lessons without a local sealed receipt stay on disk
+  and are omitted from automatic planning context.
+- Use [loopback forwarding](docs/deploy.md) for remote browser access.
+  A public HTTPS router cannot satisfy the dashboard's origin checks.
+
 - Rust clients now use `kranz_engine::timestamp::Timestamp` for event, mission,
   worker and workspace timestamps. Update callers that construct or match
   `chrono::DateTime<Utc>` fields. Existing event logs, signatures and JSON
@@ -17,6 +32,17 @@ Notable user-visible changes are documented here. This project follows
   the license change and token file options.
 
 ### Changes
+
+- The macOS CLI and desktop host restart with an anonymous environment
+  handoff before starting agents. Linux and macOS narrow local file and
+  socket access. Windows checks toolchain paths and protects launch plans.
+- Final review checks the approved plan records and relevant Git state.
+  Unrelated branch, tag and preference changes can proceed during checks.
+- Session and gate containers retain cleanup records across interruptions.
+  Hook status traffic has its own worker limit. Slack renders grant targets
+  literally and avoids offering a second approval on committed plans.
+- Workflow checks refuse multiline quoted YAML. Both trusted PR checks
+  use the default branch policy and domain lint covers intermediate commits.
 
 - Windows sandbox preparation and session grants limited to one directory now leave existing children untouched. Recursive sandbox permissions still cover the intended trees.
 - Sequential features now check every worker commit, including its message, before judgement. Deleting a flagged line in a later commit leaves the original finding for operator review.
