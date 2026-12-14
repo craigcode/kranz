@@ -223,7 +223,8 @@ jobs:
             appcontainer_windows::tests::local_acl_writes_preserve_inheritance_and_leave_existing_children_untouched \
             appcontainer_windows::tests::boundary_cleanup_prefers_intact_inheritance_over_new_explicit_duplicates \
             appcontainer_windows::tests::boundary_baseline_survives_a_late_joiner_and_preserves_explicit_rules \
-            appcontainer_windows::tests::boundary_marker_without_shared_baseline_fails_closed \
+            appcontainer_windows::tests::boundary_marker_without_shared_baseline_preserves_verified_seal \
+            appcontainer_windows::tests::toolchain_discovery_skips_redirected_files_and_directories \
             appcontainer_windows::tests::sealed_acl_boundaries_survive_either_lease_order_and_restore_inheritance \
             appcontainer_windows::tests::boundary_inheritance_cleanup_follows_retained_object_after_rename \
             appcontainer_windows::tests::suspended_child_is_reaped_when_setup_exits_before_job_assignment \
