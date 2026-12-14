@@ -2,10 +2,13 @@
 title: Child containment (children are hostile by default)
 owner: human
 freshness: check-on-touch
-last_verified: 2026-12-13
+last_verified: 2026-12-14
 verified_against:
   - AGENTS.md
   - crates/engine/src/agent_env.rs
+  - crates/engine/src/launch_env.rs
+  - crates/engine/src/process_tree.rs
+  - crates/engine/src/orchestrator/finalization.rs
   - crates/engine/src/command_exec.rs
   - crates/engine/src/contract_shell.rs
   - crates/engine/src/workspace_gate.rs
@@ -16,6 +19,93 @@ verified_against:
   - crates/engine/src/validator_snapshot.rs
   - docs/acp-containment.md
 ---
+
+# Child containment
+
+Treat every child that sees untrusted content as hostile. Start it with
+`env_clear` (`agent_env.rs`). Pass operator environment credentials only
+through `contractEnvPassthrough` for contract commands and the workspace
+contract's `secrets` for bootstrap and data hooks. Treat access to files,
+sockets and other processes as separate decisions. A selected authentication
+file or a mounted directory can still expose secrets. Keep sensitive files
+and service sockets out of granted roots.
+
+## Native process boundaries
+
+The macOS CLI and desktop replace their process image before starting
+work. A private anonymous socket restores the operator environment after
+exec, keeping values out of the replacement host's initial environment.
+This cannot protect the original launch window, arguments, unrelated
+same-user processes or third-party hosts embedding the engine. Seatbelt
+masks standard credential locations and Kranz authority filenames across
+checkouts. Other readable files may still hold secrets.
+
+Linux bubblewrap starts with a private root and private temporary
+directories. It imports selected system paths and tools, mission inputs,
+required Git data, selected caches and granted paths. A pathname socket
+inside an imported path may be reachable. The `fs` tier retains IP access
+and on Linux shares the host's abstract socket namespace. Use an appropriate
+network boundary where isolation is required.
+
+On macOS and Linux, native session and gate cleanup stops remaining
+process-group members. A detached process that loses its parent links can
+survive. See [ACP containment](../../acp-containment.md#scope-of-native-process-containment)
+for differences between native and supervised container execution.
+
+## Credentials and authority
+
+The native Claude backend and qualified ACP worker profiles honor
+enforced sandboxes. ACP profiles pin the image, startup and selected
+file credentials. The `-v2` profiles also verify and pin the admitted
+local Docker host before session mount proofs or `env_clear` container
+egress provisioning. Refuse generic ACP commands and unsupported
+backend and profile combinations. Do not widen access without proof.
+
+`serve.token` authorizes mutations, `serve.read.token` permits reads and
+`serve.grant.key` signs Sgian execution grants. All three must remain
+unreadable inside sandboxes (`authority_read_deny_paths`).
+
+## Gates and validators
+
+Run contract command checks in a fresh detached checkout of the reviewed
+commit with a private home. Prepare dependencies within the approved
+checks. Commands in a stage can share generated output, but the stage
+does not inherit the worker's ignored files or build directory. Check
+the candidate revision, index and tracked files again after execution.
+A separate checkout alone cannot contain arbitrary code.
+
+Validation rounds, final gates and merge gates execute worker-authored
+code. When `sandbox.enforce != off`, wrap commands in the resolved worker
+sandbox (`command_exec::GateSandbox` and `run_bounded_gate_command_sandboxed`).
+With enforcement off, keep the environment restrictions. Approval-time
+contract lint runs planner-authored commands before human review. It
+always runs contained at `fs` or stronger, or skips execution, and never
+receives `contractEnvPassthrough` credentials.
+
+The macOS gate-only rule `(allow signal (target same-sandbox))` in
+`gate_profile_extras` lets a wrapped gate supervise its own descendants.
+It grants no authority to signal host processes. The session profile
+does not receive that rule. The `rust-macos-wrapped-suite` CI job runs
+`cargo test --workspace` inside the wrap and checks `SKIP-UNDER-WRAP`
+markers for operations the sandbox cannot host, such as setuid `/bin/ps`
+execution and nested `sandbox_apply`.
+
+Validator sessions have separate snapshot rules (`validator_snapshot.rs`).
+A throwaway snapshot can include a warmed `target/` copy. Only the verdict
+crosses back. Require validator containment regardless of `sandbox.enforce`
+(`sandbox::resolve_validator_containment`). Only the snapshot is writable.
+Deny reads of the real source tree and writes to the shared `.git`.
+Fail closed on unsupported platforms or backends by default. Setting
+`validatorAllowUncontainedDegrade` in `.kranz/config.json` explicitly opts
+a repository into a reported per-round downgrade. This can allow a
+validator to modify, use and restore files. A changed `validator.tamper`
+fingerprint on the real checkout signals an isolation failure.
+
+## Verification history
+
+The operator-approved update on 2026-12-14 (UTC) supersedes the socket
+guidance from 2026-11-11. Earlier entries describe the behavior at the
+time of each check.
 
 Rechecked 2026-12-13 (UTC) under the human-note rule. Tests in
 `agent_env.rs` and `command_exec.rs` still check every prohibited variable
@@ -95,48 +185,3 @@ Rechecked 2026-11-11 (UTC) against the containment fixes: workspace bootstrap, r
 Rechecked 2026-11-11 (UTC) against the sandbox fixes. The Seatbelt `fs` tier keeps IP networking but denies unix-socket connections except the system resolver, syslog and sockets under the session's own writable roots, so a contained child cannot drive the Docker socket or the ssh-agent; another socket needs its directory in the operator-only `sandbox.extraWrite`. Bubblewrap pathname sockets are not yet restricted. Seatbelt profile files (`runs/kranz-sandbox-*.sb`) are write-denied to the code they confine. One exception to "`off` keeps the env-only posture" below: the approval-time contract lint runs planner-authored commands before human review, so it always runs contained (raised to `fs`) or is skipped, and receives no `contractEnvPassthrough` credentials.
 
 Workspace bootstrap, readiness and data hooks now use the resolved worker gate sandbox as well as the cleared environment. Resolution or launch failures refuse execution. Between-round resets refresh the current worker policy after runtime changes. Container `disk.prune` host commands are refused before provisioning; owned Compose teardown remains available.
-
-# Child containment
-
-Moved verbatim from AGENTS.md rule 10 on 2026-11-06. AGENTS.md keeps a short
-summary and points here.
-
-**Children are hostile by default (2026-07-28 hardening):** every
-prompt-injectable child spawns `env_clear`d (`agent_env.rs`) — never
-reintroduce ambient inheritance; the sanctioned credential channels are
-`contractEnvPassthrough` (contract commands) and the workspace contract's
-`secrets` (bootstrap/data hooks). Enforced sandboxes are honored by the native claude backend and the
-explicit qualified ACP worker profiles (docs/acp-containment.md; `-v2`
-profiles additionally verify and pin the admitted local Docker host before
-session mount proofs or `env_clear`d container-egress provisioning). ACP profiles pin
-image, startup and selected file credentials; generic ACP commands and all
-other unsupported pairs remain refused. Do not widen without proof. `serve.token` is mutation authority, `serve.read.token`
-reads only, and `serve.grant.key` signs Sgian execution grants; all three must stay unreadable inside sandboxes
-(`authority_read_deny_paths`). Engine-run gates (validation-round,
-final-gate, and merge-gate commands) also execute worker-authored code:
-they run WRAPPED in the resolved worker sandbox profile when
-`sandbox.enforce != off` (`command_exec::GateSandbox`,
-`run_bounded_gate_command_sandboxed`); `off` keeps the env-only posture
-byte-for-byte. The gate wrap's supervision policy is gate-SPECIFIC
-(ticket gate-sandbox-supervision-dogfood, `gate_profile_extras`):
-`(allow signal (target same-sandbox))` lets a wrapped gate signal its
-OWN descendant tree (never host processes) so `cargo test --workspace`
-runs green as a wrapped contract command — the session profile
-generator stays untouched, and what no sandbox can host (setuid
-`/bin/ps` exec, nested `sandbox_apply`) skips with the detectable
-`SKIP-UNDER-WRAP` marker, held green by the `rust-macos-wrapped-suite`
-CI job. Validators never see the real checkout:
-each session runs in a throwaway snapshot (`validator_snapshot.rs`,
-warmed `target/` copy included) and only its verdict crosses back — and
-the snapshot is separation, not containment, so validator sessions are
-ADDITIONALLY wrapped regardless of `sandbox.enforce`
-(`sandbox::resolve_validator_containment`): the snapshot is the sole
-writable root, the real checkout's source tree is read-denied, and the
-shared `.git` is readable but write-denied; uncontainable
-platforms/backends FAIL CLOSED by default (14th-pass reversal of the
-224fa73 loud-degrade decision — the degrade reopens the
-modify→use→restore path; `validatorAllowUncontainedDegrade` in
-`.kranz/config.json` is the explicit per-repo opt-in back to the loud
-per-round degrade). The `validator.tamper` fingerprint on the real checkout is
-the tripwire (defense-in-depth) whose drift means the isolation itself
-failed.
