@@ -368,7 +368,8 @@ pub struct ReservedDraft {
     previous: StatusFile,
     // Distinct from the short status-update lock. A reservation can outlive
     // its engine during cancellation, until rollback completes.
-    _owner: std::fs::File,
+    #[cfg_attr(not(unix), allow(dead_code))]
+    owner: std::fs::File,
 }
 
 impl ReservedDraft {
@@ -392,6 +393,15 @@ impl Drop for ReservedDraft {
     fn drop(&mut self) {
         if let Err(error) = self.rollback_if_owned() {
             tracing::error!(slug = %self.ticket.slug, %error, "failed to restore ticket after draft failure");
+        }
+        // A concurrent fork can keep this file description alive until
+        // exec. Release after rollback so an immediate retry sees the
+        // completed reservation, even if another process still has a copy.
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            // SAFETY: this reservation owns the locked descriptor.
+            unsafe { libc::flock(self.owner.as_raw_fd(), libc::LOCK_UN) };
         }
     }
 }
@@ -1271,7 +1281,7 @@ impl Ticket {
             mission_id: mission_id.to_owned(),
             goal,
             previous,
-            _owner: owner,
+            owner,
         })
     }
 
@@ -2372,6 +2382,9 @@ mod tests {
         let path = Ticket::scaffold(repo, slug, "Title", Some("Goal"), None).unwrap();
         let ticket = Ticket::load(&path).unwrap();
         let old = ticket.clone().reserve_draft(repo, "m-old").unwrap();
+        // Model the descriptor held by a forked child until exec.
+        #[cfg(unix)]
+        let _inherited = old.owner.try_clone().unwrap();
         Ticket::record_mission(repo, slug, "m-replacement").unwrap();
         drop(old);
         assert_eq!(
