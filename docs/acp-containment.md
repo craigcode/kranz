@@ -182,12 +182,16 @@ The Docker qualification below applies only to the selected ACP profiles.
 Native process sandboxes can also wrap engine gates and supported CLI
 sessions. Their guarantees differ from Docker's worker namespace.
 
-- On macOS, Seatbelt permits process execution and forks, scopes process
-  information to the same sandbox and excludes `kern.procargs` from its
-  sysctl read rule. A compiled profile does not prove that macOS subjects
-  every process query to those filters. Keep launch secrets out of ambient
-  environments and use a separate account or isolated host when unrelated
-  same-user processes hold sensitive data.
+- On macOS, Seatbelt permits process execution and forks, denies process
+  information for processes outside the same sandbox and excludes
+  `kern.procargs` from its sysctl read rule. A `KERN_PROCARGS2` query,
+  which returns another process's arguments and environment, succeeds if
+  either rule permits it, and `(deny default)` does not cover process
+  information, so the profile denies it explicitly. A test runs that query
+  from inside the profile against a live process. It covers that query
+  only, not every process interface. Keep launch secrets out of
+  ambient environments and use a separate account or isolated host when
+  unrelated same-user processes hold sensitive data.
 - The macOS CLI and desktop entry points replace their process image
   before starting application threads. A private anonymous socket carries
   the launch environment into the replacement process, which restores it
