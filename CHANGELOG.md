@@ -34,8 +34,10 @@ Notable user-visible changes are documented here. This project follows
 ### Changes
 
 - The macOS CLI and desktop host restart with an anonymous environment
-  handoff before starting agents. Linux and macOS narrow local file and
-  socket access. Windows checks toolchain paths and protects launch plans.
+  handoff before starting agents. macOS sandboxes can no longer read the
+  arguments or environment of processes outside the sandbox. Linux and
+  macOS narrow local file and socket access. Windows checks toolchain
+  paths and protects launch plans.
 - Final review checks the approved plan records and relevant Git state.
   Unrelated branch, tag and preference changes can proceed during checks.
 - Session and gate containers retain cleanup records across interruptions.

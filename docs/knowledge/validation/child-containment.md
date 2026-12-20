@@ -2,7 +2,7 @@
 title: Child containment (children are hostile by default)
 owner: human
 freshness: check-on-touch
-last_verified: 2026-12-14
+last_verified: 2026-12-20
 verified_against:
   - AGENTS.md
   - crates/engine/src/agent_env.rs
@@ -112,6 +112,14 @@ fingerprint on the real checkout signals an isolation failure.
 The operator-approved update on 2026-12-14 (UTC) supersedes the socket
 guidance from 2026-11-11. Earlier entries describe the behavior at the
 time of each check.
+
+Rechecked 2026-12-20 (UTC) by an agent under the human-note rule in
+`CONVENTIONS.md`, against `crates/engine/src/sandbox.rs` and
+`docs/acp-containment.md`. The Seatbelt profile now denies per-process
+information for processes outside the sandbox, and a test reads another
+process's arguments and environment to check it. Listing process IDs and
+other process interfaces are not restricted. The rules in this note are
+unchanged.
 
 Rechecked 2026-12-13 (UTC) under the human-note rule. Tests in
 `agent_env.rs` and `command_exec.rs` still check every prohibited variable

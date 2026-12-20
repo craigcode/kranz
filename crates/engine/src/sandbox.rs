@@ -2061,11 +2061,18 @@ fn build_profile(
     profile.push_str("(version 1)\n");
     profile.push_str("(deny default)\n");
     profile.push('\n');
-    // Executing tools does not require blanket access to process info.
-    // These filters are defense in depth. Keep secrets out of the engine's
-    // launch environment even on hosts that accept both SBPL filters.
+    // Executing tools does not require access to other processes' info.
+    // A `KERN_PROCARGS2` read (another process's argv and environment)
+    // succeeds if either the sysctl rule or the process-info rule permits
+    // it, so both must refuse. `(deny default)` does not cover
+    // process-info: without the explicit deny, the same-sandbox allow
+    // scopes nothing (verified with sandbox-exec and
+    // `sandbox_hides_other_process_environments`). The deny names
+    // `process-info-pidinfo` only: listing PIDs carries no target, and
+    // tools that walk their own process tree need it.
     profile.push_str("(allow process-exec process-fork)\n");
     profile.push_str("(allow process-info* (target same-sandbox))\n");
+    profile.push_str("(deny process-info-pidinfo (require-not (target same-sandbox)))\n");
     profile.push_str("(allow signal (target self))\n");
     profile.push_str("(allow sysctl-read (require-not (sysctl-name-prefix \"kern.procargs\")))\n");
     profile.push_str("(allow mach-lookup)\n");
@@ -3669,6 +3676,7 @@ mod tests {
         assert!(!profile.contains("(allow process*)"));
         assert!(!profile.contains("(allow sysctl-read)"));
         assert!(profile.contains("(allow process-info* (target same-sandbox))"));
+        assert!(profile.contains("(deny process-info-pidinfo (require-not (target same-sandbox)))"));
         assert!(profile.contains("(require-not (sysctl-name-prefix \"kern.procargs\"))"));
         assert!(profile.contains("(allow file-read*)"));
         assert!(profile.contains("(allow file-write* (literal \"/dev/null\"))"));
@@ -3854,6 +3862,133 @@ mod tests {
                 .unwrap();
             assert!(out.status.success(), "{action}: {out:?}");
         }
+    }
+
+    /// Holds a marker in its environment until stdin closes. Spawned by
+    /// `sandbox_hides_other_process_environments`.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "fixture process for sandbox_hides_other_process_environments"]
+    fn procargs_target_fixture() {
+        if std::env::var_os("KRANZ_PROCARGS_TARGET").is_none() {
+            return;
+        }
+        let _ = std::io::Read::read_to_end(&mut std::io::stdin(), &mut Vec::new());
+    }
+
+    /// Reads another process's argv and environment through
+    /// `KERN_PROCARGS2` and reports whether the marker was visible.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "fixture process for sandbox_hides_other_process_environments"]
+    fn procargs_reader_fixture() {
+        let (Ok(pid), Ok(marker)) = (
+            std::env::var("KRANZ_PROCARGS_PID"),
+            std::env::var("KRANZ_PROCARGS_MARKER"),
+        ) else {
+            return;
+        };
+        let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid.parse().unwrap()];
+        let mut buf = vec![0u8; 1 << 20];
+        let mut len = buf.len();
+        // SAFETY: `mib` holds three valid ints and `buf` is `len` bytes long.
+        let rc = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                3,
+                buf.as_mut_ptr().cast(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        let verdict = if rc != 0 {
+            "denied"
+        } else if buf[..len]
+            .windows(marker.len())
+            .any(|w| w == marker.as_bytes())
+        {
+            "seen"
+        } else {
+            "hidden"
+        };
+        println!("procargs: {verdict}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn sandbox_hides_other_process_environments() {
+        let _guard = SANDBOX_EXEC_TEST_LOCK.lock().unwrap();
+        if !sandbox_exec_can_apply() {
+            return;
+        }
+        let exe = std::env::current_exe().unwrap();
+        let marker = format!("kranz-procargs-{}", std::process::id());
+        let mut target = std::process::Command::new(&exe)
+            .args([
+                "--ignored",
+                "--exact",
+                "sandbox::tests::procargs_target_fixture",
+            ])
+            .env_clear()
+            .env("KRANZ_PROCARGS_TARGET", &marker)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let reader = |profile: Option<&str>| {
+            let mut command = match profile {
+                Some(profile) => {
+                    let mut command = std::process::Command::new("/usr/bin/sandbox-exec");
+                    command.args(["-p", profile]).arg(&exe);
+                    command
+                }
+                None => std::process::Command::new(&exe),
+            };
+            let out = command
+                .args([
+                    "--ignored",
+                    "--exact",
+                    "sandbox::tests::procargs_reader_fixture",
+                    "--nocapture",
+                ])
+                .env_clear()
+                .env("KRANZ_PROCARGS_PID", target.id().to_string())
+                .env("KRANZ_PROCARGS_MARKER", &marker)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            stdout
+                .lines()
+                .find_map(|line| line.strip_prefix("procargs: "))
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("no verdict: {out:?}"))
+        };
+        // Without the sandbox the marker must be readable, or the sandboxed
+        // check below would pass vacuously. Poll until the target has run.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut unsandboxed = reader(None);
+        while unsandboxed != "seen" && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            unsandboxed = reader(None);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = absolutize(dir.path());
+        let mission = root.join("repo/.kranz/missions/m-test");
+        std::fs::create_dir_all(&mission).unwrap();
+        std::fs::create_dir_all(root.join("scratch")).unwrap();
+        let profile = generate_profile(&inputs(
+            &root.join("repo"),
+            &mission,
+            &root.join("scratch"),
+            vec![],
+        ));
+        let sandboxed = reader(Some(&profile));
+        let _ = target.kill();
+        let _ = target.wait();
+        assert_eq!(unsandboxed, "seen");
+        assert_eq!(sandboxed, "denied");
     }
 
     #[cfg(target_os = "macos")]
