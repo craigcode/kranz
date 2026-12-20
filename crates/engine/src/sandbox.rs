@@ -2067,10 +2067,12 @@ fn build_profile(
     // it, so both must refuse. `(deny default)` does not cover
     // process-info: without the explicit deny, the same-sandbox allow
     // scopes nothing (verified with sandbox-exec and
-    // `sandbox_hides_other_process_environments`).
+    // `sandbox_hides_other_process_environments`). The deny names
+    // `process-info-pidinfo` only: listing PIDs carries no target, and
+    // tools that walk their own process tree need it.
     profile.push_str("(allow process-exec process-fork)\n");
     profile.push_str("(allow process-info* (target same-sandbox))\n");
-    profile.push_str("(deny process-info* (require-not (target same-sandbox)))\n");
+    profile.push_str("(deny process-info-pidinfo (require-not (target same-sandbox)))\n");
     profile.push_str("(allow signal (target self))\n");
     profile.push_str("(allow sysctl-read (require-not (sysctl-name-prefix \"kern.procargs\")))\n");
     profile.push_str("(allow mach-lookup)\n");
@@ -3674,7 +3676,7 @@ mod tests {
         assert!(!profile.contains("(allow process*)"));
         assert!(!profile.contains("(allow sysctl-read)"));
         assert!(profile.contains("(allow process-info* (target same-sandbox))"));
-        assert!(profile.contains("(deny process-info* (require-not (target same-sandbox)))"));
+        assert!(profile.contains("(deny process-info-pidinfo (require-not (target same-sandbox)))"));
         assert!(profile.contains("(require-not (sysctl-name-prefix \"kern.procargs\"))"));
         assert!(profile.contains("(allow file-read*)"));
         assert!(profile.contains("(allow file-write* (literal \"/dev/null\"))"));
