@@ -1,13 +1,20 @@
 #!/usr/bin/env python3
+import hashlib
+import importlib.util
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 SCRIPTS = Path(__file__).resolve().parent
 TERM = "operator-fixture[private]"
+sys.dont_write_bytecode = True
+SPEC = importlib.util.spec_from_file_location("audit", SCRIPTS / "audit-operator-markers.py")
+audit = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(audit)
 
 
 class OperatorMarkerAuditTests(unittest.TestCase):
@@ -80,6 +87,86 @@ class OperatorMarkerAuditTests(unittest.TestCase):
         self.git("commit", "-m", "remove fixture")
         self.assertEqual(self.audit("tree", TERM).returncode, 0)
         self.assertEqual(self.audit("history", TERM, wrapper=True).returncode, 1)
+
+    def reviewed_fixture(self):
+        # Construct the expected receipt independently of the scanner. All
+        # changes to the policy constant are confined to this test process.
+        self.addCleanup(os.chdir, Path.cwd())
+        os.chdir(self.repo)
+        (self.repo / "nested").mkdir()
+        self.track("nested/old", b"\0" + TERM.encode() + b" other")
+        commit, root, tree, blob = self.git(
+            "rev-parse", "HEAD", "HEAD^{tree}", "HEAD:nested", "HEAD:nested/old"
+        ).stdout.splitlines()
+        records = [b"object " + oid for oid in (commit, root, tree, blob)]
+        records.append(b"match %s 1 %d" % (blob, len(TERM)))
+        self.git("tag", "-a", "old", "-m", "historical fixture")
+        tag = self.git("rev-parse", "refs/tags/old").stdout.strip()
+        self.git("update-ref", "refs/remotes/pull/1/head", "HEAD")
+        records.extend([b"object " + tag, b"ref " + tag + b" refs/tags/old",
+                        b"ref " + commit + b" refs/remotes/pull/1/head"])
+        digest = hashlib.sha256(b"\n".join(sorted(records))).hexdigest()
+        self.git("rm", "nested/old")
+        self.git("commit", "-m", "remove fixture")
+        patch = mock.patch.object(audit, "REVIEWED_HISTORY", digest)
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.assertEqual(audit.scan_history([TERM.encode()]), 0)
+        return commit.decode()
+
+    def test_reviewed_history_allows_clean_descendants_but_never_the_current_tree(self):
+        commit = self.reviewed_fixture()
+        self.track("clean", b"clean")
+        self.assertEqual(audit.scan_history([TERM.encode()]), 0)
+        self.git("checkout", commit, "--", "nested/old")
+        self.assertEqual(audit.scan_tree([TERM.encode()]), 1)
+
+    def test_reviewed_blob_reintroduced_then_deleted_still_fails(self):
+        commit = self.reviewed_fixture()
+        self.git("checkout", commit, "--", "nested/old")
+        self.git("commit", "-m", "restore identical tree")
+        self.git("rm", "nested/old")
+        self.git("commit", "-m", "clean tip")
+        self.assertEqual(audit.scan_tree([TERM.encode()]), 0)
+        self.assertGreater(audit.scan_history([TERM.encode()]), 0)
+
+    def test_reviewed_blob_copied_on_another_branch_fails(self):
+        self.reviewed_fixture()
+        self.git("checkout", "-b", "unmerged")
+        self.track("copy", b"\0" + TERM.encode() + b" other")
+        self.git("checkout", "-")
+        self.assertGreater(audit.scan_history([TERM.encode()]), 0)
+
+    def test_reviewed_history_rejects_new_ref_to_old_snapshot(self):
+        commit = self.reviewed_fixture()
+        self.git("branch", "revived", commit)
+        self.assertGreater(audit.scan_history([TERM.encode()]), 0)
+
+    def test_reviewed_history_is_specific_to_exact_ranges_and_content(self):
+        self.reviewed_fixture()
+        self.assertGreater(audit.scan_history([TERM.encode(), b" other"]), 0)
+        self.assertGreater(audit.scan_history([TERM.encode()[:-1]]), 0)
+        self.track("changed", b"new " + TERM.encode())
+        self.assertGreater(audit.scan_history([TERM.encode()]), 0)
+
+    def test_reviewed_history_never_covers_metadata(self):
+        self.reviewed_fixture()
+        self.git("commit", "--allow-empty", "-m", TERM)
+        self.assertGreater(audit.scan_history([TERM.encode()]), 0)
+
+    def test_matching_ranges_include_overlaps(self):
+        self.assertEqual(list(audit.matching_ranges(b"aaaa", [b"aaa"])), [(0, 3), (1, 3)])
+
+    def test_reviewed_history_rejects_truncated_git_links(self):
+        for kind, raw in [(b"tree", b"100644 file\0short"), (b"tag", b"object short\n"),
+                          (b"commit", b"tree short\n")]:
+            with self.subTest(kind=kind), self.assertRaises(audit.AuditError):
+                list(audit.object_children(kind, raw, 20))
+
+    def test_excess_matches_cannot_be_truncated_into_an_approval(self):
+        self.reviewed_fixture()
+        with mock.patch.object(audit, "REVIEWED_RANGES", 1):
+            self.assertGreater(audit.scan_history([TERM.encode(), b" other"]), 0)
 
     def test_history_finds_commit_messages_and_identity_headers(self):
         self.git("commit", "--allow-empty", "-m", TERM)

@@ -2,7 +2,7 @@
 title: Mission gates and deterministic safety nets
 owner: agent
 freshness: check-on-touch
-last_verified: 2026-12-14
+last_verified: 2026-12-22
 verified_against:
   - crates/engine/src/build_output.rs
   - crates/engine/src/config.rs
@@ -84,6 +84,10 @@ verified_against:
   - crates/engine/src/pack.rs
   - docs/pack-contract.md
 ---
+
+Rechecked 2026-12-22 (UTC). Release verification requires private markers.
+The historical exception is bound to the reviewed file versions, byte
+ranges, snapshots and direct refs. The current tree has no such exception.
 
 Rechecked 2026-12-13 (UTC). CI runs the domain lint reader against
 local Git fixtures using the binary built for knowledge refresh. The server
@@ -450,15 +454,16 @@ ACL grants and profiles. Cleanup failure is a non-success result, with Drop as
 a retry fallback. Overlapping leases retain shared boundary baselines until
 their grants are removed and inheritance is restored.
 
-Public releases require Gitleaks and the committed domain-policy check. An
-additional owner-supplied confidentiality vocabulary is optional; when configured,
-`KRANZ_REQUIRE_OPERATOR_MARKERS=1` fails on missing/empty input. Tree checks
-scan tracked paths and content, while history checks inspect all reachable
-objects and refuse shallow clones. Output contains counts, not private terms
-or matching content. Ordinary CI exercises this behavior with synthetic
-positive/negative fixtures; the release workflow consumes the reviewed Actions
-secret when present. An unconfigured optional scan explicitly reports its skip
-and is not an owner-vocabulary receipt.
+Public releases require Gitleaks, the committed domain policy and the
+owner-reviewed confidentiality vocabulary. The release workflow sets
+`KRANZ_REQUIRE_OPERATOR_MARKERS=1` and rejects missing or empty input.
+Tree checks scan tracked paths and content. History checks inspect all
+reachable objects and reject shallow clones. The [reviewed history
+digest](../../releasing.md#0-public-distribution-prerequisites) accepts
+only the original exposure. A new commit containing the same file fails
+even after a later deletion. Logs omit private terms and matched content.
+Ordinary CI uses synthetic fixtures. An optional local scan without markers
+reports a skip and cannot establish release readiness.
 
 The `knowledge-refresh` job checks out full history, then runs
 `cargo run --locked --package kranz -- knowledge-refresh`. Full history is
