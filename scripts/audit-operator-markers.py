@@ -6,10 +6,19 @@ KRANZ_PUBLIC_AUDIT_MARKERS. Blank lines and lines starting with # are ignored.
 Only counts are reported: private vocabulary and matched content stay private.
 """
 import argparse
+from collections import defaultdict
+import hashlib
 import os
 from pathlib import Path
 import subprocess
 import sys
+
+
+# Owner review, 2026-12-22. One digest for the complete historical exposure
+# (11 file versions, 18 exact byte ranges). Never learn this from a checkout
+# during verification or accept a caller-supplied replacement.
+REVIEWED_HISTORY = "d37b242eb42d4c9d754e1dbe4124827efdef19523248ebb45cc0916ac1bfa5da"
+REVIEWED_RANGES = 18
 
 
 class AuditError(Exception):
@@ -42,7 +51,7 @@ def load_markers():
 
 
 def git(*args):
-    return subprocess.check_output(["git", "-c", "core.fsmonitor=false", *args],
+    return subprocess.check_output(["git", "--no-replace-objects", "-c", "core.fsmonitor=false", *args],
                                    stderr=subprocess.DEVNULL)
 
 
@@ -62,6 +71,55 @@ def scan_tree(markers):
     return hits
 
 
+def object_children(kind, data, width):
+    """Direct containment only. A commit contains its tree, never its parents."""
+    if kind == b"tree":
+        # Git stores each entry as mode SP name NUL followed by a raw object ID.
+        offset = 0
+        while offset < len(data):
+            start = data.index(b"\0", offset) + 1
+            offset = start + width
+            if offset > len(data):
+                raise AuditError("incomplete tree entry")
+            yield data[start:offset].hex().encode("ascii")
+    elif kind in (b"commit", b"tag"):
+        prefix = b"tree " if kind == b"commit" else b"object "
+        first = data[:data.index(b"\n")]
+        if not first.startswith(prefix) or len(first) != len(prefix) + 2 * width:
+            raise AuditError("invalid Git object link")
+        yield first[len(prefix):]
+    elif kind != b"blob":
+        raise AuditError("unexpected Git object type")
+
+
+def history_digest(matches, containers, refs):
+    # A byte-identical copy reuses a blob ID. Bind every containing tree,
+    # commit, tag and direct ref too, including copies deleted before the tip.
+    exposed = set(matches)
+    pending = list(exposed)
+    while pending:
+        for parent in containers.get(pending.pop(), ()):
+            if parent not in exposed:
+                exposed.add(parent)
+                pending.append(parent)
+    records = [b"object " + oid for oid in exposed]
+    for oid, ranges in matches.items():
+        for start, length in ranges:
+            records.append(b"match %s %d %d" % (oid, start, length))
+    for ref in refs.splitlines():
+        if ref.partition(b" ")[0] in exposed:
+            records.append(b"ref " + ref)
+    return hashlib.sha256(b"\n".join(sorted(records))).hexdigest()
+
+
+def matching_ranges(data, markers):
+    for marker in markers:
+        start = data.find(marker)
+        while start >= 0:
+            yield start, len(marker)
+            start = data.find(marker, start + 1)
+
+
 def scan_history(markers):
     if git("rev-parse", "--is-shallow-repository").strip() != b"false":
         raise AuditError("full history is required")
@@ -70,7 +128,10 @@ def scan_history(markers):
         raise AuditError("history inventory is empty")
     refs = git("for-each-ref", "--format=%(refname)%00%(taggername)%00%(taggeremail)%00%(contents)")
     hits = int(any(marker in refs for marker in markers))
-    process = subprocess.Popen(["git", "cat-file", "--batch"], stdin=subprocess.PIPE,
+    containers = defaultdict(set)
+    matches = defaultdict(list)
+    range_count = 0
+    process = subprocess.Popen(["git", "--no-replace-objects", "cat-file", "--batch"], stdin=subprocess.PIPE,
                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     try:
         for oid in objects:
@@ -83,7 +144,18 @@ def scan_history(markers):
             data = process.stdout.read(size)
             if len(data) != size or process.stdout.read(1) != b"\n":
                 raise AuditError("Git object read was incomplete")
-            if any(marker in data for marker in markers):
+            kind = header[1]
+            for child in object_children(kind, data, len(oid) // 2):
+                containers[child].add(oid)
+            if kind == b"blob":
+                for span in matching_ranges(data, markers):
+                    # Bound memory even for a very short marker in a large file.
+                    ranges = matches[oid]
+                    range_count += 1
+                    if range_count > REVIEWED_RANGES:
+                        break
+                    ranges.append(span)
+            elif any(marker in data for marker in markers):
                 hits += 1
         process.stdin.close()
         if process.wait() != 0:
@@ -95,6 +167,13 @@ def scan_history(markers):
         process.stdout.close()
         if not process.stdin.closed:
             process.stdin.close()
+    if matches:
+        targets = git("for-each-ref", "--format=%(objectname) %(refname)")
+        if (range_count > REVIEWED_RANGES
+                or history_digest(matches, containers, targets) != REVIEWED_HISTORY):
+            hits += len(matches)
+        else:
+            print(f"operator-marker audit: verified {len(matches)} previously reviewed file version(s)")
     return hits
 
 

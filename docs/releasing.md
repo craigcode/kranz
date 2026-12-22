@@ -44,6 +44,27 @@ headers, and refuse shallow history. Gitleaks remains mandatory.
 The domain policy has reviewed, path-specific exceptions; its private seed file
 is not interchangeable with a blanket confidentiality word list.
 
+The 2026-12-22 owner review accepted 18 historical occurrences in 11 immutable
+file versions. Only the history check uses that decision. It verifies one
+aggregate digest covering the exact byte ranges, blobs, containing trees,
+commits, tags and direct refs. Copying identical bytes into a new commit,
+even temporarily, changes the digest. Current files, paths, ref names and
+Git metadata remain subject to the full check.
+
+Use a clean clone with the same ref names as the release workflow. Run the
+following fetch in that disposable clone before the two required audits.
+
+```sh
+git fetch --prune origin \
+  '+refs/heads/*:refs/remotes/origin/*' \
+  '+refs/tags/*:refs/tags/*' \
+  '+refs/pull/*:refs/remotes/pull/*'
+```
+
+If the digest differs, check ref coverage first. Even removal of a previously
+reviewed ref can change the result. Review changes privately before considering
+any policy update. Never refresh the digest automatically from a failing run.
+
 These are human/operator gates. Neither Kranz nor a coding-agent mission pushes
 branches, tags, crates, formulas, or releases.
 

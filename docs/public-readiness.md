@@ -61,6 +61,11 @@ production distribution.
 - A fresh anonymous-equivalent clone contains no required private submodule,
   credential, local path, or untracked generated asset.
 
+The owner accepted the specific historical path occurrences recorded on
+2026-12-22. The [release guide](releasing.md#0-public-distribution-prerequisites)
+describes the exact history check. Current content and new occurrences must
+still pass the full policy. The historical copies remain public.
+
 If the history audit finds operator metadata, classify it before rewriting.
 Create a mirror backup, place the literal replacement mappings in an untracked
 file outside the repository, and use `git filter-repo --replace-text` plus
