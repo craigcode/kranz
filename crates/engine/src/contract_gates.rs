@@ -349,7 +349,7 @@ impl VacuousFilterAnalysis {
     /// KRZ-315). Never consulted to compute the verdict (gate.rs).
     fn score(&self) -> Option<crate::gate::GateScore> {
         let total = self.determined + self.undetermined;
-        (total > 0).then(|| crate::gate::GateScore {
+        (total > 0).then_some(crate::gate::GateScore {
             score: self.determined as f64 / total as f64,
             threshold: VACUOUS_FILTER_SCORE_THRESHOLD,
         })

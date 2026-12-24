@@ -682,18 +682,18 @@ pub fn aggregate(
             closed_missions,
             zero_intervention_missions,
             zero_intervention_share: (closed_missions > 0)
-                .then(|| zero_intervention_missions as f64 / closed_missions as f64),
+                .then_some(zero_intervention_missions as f64 / closed_missions as f64),
             completed: AutonomyOutcomeSplit {
                 missions: completed_missions,
                 zero_intervention: completed_zero_intervention,
                 zero_intervention_share: (completed_missions > 0)
-                    .then(|| completed_zero_intervention as f64 / completed_missions as f64),
+                    .then_some(completed_zero_intervention as f64 / completed_missions as f64),
             },
             failed: AutonomyOutcomeSplit {
                 missions: failed_missions,
                 zero_intervention: failed_zero_intervention,
                 zero_intervention_share: (failed_missions > 0)
-                    .then(|| failed_zero_intervention as f64 / failed_missions as f64),
+                    .then_some(failed_zero_intervention as f64 / failed_missions as f64),
             },
         },
         rubber_stamp: RubberStamp {
@@ -706,20 +706,20 @@ pub fn aggregate(
             completed_missions,
             false_greens: false_greens_total,
             false_green_rate: (completed_missions > 0)
-                .then(|| false_greens_total as f64 / completed_missions as f64),
+                .then_some(false_greens_total as f64 / completed_missions as f64),
             with_interventions: FalseGreenSplit {
                 completed_missions: completed_with_interventions.len() as u64,
                 false_greens: false_green_with_interventions,
-                rate: (!completed_with_interventions.is_empty()).then(|| {
+                rate: (!completed_with_interventions.is_empty()).then_some(
                     false_green_with_interventions as f64
-                        / completed_with_interventions.len() as f64
-                }),
+                        / completed_with_interventions.len() as f64,
+                ),
             },
             zero_intervention: FalseGreenSplit {
                 completed_missions: completed_clean.len() as u64,
                 false_greens: false_green_clean,
                 rate: (!completed_clean.is_empty())
-                    .then(|| false_green_clean as f64 / completed_clean.len() as f64),
+                    .then_some(false_green_clean as f64 / completed_clean.len() as f64),
             },
             traced_defects: joined,
         },
