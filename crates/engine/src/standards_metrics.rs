@@ -87,7 +87,7 @@ struct Accumulator {
 }
 
 fn rate(numerator: u64, denominator: u64) -> Option<f64> {
-    (denominator > 0).then(|| numerator as f64 / denominator as f64)
+    (denominator > 0).then_some(numerator as f64 / denominator as f64)
 }
 
 fn mission_resolution_times(events: &[Event]) -> HashMap<(String, u64), Vec<u64>> {

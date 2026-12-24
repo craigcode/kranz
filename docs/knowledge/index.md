@@ -15,6 +15,10 @@ Rechecked 2026-12-24 (UTC) against the skill capture note's recheck line for
 `crates/engine/src/judgement.rs`. The map and the skill capture boundary are
 unchanged.
 
+Rechecked 2026-12-24 (UTC) against the skill capture note, which gained
+only a dated recheck line. The map and the skill capture boundary are
+unchanged.
+
 Rechecked 2026-12-14 (UTC) against the updated lesson and skill capture notes.
 The map still points to the same reviewed surfaces. The planning reader
 requires a verified local mission receipt for lesson text.

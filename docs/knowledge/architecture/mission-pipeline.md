@@ -2,7 +2,7 @@
 title: Mission pipeline & event-sourced core
 owner: agent
 freshness: check-on-touch
-last_verified: 2026-12-14
+last_verified: 2026-12-24
 verified_against:
   - crates/engine/src/git_ops.rs
   - crates/engine/src/contract_standard_gates.rs
@@ -56,6 +56,10 @@ verified_against:
   - crates/engine/src/build_output.rs
   - crates/engine/src/config.rs
 ---
+
+Rechecked 2026-12-24 (UTC) against `crates/engine/src/outcomes.rs` and
+`crates/engine/src/escalation_metrics.rs`. Ratio fields changed from a
+closure to an eager value for a compiler lint. The pipeline is unchanged.
 
 Rechecked 2026-12-14 (UTC) against the orchestration and validation changes.
 Command checks use a clean candidate checkout and private home per stage.

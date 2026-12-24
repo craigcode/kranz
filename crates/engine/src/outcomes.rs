@@ -1174,9 +1174,9 @@ pub fn compute_outcomes_with_options(
         .map(|(task_class, acc)| TaskClassRow {
             escalations_per_mission: acc.escalations as f64 / acc.missions as f64,
             usd_per_commit: (acc.non_meta_commits > 0)
-                .then(|| acc.total_cost_usd / acc.non_meta_commits as f64),
+                .then_some(acc.total_cost_usd / acc.non_meta_commits as f64),
             cycle_mean_ms: (acc.cycle_count > 0)
-                .then(|| acc.cycle_total_ms as f64 / acc.cycle_count as f64),
+                .then_some(acc.cycle_total_ms as f64 / acc.cycle_count as f64),
             task_class,
             missions: acc.missions,
             closed_missions: acc.closed_missions,
@@ -1213,7 +1213,7 @@ pub fn compute_outcomes_with_options(
                 fresh_input: acc.fresh_input,
                 cache_read: acc.cache_read,
                 cache_write,
-                reuse_share: (total > 0).then(|| cached as f64 / total as f64),
+                reuse_share: (total > 0).then_some(cached as f64 / total as f64),
             }
         })
         .collect();
@@ -1258,12 +1258,12 @@ pub fn compute_outcomes_with_options(
             total_cost_usd,
             non_meta_commits: total_non_meta_commits,
             usd_per_commit: (total_non_meta_commits > 0)
-                .then(|| total_cost_usd / total_non_meta_commits as f64),
+                .then_some(total_cost_usd / total_non_meta_commits as f64),
         },
         cycle_time: CycleTime {
             closed_missions: cycle_closed,
             total_ms: cycle_total_ms,
-            mean_ms: (cycle_closed > 0).then(|| cycle_total_ms as f64 / cycle_closed as f64),
+            mean_ms: (cycle_closed > 0).then_some(cycle_total_ms as f64 / cycle_closed as f64),
         },
         task_classes,
         context_reuse,
@@ -1271,7 +1271,7 @@ pub fn compute_outcomes_with_options(
             threshold_ms: options.rubber_stamp_threshold_ms,
             approved_decisions,
             flagged,
-            share: (approved_decisions > 0).then(|| flagged as f64 / approved_decisions as f64),
+            share: (approved_decisions > 0).then_some(flagged as f64 / approved_decisions as f64),
         },
         gate_score_flags: crate::gate_score_flags::score_distribution_report(&all_score_samples),
         divergences: divergence_acc,
@@ -1438,9 +1438,10 @@ pub fn compute_cost_per_merged_change(
         closed_in_window,
         total_cost_usd,
         merged_changes,
-        usd_per_merged_change: (merged_changes > 0).then(|| total_cost_usd / merged_changes as f64),
+        usd_per_merged_change: (merged_changes > 0)
+            .then_some(total_cost_usd / merged_changes as f64),
         zero_intervention_share: (closed_in_window > 0)
-            .then(|| zero_intervention as f64 / closed_in_window as f64),
+            .then_some(zero_intervention as f64 / closed_in_window as f64),
     })
 }
 
