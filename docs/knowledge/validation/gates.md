@@ -90,6 +90,10 @@ Rechecked 2026-12-24 (UTC) against
 opens each directory without following links. The gates described here are
 unchanged.
 
+Rechecked 2026-12-24 (UTC) against `crates/engine/src/contract_gates.rs`.
+The vacuous-filter score changed from a closure to an eager value for a
+compiler lint. The gates described here are unchanged.
+
 Rechecked 2026-12-22 (UTC). Release verification requires private markers.
 The historical exception is bound to the reviewed file versions, byte
 ranges, snapshots and direct refs. The current tree has no such exception.

@@ -203,7 +203,7 @@ pub fn compute_contract_health(
         return Ok(None);
     }
     health.lint_pass_rate =
-        (health.lint_linted > 0).then(|| health.lint_clean as f64 / health.lint_linted as f64);
+        (health.lint_linted > 0).then_some(health.lint_clean as f64 / health.lint_linted as f64);
     health.waivers_per_mission = Some(health.finding_waivers as f64 / health.missions as f64);
     Ok(Some(health))
 }

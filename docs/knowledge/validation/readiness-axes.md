@@ -2,13 +2,17 @@
 title: The two readiness axes — AMM projection and contract/consent health
 owner: agent
 freshness: check-on-touch
-last_verified: 2026-12-12
+last_verified: 2026-12-24
 verified_against:
   - crates/cli/src/ready.rs
   - crates/cli/src/amm.rs
   - crates/engine/src/contract_health.rs
   - .kranz/tickets/amm-readiness-projection.md
 ---
+
+Rechecked 2026-12-24 (UTC) against `crates/engine/src/contract_health.rs`.
+The lint-clean ratio changed from a closure to an eager value for a compiler
+lint. The two axes are unchanged.
 
 Rechecked 2026-12-12 (UTC) against `contract_health.rs`. Two test events
 now use `Timestamp::now()`. The readiness measurements, mapping and
