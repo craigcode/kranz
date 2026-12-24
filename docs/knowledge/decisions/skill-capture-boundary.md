@@ -2,7 +2,7 @@
 title: Skill capture stays outside the harness
 owner: operator
 freshness: check-on-touch
-last_verified: 2026-12-14
+last_verified: 2026-12-24
 verified_against:
   - docs/knowledge/decisions/positioning-governance-evidence-layer.md
   - docs/roadmap.md
@@ -12,6 +12,10 @@ verified_against:
   - .kranz/tickets/m5-skill-capture-positioning-decision.md
   - .kranz/tickets/training-corpus-export.md
 ---
+
+Rechecked 2026-12-24 (UTC) against `crates/engine/src/judgement.rs`
+(check-line prefix parsing no longer panics on a multi-byte character).
+The skill capture decision is unchanged.
 
 Rechecked 2026-12-13 (UTC) against `crates/engine/src/knowledge.rs`
 (`refresh_knowledge` now walks `docs/knowledge` through `open_real_subdir`
