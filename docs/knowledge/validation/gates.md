@@ -2,7 +2,7 @@
 title: Mission gates and deterministic safety nets
 owner: agent
 freshness: check-on-touch
-last_verified: 2026-12-22
+last_verified: 2026-12-24
 verified_against:
   - crates/engine/src/build_output.rs
   - crates/engine/src/config.rs
@@ -84,6 +84,10 @@ verified_against:
   - crates/engine/src/pack.rs
   - docs/pack-contract.md
 ---
+
+Rechecked 2026-12-24 (UTC) against `crates/engine/src/contract_gates.rs`.
+The vacuous-filter score changed from a closure to an eager value for a
+compiler lint. The gates described here are unchanged.
 
 Rechecked 2026-12-22 (UTC). Release verification requires private markers.
 The historical exception is bound to the reviewed file versions, byte
