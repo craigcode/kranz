@@ -2,7 +2,7 @@
 title: Lessons — curated index
 owner: mixed
 freshness: check-on-touch
-last_verified: 2026-12-20
+last_verified: 2026-12-24
 verified_against:
   - .kranz/lessons/index.md
   - crates/engine/src/lessons.rs
@@ -13,6 +13,10 @@ verified_against:
   - AGENTS.md
   - docs/knowledge/decisions/inviolable-invariants.md
 ---
+
+Rechecked 2026-12-24 (UTC) against `crates/engine/src/judgement.rs` and
+the invariants note's recheck line. Check-line parsing no longer panics on
+a multi-byte character. The lessons and their checklist are unchanged.
 
 Rechecked 2026-12-20 (UTC) against the invariants note's recheck line for
 the Seatbelt process information rule. The lessons and their checklist are

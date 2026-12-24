@@ -187,10 +187,11 @@ sessions. Their guarantees differ from Docker's worker namespace.
   excludes `kern.procargs` from its sysctl read rule. A `KERN_PROCARGS2`
   query, which returns another process's arguments and environment,
   succeeds if either rule permits it, and `(deny default)` does not cover
-  process information, so the profile denies it explicitly. A test runs
-  that query from inside the profile against a live process. It covers
-  that query only. Listing process IDs stays allowed, and other process
-  interfaces are not checked. Keep launch secrets out of
+  process information, so the profile denies each process-information
+  operation that names a target process. A test runs that query and an
+  open-file path query from inside the profile against a live process. It
+  covers those two queries only. Listing process IDs stays allowed, and
+  Mach and IOKit interfaces are not checked. Keep launch secrets out of
   ambient environments and use a separate account or isolated host when
   unrelated same-user processes hold sensitive data.
 - The macOS CLI and desktop entry points replace their process image
