@@ -922,8 +922,8 @@ pub fn build_permission_ready(
         section(
             "Authorize this exact invocation once. Future calls require their own authorization.",
         ),
-        json!({"type":"section","text":{"type":"plain_text","text":if complete { action } else { "Open the dashboard to inspect the complete action before allowing it.".into() }}}),
-        json!({"type":"context","elements":[{"type":"plain_text","text":format!("Mission {} · run {}\nWorkspace: {}\nExpires {}", kranz_engine::presentation::visible(&request.binding.mission_id), kranz_engine::presentation::visible(&request.binding.run_id), workspace, request.proposal.deadline)}]}),
+        json!({"type":"section","text":{"type":"plain_text","emoji":false,"text":if complete { action } else { "Open the dashboard to inspect the complete action before allowing it.".into() }}}),
+        json!({"type":"context","elements":[{"type":"plain_text","emoji":false,"text":format!("Mission {} · run {}\nWorkspace: {}\nExpires {}", kranz_engine::presentation::visible(&request.binding.mission_id), kranz_engine::presentation::visible(&request.binding.run_id), workspace, request.proposal.deadline)}]}),
     ];
     let value = format!(
         "{}:{}:{}",

@@ -3308,6 +3308,9 @@ mod tests {
         assert!(serde_json::to_string(&blocks)
             .unwrap()
             .contains(crate::format::ALLOW_PERMISSION_ACTION_ID));
+        // Agent text in the prompt must not render shortcodes as icons.
+        assert_eq!(blocks[2]["text"]["emoji"], false);
+        assert_eq!(blocks[3]["elements"][0]["emoji"], false);
         let mut large = request;
         large.proposal.action = json!({"command":"x".repeat(2500)});
         let blocks = crate::format::build_permission_ready(&large, None);
