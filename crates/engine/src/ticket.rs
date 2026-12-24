@@ -381,7 +381,9 @@ impl ReservedDraft {
         };
         if current.state != TicketState::Drafting
             || current.mission_id.as_deref() != Some(&self.mission_id)
-            || crate::queue::contains(&self.repo, &self.mission_id)
+            // A claimed entry is mid-run and a failed read proves nothing,
+            // so only positive evidence of absence permits the restore.
+            || crate::queue::has_queued_or_claimed_draft(&self.repo, &self.mission_id, slug)?
         {
             return Ok(());
         }
@@ -1755,38 +1757,43 @@ fn bound_questions(questions: &[String]) -> Vec<String> {
 }
 
 /// Atomic write via a sibling temp file + rename (POSIX rename is atomic; on
-/// Windows the target is removed first when present). Refuses to overwrite a
-/// symlinked destination path.
+/// Windows the target is removed first when present). Every target is
+/// `<repo>/.kranz/tickets/<file>`: both directories are opened without
+/// following links and the temp file is created exclusively beneath that
+/// handle, so a link committed at either directory, at the temp name or at
+/// the destination cannot redirect the write.
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
-    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+    let unsafe_path = || {
+        EngineError::InvalidState(format!(
+            "refusing ticket write outside .kranz/tickets: {}",
+            path.display()
+        ))
+    };
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(unsafe_path)?;
+    let tickets_path = path.parent().ok_or_else(unsafe_path)?;
+    let kranz_path = tickets_path.parent().ok_or_else(unsafe_path)?;
+    let repo_path = kranz_path.parent().ok_or_else(unsafe_path)?;
+    if tickets_path.file_name() != Some(std::ffi::OsStr::new("tickets"))
+        || kranz_path.file_name() != Some(std::ffi::OsStr::new(".kranz"))
+    {
+        return Err(unsafe_path());
+    }
+    let repo = cap_std::fs::Dir::open_ambient_dir(repo_path, cap_std::ambient_authority())?;
+    let kranz = crate::paths::open_real_subdir(&repo, ".kranz", kranz_path, true)?;
+    let tickets = crate::paths::open_real_subdir(&kranz, "tickets", tickets_path, true)?;
+    if tickets
+        .symlink_metadata(name)
+        .is_ok_and(|m| m.file_type().is_symlink())
+    {
         return Err(EngineError::InvalidState(format!(
             "refusing to overwrite symlink at {}",
             path.display()
         )));
     }
-    let dir = path.parent().unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(dir)?;
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("ticket");
-    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = dir.join(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
-    std::fs::write(&tmp, bytes)?;
-    match std::fs::rename(&tmp, path) {
-        Ok(()) => Ok(()),
-        Err(_) if cfg!(windows) => {
-            // Windows rename fails when the destination exists.
-            let _ = std::fs::remove_file(path);
-            std::fs::rename(&tmp, path)?;
-            Ok(())
-        }
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
-            Err(e.into())
-        }
-    }
+    crate::lessons::atomic_replace(&tickets, name, bytes)
 }
 
 // ---------------------------------------------------------------------------
@@ -2402,6 +2409,51 @@ mod tests {
             Ticket::mission_for(repo, slug).as_deref(),
             Some("m-current")
         );
+    }
+
+    #[test]
+    fn draft_rollback_leaves_a_claimed_queue_entry_alone() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path();
+        let slug = "draft-claimed";
+        let path = Ticket::scaffold(repo, slug, "Title", Some("Goal"), None).unwrap();
+        let ticket = Ticket::load(&path).unwrap();
+        let reserved = ticket.reserve_draft(repo, "m-claimed").unwrap();
+        let queue = crate::queue::queue_dir(repo);
+        std::fs::create_dir_all(&queue).unwrap();
+        std::fs::write(
+            queue.join("050-00000000000000000001-m-claimed.json.claimed.4242"),
+            r#"{"mission_id":"m-claimed","ticket_slug":"draft-claimed","priority":50,"seq":1}"#,
+        )
+        .unwrap();
+        drop(reserved);
+        assert_eq!(Ticket::read_state(repo, slug), TicketState::Drafting);
+        assert_eq!(
+            Ticket::mission_for(repo, slug).as_deref(),
+            Some("m-claimed")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ticket_writes_refuse_a_linked_tickets_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        let outside = temp.path().join("outside");
+        std::fs::create_dir_all(repo.join(".kranz")).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, Ticket::tickets_dir(&repo)).unwrap();
+
+        assert!(atomic_write(&Ticket::md_path(&repo, "planted"), b"text").is_err());
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+
+        std::fs::remove_file(Ticket::tickets_dir(&repo)).unwrap();
+        atomic_write(&Ticket::md_path(&repo, "planted"), b"text").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(Ticket::md_path(&repo, "planted")).unwrap(),
+            "text"
+        );
+        assert!(atomic_write(&outside.join("planted.md"), b"text").is_err());
     }
 
     #[test]
