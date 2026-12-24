@@ -623,7 +623,7 @@ pub fn assemble_evidence_bundle(
         total_cost_usd: outcomes.cost_usd,
         non_meta_commits: outcomes.non_meta_commits,
         usd_per_commit: (outcomes.non_meta_commits > 0)
-            .then(|| outcomes.cost_usd / outcomes.non_meta_commits as f64),
+            .then_some(outcomes.cost_usd / outcomes.non_meta_commits as f64),
         cycle_time_ms: outcomes.cycle_time_ms,
         closed: outcomes.is_closed,
         interventions: outcomes.interventions,
