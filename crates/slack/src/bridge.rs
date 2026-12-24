@@ -700,7 +700,7 @@ where
                                     envelope_type,
                                     "slack envelope routing refused"
                                 );
-                                reply_routing_error(cfg, client, &envelope, &error.to_string()).await;
+                                reply_routing_error(cfg, client, &envelope, &esc(&error)).await;
                                 continue;
                             }
                         };

@@ -2216,7 +2216,7 @@ pub fn build_home_view(
             body.push_str(&format!(
                 "• `{}` — {} · _{}_\n",
                 t.slug,
-                t.title.trim(),
+                escape_mrkdwn(t.title.trim()),
                 t.state
             ));
         }
@@ -3494,6 +3494,23 @@ mod tests {
         assert!(text.contains("New"));
         // The whole view must serialize (it's the views.publish body).
         assert!(serde_json::to_string(&view).is_ok());
+    }
+
+    #[test]
+    fn home_view_escapes_ticket_titles() {
+        let view = build_home_view(
+            &[],
+            &[],
+            &[HomeTicket {
+                slug: "spoof".into(),
+                title: "<https://example.invalid|Approve> <!channel>".into(),
+                state: "New".into(),
+            }],
+            None,
+        );
+        let text = all_text(view["blocks"].as_array().expect("home blocks"));
+        assert!(text.contains("&lt;https://example.invalid|Approve&gt; &lt;!channel&gt;"));
+        assert!(!text.contains("<https://example.invalid") && !text.contains("<!channel>"));
     }
 
     #[test]
