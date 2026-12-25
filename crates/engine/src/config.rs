@@ -227,6 +227,25 @@ pub fn effective_model(role: Role, kind: BackendKind, configured: &str) -> Strin
     configured.to_string()
 }
 
+/// [`effective_model`] for a whole role config: a role running on the local
+/// backend sends its `localModel` when one is configured, so `model` can keep
+/// naming the frontier id the same role uses on every other backend (a
+/// task-class-routed Worker before routing and after `tier.escalated`).
+/// Without `localModel`, and on every other backend, this is
+/// [`effective_model`] over `model` unchanged.
+pub fn role_effective_model(
+    role: Role,
+    kind: BackendKind,
+    role_cfg: &crate::types::RoleConfig,
+) -> String {
+    if kind == BackendKind::Local {
+        if let Some(local_model) = role_cfg.local_model.as_deref() {
+            return local_model.to_string();
+        }
+    }
+    effective_model(role, kind, &role_cfg.model)
+}
+
 /// Classify a validated backend/model pair. `None` means this model is not a
 /// supported model for the selected backend.
 pub fn model_tier(kind: BackendKind, model: &str) -> Option<ModelTier> {
@@ -297,7 +316,7 @@ pub fn model_tier(kind: BackendKind, model: &str) -> Option<ModelTier> {
 /// model normalization.
 pub fn role_model_tier(cfg: &MissionConfig, role: Role) -> Option<ModelTier> {
     let kind = cfg.backend_kind(role);
-    let model = effective_model(role, kind, &cfg.role(role).model);
+    let model = role_effective_model(role, kind, cfg.role(role));
     model_tier(kind, &model)
 }
 
@@ -1550,7 +1569,18 @@ pub fn validate(cfg: &MissionConfig) -> Result<()> {
                 role_cfg.sandbox.enforce.as_str()
             )));
         }
-        let effective = effective_model(role, kind, &role_cfg.model);
+        // Checked on every backend, not only `local`: a task-class-routed
+        // Worker carries no `backend` at validation time, so this is the
+        // only point a blank id is caught before it reaches the endpoint.
+        if let Some(local_model) = role_cfg.local_model.as_deref() {
+            if local_model.trim().is_empty() {
+                return Err(EngineError::Config(format!(
+                    "{name}.localModel must not be empty: omit it to send {name}.model to the \
+                     local endpoint"
+                )));
+            }
+        }
+        let effective = role_effective_model(role, kind, role_cfg);
         let tier = model_tier(kind, &effective).ok_or_else(|| {
             EngineError::Config(format!(
                 "{name} effective model {effective:?} (configured as {:?}) is not supported by backend {:?}",
@@ -2812,6 +2842,83 @@ mod tests {
             effective_model(Role::Worker, BackendKind::Local, "sonnet"),
             "sonnet"
         );
+    }
+
+    /// `localModel` names the local tier's model without displacing `model`:
+    /// only a role actually running on the local backend sends it.
+    #[test]
+    fn local_model_key_is_sent_only_on_the_local_backend() {
+        let mut role_cfg = MissionConfig::default().worker;
+        role_cfg.local_model = Some("my-local-model".into());
+        assert_eq!(
+            role_effective_model(Role::Worker, BackendKind::Local, &role_cfg),
+            "my-local-model"
+        );
+        for kind in [BackendKind::Claude, BackendKind::Codex, BackendKind::Droid] {
+            assert_eq!(
+                role_effective_model(Role::Worker, kind, &role_cfg),
+                effective_model(Role::Worker, kind, &role_cfg.model),
+                "{kind:?} must never be sent the local model id"
+            );
+        }
+        // Without the key, the local backend still sends `model` verbatim.
+        role_cfg.local_model = None;
+        assert_eq!(
+            role_effective_model(Role::Worker, BackendKind::Local, &role_cfg),
+            "sonnet"
+        );
+    }
+
+    /// A task-class-routed Worker keeps its frontier `model` through routing,
+    /// so the id it returns to on escalation is never overwritten.
+    #[test]
+    fn local_model_key_survives_routing_beside_the_frontier_model() {
+        let mut cfg = MissionConfig::default();
+        cfg.worker.max_turns = None;
+        cfg.worker.max_budget_usd = None;
+        cfg.worker.base_url = Some("http://127.0.0.1:8080".into());
+        cfg.worker.context_budget = Some(8192);
+        cfg.worker.local_model = Some("my-local-model".into());
+        validate(&cfg).expect("an unrouted worker may carry localModel");
+
+        let (applied, _) = route_task_class_executor(&mut cfg, Some("execution-class"));
+        assert_eq!(applied, ExecutorTier::Local);
+        assert_eq!(cfg.worker.model, "sonnet");
+        assert_eq!(
+            role_effective_model(Role::Worker, cfg.backend_kind(Role::Worker), &cfg.worker),
+            "my-local-model"
+        );
+        validate(&cfg).expect("the routed worker config validates");
+    }
+
+    #[test]
+    fn local_model_key_rejects_a_blank_id_on_any_backend() {
+        for backend in [None, Some("local")] {
+            let mut cfg = local_worker_cfg();
+            cfg.worker.max_turns = None;
+            cfg.worker.max_budget_usd = None;
+            cfg.worker.backend = backend.map(str::to_string);
+            if backend.is_none() {
+                cfg.worker.model = "sonnet".into();
+            }
+            cfg.worker.local_model = Some("  ".into());
+            let err = validate(&cfg).unwrap_err().to_string();
+            assert!(err.contains("worker.localModel must not be empty"), "{err}");
+        }
+    }
+
+    /// Additive on the wire: an absent key stays absent, a set key round-trips
+    /// as camelCase `localModel`.
+    #[test]
+    fn local_model_key_is_additive_on_the_wire() {
+        let default = serde_json::to_value(MissionConfig::default()).unwrap();
+        assert!(default["worker"].get("localModel").is_none());
+        let mut cfg = MissionConfig::default();
+        cfg.worker.local_model = Some("my-local-model".into());
+        let value = serde_json::to_value(&cfg).unwrap();
+        assert_eq!(value["worker"]["localModel"], "my-local-model");
+        let back: MissionConfig = serde_json::from_value(value).unwrap();
+        assert_eq!(back.worker.local_model.as_deref(), Some("my-local-model"));
     }
 
     #[test]

@@ -39,6 +39,8 @@ probe reports that path and its failure. PATH and known installation locations
 are searched only when neither override is supplied.
 Role-specific backend and model selection lives in `.kranz/config.json`; use
 `kranz config show` to inspect the effective merged configuration.
+A role on the local backend sends its `localModel` when one is set, and its
+`model` otherwise. `localModel` is never sent to another backend.
 
 Different CLIs can serve the same model family. To require a different family
 for scrutiny or functional review, configure

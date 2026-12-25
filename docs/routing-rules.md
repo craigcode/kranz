@@ -52,5 +52,26 @@ fallback is recorded.
   everything else `frontier`) when no table is configured at all.
 
 Which concrete endpoint a `local` route resolves to is ordinary
-local-backend role config (`baseUrl` + `model` + `contextBudget`), not
-routing-table content.
+local-backend role config (`baseUrl` + `contextBudget`, with `localModel`
+naming the model), not routing-table content.
+
+A worker that can route either way needs a model id for each tier.
+`worker.model` stays the frontier id. `worker.localModel` is the id sent to
+the local endpoint, and only there:
+
+```json
+{
+  "worker": {
+    "model": "sonnet",
+    "localModel": "my-local-model",
+    "baseUrl": "http://127.0.0.1:8080",
+    "contextBudget": 32768
+  }
+}
+```
+
+A task routed `local` is sent `localModel`, and its `worker.spawned` record
+carries that id. After `tier.escalated` the same worker is sent `model`
+again. Without `localModel` the local endpoint receives `model` verbatim,
+which suits a worker pinned to `"backend": "local"` and fails on a routed
+worker whose `model` names a frontier id the endpoint does not serve.

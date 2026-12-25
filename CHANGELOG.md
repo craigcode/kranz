@@ -5,6 +5,10 @@ Notable user-visible changes are documented here. This project follows
 
 ## Unreleased
 
+- Added the optional `localModel` role key. A worker routed to the local
+  tier is sent that id and returns to `model` after escalation, so one
+  config can name both tiers. See [routing rules](docs/routing-rules.md).
+
 ## 0.7.0 - 2026-12-12
 
 ### Upgrade notes

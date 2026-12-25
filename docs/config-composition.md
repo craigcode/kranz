@@ -28,7 +28,9 @@ Kimi, ACP or local sessions. An explicit limit on an unsupported role or
 mixed dispatch pool is a configuration error, including an inherited limit
 from the global file and a budget on a ticket for a non-Claude planner.
 A worker with both `baseUrl` and `contextBudget` can route tasks to a local
-endpoint. Omit those endpoint settings when explicit limits must hold
+endpoint. Set `localModel` to the id that endpoint serves; `model` remains
+the frontier id (see [routing rules](routing-rules.md)). Omit those
+endpoint settings when explicit limits must hold
 across all routes. Claude defaults return when a local task escalates to
 Claude. A subsequent operator patch still takes precedence.
 
