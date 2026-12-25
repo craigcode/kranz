@@ -45,6 +45,9 @@ Notable user-visible changes are documented here. This project follows
 - Session and gate containers retain cleanup records across interruptions.
   Hook status traffic has its own worker limit. Slack renders grant targets
   literally and avoids offering a second approval on committed plans.
+  Slack escapes ticket titles, rejected slugs and error text before posting.
+- Ticket writes refuse a linked `.kranz` or `tickets` directory. A failed
+  draft no longer resets a ticket whose queue entry a worker has claimed.
 - Workflow checks refuse multiline quoted YAML. Both trusted PR checks
   use the default branch policy and domain lint covers intermediate commits.
 
