@@ -85,6 +85,11 @@ verified_against:
   - docs/pack-contract.md
 ---
 
+Rechecked 2026-12-24 (UTC) against
+`crates/engine/src/validator_snapshot.rs`. The non-Unix snapshot walk now
+opens each directory without following links. The gates described here are
+unchanged.
+
 Rechecked 2026-12-24 (UTC) against `crates/engine/src/contract_gates.rs`.
 The vacuous-filter score changed from a closure to an eager value for a
 compiler lint. The gates described here are unchanged.

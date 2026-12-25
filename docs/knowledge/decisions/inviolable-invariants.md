@@ -2,7 +2,7 @@
 title: Inviolable invariants
 owner: agent
 freshness: check-on-touch
-last_verified: 2026-12-20
+last_verified: 2026-12-24
 verified_against:
   - crates/engine/src/build_output.rs
   - crates/engine/src/config.rs
@@ -49,6 +49,10 @@ verified_against:
   - crates/engine/src/reducer.rs
   - crates/engine/src/events.rs
 ---
+
+Rechecked 2026-12-24 (UTC) against `crates/engine/src/sandbox.rs`. The
+Seatbelt profile now denies every process-information operation that names
+a process outside the sandbox. No invariant in this note changed.
 
 Rechecked 2026-12-20 (UTC) against `crates/engine/src/sandbox.rs`. The
 Seatbelt profile now denies per-process information for processes outside

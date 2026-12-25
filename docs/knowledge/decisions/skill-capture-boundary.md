@@ -13,6 +13,10 @@ verified_against:
   - .kranz/tickets/training-corpus-export.md
 ---
 
+Rechecked 2026-12-24 (UTC) against `crates/engine/src/judgement.rs`
+(check-line prefix parsing no longer panics on a multi-byte character).
+The skill capture decision is unchanged.
+
 Rechecked 2026-12-24 (UTC) against the positioning note, which gained only
 a dated recheck line for a lint-only change. The skill capture decision is
 unchanged.

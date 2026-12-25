@@ -28,7 +28,22 @@ CACHE_USES_PREFIXES = (
     "taiki-e/cache-cargo-install-action",
     "mozilla-actions/sccache-action",
 )
-CACHE_KEYS = ("cache:", "cache-dependency-path:")
+CACHE_KEYS = ("cache", "cache-dependency-path")
+
+
+def mapping_key(code: str) -> str | None:
+    """The line's mapping key as YAML reads it: unquoted and lower-cased.
+
+    `"cache": npm`, `Cache: npm` and `cache : npm` all name the same input
+    to the action as the plain `cache: npm`.
+    """
+    key, colon, _ = code.partition(":")
+    if not colon:
+        return None
+    key = key.strip()
+    if len(key) >= 2 and key[0] == key[-1] and key[0] in {"'", '"'}:
+        key = key[1:-1].strip()
+    return key.lower()
 
 
 def strip_trailing_comment(stripped: str) -> str:
@@ -64,7 +79,7 @@ def find_cache_restores(path: Path) -> list[str]:
         key_part = code
         if key_part.startswith("- "):
             key_part = key_part[2:].strip()
-        if key_part.startswith(CACHE_KEYS):
+        if mapping_key(key_part) in CACHE_KEYS:
             findings.append(
                 f"{path}:{lineno}: {code} restores a cache; "
                 "release builds must start clean"
@@ -142,6 +157,22 @@ class CheckReleaseWorkflowTests(unittest.TestCase):
             self.assertIn("cache: npm", findings[0])
         finally:
             path.unlink()
+
+    def test_quoted_case_variant_and_spaced_cache_keys_refused(self) -> None:
+        for key in ('"cache":', "'cache':", "Cache:", "CACHE :", '"Cache-Dependency-Path":'):
+            path = self._write(
+                "jobs:\n"
+                "  build:\n"
+                "    steps:\n"
+                "      - uses: actions/setup-node@abc\n"
+                "        with:\n"
+                f"          {key} npm\n"
+            )
+            try:
+                with self.subTest(key=key):
+                    self.assertEqual(len(find_cache_restores(path)), 1)
+            finally:
+                path.unlink()
 
     def test_commented_out_rust_cache_not_refused(self) -> None:
         path = self._write(

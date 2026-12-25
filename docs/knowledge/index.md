@@ -11,6 +11,10 @@ verified_against:
   - .kranz/tickets/repo-knowledge-refresh-drift.md
 ---
 
+Rechecked 2026-12-24 (UTC) against the skill capture note's recheck line for
+`crates/engine/src/judgement.rs`. The map and the skill capture boundary are
+unchanged.
+
 Rechecked 2026-12-24 (UTC) against the skill capture note, which gained
 only a dated recheck line. The map and the skill capture boundary are
 unchanged.

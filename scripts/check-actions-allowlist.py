@@ -34,7 +34,7 @@ BLOCK_SCALAR_RE = re.compile(
     r"^(?P<indent>\s*)(?:-\s*(?P<seq_key>[A-Za-z0-9_.-]+\s*:\s*)?|[A-Za-z0-9_.-]+\s*:\s*)"
     r"[|>][0-9+-]*(?:\s+#.*)?\s*$"
 )
-FLOW_USES_RE = re.compile(r"(?<!\$)\{[^{}]*\buses\s*:")
+FLOW_USES_RE = re.compile(r"""(?<!\$)\{[^{}]*\buses["']?\s*:""", re.IGNORECASE)
 # A quoted mapping key (`"uses": x`, `'uses': x`) or an explicit one (`? uses`).
 # YAML reads these as the same key the plain-key pattern above matches, so a
 # checker that only knows the plain spelling would wave the reference through.
@@ -44,16 +44,18 @@ EXPLICIT_VALUE_RE = re.compile(r"^\s*(?:-\s+)*:(?:\s|$)")
 # A `&anchor`, `*alias` or `!tag` node property starting a node: either right
 # at the start of a (possibly nested-sequence) line, or right after `key: `.
 # Any of these can carry a `uses` key out of the plain-key regex's view.
+# A quoted key needs no space after its colon (`"steps":[...]` is valid YAML),
+# so the space is required only after a plain key.
 NODE_PROPERTY_RE = re.compile(
-    r"""^\s*(?:-\s+)*(?:(?:[A-Za-z_][\w.-]*|"[^"\\]*"|'[^']*')\s*:\s+)?[&*!]"""
+    r"""^\s*(?:-\s+)*(?:[A-Za-z_][\w.-]*\s*:\s+|(?:"[^"\\]*"|'[^']*')\s*:\s*)?[&*!]"""
 )
 # A `{` that begins a node (flow mapping) or a `[` that begins a node (flow
 # sequence), in either a sequence-entry or a mapping-value position.
 FLOW_MAP_START_RE = re.compile(
-    r"""^\s*(?:-\s+)*(?:(?:[A-Za-z_][\w.-]*|"[^"\\]*"|'[^']*')\s*:\s+)?\{"""
+    r"""^\s*(?:-\s+)*(?:[A-Za-z_][\w.-]*\s*:\s+|(?:"[^"\\]*"|'[^']*')\s*:\s*)?\{"""
 )
 FLOW_SEQ_START_RE = re.compile(
-    r"""^\s*(?:-\s+)*(?:(?:[A-Za-z_][\w.-]*|"[^"\\]*"|'[^']*')\s*:\s+)?\["""
+    r"""^\s*(?:-\s+)*(?:[A-Za-z_][\w.-]*\s*:\s+|(?:"[^"\\]*"|'[^']*')\s*:\s*)?\["""
 )
 # Line-break characters `str.splitlines()` treats as breaks but YAML 1.2 does
 # not; a line hidden behind one of these is invisible to our `\n`-based
@@ -430,7 +432,7 @@ def extract_workflow_uses(path: Path) -> tuple[list[tuple[int, str]], list[str]]
             key = quoted.group("key")
             # A double-quoted key can spell `uses` with escapes (`"u\x73es"`);
             # no workflow key needs one, so any escape is refused unread.
-            if key.strip() == "uses" or (quoted.group("quote") == '"' and "\\" in key):
+            if key.strip().lower() == "uses" or (quoted.group("quote") == '"' and "\\" in key):
                 errors.append(
                     f"{path}:{lineno}: quoted `uses` key (or an escaped quoted key) is forbidden; "
                     "write a plain `uses:`"
@@ -892,6 +894,8 @@ jobs:
             "- - uses: untrusted/action@v1",
             "- Uses: untrusted/action@v1",
             "- USES: untrusted/action@v1",
+            '- "Uses": untrusted/action@v1',
+            "- 'USES': untrusted/action@v1",
         ]
         for case in cases:
             with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
@@ -908,6 +912,10 @@ jobs:
             '- {"uses": untrusted/action@v1}',
             "- {'uses': untrusted/action@v1}",
             "- [ uses: untrusted/action@v1 ]",
+            # A quoted key needs no space before a flow collection.
+            '"with":{ "uses": "untrusted/action@v1" }',
+            "'with':{ 'Uses': untrusted/action@v1 }",
+            '"with":[{ "uses": "untrusted/action@v1" }]',
         ]
         for case in cases:
             with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:

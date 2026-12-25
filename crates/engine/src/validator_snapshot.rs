@@ -361,8 +361,9 @@ impl Drop for ValidatorSnapshot {
 ///
 /// Unix walks the path one component at a time with `openat` and
 /// `O_NOFOLLOW`, so a directory swapped for a link mid-walk is refused by the
-/// kernel instead of being followed. Elsewhere the leaf is checked and then
-/// opened by path, which keeps the old window.
+/// kernel instead of being followed. Elsewhere `open_beneath_pinned` pins
+/// each directory with `cap_std` and refuses a link or junction at any
+/// component.
 #[cfg(unix)]
 fn open_beneath_no_follow(root: &Path, rel: &Path) -> std::io::Result<std::fs::File> {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -419,14 +420,43 @@ fn open_beneath_no_follow(root: &Path, rel: &Path) -> std::io::Result<std::fs::F
 
 #[cfg(not(unix))]
 fn open_beneath_no_follow(root: &Path, rel: &Path) -> std::io::Result<std::fs::File> {
-    let path = root.join(rel);
-    if std::fs::symlink_metadata(&path)?.file_type().is_symlink() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "symbolic link",
-        ));
+    open_beneath_pinned(root, rel)
+}
+
+/// The portable walk behind `open_beneath_no_follow` where `openat` is
+/// unavailable. Every intermediate directory is opened no-follow from its
+/// pinned parent, so a junction or directory link above the leaf is refused
+/// instead of resolved. Compiled on Unix for its tests only.
+#[cfg(any(not(unix), test))]
+fn open_beneath_pinned(root: &Path, rel: &Path) -> std::io::Result<std::fs::File> {
+    use cap_fs_ext::{DirExt as _, OpenOptionsFollowExt as _};
+    use cap_primitives::fs::FollowSymlinks;
+
+    let refused =
+        |reason: &'static str| std::io::Error::new(std::io::ErrorKind::InvalidInput, reason);
+    let mut names = Vec::new();
+    for component in rel.components() {
+        match component {
+            std::path::Component::Normal(name) => names.push(name),
+            _ => return Err(refused("not a plain relative path")),
+        }
     }
-    std::fs::File::open(path)
+    let Some(leaf) = names.pop() else {
+        return Err(refused("not a plain relative path"));
+    };
+    let mut dir = cap_std::fs::Dir::open_ambient_dir(root, cap_std::ambient_authority())?;
+    for name in names {
+        if dir.symlink_metadata(name)?.file_type().is_symlink() {
+            return Err(refused("symbolic link"));
+        }
+        dir = dir.open_dir_nofollow(name)?;
+    }
+    if dir.symlink_metadata(leaf)?.file_type().is_symlink() {
+        return Err(refused("symbolic link"));
+    }
+    let mut options = cap_std::fs::OpenOptions::new();
+    options.read(true).follow(FollowSymlinks::No);
+    Ok(dir.open_with(leaf, &options)?.into_std())
 }
 
 /// Whether an open failed because a component was a link (`ELOOP`), or a
@@ -797,6 +827,39 @@ mod tests {
     /// above it. A link to an authority file is skipped and named, a link
     /// in the directory chain is skipped, and an ordinary file crosses with
     /// its mode.
+    #[cfg(unix)]
+    #[test]
+    fn pinned_walk_refuses_a_link_at_the_entry_or_above_it() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let session = dir.path().join("session");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(session.join("real/deep")).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("serve.token"), "fake-authority").unwrap();
+        std::fs::write(session.join("real/deep/file"), "plain").unwrap();
+        symlink(outside.join("serve.token"), session.join("leak")).unwrap();
+        symlink(&outside, session.join("via")).unwrap();
+        symlink(&outside, session.join("real/via")).unwrap();
+
+        let mut plain = open_beneath_pinned(&session, Path::new("real/deep/file")).unwrap();
+        let mut text = String::new();
+        std::io::Read::read_to_string(&mut plain, &mut text).unwrap();
+        assert_eq!(text, "plain");
+        for rel in [
+            "leak",
+            "via/serve.token",
+            "real/via/serve.token",
+            "../outside/serve.token",
+            "real/../../outside/serve.token",
+        ] {
+            let error = open_beneath_pinned(&session, Path::new(rel)).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{rel}");
+        }
+        let missing = open_beneath_pinned(&session, Path::new("real/gone")).unwrap_err();
+        assert_eq!(missing.kind(), std::io::ErrorKind::NotFound);
+    }
+
     #[cfg(unix)]
     #[test]
     fn untracked_copy_follows_no_link_at_the_entry_or_above_it() {

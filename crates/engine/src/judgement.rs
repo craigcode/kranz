@@ -583,11 +583,11 @@ fn extract_check_line(text: &str) -> (String, Option<CheckClass>) {
 /// does not start with that prefix.
 fn strip_check_prefix(line: &str) -> Option<&str> {
     const PREFIX_LEN: usize = "CHECK:".len();
-    if line.len() >= PREFIX_LEN && line[..PREFIX_LEN].eq_ignore_ascii_case("CHECK:") {
-        Some(&line[PREFIX_LEN..])
-    } else {
-        None
-    }
+    // `get` returns `None` when byte 6 falls inside a multi-byte character,
+    // where indexing would panic.
+    line.get(..PREFIX_LEN)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("CHECK:"))
+        .map(|_| &line[PREFIX_LEN..])
 }
 
 /// Whether a lesson-turn reply is the single word NONE (case-insensitive,
@@ -664,6 +664,25 @@ mod tests {
     use crate::backend::AgentBackend;
     use crate::orchestrator::tests::lessons_test_repo;
     use std::sync::Arc;
+
+    #[test]
+    fn check_line_with_a_multibyte_character_across_the_prefix_length_is_kept() {
+        // Byte 6 falls inside the dash, so slicing the prefix by index
+        // would panic.
+        for last in [
+            "abcde\u{2014}fg",
+            "\u{2026}\u{2026}\u{2026}",
+            "CHECK\u{ff1a} checkable",
+        ] {
+            let text = format!("Do X.\n\n{last}");
+            let (body, check) = extract_check_line(&text);
+            assert_eq!(body, text);
+            assert!(check.is_none());
+        }
+        let (body, check) = extract_check_line("Do X.\n\ncheck: checkable");
+        assert_eq!(body, "Do X.");
+        assert!(matches!(check, Some(CheckClass::Checkable)));
+    }
 
     fn contextual_rule(id: &str) -> PinnedRule {
         PinnedRule {
