@@ -1210,7 +1210,7 @@ pub(crate) async fn dispatch_action(
                                 client,
                                 threads,
                                 mission_id,
-                                &format!("Planning turn failed: {e}"),
+                                &format!("Planning turn failed: {}", esc(&e)),
                             )
                             .await;
                         }
