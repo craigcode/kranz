@@ -2,7 +2,7 @@
 title: Slack /kranz command surface
 owner: agent
 freshness: check-on-touch
-last_verified: 2026-12-14
+last_verified: 2026-12-24
 verified_against:
   - crates/slack/src/catalog.rs
   - crates/slack/src/inbound.rs
@@ -20,6 +20,14 @@ verified_against:
   - crates/engine/src/event_log.rs
   - 'command: cargo test -p kranz-slack'
 ---
+
+Rechecked 2026-12-24 (UTC) against `format.rs`, `bridge.rs`, `dispatch.rs`,
+`commands.rs` and `crates/engine/src/ticket.rs`. Ticket titles on the Home
+tab, routing errors, planning errors and rejected slugs are escaped before
+they reach Slack. Permission cards disable emoji conversion on their plain
+text. Ticket writes refuse a linked `.kranz` or `tickets` directory, and a
+failed draft leaves a claimed queue entry alone. The command surface is
+unchanged.
 
 Rechecked 2026-12-14 (UTC) against `format.rs`, `outbound.rs` and `bridge.rs`.
 The `plan.approved` notification records a committed plan. A parked ticket
