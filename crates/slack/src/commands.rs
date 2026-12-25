@@ -45,7 +45,11 @@ pub fn gate_draft_command(
         return DraftGate::Unauthorized;
     }
     if let Err(e) = kranz_engine::ticket::Ticket::ensure_valid_slug(slug) {
-        return DraftGate::InvalidSlug(error_blocks(&format!("Couldn't draft `{slug}`: {e}")));
+        return DraftGate::InvalidSlug(error_blocks(&format!(
+            "Couldn't draft `{}`: {}",
+            escape_mrkdwn(slug),
+            escape_mrkdwn(&e.to_string())
+        )));
     }
     if host.is_none() {
         return DraftGate::NoHost(error_blocks(&format!(
@@ -157,7 +161,10 @@ pub fn gate_work_run_command(
 pub async fn run_work_run(host: &SharedHost) -> Vec<Value> {
     match host.drain().await {
         Ok(()) => error_blocks(":white_check_mark: Queue drain triggered."),
-        Err(e) => error_blocks(&format!("Couldn't drain the queue: {e}")),
+        Err(e) => error_blocks(&format!(
+            "Couldn't drain the queue: {}",
+            escape_mrkdwn(&e.to_string())
+        )),
     }
 }
 
