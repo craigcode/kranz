@@ -2,7 +2,7 @@
 title: Glossary
 owner: mixed
 freshness: check-on-touch
-last_verified: 2026-12-24
+last_verified: 2026-12-25
 verified_against:
   - crates/engine/src/build_output.rs
   - crates/engine/src/git_ops.rs
@@ -32,6 +32,12 @@ verified_against:
   - crates/slack/src/format.rs
   - AGENTS.md
 ---
+
+Rechecked 2026-12-25 (UTC) against `crates/engine/src/types.rs`,
+`crates/engine/src/config.rs` and `crates/engine/src/orchestrator.rs`. The
+optional `<role>.localModel` names the model sent to a local endpoint. It is
+not an operator-only key; `<role>.baseUrl` still is. The terms defined here
+are unchanged.
 
 Rechecked 2026-12-24 (UTC) against `crates/slack/src/format.rs`. The Home
 tab escapes ticket titles and permission cards disable emoji conversion. The

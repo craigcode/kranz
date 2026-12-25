@@ -1213,6 +1213,16 @@ pub struct RoleConfig {
     /// configs, and the REST lifecycle test bounds them to a 1 MiB stack.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acp_profile: Option<Box<crate::acp_worker::AcpWorkerProfile>>,
+    /// Model id sent to the endpoint while this role runs on
+    /// `backend = "local"`, in place of `model`. Optional: without it `model`
+    /// is sent verbatim. It lets one role config name both tiers — `model`
+    /// stays the frontier id a routed Worker returns to on `tier.escalated`
+    /// — and is never sent to any other backend.
+    ///
+    /// Declared last: serde also accepts a role as a positional sequence, so
+    /// a field added anywhere else would shift every later position.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_model: Option<String>,
 }
 
 /// OS sandbox enforcement level for a role's sessions.
@@ -1899,6 +1909,7 @@ impl Default for MissionConfig {
                 acp_args: vec![],
                 acp_profile: None,
                 sandbox: SandboxConfig::default(),
+                local_model: None,
             },
             worker: RoleConfig {
                 model: "sonnet".into(),
@@ -1914,6 +1925,7 @@ impl Default for MissionConfig {
                 acp_args: vec![],
                 acp_profile: None,
                 sandbox: SandboxConfig::default(),
+                local_model: None,
             },
             validator_scrutiny: RoleConfig {
                 model: "opus".into(),
@@ -1929,6 +1941,7 @@ impl Default for MissionConfig {
                 acp_args: vec![],
                 acp_profile: None,
                 sandbox: SandboxConfig::default(),
+                local_model: None,
             },
             validator_functional: RoleConfig {
                 model: "sonnet".into(),
@@ -1944,6 +1957,7 @@ impl Default for MissionConfig {
                 acp_args: vec![],
                 acp_profile: None,
                 sandbox: SandboxConfig::default(),
+                local_model: None,
             },
             skip_scrutiny: false,
             skip_functional: false,

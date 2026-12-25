@@ -1190,7 +1190,7 @@ impl MissionEngine {
                 Role::ValidatorScrutiny => &mut cfg.validator_scrutiny,
                 Role::ValidatorFunctional => &mut cfg.validator_functional,
             };
-            role_cfg.model = config::effective_model(role, kind, &role_cfg.model);
+            role_cfg.model = config::role_effective_model(role, kind, role_cfg);
             role_cfg.backend = Some(kind.as_str().to_string());
             if kind != BackendKind::Claude {
                 // Claude-only defaults must not appear in an uncapped prompt.
@@ -14080,6 +14080,61 @@ pub(crate) mod tests {
                 .map(|_| vec![mock_text(&reply), mock_result_text(&reply)])
                 .collect(),
         )
+    }
+
+    /// A locally routed Worker is sent `worker.localModel`, and the same
+    /// mission's Worker is sent the frontier `worker.model` again once
+    /// `tier.escalated` folds — the model the session and its
+    /// `worker.spawned` record carry always matches the backend in use.
+    #[tokio::test]
+    async fn local_model_key_is_sent_while_local_and_dropped_on_tier_escalation() {
+        let Some((_dir, root)) = lessons_test_repo() else {
+            return;
+        };
+        let mut cfg = MissionConfig {
+            validator_allow_uncontained_degrade: true,
+            disk_floor_bytes: Some(0),
+            ..MissionConfig::default()
+        };
+        cfg.worker.max_turns = None;
+        cfg.worker.max_budget_usd = None;
+        cfg.worker.backend = Some("local".to_string());
+        cfg.worker.base_url = Some("http://localhost:8080".to_string());
+        cfg.worker.context_budget = Some(8192);
+        cfg.worker.local_model = Some("my-local-model".to_string());
+        cfg.allow_below_default_worker_model = true;
+
+        let backend: Arc<dyn AgentBackend> =
+            Arc::new(crate::backend_mock::MockBackend::with_scripts(vec![]));
+        let mut engine = MissionEngine::create(backend, &root, "goal", cfg).expect("create engine");
+        engine.state.mission.milestones.push(Milestone {
+            id: "ms-1".to_string(),
+            title: "m".to_string(),
+            features: vec![],
+            status: MilestoneStatus::Active,
+            fix_cycles: 2,
+            start_sha: Some(engine.repo.head_sha().unwrap()),
+            validator_guidance: None,
+        });
+
+        let local = engine.select_backend(Role::Worker);
+        assert_eq!(local.kind, BackendKind::Local);
+        assert_eq!(local.cfg.worker.model, "my-local-model");
+        // Selection normalizes a clone; the mission config keeps both ids.
+        assert_eq!(engine.state.config.worker.model, "sonnet");
+
+        engine
+            .emit(EventKind::TierEscalated {
+                milestone_id: "ms-1".to_string(),
+                from: ExecutorTier::Local,
+                to: ExecutorTier::Frontier,
+                reason: "two failed local validations".to_string(),
+            })
+            .expect("fold tier.escalated");
+
+        let frontier = engine.select_backend(Role::Worker);
+        assert_eq!(frontier.kind, BackendKind::Claude);
+        assert_eq!(frontier.cfg.worker.model, "sonnet");
     }
 
     /// A cap-exhausted milestone whose executor is on the local tier

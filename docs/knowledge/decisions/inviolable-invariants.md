@@ -2,7 +2,7 @@
 title: Inviolable invariants
 owner: agent
 freshness: check-on-touch
-last_verified: 2026-12-24
+last_verified: 2026-12-25
 verified_against:
   - crates/engine/src/build_output.rs
   - crates/engine/src/config.rs
@@ -49,6 +49,12 @@ verified_against:
   - crates/engine/src/reducer.rs
   - crates/engine/src/events.rs
 ---
+
+Rechecked 2026-12-25 (UTC) against `crates/engine/src/types.rs`,
+`crates/engine/src/config.rs` and `crates/engine/src/orchestrator.rs`.
+`RoleConfig` gains one optional `#[serde(default)]` key, `localModel`,
+declared last so positional role sequences keep their layout. No event
+changed, so the contract files stay additive. No invariant changed.
 
 Rechecked 2026-12-24 (UTC) against `crates/engine/src/sandbox.rs`. The
 Seatbelt profile now denies every process-information operation that names

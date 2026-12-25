@@ -2,7 +2,7 @@
 title: Mission gates and deterministic safety nets
 owner: agent
 freshness: check-on-touch
-last_verified: 2026-12-24
+last_verified: 2026-12-25
 verified_against:
   - crates/engine/src/build_output.rs
   - crates/engine/src/config.rs
@@ -84,6 +84,12 @@ verified_against:
   - crates/engine/src/pack.rs
   - docs/pack-contract.md
 ---
+
+Rechecked 2026-12-25 (UTC) against `crates/engine/src/config.rs` and
+`crates/engine/src/orchestrator.rs`. A role on the local backend can send an
+optional `localModel` in place of `model`. Validator routing, the
+fix-cycle cap and tier escalation are unchanged. The gates described here
+are unchanged.
 
 Rechecked 2026-12-24 (UTC) against
 `crates/engine/src/validator_snapshot.rs`. The non-Unix snapshot walk now
