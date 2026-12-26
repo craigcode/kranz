@@ -122,6 +122,27 @@ pub const RESERVED_GATE_NAMES: &[&str] = &[
     "merge-gate-suite",
 ];
 
+/// Name prefixes the engine uses for its own per-subject evidence
+/// (`baseline-candidate:<id>`, `standards-manual:<rule>` and so on). Readers
+/// pick the latest `gate.result` by name, so a pack gate under one of these
+/// would displace the engine's own record.
+pub const RESERVED_GATE_NAME_PREFIXES: &[&str] = &[
+    "baseline-candidate:",
+    "contract-readback:",
+    "negative-control:",
+    "standards-binding:",
+    "standards-manual:",
+    "standards-agent:",
+];
+
+/// Whether `name` is an engine gate name or sits under an engine prefix.
+pub fn gate_name_is_reserved(name: &str) -> bool {
+    RESERVED_GATE_NAMES.contains(&name)
+        || RESERVED_GATE_NAME_PREFIXES
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+}
+
 /// A validated pack: the manifest's declarations, load-resolved (prompt
 /// `textFile`s already read) and ready for the consuming surfaces.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -913,7 +934,7 @@ fn load_gate(table: &toml::Table, index: usize) -> Result<PackGateDecl, String> 
             ));
         }
     }
-    if RESERVED_GATE_NAMES.contains(&name.as_str()) {
+    if gate_name_is_reserved(&name) {
         return Err(format!(
             "{section} field `name` is `{name}`: reserved for an engine floor gate — \
              a pack can add gates after the floor, never impersonate it"
@@ -1298,6 +1319,22 @@ kind = "local-dir"
             let err = Pack::load(&dir).expect_err("must fail");
             assert!(err.contains("reserved for an engine floor gate"), "{err}");
         }
+    }
+
+    /// Engine evidence is keyed by name and the latest record wins, so a
+    /// pack gate under an engine prefix would displace the engine's own.
+    #[test]
+    fn pack_contract_engine_gate_name_prefixes_are_reserved() {
+        for prefix in RESERVED_GATE_NAME_PREFIXES {
+            let manifest = format!(
+                "[pack]\nname = \"x\"\nschema = 3\n\n[[gate]]\nname = \"{prefix}a-1\"\ncommand = \"true\"\n"
+            );
+            let (_tmp, dir) = pack_dir_with(&manifest, &[]);
+            let err = Pack::load(&dir).expect_err("must fail");
+            assert!(err.contains("reserved for an engine floor gate"), "{err}");
+        }
+        assert!(!gate_name_is_reserved("baseline-candidate"));
+        assert!(!gate_name_is_reserved("my-negative-control:x"));
     }
 
     #[test]

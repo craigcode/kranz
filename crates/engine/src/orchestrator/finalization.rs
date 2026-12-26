@@ -378,7 +378,9 @@ impl MissionEngine {
                     severity: "critical".to_string(),
                     evidence: "assertion has check=command but no command".to_string(),
                     suggested_fix: String::new(),
-                    class: String::new(),
+                    // Same class as a failing command: not waivable by model
+                    // discretion.
+                    class: "command-assertion".to_string(),
                     rule: None,
                 });
                 continue;

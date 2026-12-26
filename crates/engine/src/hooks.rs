@@ -450,13 +450,16 @@ fn parse_comment(event: &str, payload: &Value, cfg: &HooksConfig) -> Option<Trig
     if cfg.queue_label.trim().is_empty() || cfg.fix_label.trim().is_empty() {
         return None;
     }
-    let consent = if body.contains(&cfg.queue_label) {
+    // Only the commenter's own words trigger. Quoting a comment that holds
+    // the label is not a request.
+    let authored = authored_comment_text(body);
+    let consent = if authored.contains(&cfg.queue_label) {
         if cfg.auto_queue {
             Consent::PreConsentedQueue
         } else {
             Consent::QueueNotEnabled
         }
-    } else if body.contains(&cfg.fix_label) {
+    } else if authored.contains(&cfg.fix_label) {
         Consent::DraftOnly
     } else {
         return None;
@@ -533,6 +536,25 @@ pub enum TriggerDraft {
     /// A ticket for this trigger already exists — a second event for the
     /// same workflow run / PR is a no-op, never a duplicate ticket.
     Duplicate { slug: String },
+}
+
+/// A comment body without its quoted lines (`>`) and fenced code blocks.
+fn authored_comment_text(body: &str) -> String {
+    let mut in_fence = false;
+    let mut out = String::new();
+    for line in body.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence || trimmed.starts_with('>') {
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
 }
 
 /// Deterministic ticket slug for a trigger: `trigger-ci-<run id>` /

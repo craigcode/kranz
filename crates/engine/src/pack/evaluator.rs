@@ -107,7 +107,7 @@ pub(super) fn declarations(
         let enforcement = serde_json::from_value(serde_json::Value::String(string("enforcement")?))
             .map_err(|_| "evaluator enforcement must be advisory or blocking")?;
         let name = Id::try_from(string("name")?)?;
-        if super::RESERVED_GATE_NAMES.contains(&name.as_str()) {
+        if super::gate_name_is_reserved(name.as_str()) {
             return Err("evaluator name is reserved by the engine".into());
         }
         if files.is_empty()

@@ -2105,6 +2105,12 @@ fn build_profile(
     profile.push_str("(allow signal (target self))\n");
     profile.push_str("(allow sysctl-read (require-not (sysctl-name-prefix \"kern.procargs\")))\n");
     profile.push_str("(allow mach-lookup)\n");
+    // No session, validator or gate has a use for the operator's clipboard.
+    // Probed 2026-12-26: without this `pbpaste` reads it under the profile.
+    profile.push_str(
+        "(deny mach-lookup (global-name \"com.apple.pasteboard.1\") \
+         (global-name \"com.apple.pbs.fetch_services\"))\n",
+    );
     profile.push_str("(allow mach-register)\n");
     profile.push_str("(allow iokit-open)\n");
     profile.push('\n');
@@ -7214,6 +7220,21 @@ mod tests {
         inputs.validator_read_deny_roots.push(root.join("missing"));
         assert_refused(&inputs);
         inputs.validator_read_deny_roots.pop();
+    }
+
+    /// Every profile denies the pasteboard services after the broad Mach
+    /// lookup allow, so the later rule wins.
+    #[test]
+    fn profile_denies_the_operator_clipboard() {
+        let (_dir, root, snapshot, mission) = validator_containment_fixture();
+        let scratch = tempfile::tempdir().unwrap();
+        let inputs = validator_containment_inputs(&root, &snapshot, &mission, scratch.path());
+        let profile = try_generate_profile(&inputs, None).unwrap();
+        let allow = profile.find("(allow mach-lookup)").unwrap();
+        let deny = profile
+            .find("(deny mach-lookup (global-name \"com.apple.pasteboard.1\")")
+            .unwrap();
+        assert!(deny > allow, "{profile}");
     }
 
     /// A worker can plant a top-level link. Its target never enters the deny

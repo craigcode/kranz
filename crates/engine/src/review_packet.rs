@@ -149,7 +149,7 @@ pub fn compute_review_packet(repo_root: &Path, mission_id: &str) -> Result<Revie
     }
     let paths = MissionPaths::new(repo_root, mission_id);
     paths.require_no_follow()?;
-    let events = crate::event_log::EventLog::read_events(&paths.events_file())?;
+    let events = crate::event_log::read_events_checked(&paths)?;
     let state = crate::reducer::fold(&events)?;
     let root = match state.config.isolation() {
         WorkerIsolation::Worktree => {

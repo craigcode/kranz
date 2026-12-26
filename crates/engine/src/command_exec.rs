@@ -915,6 +915,11 @@ pub(crate) struct GateSandboxResolution {
 ///   were never sandbox-gated for same-uid targets and keep working under
 ///   `deny default` with no allowance at all (probed); only `/bin/ps`
 ///   itself is unreachable.
+const GATE_MACH_DENIES: &str = "(deny mach-lookup (global-name \"com.apple.SecurityServer\") \
+     (global-name \"com.apple.securityd.xpc\") (global-name \"com.apple.secd\"))\n\
+     (deny mach-register)\n\
+     (deny iokit-open)\n";
+
 fn gate_profile_extras(dev: Option<&std::path::Path>) -> std::io::Result<String> {
     // The pty device surface, probed 2026-08-06 under sandbox-exec (the
     // wrapped-suite failure: the three pty-driving tests died "out of pty
@@ -984,6 +989,15 @@ fn gate_profile_extras(dev: Option<&std::path::Path>) -> std::io::Result<String>
          (allow file-ioctl (literal \"/dev/ptmx\") (regex #\"^/dev/tty[p-t][0-9a-f]+$\"))\n\
          (allow signal (target same-sandbox))\n",
     );
+    // The session profile allows every Mach lookup because native Claude
+    // sessions sign in through the Keychain. A gate runs contract commands,
+    // not an agent, so it gets no Keychain services, registers no Mach
+    // services of its own and opens no IOKit devices. Probed 2026-12-26
+    // under sandbox-exec: with these denies `security find-generic-password`
+    // cannot search the login keychain, while cc, rustc, cargo, git and
+    // python still run. Last matching rule wins, so these override the
+    // session profile's allows.
+    extras.push_str(GATE_MACH_DENIES);
     extras.push_str(&crate::sandbox::tty_deny_block(&ttys));
     Ok(extras)
 }
@@ -4355,6 +4369,22 @@ esac
             extras.contains("(allow signal (target same-sandbox))"),
             "{extras}"
         );
+    }
+
+    /// A gate is contract code, not an agent: no Keychain services, no Mach
+    /// service registration, no IOKit devices.
+    #[test]
+    fn gate_profile_extras_deny_keychain_mach_register_and_iokit() {
+        let extras = gate_profile_extras(None).unwrap();
+        for rule in [
+            "(global-name \"com.apple.SecurityServer\")",
+            "(global-name \"com.apple.securityd.xpc\")",
+            "(global-name \"com.apple.secd\")",
+            "(deny mach-register)",
+            "(deny iokit-open)",
+        ] {
+            assert!(extras.contains(rule), "{rule}:\n{extras}");
+        }
     }
 
     #[test]
