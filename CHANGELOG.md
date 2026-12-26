@@ -23,6 +23,9 @@ Notable user-visible changes are documented here. This project follows
   and are omitted from automatic planning context.
 - Use [loopback forwarding](docs/deploy.md) for remote browser access.
   A public HTTPS router cannot satisfy the dashboard's origin checks.
+- Restart a running single-repo `kranz serve` after upgrading. `kranz
+  release` finds its token automatically only once the serve has recorded
+  its address; until then pass `--token-file`.
 
 - Rust clients now use `kranz_engine::timestamp::Timestamp` for event, mission,
   worker and workspace timestamps. Update callers that construct or match
@@ -56,6 +59,10 @@ Notable user-visible changes are documented here. This project follows
   shows pinned gate commands.
 - `kranz exec --push` refuses a remote whose URL changed after the
   pre-mission check. A mission cannot use the signal ledger's reserved id.
+- `kranz release` offers the repository's serve token only to the address
+  that serve recorded in `.kranz/serve.addr`. A top-level link in a checkout
+  no longer adds its target to the validator's read restrictions or stops
+  validators from starting.
 - Workflow checks refuse multiline quoted YAML. Both trusted PR checks
   use the default branch policy and domain lint covers intermediate commits.
 

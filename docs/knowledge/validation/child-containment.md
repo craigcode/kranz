@@ -2,7 +2,7 @@
 title: Child containment (children are hostile by default)
 owner: human
 freshness: check-on-touch
-last_verified: 2026-12-24
+last_verified: 2026-12-26
 verified_against:
   - AGENTS.md
   - crates/engine/src/agent_env.rs
@@ -112,6 +112,11 @@ fingerprint on the real checkout signals an isolation failure.
 The operator-approved update on 2026-12-14 (UTC) supersedes the socket
 guidance from 2026-11-11. Earlier entries describe the behavior at the
 time of each check.
+
+Rechecked 2026-12-26 (UTC) against `crates/engine/src/sandbox.rs`. The
+validator read-deny set now classifies top-level checkout entries without
+following links and skips the links themselves. The containment rules
+described here are unchanged.
 
 Rechecked 2026-12-24 (UTC) by an agent under the human-note rule in
 `CONVENTIONS.md`, against `crates/engine/src/sandbox.rs` and
