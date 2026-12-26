@@ -20,7 +20,7 @@ use crate::error::{EngineError, Result};
 use cap_fs_ext::DirExt as _;
 use cap_std::ambient_authority;
 use cap_std::fs::Dir;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
@@ -326,6 +326,72 @@ fn open_file_nofollow_under<P: AsRef<Path>>(
         return Err(unsafe_mission_dir_path(display_path));
     }
     Ok(file)
+}
+
+/// Largest mission record the engine reads back from a checkout.
+const MISSION_RECORD_READ_MAX: u64 = 16 * 1024 * 1024;
+
+/// Pin the directory holding a mission record. `path` must be
+/// `<root>/.kranz/missions/<file>` or `<root>/.kranz/missions/<id>/<file>`.
+/// Every component below `<root>` must be a real directory: a worker can
+/// write the checkout, and the engine runs outside its sandbox.
+fn open_mission_record_parent(path: &Path, create: bool) -> Result<(Dir, &str)> {
+    let refuse = || unsafe_mission_dir_path(path);
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(refuse)?;
+    let parent = path.parent().ok_or_else(refuse)?;
+    let (missions, id) = if parent.file_name() == Some(OsStr::new("missions")) {
+        (parent, None)
+    } else {
+        let id = parent
+            .file_name()
+            .and_then(|id| id.to_str())
+            .filter(|id| MissionPaths::is_safe_id(id))
+            .ok_or_else(refuse)?;
+        (parent.parent().ok_or_else(refuse)?, Some(id))
+    };
+    let kranz = missions.parent().ok_or_else(refuse)?;
+    if missions.file_name() != Some(OsStr::new("missions"))
+        || kranz.file_name() != Some(OsStr::new(".kranz"))
+    {
+        return Err(refuse());
+    }
+    let root = kranz.parent().ok_or_else(refuse)?;
+    let mut dir = Dir::open_ambient_dir(root, ambient_authority())?;
+    let mut walked = root.to_path_buf();
+    for segment in [Some(".kranz"), Some("missions"), id].into_iter().flatten() {
+        walked.push(segment);
+        dir = open_child_dir_nofollow(&dir, segment, &walked, create)?;
+    }
+    Ok((dir, name))
+}
+
+/// Write a mission record (`plan.json`, `report.md`, the missions index and
+/// their siblings) without following a link at any component below the
+/// checkout root. The new bytes land by rename, so a link planted at the
+/// file name is replaced, never written through.
+pub(crate) fn write_mission_record(path: impl AsRef<Path>, bytes: impl AsRef<[u8]>) -> Result<()> {
+    let (dir, name) = open_mission_record_parent(path.as_ref(), true)?;
+    crate::lessons::atomic_replace(&dir, name, bytes.as_ref())
+}
+
+/// Read a mission record without following links. A missing file or
+/// directory is `None`; a link, FIFO or oversized file is refused.
+pub(crate) fn read_mission_record(path: impl AsRef<Path>) -> Result<Option<String>> {
+    let not_found = |error: EngineError| match error {
+        EngineError::Io(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        error => Err(error),
+    };
+    let (dir, name) = match open_mission_record_parent(path.as_ref(), false) {
+        Ok(opened) => opened,
+        Err(error) => return not_found(error),
+    };
+    match read_regular_file_under(&dir, Path::new(name), MISSION_RECORD_READ_MAX) {
+        Ok(text) => Ok(Some(text)),
+        Err(error) => not_found(error),
+    }
 }
 
 /// Read one regular file beneath an already-pinned directory. The name must
