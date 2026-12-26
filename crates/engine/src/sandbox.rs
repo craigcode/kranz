@@ -7275,6 +7275,7 @@ mod tests {
 
     /// A double quote cannot be written in a Seatbelt regex. The profile is
     /// refused with an error that says so, never emitted uncompilable.
+    #[cfg(unix)]
     #[test]
     fn profile_refuses_a_regex_path_holding_a_double_quote() {
         let dir = tempfile::tempdir().unwrap();
