@@ -20,6 +20,7 @@ WORK_COUNT="$SANDBOX/work.count"
 WORK_LOG="$SANDBOX/work.log"
 EXEC_COUNT="$SANDBOX/exec.count"
 FAIL_CLOSE_ONCE="$SANDBOX/fail-close-once"
+HOSTILE_IDS="$SANDBOX/hostile-ids"
 mkdir -p "$CITY/.gc" "$RIG_DIR/.git" "$STUB_BIN"
 printf '%s\n' open > "$STATUS_FILE"
 : > "$GC_LOG"
@@ -45,6 +46,16 @@ write_status() {
     printf '%s\n' "$1" > "$STATUS_FILE.tmp.$$"
     mv -f "$STATUS_FILE.tmp.$$" "$STATUS_FILE"
 }
+
+# Hostile-id mode: both id listings return the raw lines of $HOSTILE_IDS.
+if [ -e "$HOSTILE_IDS" ]; then
+    case "${1:-} ${2:-}" in
+        "bd list" | "bd ready")
+            jq -R -s 'split("\n") | map(select(length > 0)) | map({id:., labels:["kranz"], status:"in_progress", updated_at:"2020-01-01T00:00:00Z"})' < "$HOSTILE_IDS"
+            exit 0
+            ;;
+    esac
+fi
 
 case "${1:-} ${2:-}" in
     "bd list")
@@ -201,7 +212,7 @@ esac
 KRANZ_STUB
 chmod +x "$STUB_BIN/kranz"
 
-export GC_LOG STATUS_FILE WORK_COUNT WORK_LOG EXEC_COUNT FAIL_CLOSE_ONCE RIG_DIR
+export GC_LOG STATUS_FILE WORK_COUNT WORK_LOG EXEC_COUNT FAIL_CLOSE_ONCE HOSTILE_IDS RIG_DIR
 export PATH="$STUB_BIN:$PATH"
 
 DISPATCH_OUT=$(GC_CITY="$CITY" KRANZ_RIG_DIR="$RIG_DIR" KRANZ_NATIVE_QUEUE=1 \
@@ -227,6 +238,23 @@ GC_CITY="$CITY" KRANZ_RIG_DIR="$RIG_DIR" KRANZ_NATIVE_QUEUE=1 KRANZ_CLAIM_TTL=1 
 [ -f "$RIG_DIR/.kranz/queue/002-00000000000000000000-m-abc123.json" ] ||
     fail queued-ttl "queue entry preserved" "queue entry removed"
 echo "NATIVE-RECLAIM: PASS (durable queue ownership survives City TTL)"
+
+# A bead id is City data. One that is not a plain id (a glob, embedded
+# whitespace that would split into options, a leading dash) must be skipped
+# by both the reclaim sweep and the ready drain before any gc call names it.
+printf '%s\n' '*' 'rig-1 --status open' '-rf' > "$HOSTILE_IDS"
+LOG_MARK=$(($(wc -l < "$GC_LOG") + 1))
+HOSTILE_OUT=$(cd "$RIG_DIR" && GC_CITY="$CITY" KRANZ_RIG_DIR="$RIG_DIR" KRANZ_NATIVE_QUEUE=1 \
+    KRANZ_CLAIM_TTL=1 "$BIN_DIR/kranz-dispatch" 2>&1) || true
+rm -f "$HOSTILE_IDS"
+HOSTILE_CALLS=$(tail -n "+$LOG_MARK" "$GC_LOG" | grep -vE '^bd (list|ready) ' || true)
+[ -z "$HOSTILE_CALLS" ] ||
+    fail hostile-ids "no gc call naming an invalid id" "$HOSTILE_CALLS"
+[ "$(printf '%s\n' "$HOSTILE_OUT" | grep -c 'skipped invalid bead id')" -eq 6 ] ||
+    fail hostile-ids "three skips in each of the sweep and the drain" "$HOSTILE_OUT"
+[ "$(cat "$STATUS_FILE")" = "in_progress" ] ||
+    fail hostile-ids "the real bead untouched" "$(cat "$STATUS_FILE")"
+echo "NATIVE-HOSTILE-IDS: PASS (invalid bead ids skipped whole, never split or globbed)"
 
 # A transient City outage must tell the supervisor to back off.
 : > "$STATUS_FILE"
