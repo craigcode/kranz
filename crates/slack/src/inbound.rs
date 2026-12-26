@@ -487,8 +487,8 @@ fn route_interactive(payload: &Value) -> Action {
             _ => continue,
         };
         // The mission id or ticket slug rides in the button `value`.
-        if let Some(value) = action.get("value").and_then(Value::as_str) {
-            let value = value.trim();
+        if let Some(raw) = action.get("value").and_then(Value::as_str) {
+            let value = raw.trim();
             if !value.is_empty() {
                 // Capture the clicker + response_url so the bridge can gate
                 // the button on the spend allowlist (block_actions carries
@@ -546,8 +546,11 @@ fn route_interactive(payload: &Value) -> Action {
                             response_url,
                         }
                     }
+                    // Grant values keep their edge whitespace: the command
+                    // must match the parked request byte-for-byte, and a
+                    // command that ends in a blank still gets a Deny button.
                     ButtonKind::ApproveGrant => {
-                        let Some(parsed) = parse_grant_button_value(&value) else {
+                        let Some(parsed) = parse_grant_button_value(raw) else {
                             return Action::Ignore;
                         };
                         match parsed {
@@ -571,7 +574,7 @@ fn route_interactive(payload: &Value) -> Action {
                         }
                     }
                     ButtonKind::DenyGrant => {
-                        let Some(parsed) = parse_grant_button_value(&value) else {
+                        let Some(parsed) = parse_grant_button_value(raw) else {
                             return Action::Ignore;
                         };
                         match parsed {
@@ -1868,6 +1871,50 @@ mod tests {
                 command: "psql host:5432".into(),
                 user_id: Some("Ugrant".into()),
                 response_url: Some("https://hooks.slack/g".into()),
+            }
+        );
+    }
+
+    /// A command with edge whitespace is only offered Deny. The click must
+    /// carry the command back untrimmed, or the enqueue's exact match against
+    /// the parked request refuses it and the request can never be denied.
+    #[test]
+    fn deny_grant_button_keeps_the_commands_edge_whitespace() {
+        let command = "echo ok ";
+        let cards = crate::format::build_grant_ready(
+            &crate::format::GrantReady {
+                mission_id: "m-9".into(),
+                milestone_id: "ms-1".into(),
+                kind: kranz_engine::types::GrantKind::Command,
+                command: command.into(),
+                request_seq: 42,
+            },
+            None,
+        );
+        let button = cards
+            .iter()
+            .filter_map(|b| b["elements"].as_array())
+            .flatten()
+            .find(|b| b["action_id"] == DENY_GRANT_ACTION_ID)
+            .expect("deny button")
+            .clone();
+        let click = json!({
+            "type": "interactive",
+            "payload": {
+                "type": "block_actions",
+                "user": { "id": "Ugrant" },
+                "actions": [button]
+            }
+        });
+        assert_eq!(
+            route(&click, &lookup_none()).action,
+            Action::DenyGrant {
+                mission_id: "m-9".into(),
+                request_seq: 42,
+                grant_kind: kranz_engine::types::GrantKind::Command,
+                command: command.into(),
+                user_id: Some("Ugrant".into()),
+                response_url: None,
             }
         );
     }

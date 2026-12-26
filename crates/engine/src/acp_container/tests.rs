@@ -2242,6 +2242,7 @@ esac
         image: Some(IMAGE.into()),
         extra_write: vec![],
         egress: vec![],
+        gate_pty: false,
     };
     let dup_roots = vec![ws.clone(), ws.join(".")];
     let proof = crate::acp_worker::admit_or_prove_session_mounts(

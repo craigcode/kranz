@@ -591,6 +591,11 @@ const CONFIG_TRUST_RULES: &[ConfigTrustRule] = &[
         "it widens the sandbox write allowlist",
     ),
     ConfigTrustRule::operator_only(
+        "<role>.sandbox.gatePty",
+        PatchClass::Never,
+        "it gives engine-run gates the pseudo-terminal device class",
+    ),
+    ConfigTrustRule::operator_only(
         "<role>.sandbox.egress",
         PatchClass::Never,
         "it widens the sandbox egress allowlist",
@@ -2408,6 +2413,20 @@ mod tests {
             cfg.orchestrator.sandbox.enforce,
             crate::types::SandboxEnforce::Off
         );
+    }
+
+    #[test]
+    fn sandbox_config_gate_pty_defaults_off_and_is_absent_until_set() {
+        let mut cfg = MissionConfig::default();
+        assert!(!cfg.worker.sandbox.gate_pty);
+        let value = serde_json::to_value(&cfg).unwrap();
+        assert!(value["worker"]["sandbox"].get("gatePty").is_none());
+
+        cfg.worker.sandbox.gate_pty = true;
+        let value = serde_json::to_value(&cfg).unwrap();
+        assert_eq!(value["worker"]["sandbox"]["gatePty"], true);
+        let roundtripped: MissionConfig = serde_json::from_value(value).unwrap();
+        assert_eq!(roundtripped, cfg);
     }
 
     #[test]

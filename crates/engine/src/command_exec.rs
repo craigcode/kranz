@@ -30,9 +30,12 @@
 //! [`gate_profile_extras`] for the evidence): a `/dev/null` write allow
 //! (`deny default` otherwise rejects the redirects real gate scripts use
 //! liberally — this repo's gascity merge-gate scripts alone carry 148 of
-//! them). SBPL allows compose order-independently and denies still take
-//! precedence, so the append cannot weaken the generated profile; the
-//! agent-session profile itself is deliberately untouched.
+//! them). The pseudo-terminal device surface is appended only with
+//! [`GatePty`] consent: a contract with a pty-script assertion, or the
+//! operator's `sandbox.gatePty`. SBPL allows compose order-independently
+//! and denies still take precedence, so the append cannot weaken the
+//! generated profile; the agent-session profile itself is deliberately
+//! untouched.
 //!
 //! macOS xcrun posture (13th-pass review, P1 — prewarm + deny): the profile
 //! used to append a name-anchored `xcrun_db*` write regex over the Darwin
@@ -920,7 +923,21 @@ const GATE_MACH_DENIES: &str = "(deny mach-lookup (global-name \"com.apple.Secur
      (deny mach-register)\n\
      (deny iokit-open)\n";
 
-fn gate_profile_extras(dev: Option<&std::path::Path>) -> std::io::Result<String> {
+/// The opening lines of a gate's extras when it has no pty consent, and
+/// when it has. The granted form is the scoped pty surface the comment in
+/// [`gate_profile_extras`] records, byte for byte. The withheld form denies
+/// the tty class outright: the session profile's broad `(allow file-read*)`
+/// would otherwise still let a gate open a terminal read-only (probed
+/// 2026-12-26 against a terminal opened after the resolve).
+const GATE_PTY_WITHHELD: &str = "\n(allow file-write* (literal \"/dev/null\"))\n\
+     (deny file-read* file-write* file-ioctl (regex #\"^/dev/tty[p-t][0-9a-f]+$\"))\n";
+const GATE_PTY_ALLOWS: &str =
+    "\n(allow file-write* (literal \"/dev/null\") (literal \"/dev/ptmx\"))\n\
+     (allow file-read* (literal \"/dev/ptmx\"))\n\
+     (allow file-read* file-write* (regex #\"^/dev/tty[p-t][0-9a-f]+$\"))\n\
+     (allow file-ioctl (literal \"/dev/ptmx\") (regex #\"^/dev/tty[p-t][0-9a-f]+$\"))\n";
+
+fn gate_profile_extras(dev: Option<&std::path::Path>, pty: bool) -> std::io::Result<String> {
     // The pty device surface, probed 2026-08-06 under sandbox-exec (the
     // wrapped-suite failure: the three pty-driving tests died "out of pty
     // devices" inside the gate wrap). macOS pty allocation needs THREE
@@ -944,10 +961,20 @@ fn gate_profile_extras(dev: Option<&std::path::Path>) -> std::io::Result<String>
     // passes the full openpty + termios + TIOCSWINSZ + read/write chain
     // (PTY-OK, slave /dev/ttys003), and dropping the ioctl line entirely
     // EPERMs at openpty — the scoped filter is what the chain needs, no
-    // more. The gate profile cannot know at resolve time whether the
-    // contract carries pty assertions (merge gates never see one), so the
-    // scoped lines ride every wrapped gate — the surface they open is the
-    // pty device pair and nothing else.
+    // more.
+    //
+    // The scoped lines used to ride every wrapped gate. They now ride only
+    // a gate whose caller passes `pty` (see [`GatePty`]): the approved
+    // contract carries a pty-script assertion, which the human saw at plan
+    // approval, or the operator set `sandbox.gatePty`. Every other gate
+    // profile carries no pty allow and denies the tty class, reads
+    // included. The reason is the snapshot below: it can only deny the
+    // terminals that exist at resolve time. A
+    // terminal, tmux pane or SSH session the operator opens during the
+    // gate round matches the class allow and is not in the snapshot, so
+    // gate code could read its keystrokes or write escape sequences to it.
+    // Seatbelt cannot express "the ptys this sandbox allocated", so the
+    // class allow is withheld unless it is needed and consented.
     //
     // 2026-09-01 adversarial audit (H7): the scoped regex still matched the
     // OPERATOR'S OWN terminal. On macOS the pty slave pool IS the terminal
@@ -961,7 +988,8 @@ fn gate_profile_extras(dev: Option<&std::path::Path>) -> std::io::Result<String>
     //
     // Other tabs and panes also match that allow, even when a daemon
     // has no tty on its own fds. Snapshot every existing matching node.
-    // New PTYs allocated by the harness still match the class allow.
+    // New PTYs allocated by the harness still match the class allow. The
+    // deny block is emitted without the allow too, as defence in depth.
     let mut ttys = crate::sandbox::operator_tty_paths();
     if let Some(dev) = dev {
         for entry in std::fs::read_dir(dev)? {
@@ -982,13 +1010,12 @@ fn gate_profile_extras(dev: Option<&std::path::Path>) -> std::io::Result<String>
         ttys.sort();
         ttys.dedup();
     }
-    let mut extras = String::from(
-        "\n(allow file-write* (literal \"/dev/null\") (literal \"/dev/ptmx\"))\n\
-         (allow file-read* (literal \"/dev/ptmx\"))\n\
-         (allow file-read* file-write* (regex #\"^/dev/tty[p-t][0-9a-f]+$\"))\n\
-         (allow file-ioctl (literal \"/dev/ptmx\") (regex #\"^/dev/tty[p-t][0-9a-f]+$\"))\n\
-         (allow signal (target same-sandbox))\n",
-    );
+    let mut extras = String::from(if pty {
+        GATE_PTY_ALLOWS
+    } else {
+        GATE_PTY_WITHHELD
+    });
+    extras.push_str("(allow signal (target same-sandbox))\n");
     // The session profile allows every Mach lookup because native Claude
     // sessions sign in through the Keychain. A gate runs contract commands,
     // not an agent, so it gets no Keychain services, registers no Mach
@@ -1058,6 +1085,40 @@ pub(crate) enum GateHome<'a> {
     Fresh(&'a std::path::Path),
 }
 
+/// Whether one gate execution context has consent for the macOS
+/// pseudo-terminal device surface (see [`gate_profile_extras`]). The
+/// operator's `sandbox.gatePty` opt-in grants it in either case; this says
+/// what the context adds on its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GatePty {
+    /// The context runs no pty-script assertion: approval-time lint,
+    /// contract controls, workspace commands, merge gates, and a contract
+    /// without one.
+    OperatorOptIn,
+    /// The context runs an approved contract that carries a pty-script
+    /// assertion, shown to the human at plan approval.
+    Contract,
+}
+
+impl GatePty {
+    /// The grant for a gate that runs `contract`: only an assertion the pty
+    /// harness would drive counts.
+    pub(crate) fn for_contract(contract: &[crate::types::Assertion]) -> Self {
+        if contract
+            .iter()
+            .any(|a| a.check == crate::types::AssertionCheck::PtyScript && a.pty_script.is_some())
+        {
+            GatePty::Contract
+        } else {
+            GatePty::OperatorOptIn
+        }
+    }
+
+    fn granted(self, sandbox_cfg: &crate::types::SandboxConfig) -> bool {
+        self == GatePty::Contract || sandbox_cfg.gate_pty
+    }
+}
+
 /// Resolve the sandbox posture for one engine-run gate execution context.
 ///
 /// `gate_cwd` is the gate's working directory AND the profile's writable
@@ -1070,13 +1131,15 @@ pub(crate) enum GateHome<'a> {
 /// `profile_dir` is where the Seatbelt profile file is written (gitignored
 /// scratch — `runs/` for the engine paths, the per-run scratch for merges).
 /// Mission metadata write-denies and authority read-denies come from
-/// `mission_dir`, exactly as sessions derive them.
+/// `mission_dir`, exactly as sessions derive them. `pty` is the context's
+/// [`GatePty`] consent for the macOS pseudo-terminal surface.
 pub(crate) fn resolve_gate_sandbox(
     sandbox_cfg: &crate::types::SandboxConfig,
     gate_cwd: &std::path::Path,
     mission_dir: &std::path::Path,
     scratch_home: GateHome<'_>,
     profile_dir: &std::path::Path,
+    pty: GatePty,
 ) -> crate::error::Result<GateSandboxResolution> {
     let runtime = crate::sandbox_container::detect();
     resolve_gate_sandbox_target(
@@ -1085,6 +1148,7 @@ pub(crate) fn resolve_gate_sandbox(
         mission_dir,
         scratch_home,
         profile_dir,
+        pty,
         std::env::consts::OS,
         crate::sandbox::command_available("bwrap"),
         runtime,
@@ -1152,6 +1216,7 @@ fn resolve_gate_sandbox_target(
     mission_dir: &std::path::Path,
     scratch_home: GateHome<'_>,
     profile_dir: &std::path::Path,
+    pty: GatePty,
     target_os: &str,
     bwrap_available: bool,
     container_runtime: Option<crate::sandbox_container::ContainerRuntime>,
@@ -1301,7 +1366,7 @@ fn resolve_gate_sandbox_target(
                         GateHome::Fresh(_) => crate::sandbox::fresh_gate_profile(&inputs)?,
                     };
                     let dev = cfg!(target_os = "macos").then_some(std::path::Path::new("/dev"));
-                    profile.push_str(&gate_profile_extras(dev)?);
+                    profile.push_str(&gate_profile_extras(dev, pty.granted(sandbox_cfg))?);
                     let profile_path = crate::sandbox::write_profile_file(profile_dir, &profile)?;
                     Ok(GateSandboxResolution {
                         sandbox: GateSandbox::Seatbelt {
@@ -2626,6 +2691,8 @@ pub(crate) fn run_bounded_gate_command_sandboxed_with_code(
         &policy.mission_dir,
         GateHome::Fresh(&scratch),
         &scratch,
+        // A merge gate never sees a contract.
+        GatePty::OperatorOptIn,
     ) {
         Ok(resolution) => resolution,
         Err(error) => {
@@ -3598,6 +3665,7 @@ esac
             &mission,
             GateHome::Existing(scratch.path()),
             scratch.path(),
+            GatePty::OperatorOptIn,
         )
         .unwrap()
         .sandbox;
@@ -4133,6 +4201,7 @@ esac
             image: None,
             extra_write: vec![],
             egress: vec![],
+            gate_pty: false,
         }
     }
 
@@ -4186,6 +4255,7 @@ esac
             &mission,
             GateHome::Existing(scratch.path()),
             scratch.path(),
+            GatePty::OperatorOptIn,
             "macos",
             false,
             None,
@@ -4203,6 +4273,7 @@ esac
             &mission,
             GateHome::Existing(scratch.path()),
             scratch.path(),
+            GatePty::OperatorOptIn,
             "macos",
             false,
             None,
@@ -4224,20 +4295,48 @@ esac
             profile.contains("(literal \"/dev/null\")"),
             "the gate profile must add the /dev/null device write allow:\n{profile}"
         );
+        // No pty consent: the profile carries no pty allow at all.
         assert!(
-            profile.contains("(literal \"/dev/ptmx\")"),
-            "pty harness support (pty-functional-validation): the gate profile must \
-             permit the ptmx multiplexer:\n{profile}"
+            !profile.contains("/dev/ptmx")
+                && !profile.contains("(allow file-ioctl")
+                && profile.contains(
+                    "(deny file-read* file-write* file-ioctl (regex #\"^/dev/tty[p-t][0-9a-f]+$\"))"
+                ),
+            "a gate without pty consent must not reach the pty device class:\n{profile}"
         );
-        // 14th-pass review (ticket gate-wrap-file-ioctl-unscoped): the ioctl
-        // allow is pinned SCOPED to the pty device pair — a bare
-        // `(allow file-ioctl)` re-widen must fail loudly here.
+        // With consent (pty-functional-validation) the profile permits the
+        // ptmx multiplexer. 14th-pass review (ticket
+        // gate-wrap-file-ioctl-unscoped): the ioctl allow is pinned SCOPED
+        // to the pty device pair: a bare `(allow file-ioctl)` re-widen
+        // must fail loudly here.
+        let granted = resolve_gate_sandbox_target(
+            &fs,
+            repo.path(),
+            &mission,
+            GateHome::Existing(scratch.path()),
+            scratch.path(),
+            GatePty::Contract,
+            "macos",
+            false,
+            None,
+            None,
+        )
+        .unwrap();
+        let GateSandbox::Seatbelt { profile_path, .. } = &granted.sandbox else {
+            panic!("fs on macOS must resolve to Seatbelt");
+        };
+        let granted = std::fs::read_to_string(profile_path).unwrap();
         assert!(
-            profile.contains(
+            granted.contains(
                 "(allow file-ioctl (literal \"/dev/ptmx\") (regex #\"^/dev/tty[p-t][0-9a-f]+$\"))"
             ),
             "the grantpt/unlockpt ioctl allow must be scoped to /dev/ptmx and the \
-             tty slave nodes:\n{profile}"
+             tty slave nodes:\n{granted}"
+        );
+        assert!(
+            !granted.contains("(allow file-ioctl)"),
+            "the ioctl allow must never be unscoped again (every device the gate \
+             can open becomes ioctl-able):\n{granted}"
         );
         assert!(
             !profile.contains("(allow file-ioctl)"),
@@ -4265,6 +4364,7 @@ esac
             &mission,
             GateHome::Existing(scratch.path()),
             scratch.path(),
+            GatePty::OperatorOptIn,
             "linux",
             true,
             None,
@@ -4286,6 +4386,7 @@ esac
             &mission,
             GateHome::Existing(scratch.path()),
             scratch.path(),
+            GatePty::OperatorOptIn,
             "linux",
             false,
             None,
@@ -4301,6 +4402,7 @@ esac
             &mission,
             GateHome::Existing(scratch.path()),
             scratch.path(),
+            GatePty::OperatorOptIn,
             "windows",
             false,
             None,
@@ -4324,6 +4426,7 @@ esac
             &mission,
             GateHome::Existing(scratch.path()),
             scratch.path(),
+            GatePty::OperatorOptIn,
             "solaris",
             false,
             None,
@@ -4345,12 +4448,26 @@ esac
     /// needs — `/dev/ptmx` (grantpt/unlockpt land on the master fd) plus
     /// the tty-slave regex (termios/winsize on the slave) — so a future
     /// re-widen to the unrestricted `(allow file-ioctl)` fails loudly.
-    /// Scoped-for-every-gate is deliberate: the gate profile cannot know at
-    /// resolve time whether the contract carries pty assertions (merge
-    /// gates never see one), and the scoped surface is the pty pair alone.
+    /// These lines ride only a gate with pty consent, and the granted form
+    /// is exactly them.
     #[test]
     fn gate_profile_extras_scopes_file_ioctl_to_pty_devices() {
-        let extras = gate_profile_extras(None).unwrap();
+        let extras = gate_profile_extras(None, true).unwrap();
+        let allows: Vec<&str> = extras
+            .lines()
+            .filter(|line| line.starts_with("(allow "))
+            .collect();
+        assert_eq!(
+            allows,
+            [
+                "(allow file-write* (literal \"/dev/null\") (literal \"/dev/ptmx\"))",
+                "(allow file-read* (literal \"/dev/ptmx\"))",
+                "(allow file-read* file-write* (regex #\"^/dev/tty[p-t][0-9a-f]+$\"))",
+                "(allow file-ioctl (literal \"/dev/ptmx\") (regex #\"^/dev/tty[p-t][0-9a-f]+$\"))",
+                "(allow signal (target same-sandbox))",
+            ],
+            "{extras}"
+        );
         assert!(
             extras.contains(
                 "(allow file-ioctl (literal \"/dev/ptmx\") (regex #\"^/dev/tty[p-t][0-9a-f]+$\"))"
@@ -4371,11 +4488,196 @@ esac
         );
     }
 
+    /// The default gate has no pty consent, so its extras carry no pty
+    /// allow and deny the tty class: a terminal the operator opens after
+    /// the resolve-time snapshot would otherwise match the class. The rest
+    /// of the extras stay.
+    #[test]
+    fn gate_profile_extras_withhold_the_pty_surface_by_default() {
+        let extras = gate_profile_extras(None, false).unwrap();
+        assert!(!extras.contains("/dev/ptmx"), "{extras}");
+        assert!(!extras.contains("(allow file-ioctl"), "{extras}");
+        // Reads stay broadly allowed by the session profile, so the class
+        // is denied by name rather than left to `deny default`.
+        assert!(
+            extras.contains(
+                "(deny file-read* file-write* file-ioctl (regex #\"^/dev/tty[p-t][0-9a-f]+$\"))"
+            ),
+            "{extras}"
+        );
+        let allows: Vec<&str> = extras
+            .lines()
+            .filter(|line| line.starts_with("(allow "))
+            .collect();
+        assert_eq!(
+            allows,
+            [
+                "(allow file-write* (literal \"/dev/null\"))",
+                "(allow signal (target same-sandbox))",
+            ],
+            "{extras}"
+        );
+        assert!(extras.contains(GATE_MACH_DENIES), "{extras}");
+    }
+
+    /// A contract grants the surface only through an assertion the pty
+    /// harness would drive; the operator's `gatePty` grants it to any gate.
+    #[cfg(unix)]
+    #[test]
+    fn gate_pty_grant_follows_the_contract_or_the_operator_opt_in() {
+        let command: crate::types::Assertion = serde_json::from_value(serde_json::json!({
+            "id": "c", "statement": "builds", "check": "command", "command": "true",
+        }))
+        .unwrap();
+        let pty: crate::types::Assertion = serde_json::from_value(serde_json::json!({
+            "id": "p", "statement": "prompts", "check": "pty-script",
+            "ptyScript": { "command": "true", "steps": [] },
+        }))
+        .unwrap();
+        let mut bare = pty.clone();
+        bare.pty_script = None;
+        let mut stray = command.clone();
+        stray.pty_script = pty.pty_script.clone();
+        assert_eq!(GatePty::for_contract(&[]), GatePty::OperatorOptIn);
+        assert_eq!(
+            GatePty::for_contract(&[command.clone(), bare, stray]),
+            GatePty::OperatorOptIn
+        );
+        assert_eq!(GatePty::for_contract(&[command, pty]), GatePty::Contract);
+
+        let off = fs_sandbox_config(crate::types::SandboxEnforce::Fs);
+        let opted = crate::types::SandboxConfig {
+            gate_pty: true,
+            ..off.clone()
+        };
+        assert!(!GatePty::OperatorOptIn.granted(&off));
+        assert!(GatePty::Contract.granted(&off));
+        assert!(GatePty::OperatorOptIn.granted(&opted));
+
+        let (repo, mission) = gate_wrap_layout();
+        let scratch = tempfile::tempdir().unwrap();
+        let profile = |cfg: &crate::types::SandboxConfig, pty| {
+            let resolution = resolve_gate_sandbox_target(
+                cfg,
+                repo.path(),
+                &mission,
+                GateHome::Existing(scratch.path()),
+                scratch.path(),
+                pty,
+                "macos",
+                false,
+                None,
+                None,
+            )
+            .unwrap();
+            let GateSandbox::Seatbelt { profile_path, .. } = &resolution.sandbox else {
+                panic!("fs on macOS must resolve to Seatbelt");
+            };
+            std::fs::read_to_string(profile_path).unwrap()
+        };
+        assert!(!profile(&off, GatePty::OperatorOptIn).contains("/dev/ptmx"));
+        assert!(profile(&off, GatePty::Contract).contains(GATE_PTY_ALLOWS));
+        assert!(profile(&opted, GatePty::OperatorOptIn).contains(GATE_PTY_ALLOWS));
+    }
+
+    /// The same rule against a live Seatbelt wrap: without consent the gate
+    /// cannot open the pty multiplexer, a terminal opened after the resolve
+    /// or change terminal settings, and with it a pty-script target can.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn gate_sandbox_wrap_opens_ptys_only_with_consent() {
+        let _guard = GATE_SANDBOX_WRAP_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if !gate_wrap_enforcement_available() {
+            return;
+        }
+        let (repo, mission) = gate_wrap_layout();
+        let scratch = tempfile::tempdir().unwrap();
+        let env = crate::agent_env::contract_command_env(scratch.path(), None, &[]);
+        let interactive: crate::types::Assertion = serde_json::from_value(serde_json::json!({
+            "id": "tty", "statement": "the gate has a terminal", "check": "pty-script",
+            "ptyScript": {
+                "command": "test -t 0 && stty -echo && echo GATE-TERMINAL",
+                "timeoutSecs": 30,
+                "steps": [{ "op": "expect", "pattern": "GATE-TERMINAL", "timeoutMs": 25000 }],
+            },
+        }))
+        .unwrap();
+        let contract = [interactive];
+        for (pty, opens) in [
+            (GatePty::OperatorOptIn, false),
+            (GatePty::for_contract(&contract), true),
+        ] {
+            let sandbox = resolve_gate_sandbox(
+                &fs_sandbox_config(crate::types::SandboxEnforce::Fs),
+                repo.path(),
+                &mission,
+                GateHome::Existing(scratch.path()),
+                scratch.path(),
+                pty,
+            )
+            .unwrap()
+            .sandbox;
+            // A terminal the operator opens after the resolve is in no
+            // snapshot. Without consent the gate cannot even read it; with
+            // consent it matches the class allow, which is why consent is
+            // required.
+            let late = tempfile::tempdir().unwrap();
+            let name = late.path().join("tty");
+            let mut later = std::process::Command::new("script")
+                .args(["-q", "/dev/null", "sh", "-c"])
+                .arg(format!("tty > '{}'; sleep 20", name.display()))
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            for _ in 0..200 {
+                if std::fs::read_to_string(&name).is_ok_and(|s| s.ends_with('\n')) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let node = std::fs::read_to_string(&name).unwrap().trim().to_string();
+            assert!(node.starts_with("/dev/ttys"), "{node}");
+            for probe in ["exec 3<", "exec 3>", "stty -a <"] {
+                let (ok, output) = run_shell_command_sandboxed(
+                    repo.path(),
+                    &format!("{probe} {node}"),
+                    &env,
+                    &sandbox,
+                )
+                .await;
+                assert_eq!(ok, opens, "{pty:?} `{probe} {node}`: {output}");
+            }
+            let _ = later.kill();
+            let _ = later.wait();
+            let (ok, output) =
+                run_shell_command_sandboxed(repo.path(), "exec 3<>/dev/ptmx", &env, &sandbox).await;
+            assert_eq!(ok, opens, "{pty:?}: {output}");
+            let tty = crate::pty_harness::run_pty_assertions(
+                &contract,
+                repo.path(),
+                &env,
+                &sandbox,
+                &mission.join("runs"),
+            )
+            .await;
+            // The harness allocates the pty outside the wrap, so the target
+            // always has a terminal; its own termios calls are what the
+            // grant covers (`stty: TIOCGETD: Operation not permitted`
+            // without it, probed 2026-12-26).
+            assert_eq!(tty.artifacts[0].pass, opens, "{pty:?}: {tty:?}");
+        }
+    }
+
     /// A gate is contract code, not an agent: no Keychain services, no Mach
     /// service registration, no IOKit devices.
     #[test]
     fn gate_profile_extras_deny_keychain_mach_register_and_iokit() {
-        let extras = gate_profile_extras(None).unwrap();
+        let extras = gate_profile_extras(None, false).unwrap();
         for rule in [
             "(global-name \"com.apple.SecurityServer\")",
             "(global-name \"com.apple.securityd.xpc\")",
@@ -4395,19 +4697,22 @@ esac
         ] {
             std::fs::write(dev.path().join(name), "").unwrap();
         }
-        let profile = gate_profile_extras(Some(dev.path())).unwrap();
-        let deny = profile
-            .split_once("(deny file-read* file-write* file-ioctl")
-            .unwrap()
-            .1;
-        for name in ["ttys003", "ttypa", "ttyt9"] {
-            assert!(deny.contains(&crate::sandbox::escape_sbpl_literal(&dev.path().join(name))));
+        // The deny block rides the granted and the default form alike.
+        for pty in [true, false] {
+            let profile = gate_profile_extras(Some(dev.path()), pty).unwrap();
+            let deny = profile
+                .split_once("(deny file-read* file-write* file-ioctl")
+                .unwrap()
+                .1;
+            for name in ["ttys003", "ttypa", "ttyt9"] {
+                assert!(deny.contains(&crate::sandbox::escape_sbpl_literal(&dev.path().join(name))));
+            }
+            for name in ["ttys", "ttyUSB0", "ttyu5", "ptmx"] {
+                let literal = crate::sandbox::escape_sbpl_literal(&dev.path().join(name));
+                assert!(!deny.contains(&format!("(literal \"{literal}\")")));
+            }
+            assert!(gate_profile_extras(Some(&dev.path().join("absent")), pty).is_err());
         }
-        for name in ["ttys", "ttyUSB0", "ttyu5", "ptmx"] {
-            let literal = crate::sandbox::escape_sbpl_literal(&dev.path().join(name));
-            assert!(!deny.contains(&format!("(literal \"{literal}\")")));
-        }
-        assert!(gate_profile_extras(Some(&dev.path().join("absent"))).is_err());
     }
 
     /// H7 (2026-09-01 adversarial audit): the scoped regex above still
@@ -4419,7 +4724,7 @@ esac
     /// denied by name after it, and SBPL denies beat allows.
     #[test]
     fn gate_profile_extras_deny_the_operators_own_terminal() {
-        let extras = gate_profile_extras(None).unwrap();
+        let extras = gate_profile_extras(None, true).unwrap();
         let ttys = crate::sandbox::operator_tty_paths();
         if ttys.is_empty() {
             // No controlling terminal (CI, `kranz serve`, a detached test
@@ -4510,6 +4815,7 @@ esac
             image: None,
             extra_write: vec![],
             egress: vec![],
+            gate_pty: false,
         };
         let runtime = Some(crate::sandbox_container::ContainerRuntime::Docker);
 
@@ -4520,6 +4826,7 @@ esac
             &mission,
             GateHome::Existing(scratch.path()),
             scratch.path(),
+            GatePty::OperatorOptIn,
             "linux",
             false,
             runtime,
@@ -4549,6 +4856,7 @@ esac
             &mission,
             GateHome::Existing(scratch.path()),
             scratch.path(),
+            GatePty::OperatorOptIn,
             "macos",
             false,
             runtime,
@@ -4569,6 +4877,7 @@ esac
             &mission,
             GateHome::Existing(scratch.path()),
             scratch.path(),
+            GatePty::OperatorOptIn,
             "macos",
             false,
             runtime,
@@ -4592,6 +4901,7 @@ esac
                 &mission,
                 GateHome::Existing(scratch.path()),
                 scratch.path(),
+                GatePty::OperatorOptIn,
                 target_os,
                 false,
                 runtime,
@@ -4626,6 +4936,7 @@ esac
             &mission,
             GateHome::Existing(scratch.path()),
             scratch.path(),
+            GatePty::OperatorOptIn,
             "linux",
             false,
             runtime,
@@ -4645,6 +4956,7 @@ esac
             &mission,
             GateHome::Existing(scratch.path()),
             scratch.path(),
+            GatePty::OperatorOptIn,
             "linux",
             false,
             None,
@@ -4673,6 +4985,7 @@ esac
             &mission,
             GateHome::Existing(scratch.path()),
             scratch.path(),
+            GatePty::OperatorOptIn,
             "linux",
             false,
             runtime,
@@ -4690,6 +5003,7 @@ esac
             &mission,
             GateHome::Existing(scratch.path()),
             scratch.path(),
+            GatePty::OperatorOptIn,
             "linux",
             false,
             runtime,
@@ -4709,6 +5023,7 @@ esac
             &mission,
             GateHome::Existing(scratch.path()),
             scratch.path(),
+            GatePty::OperatorOptIn,
             "macos",
             false,
             None,
@@ -4742,6 +5057,7 @@ esac
                 &mission,
                 GateHome::Existing(scratch.path()),
                 scratch.path(),
+                GatePty::OperatorOptIn,
                 "windows",
                 false,
                 runtime,
@@ -4762,6 +5078,7 @@ esac
                 image: None,
                 extra_write: vec![],
                 egress: vec![],
+                gate_pty: false,
             };
             let error = resolve_gate_sandbox_target(
                 &container,
@@ -4769,6 +5086,7 @@ esac
                 &mission,
                 GateHome::Existing(scratch.path()),
                 scratch.path(),
+                GatePty::OperatorOptIn,
                 "windows",
                 false,
                 runtime,
@@ -4807,6 +5125,7 @@ esac
                 &mission,
                 GateHome::Existing(scratch.path()),
                 scratch.path(),
+                GatePty::OperatorOptIn,
             )
             .unwrap()
         };
@@ -4847,6 +5166,7 @@ esac
             image: None,
             extra_write: vec![],
             egress: vec![],
+            gate_pty: false,
         };
         let policy = MergeGatePolicy {
             sandbox: container(crate::types::SandboxEnforce::Fs),
@@ -4882,6 +5202,7 @@ esac
             &mission,
             GateHome::Existing(scratch.path()),
             scratch.path(),
+            GatePty::OperatorOptIn,
             "linux",
             false,
             None,
@@ -4927,6 +5248,7 @@ esac
             dir.path(),
             GateHome::Existing(dir.path()),
             dir.path(),
+            GatePty::OperatorOptIn,
         )
         .unwrap();
         assert!(matches!(resolution.sandbox, GateSandbox::Disabled));
@@ -5267,6 +5589,7 @@ esac
             &mission,
             GateHome::Existing(scratch.path()),
             scratch.path(),
+            GatePty::OperatorOptIn,
         )
         .unwrap();
         assert!(resolution.note.is_none());
@@ -5438,6 +5761,7 @@ esac
             &mission,
             GateHome::Existing(scratch.path()),
             scratch.path(),
+            GatePty::OperatorOptIn,
         )
         .unwrap();
         let sandbox = resolution.sandbox;
@@ -5544,6 +5868,7 @@ esac
             &mission,
             GateHome::Existing(scratch.path()),
             scratch.path(),
+            GatePty::OperatorOptIn,
         )
         .unwrap();
         let sandbox = resolution.sandbox;
@@ -5685,12 +6010,20 @@ esac
         // The fake mission layout only feeds the deny computation — nothing
         // real is touched; the repo root is the writable gate cwd.
         let (_layout_guard, mission) = gate_wrap_layout();
+        // The suite inside this one gate contains pty-driving tests, so the
+        // fixture stands in for an operator who set `sandbox.gatePty`: the
+        // grant comes from the config, as it would for a real merge gate.
+        let opted_in = crate::types::SandboxConfig {
+            gate_pty: true,
+            ..fs_sandbox_config(crate::types::SandboxEnforce::Fs)
+        };
         let resolution = resolve_gate_sandbox(
-            &fs_sandbox_config(crate::types::SandboxEnforce::Fs),
+            &opted_in,
             &repo_root,
             &mission,
             GateHome::Fresh(&scratch),
             &scratch,
+            GatePty::OperatorOptIn,
         )
         .expect("the fixture's gate sandbox resolves on a host that applied the smoke profile");
         let mut env = sanitized_gate_env();
@@ -5861,6 +6194,7 @@ esac
             &mission,
             GateHome::Existing(scratch.path()),
             scratch.path(),
+            GatePty::OperatorOptIn,
         )
         .unwrap();
         let sandbox = resolution.sandbox;
@@ -6175,6 +6509,7 @@ esac
             image: None,
             extra_write: vec![],
             egress: vec![],
+            gate_pty: false,
         };
         let resolution = resolve_gate_sandbox(
             &container_cfg,
@@ -6182,6 +6517,7 @@ esac
             &mission,
             GateHome::Existing(scratch.path()),
             scratch.path(),
+            GatePty::OperatorOptIn,
         )
         .unwrap();
         assert!(resolution.note.is_none());
@@ -6377,6 +6713,7 @@ esac
             &mission,
             GateHome::Existing(scratch.path()),
             scratch.path(),
+            GatePty::OperatorOptIn,
         )
         .expect("fs+net must resolve to bubblewrap on the proof host");
         assert!(resolution.note.is_none());

@@ -1404,7 +1404,7 @@ pub(crate) fn build_outcomes_reply(repo_root: &Path) -> Vec<Value> {
         Ok(outcomes) => crate::format::build_outcomes_summary(&outcomes),
         Err(e) => {
             tracing::warn!(error = %e, "failed to compute outcomes for Slack card");
-            error_blocks(&format!("Couldn't compute outcomes: {e}"))
+            error_blocks(&format!("Couldn't compute outcomes: {}", esc(&e)))
         }
     }
 }
@@ -1907,15 +1907,21 @@ pub fn build_ticket_show_reply(repo_root: &Path, slug: &str) -> Vec<Value> {
     use kranz_engine::ticket::Ticket;
 
     if let Err(e) = Ticket::ensure_valid_slug(slug) {
-        return error_blocks(&format!("Invalid ticket slug `{slug}`: {e}"));
+        return error_blocks(&format!("Invalid ticket slug `{}`: {}", esc(slug), esc(&e)));
     }
     let path = Ticket::tickets_dir(repo_root).join(format!("{slug}.md"));
     if !path.is_file() {
-        return error_blocks(&format!("Unknown ticket `{slug}`."));
+        return error_blocks(&format!("Unknown ticket `{}`.", esc(slug)));
     }
     let ticket = match Ticket::load(&path) {
         Ok(t) => t,
-        Err(e) => return error_blocks(&format!("Couldn't read ticket `{slug}`: {e}")),
+        Err(e) => {
+            return error_blocks(&format!(
+                "Couldn't read ticket `{}`: {}",
+                esc(slug),
+                esc(&e)
+            ))
+        }
     };
     let state = ticket_terminal_state_label(repo_root, slug);
     let detail = crate::format::TicketDetail {
@@ -2191,7 +2197,7 @@ pub(crate) async fn change_config(
                 response_url,
                 channel,
                 user_id,
-                &error_blocks(&format!("Couldn't change config: {error}")),
+                &error_blocks(&format!("Couldn't change config: {}", esc(&error))),
             )
             .await;
         }
@@ -2236,7 +2242,7 @@ pub(crate) async fn steer(
                 cfg,
                 client,
                 response_url,
-                &error_blocks(&format!("Couldn't {verb} that mission: {e}")),
+                &error_blocks(&format!("Couldn't {verb} that mission: {}", esc(&e))),
             )
             .await
         }
@@ -2294,7 +2300,7 @@ pub(crate) async fn revision_control(
                 cfg,
                 client,
                 response_url,
-                &error_blocks(&format!("Couldn't queue revision command: {e}")),
+                &error_blocks(&format!("Couldn't queue revision command: {}", esc(&e))),
             )
             .await;
         }
@@ -2342,25 +2348,33 @@ pub(crate) async fn permission_control(
     user_id: Option<&str>,
     response_url: Option<&str>,
 ) {
-    if !cfg.is_authorized(user_id) || user_id.is_none() {
+    // The answer is recorded against its actor, so a blank or
+    // whitespace-only id is no actor at all, `allowAllUsers` included.
+    let Some(user_id) = permission_actor(cfg, user_id) else {
         reply_ephemeral(cfg, client, response_url, &not_authorized_blocks_for(cfg)).await;
         return;
-    }
+    };
     let outcome = enqueue_permission_control(
         repo_root,
         mission_id,
         request_id,
         binding_digest,
         allow,
-        user_id.expect("checked above"),
+        user_id,
     );
     let message = match outcome {
         Ok(()) => {
             "One-call answer queued; delivery and tool outcome are recorded separately.".to_string()
         }
-        Err(error) => format!("Could not queue one-call answer: {error}"),
+        Err(error) => format!("Could not queue one-call answer: {}", esc(&error)),
     };
     reply_ephemeral(cfg, client, response_url, &error_blocks(&message)).await;
+}
+
+/// The Slack user a one-call answer is attributed to: authorized and named.
+fn permission_actor<'a>(cfg: &SlackConfig, user_id: Option<&'a str>) -> Option<&'a str> {
+    let user_id = user_id.map(str::trim).filter(|u| !u.is_empty())?;
+    cfg.is_authorized(Some(user_id)).then_some(user_id)
 }
 
 fn enqueue_permission_control(
@@ -2423,15 +2437,15 @@ pub(crate) async fn grant_control(
         }
         Err(e) => {
             tracing::warn!(error = %e, "failed to enqueue grant control from Slack");
-            reply_ephemeral(
-                cfg,
-                client,
-                response_url,
-                &error_blocks(&format!("Couldn't queue grant command: {e}")),
-            )
-            .await;
+            reply_ephemeral(cfg, client, response_url, &grant_refusal_blocks(&e)).await;
         }
     }
+}
+
+/// The refusal reply for a grant click. The error quotes the parked
+/// request's command, which the worker wrote, so it is escaped here.
+fn grant_refusal_blocks(error: &anyhow::Error) -> Vec<Value> {
+    error_blocks(&format!("Couldn't queue grant command: {}", esc(error)))
 }
 
 fn enqueue_grant_control(
@@ -2515,7 +2529,7 @@ pub(crate) async fn question_control(
                 cfg,
                 client,
                 response_url,
-                &error_blocks(&format!("Couldn't queue question answer: {e}")),
+                &error_blocks(&format!("Couldn't queue question answer: {}", esc(&e))),
             )
             .await;
         }
@@ -5598,5 +5612,62 @@ mod tests {
             }
             other => panic!("unexpected control command: {other:?}"),
         }
+    }
+
+    /// The grant refusal quotes the parked request's command, which the
+    /// worker wrote. It must reach Slack escaped, or a command shaped like a
+    /// link renders as one inside kranz's own refusal.
+    #[test]
+    fn grant_refusal_message_escapes_the_worker_authored_command() {
+        let tmp = TempDir::new().unwrap();
+        let parked = "echo <https://evil.example/approve|Approve & start> <!channel>";
+        seed_mission_with_pending_grant(
+            tmp.path(),
+            "m-1",
+            4,
+            kranz_engine::types::GrantKind::Command,
+            parked,
+        );
+        let err = enqueue_grant_control(
+            tmp.path(),
+            "m-1",
+            ControlCommand::DenyGrant {
+                command: "something else".to_string(),
+                grant_kind: Some(kranz_engine::types::GrantKind::Command),
+                request_seq: Some(4),
+                reason: "no".to_string(),
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains(parked), "{err}");
+
+        let text = grant_refusal_blocks(&err)[0]["text"]["text"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(!text.contains("<https://evil.example"), "{text}");
+        assert!(!text.contains("<!channel>"), "{text}");
+        assert!(
+            text.contains("&lt;https://evil.example/approve|Approve &amp; start&gt;"),
+            "{text}"
+        );
+    }
+
+    /// A one-call answer is recorded against its Slack user. A blank or
+    /// whitespace-only id names nobody, even when spend is open to everyone.
+    #[test]
+    fn permission_actor_treats_a_blank_user_id_as_absent() {
+        let mut cfg = test_cfg();
+        cfg.allow_users = Vec::new();
+        cfg.allow_all_users = true;
+        assert_eq!(permission_actor(&cfg, Some("U1")), Some("U1"));
+        assert_eq!(permission_actor(&cfg, None), None);
+        assert_eq!(permission_actor(&cfg, Some("")), None);
+        assert_eq!(permission_actor(&cfg, Some(" \t ")), None);
+
+        cfg.allow_all_users = false;
+        cfg.allow_users = vec!["U1".into()];
+        assert_eq!(permission_actor(&cfg, Some("U1")), Some("U1"));
+        assert_eq!(permission_actor(&cfg, Some("U2")), None);
     }
 }
