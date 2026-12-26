@@ -35,7 +35,7 @@ Notable user-visible changes are documented here. This project follows
   config. That lets gate code reach terminals opened while the gate runs.
 - Slack with a repository catalog: add a channel route for every channel
   you send commands from, or include `repo:<id>` in the command. On
-  Enterprise Grid, a second workspace needs its own bridge.
+  Enterprise Grid, events from a second workspace are ignored.
 - A wrapped gate on macOS that needs the Keychain, registers a Mach service
   or opens an IOKit device now fails. Run that check outside the gate.
 
