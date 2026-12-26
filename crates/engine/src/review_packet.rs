@@ -841,8 +841,19 @@ pub fn render_markdown(packet: &ReviewPacket) -> String {
                 "- {}: {} ({})",
                 literal(&a.id),
                 literal(&a.statement),
-                literal(a.command.as_deref().unwrap_or("judgment"))
+                literal(match (&a.command, &a.pty_script) {
+                    (Some(command), _) => command.as_str(),
+                    (None, Some(script)) => script.command.as_str(),
+                    (None, None) => "judgment",
+                })
             );
+            for step in a.pty_script.iter().flat_map(|script| &script.steps) {
+                let (verb, text) = match step {
+                    crate::types::PtyStep::Send { text } => ("send", text),
+                    crate::types::PtyStep::Expect { pattern, .. } => ("expect", pattern),
+                };
+                let _ = writeln!(out, "  - pty {verb}: {}", literal(&format!("{text:?}")));
+            }
         }
         for m in &plan.milestones {
             for f in &m.features {
