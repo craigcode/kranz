@@ -98,8 +98,16 @@ pub async fn run_hook_status(
 /// timeout. A non-2xx is an Err naming the status (the relay still exits
 /// 0 — the note is for the transcript/stderr, never for retry).
 pub async fn post_signal(endpoint: &str, post: &SignalPost) -> Result<(), String> {
+    // The spec file names the endpoint. The relay carries the signal token,
+    // so it posts only to a loopback address, follows no redirect and uses
+    // no proxy from the environment.
+    if !kranz_engine::hook_status::endpoint_is_loopback_http(endpoint) {
+        return Err("endpoint is not a loopback http address".to_string());
+    }
     let client = reqwest::Client::builder()
         .timeout(POST_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
         .build()
         .map_err(|e| e.to_string())?;
     let response = client
@@ -235,5 +243,25 @@ mod tests {
             run_hook_status(&config, &mut payload.as_bytes(), &failing).await,
             0
         );
+    }
+
+    /// The relay holds the signal token: a spec naming a non-loopback
+    /// endpoint is refused before any request is built.
+    #[tokio::test]
+    async fn post_signal_refuses_a_non_loopback_endpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = HookStatusSpec::load(&write_spec(dir.path())).unwrap();
+        let payload = serde_json::json!({"hook_event_name": "stop", "status": "completed"});
+        let Some(post) = kranz_engine::hook_status::signal_post_for(&spec, &payload) else {
+            panic!("the stop payload maps to a signal");
+        };
+        for endpoint in [
+            "http://203.0.113.7:4560/api/hook-status",
+            "https://example.com/api/hook-status",
+            "http://127.0.0.1@example.com/api/hook-status",
+        ] {
+            let err = post_signal(endpoint, &post).await.unwrap_err();
+            assert!(err.contains("loopback"), "{endpoint}: {err}");
+        }
     }
 }

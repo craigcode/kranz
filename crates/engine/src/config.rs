@@ -1783,6 +1783,14 @@ pub fn validate_build_output_dirs(dirs: &[String]) -> Result<()> {
                 )));
             }
         }
+        // These directories are deleted between runs. Git metadata and the
+        // mission record are never build output.
+        let first = dir.split('/').next().unwrap_or("");
+        if first.eq_ignore_ascii_case(".git") || first.eq_ignore_ascii_case(".kranz") {
+            return Err(EngineError::Config(format!(
+                "buildOutputDirs entry {dir:?} must not name .git or .kranz"
+            )));
+        }
     }
     Ok(())
 }
@@ -3607,7 +3615,19 @@ mod tests {
 
     #[test]
     fn build_output_config_rejects_unsafe_entries() {
-        for bad in ["", "/abs", "../x", "a/../b", ".", "a//b"] {
+        for bad in [
+            "",
+            "/abs",
+            "../x",
+            "a/../b",
+            ".",
+            "a//b",
+            ".git",
+            ".git/hooks",
+            ".GIT",
+            ".kranz",
+            ".kranz/missions",
+        ] {
             let err = validate_build_output_dirs(&[bad.to_string()])
                 .expect_err(&format!("{bad:?} must be refused"));
             let msg = err.to_string();
