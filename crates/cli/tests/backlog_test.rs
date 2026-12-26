@@ -567,6 +567,19 @@ fn render_ticket_show_includes_sections_and_needs_context() {
     assert!(out.contains("which module?"));
 }
 
+/// A slug is a file name inside the tickets directory, never a path.
+#[test]
+fn cmd_ticket_show_refuses_a_path_shaped_slug() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(tmp.path().join("outside.md"), "# Outside\n").unwrap();
+    for slug in ["../../outside", "a/b", "..", ""] {
+        assert!(
+            backlog::cmd_ticket_show(tmp.path(), slug).is_err(),
+            "{slug:?}"
+        );
+    }
+}
+
 #[test]
 fn cmd_ticket_show_errors_on_missing() {
     let tmp = tempfile::tempdir().unwrap();

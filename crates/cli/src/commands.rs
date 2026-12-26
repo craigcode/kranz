@@ -153,6 +153,10 @@ pub async fn run_cli(cli: Cli) -> Result<i32> {
             all,
             window_days,
         } => {
+            anyhow::ensure!(
+                window_days <= kranz_engine::outcomes::MAX_MERGED_CHANGE_WINDOW_DAYS,
+                "outcome reason window is too large"
+            );
             if all {
                 // KRZ-329: the same fold, grouped by repo across the M8 host
                 // catalog (mirrors `kranz ready --all`).
@@ -166,10 +170,6 @@ pub async fn run_cli(cli: Cli) -> Result<i32> {
                     print!("{}", crate::merged_costs::render_org(&report));
                 }
             } else {
-                anyhow::ensure!(
-                    window_days <= kranz_engine::outcomes::MAX_MERGED_CHANGE_WINDOW_DAYS,
-                    "outcome reason window is too large"
-                );
                 let mut options = kranz_engine::outcomes::OutcomesOptions::resolve(&repo);
                 options.reason_window = Some((window_days, Timestamp::now()));
                 let outcomes =

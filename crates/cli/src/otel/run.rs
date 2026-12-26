@@ -38,6 +38,9 @@ pub async fn run_otel(
     endpoint: String,
     from_start: bool,
 ) -> Result<i32> {
+    if let Some(id) = &mission_scope {
+        anyhow::ensure!(MissionPaths::is_safe_id(id), "invalid mission id");
+    }
     let scope_desc = mission_scope.as_deref().unwrap_or("all missions");
     let display_endpoint = kranz_engine::scrub::scrub(&endpoint);
     eprintln!(
