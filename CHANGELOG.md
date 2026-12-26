@@ -36,6 +36,10 @@ Notable user-visible changes are documented here. This project follows
 - Slack with a repository catalog: add a channel route for every channel
   you send commands from, or include `repo:<id>` in the command. On
   Enterprise Grid, events from a second workspace are ignored.
+- Remove underscores and trailing dots from egress allowlist hosts. Such
+  an entry is now a config error.
+- A contract with a data reset hook cannot run on a remote workspace. The
+  mission blocks with the reason.
 - A wrapped gate on macOS that needs the Keychain, registers a Mach service
   or opens an IOKit device now fails. Run that check outside the gate.
 
@@ -96,6 +100,24 @@ Notable user-visible changes are documented here. This project follows
   unrouted channels get no reply. Card text escapes Slack markup and code
   fences, a failed notification no longer blocks later ones, and per-repo
   `allowUsers` entries are trimmed.
+- The pty harness kills a target's process group before reaping it, so a
+  process the target left in the background does not outlive the round.
+  The failure tail is cut from the scrubbed transcript. The process tree
+  kill stops the leader before it looks for descendants.
+- The egress proxy accepts only bounded hostnames (letters, digits,
+  hyphens and dots, at most 253 bytes) in CONNECT requests and allowlist
+  entries, and only HTTP/1.0 or HTTP/1.1.
+- The remote workspace client follows no redirects, caps response bodies
+  at 1 MiB and refuses a workspace id that is not a plain path segment. It
+  requests only secret names that `contractEnvPassthrough` also lists. A
+  data hook on a remote workspace blocks the mission; it no longer runs on
+  the local host.
+- The hook gate record and the container mount proof sentinel are read
+  without following links, with size caps.
+- The dashboard's standards panel shows only visible entries, and a plan
+  whose text holds more than one estimate line shows no estimate.
+  `kranz-dispatch` validates bead ids and the release workflow check reads
+  `uses :` with a space.
 - Repository knowledge and lessons enter planning prompts fenced as
   repository content with no operator or engine authority.
 - `workspace.provider` and `workspace.teardownMode` are operator-only. A
