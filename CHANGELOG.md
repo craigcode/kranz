@@ -29,6 +29,13 @@ Notable user-visible changes are documented here. This project follows
 - Move `workspace.provider` and `workspace.teardownMode` from a project's
   `.kranz/config.json` to the operator's global config. The engine now
   rejects them in project config.
+- If a gate, merge gate or workspace command on macOS allocates or
+  configures a terminal and its contract has no `pty-script` assertion, set
+  `"gatePty": true` under that role's `sandbox` in the operator's global
+  config. That lets gate code reach terminals opened while the gate runs.
+- Slack with a repository catalog: add a channel route for every channel
+  you send commands from, or include `repo:<id>` in the command. On
+  Enterprise Grid, a second workspace needs its own bridge.
 - A wrapped gate on macOS that needs the Keychain, registers a Mach service
   or opens an IOKit device now fails. Run that check outside the gate.
 
@@ -77,6 +84,18 @@ Notable user-visible changes are documented here. This project follows
   parents of the operator's credential stores cannot be renamed from inside
   a sandbox. A checkout path containing a double quote is refused with an
   error that names the cause.
+- On macOS, a gate reaches pseudo-terminals only when the approved
+  contract has a `pty-script` assertion or the operator sets
+  `<role>.sandbox.gatePty`. Other gates are denied the terminal device
+  class, so gate code cannot read or write a terminal opened during the
+  round.
+- Slack: with a repository catalog, a command in a channel with no route
+  must name its repository with `repo:<id>`; the bridge no longer falls
+  back to the only healthy repository, and it ignores events from a
+  workspace other than the one it is installed in. Plain messages in
+  unrouted channels get no reply. Card text escapes Slack markup and code
+  fences, a failed notification no longer blocks later ones, and per-repo
+  `allowUsers` entries are trimmed.
 - Repository knowledge and lessons enter planning prompts fenced as
   repository content with no operator or engine authority.
 - `workspace.provider` and `workspace.teardownMode` are operator-only. A
