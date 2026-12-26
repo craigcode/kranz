@@ -123,8 +123,7 @@ impl AllowEntry {
             None => (host, false),
         };
         let host = host.to_ascii_lowercase();
-        if host.is_empty() || port == 0 || host.contains(['/', ' ', '\t']) || host.starts_with('[')
-        {
+        if port == 0 || !is_valid_host(&host) {
             return Err(EngineError::Config(format!(
                 "egress allowlist entry {raw:?} is not a valid host[:port]"
             )));
@@ -150,6 +149,24 @@ impl AllowEntry {
             host == self.host
         }
     }
+}
+
+/// Longest hostname DNS allows, in bytes.
+const MAX_HOST_BYTES: usize = 253;
+
+/// A hostname or IPv4 literal: at most [`MAX_HOST_BYTES`] bytes of
+/// dot-separated, non-empty labels of ASCII letters, digits and hyphens.
+/// Everything else (control characters, colons, brackets, spaces) is
+/// refused, so a host that reaches the denial records is always printable
+/// and bounded.
+fn is_valid_host(host: &str) -> bool {
+    host.len() <= MAX_HOST_BYTES
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        })
 }
 
 fn parse_allowlist(raw: &[String]) -> Result<Vec<AllowEntry>> {
@@ -179,11 +196,12 @@ fn parse_connect_request(head: &str) -> Option<ConnectTarget> {
     let method = parts.next()?;
     let authority = parts.next()?;
     let version = parts.next()?;
-    if method != "CONNECT" || parts.next().is_some() || !version.starts_with("HTTP/1.") {
+    if method != "CONNECT" || parts.next().is_some() || !matches!(version, "HTTP/1.0" | "HTTP/1.1")
+    {
         return None;
     }
     let (host, port) = authority.rsplit_once(':')?;
-    if host.is_empty() || host.contains(['/', ' ', '\t']) || host.starts_with('[') {
+    if !is_valid_host(host) {
         return None;
     }
     let port = port.parse::<u16>().ok().filter(|port| *port != 0)?;
@@ -895,6 +913,53 @@ mod tests {
         }
     }
 
+    /// A CONNECT host lands in the denial records, so it must be a bounded
+    /// hostname: control characters, colons, other punctuation, empty
+    /// labels and oversized hosts are refused, as is any version other than
+    /// HTTP/1.0 or HTTP/1.1.
+    #[test]
+    fn egress_proxy_connect_parsing_refuses_unprintable_and_oversized_hosts() {
+        let long_label = "a".repeat(MAX_HOST_BYTES + 1);
+        let long_host = format!("{}.example.com", "a.".repeat(4096));
+        for authority in [
+            "exa\u{1}mple.com:443",
+            "exa\u{1b}[31mmple.com:443",
+            "exa\u{7f}mple.com:443",
+            "a:b:443",
+            "::1:443",
+            "ex\"ample.com:443",
+            "ex{ample}.com:443",
+            "ex_ample.com:443",
+            "ex\u{e9}mple.com:443",
+            ".example.com:443",
+            "example..com:443",
+            "example.com.:443",
+            &format!("{long_label}:443"),
+            &format!("{long_host}:443"),
+        ] {
+            let head = format!("CONNECT {authority} HTTP/1.1\r\n\r\n");
+            assert!(
+                parse_connect_request(&head).is_none(),
+                "host must be refused: {authority:?}"
+            );
+        }
+        for version in ["HTTP/1.", "HTTP/1.2", "HTTP/1.1x", "HTTP/1.10", "http/1.1"] {
+            let head = format!("CONNECT example.com:443 {version}\r\n\r\n");
+            assert!(
+                parse_connect_request(&head).is_none(),
+                "version must be refused: {version:?}"
+            );
+        }
+        let widest = format!("{}.com", "a".repeat(MAX_HOST_BYTES - 4));
+        for host in ["example.com", "xn--bcher-kva.example", "10.0.0.1", &widest] {
+            let head = format!("CONNECT {host}:443 HTTP/1.0\r\n\r\n");
+            assert_eq!(
+                parse_connect_request(&head).map(|target| target.host),
+                Some(host.to_string())
+            );
+        }
+    }
+
     // -- Allowlist ----------------------------------------------------------
 
     #[test]
@@ -933,6 +998,11 @@ mod tests {
             "example.com:nope",
             "example.com:0",
             "ex ample.com:443",
+            // An entry no CONNECT host can ever equal is an error too.
+            "exa\u{1}mple.com:443",
+            "example..com:443",
+            "a:b:443",
+            "*.:443",
         ] {
             assert!(
                 parse_allowlist(&[bad.to_string()]).is_err(),

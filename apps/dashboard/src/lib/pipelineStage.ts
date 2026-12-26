@@ -143,11 +143,16 @@ export interface PlanEstimate {
 // `orchestrator::render_plan_markdown` — "Estimated **$1.00 – $2.00**
 // (expected ~$1.50)." — the estimate is not exposed on any other GET, so the
 // pipeline view reads it out of the plan markdown it already fetches.
-const ESTIMATE_RE = /Estimated \*\*\$([0-9.]+)\s*[–-]\s*\$([0-9.]+)\*\*\s*\(expected ~\$([0-9.]+)\)/;
+// Anchored to the heading and the line the renderer writes under it, so the
+// same sentence inside the goal or a milestone is not an estimate.
+const ESTIMATE_RE = /^## Cost estimate\r?\n\r?\nEstimated \*\*\$([0-9.]+)\s*[–-]\s*\$([0-9.]+)\*\*\s*\(expected ~\$([0-9.]+)\)/gm;
 
-/** Pulls the persisted low/expected/high USD estimate out of plan.md. */
+/** Pulls the persisted low/expected/high USD estimate out of plan.md. A
+ * multi-line goal can carry a whole copy of the section, and the two copies
+ * cannot be told apart, so more than one match yields no estimate. */
 export function parseEstimateFromPlanMd(markdown: string): PlanEstimate | null {
-  const m = ESTIMATE_RE.exec(markdown);
-  if (m === null) return null;
+  const matches = Array.from(markdown.matchAll(ESTIMATE_RE));
+  if (matches.length !== 1) return null;
+  const m = matches[0];
   return { lowUsd: Number(m[1]), highUsd: Number(m[2]), expectedUsd: Number(m[3]) };
 }

@@ -401,11 +401,13 @@ fn fold_outcome(
         assertion.id, command
     );
     if !pass {
-        let tail = tail_text(&outcome.transcript, FAIL_TAIL_BYTES);
+        // Scrub the whole (size-bounded) transcript before cutting: a tail
+        // taken first can start inside a secret and drop the prefix the
+        // scrubber recognises it by.
+        let scrubbed = crate::scrub::scrub(&String::from_utf8_lossy(&outcome.transcript));
+        let tail = tail_text(scrubbed.as_bytes(), FAIL_TAIL_BYTES);
         if !tail.is_empty() {
-            line.push_str(&crate::presentation::fence_command_output(
-                &crate::scrub::scrub(&tail),
-            ));
+            line.push_str(&crate::presentation::fence_command_output(&tail));
         }
     }
     let artifact = transcript_rel.map(|rel| PtyAssertionArtifact {
@@ -479,8 +481,8 @@ fn write_transcript(
     Some(format!("runs/pty-transcripts/{name}"))
 }
 
-/// The last `max` bytes of the transcript as lossy text, for the scrubbed
-/// failure tail in the rendered evidence.
+/// The last `max` bytes of the already scrubbed transcript as lossy text,
+/// for the failure tail in the rendered evidence.
 fn tail_text(transcript: &[u8], max: usize) -> String {
     let start = transcript.len().saturating_sub(max);
     String::from_utf8_lossy(&transcript[start..]).into_owned()
@@ -697,8 +699,10 @@ mod imp {
 
         // Termination: a target still running at script end gets the group
         // SIGKILL (session leader's pgid IS its pid); an already-exited
-        // target is only reaped. The outer lease checks the guest in both cases.
-        let exited = child.try_wait().ok().flatten();
+        // target has its group killed before it is reaped, so a process it
+        // left in the background goes with it. The outer lease checks the
+        // guest in both cases.
+        let exited = reap_exited(&mut child);
         let note = match exited {
             Some(status) => {
                 if wrapped.container_name.is_some() && !status.success() {
@@ -758,6 +762,25 @@ mod imp {
             truncated: session.truncated,
             note,
         }
+    }
+
+    /// The exit status of a target that has already exited, taken only
+    /// after its tree is killed. The exit is observed without reaping, so
+    /// the leader's pid still names its process group when the kill lands;
+    /// reaping first would leave a backgrounded process (one ignoring
+    /// SIGHUP) running past the round. `None` means still running.
+    fn reap_exited(child: &mut std::process::Child) -> Option<std::process::ExitStatus> {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        match crate::process_tree::leader_has_exited(child.id()) {
+            Ok(true) => {
+                crate::process_tree::kill_tree(child.id() as i32);
+            }
+            Ok(false) => return None,
+            // Already reaped by an earlier call: the status is cached and
+            // the pid is no longer ours to signal.
+            Err(_) => {}
+        }
+        child.try_wait().ok().flatten()
     }
 
     fn spawn_failure(reason: String) -> PtyRunOutcome {
@@ -961,7 +984,7 @@ mod imp {
                 };
             }
             if session.child_eof {
-                let status = child.try_wait().ok().flatten();
+                let status = reap_exited(child);
                 return PtyStepOutcome {
                     step: index,
                     ok: false,
@@ -1353,6 +1376,94 @@ mod tests {
         // gate's unexecuted-assertion backstop flags it via the missing
         // transcript verdict instead.
         assert!(run.skipped.is_empty());
+    }
+
+    /// A target that backgrounds a process ignoring SIGHUP and then exits
+    /// must not leave that process running: the harness kills the target's
+    /// group before it reaps the leader.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn pty_validation_kills_a_process_the_exited_target_backgrounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let contract = vec![pty_assertion(
+            "a-background",
+            "trap '' HUP; sleep 300 >/dev/null 2>&1 & printf '%s' \"$!\" > pid; \
+             printf 'ready\\n'; exit 0",
+            vec![
+                PtyStep::Expect {
+                    pattern: "ready".into(),
+                    regex: false,
+                    timeout_ms: Some(10_000),
+                },
+                // Never printed: the step ends on the target's exit, so the
+                // leader is known to be gone when cleanup runs.
+                PtyStep::Expect {
+                    pattern: "never printed".into(),
+                    regex: false,
+                    timeout_ms: Some(10_000),
+                },
+            ],
+        )];
+        let run = run_pty_assertions(
+            &contract,
+            dir.path(),
+            &HashMap::new(),
+            &GateSandbox::Disabled,
+            &dir.path().join("runs"),
+        )
+        .await;
+        assert!(
+            run.artifacts[0].detail.contains("unmatched: target exited"),
+            "{}",
+            run.artifacts[0].detail
+        );
+        let sleeper: i32 = std::fs::read_to_string(dir.path().join("pid"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while unsafe { libc::kill(sleeper, 0) } == 0 {
+            #[cfg(target_os = "linux")]
+            if std::fs::read_to_string(format!("/proc/{sleeper}/stat")).is_ok_and(|stat| {
+                stat.rsplit_once(") ")
+                    .is_some_and(|(_, fields)| fields.starts_with("Z "))
+            }) {
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                unsafe { libc::kill(sleeper, libc::SIGKILL) };
+                panic!("the backgrounded process outlived the pty round");
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// A secret that straddles the failure-tail cut is redacted: the
+    /// transcript is scrubbed before the tail is taken, so the cut cannot
+    /// strip the prefix the scrubber recognises.
+    #[test]
+    fn pty_failure_tail_scrubs_a_secret_straddling_the_cut() {
+        let dir = tempfile::tempdir().unwrap();
+        let assertion = pty_assertion("a-tail", "./repl", Vec::new());
+        let body = "tailcutbody".repeat(4);
+        let secret = format!("sk-ant-api03-{body}");
+        // The cut lands inside the secret, after its recognisable prefix.
+        let after = "\n".to_string() + &"plain output line\n".repeat(120);
+        let after = &after[..FAIL_TAIL_BYTES - body.len() / 2];
+        let outcome = PtyRunOutcome {
+            verdict: PtyVerdict::Fail,
+            steps: Vec::new(),
+            transcript: format!("start {secret}{after}").into_bytes(),
+            truncated: false,
+            note: None,
+        };
+        let (line, _, _) = fold_outcome(&assertion, "./repl", &outcome, dir.path());
+        assert!(line.contains("plain output line"), "{line}");
+        assert!(
+            !line.contains("tailcut") && !line.contains("cutbody"),
+            "a fragment of the secret reached the evidence line: {line}"
+        );
     }
 
     #[test]

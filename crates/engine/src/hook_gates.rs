@@ -130,6 +130,13 @@ pub const FOLD_CAP: usize = 64;
 /// session-authored, so every persisted string is scrubbed AND bounded).
 const RECORD_SUBJECT_MAX: usize = 500;
 const RECORD_DETAIL_MAX: usize = 1000;
+/// Max chars kept on the short label fields (gate, hook event, tool,
+/// verdict).
+const RECORD_LABEL_MAX: usize = 100;
+
+/// Largest record file the fold reads. [`FOLD_CAP`] records of bounded
+/// fields fit many times over; a larger file is refused, not read in part.
+const RECORD_FILE_MAX: u64 = 1024 * 1024;
 
 // ---------------------------------------------------------------------------
 // Per-session spec file (engine-written, guard-read)
@@ -519,10 +526,11 @@ impl HookGateRecord {
 /// it. Bounded by [`FOLD_CAP`]; every persisted string is scrubbed and
 /// truncated (same discipline as `worker.message` content).
 pub fn records_to_events(session_id: &str, run_id: &str) -> Vec<EventKind> {
-    let file = record_file(session_id);
-    let contents = match std::fs::read_to_string(&file) {
+    let contents = match read_record_file(session_id) {
         Ok(contents) => contents,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(crate::error::EngineError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Vec::new()
+        }
         Err(e) => {
             tracing::warn!(
                 session_id,
@@ -561,16 +569,34 @@ pub fn records_to_events(session_id: &str, run_id: &str) -> Vec<EventKind> {
     events
 }
 
+/// Read the session's record file without trusting anything below the
+/// scratch base: the worker owns its scratch home, so the home, the
+/// `hook-gate` directory and the file are each opened without following a
+/// link, the file without blocking (a FIFO would wait for a writer), and
+/// the read is bounded by [`RECORD_FILE_MAX`].
+fn read_record_file(session_id: &str) -> crate::error::Result<String> {
+    use cap_fs_ext::DirExt as _;
+    let home = crate::backend_claude::scratch_home_root(session_id);
+    let (Some(base), Some(home_name)) = (home.parent(), home.file_name()) else {
+        return Err(std::io::Error::from(std::io::ErrorKind::NotFound).into());
+    };
+    let base = cap_std::fs::Dir::open_ambient_dir(base, cap_std::ambient_authority())?;
+    let dir = base
+        .open_dir_nofollow(home_name)?
+        .open_dir_nofollow("hook-gate")?;
+    crate::paths::read_regular_file_under(&dir, Path::new("records.jsonl"), RECORD_FILE_MAX)
+}
+
 /// Map one parsed record onto its event, scrubbing and bounding every
 /// session-authored string before it lands in the append-only log.
 fn record_into_event(record: HookGateRecord, run_id: &str) -> EventKind {
     EventKind::HookGateFired {
         run_id: run_id.to_string(),
-        gate: crate::scrub::scrub(&record.gate),
-        hook_event: crate::scrub::scrub(&record.hook_event),
-        tool: crate::scrub::scrub(&record.tool),
+        gate: crate::scrub::scrub_and_truncate(&record.gate, RECORD_LABEL_MAX),
+        hook_event: crate::scrub::scrub_and_truncate(&record.hook_event, RECORD_LABEL_MAX),
+        tool: crate::scrub::scrub_and_truncate(&record.tool, RECORD_LABEL_MAX),
         subject: crate::scrub::scrub_and_truncate(&record.subject, RECORD_SUBJECT_MAX),
-        verdict: crate::scrub::scrub(&record.verdict),
+        verdict: crate::scrub::scrub_and_truncate(&record.verdict, RECORD_LABEL_MAX),
         detail: record
             .detail
             .map(|d| crate::scrub::scrub_and_truncate(&d, RECORD_DETAIL_MAX)),
@@ -929,6 +955,93 @@ mod tests {
         let events = records_to_events(&session_id, "run-cap");
         assert_eq!(events.len(), FOLD_CAP);
         let _ = std::fs::remove_dir_all(crate::backend_claude::scratch_home_root(&session_id));
+    }
+
+    /// The record path is worker-writable. A link, a FIFO or an oversized
+    /// file planted there folds to nothing and returns promptly instead of
+    /// reading through the link, waiting for a writer or filling memory.
+    #[cfg(unix)]
+    #[test]
+    fn hook_gate_projection_fold_refuses_a_planted_record_path() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let outside = tempfile::tempdir().unwrap();
+        let valid = serde_json::to_string(&HookGateRecord::error(
+            &spec_fixture(&test_cwd(), &["src/**"]),
+            "planted",
+        ))
+        .unwrap();
+        let plant = |shape: &str, file: &Path| match shape {
+            "symlink" => {
+                let target = outside.path().join("records.jsonl");
+                std::fs::write(&target, format!("{valid}\n")).unwrap();
+                std::os::unix::fs::symlink(&target, file).unwrap();
+            }
+            "symlinked directory" => {
+                let dir = file.parent().unwrap();
+                std::fs::remove_dir(dir).unwrap();
+                std::fs::write(outside.path().join("records.jsonl"), format!("{valid}\n")).unwrap();
+                std::os::unix::fs::symlink(outside.path(), dir).unwrap();
+            }
+            "FIFO" => {
+                let name = std::ffi::CString::new(file.as_os_str().as_bytes()).unwrap();
+                // SAFETY: the NUL-terminated path outlives the call.
+                assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+            }
+            _ => {
+                let line = format!("{valid}\n");
+                let count = RECORD_FILE_MAX as usize / line.len() + 1;
+                std::fs::write(file, line.repeat(count)).unwrap();
+            }
+        };
+        for shape in [
+            "symlink",
+            "symlinked directory",
+            "FIFO",
+            "file over the cap",
+        ] {
+            let session_id = format!("hook-gate-projection-{}", uuid::Uuid::new_v4());
+            let file = record_file(&session_id);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            plant(shape, &file);
+            let (done, fold) = std::sync::mpsc::channel();
+            let folded_session = session_id.clone();
+            std::thread::spawn(move || {
+                let _ = done.send(records_to_events(&folded_session, "run-planted"));
+            });
+            let events = fold.recv_timeout(std::time::Duration::from_secs(10));
+            let _ = std::fs::remove_dir_all(crate::backend_claude::scratch_home_root(&session_id));
+            let events = events.unwrap_or_else(|_| panic!("the fold hung on a {shape}"));
+            assert!(events.is_empty(), "a {shape} must fold to nothing");
+        }
+    }
+
+    /// The short label fields are session-authored too: bounded, not only
+    /// scrubbed.
+    #[test]
+    fn hook_gate_projection_label_fields_are_truncated() {
+        let long = "x".repeat(RECORD_LABEL_MAX * 50);
+        let record = HookGateRecord {
+            gate: long.clone(),
+            hook_event: long.clone(),
+            tool: long.clone(),
+            verdict: long.clone(),
+            ..HookGateRecord::error(&spec_fixture(&test_cwd(), &["src/**"]), "note")
+        };
+        match record_into_event(record, "run-labels") {
+            EventKind::HookGateFired {
+                gate,
+                hook_event,
+                tool,
+                verdict,
+                ..
+            } => {
+                for field in [gate, hook_event, tool, verdict] {
+                    assert!(field.starts_with(&"x".repeat(RECORD_LABEL_MAX)));
+                    assert!(field.chars().count() < RECORD_LABEL_MAX + 32, "{field}");
+                }
+            }
+            other => panic!("expected hook.gate.fired, got {other:?}"),
+        }
     }
 
     /// Shell quoting: a path containing a single quote must not corrupt the
