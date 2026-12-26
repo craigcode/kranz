@@ -49,6 +49,7 @@ pub const KRANZ_GITIGNORE_RULES: &[&str] = &[
     "serve.token",
     "serve.read.token",
     "serve.grant.key",
+    "serve.addr",
 ];
 
 /// Name of the shared high-water-mark directory under `seals/<fp>/`.
