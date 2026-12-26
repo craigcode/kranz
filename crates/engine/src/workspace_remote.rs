@@ -29,8 +29,9 @@
 //! `tokenEnv`, lazily at provision/teardown — never a value in config, logs,
 //! or events, and never at resolve time (approval-time pinning stays pure).
 //!
-//! Secrets (design D-A): v1 passes the contract's `secrets[]` — NAMES only —
-//! to `create_workspace` and records which were injected (never values).
+//! Secrets (design D-A): v1 passes the NAMES in the contract's `secrets[]`
+//! that the operator's `contractEnvPassthrough` also lists to
+//! `create_workspace` and records which were injected (never values).
 //! Where the substrate supports it, **OIDC workload identity is preferred
 //! over injected secret values** (docs/reviews/ampcode.md §3): short-lived
 //! tokens minted per workspace with mission-scoped claims (repo, mission id,
@@ -109,6 +110,9 @@ const WORKSPACE_NAME_PREFIX: &str = "kranz-remote-";
 
 /// One substrate HTTP call (create/status/stop/delete).
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Largest substrate response body read into memory.
+const RESPONSE_BODY_MAX: usize = 1024 * 1024;
 /// A substrate workspace must report ready within this overall window…
 const READY_TIMEOUT: Duration = Duration::from_secs(300);
 /// …polled at this interval (VM/image boot takes real seconds).
@@ -492,7 +496,11 @@ impl WorkspaceProvider for RemoteWorkspaceProvider {
         // spend), with the env var NAME named — never at resolve/pin.
         let client = (self.client_hook)(&self.config)?;
         let name = workspace_name(&spec.mission_id);
-        let env_names = contract.secrets.clone();
+        // Two-party consent, as for the container provider: the repo names
+        // the secrets it needs, the operator's `contractEnvPassthrough` says
+        // which may leave the host, and only the intersection is requested.
+        let env_names =
+            crate::workspace_gate::two_party_secrets(&contract.secrets, &spec.gate_env.passthrough);
 
         // Substrate failures (create error, failed status, poll timeout) are
         // RECORDED on the handle and surfaced by `readiness` as a
@@ -615,7 +623,33 @@ impl WorkspaceProvider for RemoteWorkspaceProvider {
             }
         }
     }
+
+    /// Contract commands do not execute on the remote substrate in v1, and
+    /// the default (a shell in the local worktree) would run the hook on the
+    /// operator's host instead. Neither that nor a silent skip is right: the
+    /// hook is reported FAILED without being run, which blocks the mission.
+    async fn run_data_hook(
+        &self,
+        _handle: &WorkspaceHandle,
+        hook: crate::workspace_data::DataHookKind,
+        command: &str,
+        progress: &mut ProgressSink<'_>,
+    ) -> Result<Option<crate::workspace_gate::CommandOutcome>> {
+        crate::workspace_data::hook_outcome(
+            hook,
+            command,
+            None,
+            DATA_HOOK_REFUSAL.to_string(),
+            progress,
+        )
+    }
 }
+
+/// Why a data hook is refused on a remote workspace (the failed hook's
+/// output tail, so it lands in the decision line and the block reason).
+const DATA_HOOK_REFUSAL: &str = "not run: the remote workspace provider does not execute \
+     contract commands in v1, and a data hook must not run on the local host in its place. \
+     Turn off data.resetBetweenRounds for this workspace or use a provider that runs data hooks";
 
 /// The Coder-shaped HTTP client (production [`SubstrateClient`]): base URL +
 /// session token, Coder's `Coder-Session-Token` auth header, one bounded
@@ -659,8 +693,11 @@ impl CoderHttpClient {
                  operator)"
             )));
         }
+        // No redirects: a substrate answer must never send the session
+        // token, or a follow-up request, to a host the operator did not pin.
         let client = reqwest::Client::builder()
             .timeout(REQUEST_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| {
                 EngineError::Config(format!("could not build the substrate HTTP client: {e}"))
@@ -691,7 +728,8 @@ impl CoderHttpClient {
             })?;
         let status = response.status();
         if !status.is_success() {
-            let body = response.text().await.unwrap_or_default();
+            let body = Self::body(response, op).await.unwrap_or_default();
+            let body = String::from_utf8_lossy(&body);
             let tail = crate::command_exec::last_chars_local(&body, 500);
             return Err(EngineError::InvalidState(format!(
                 "coder substrate {op}: HTTP {status}: {}",
@@ -701,15 +739,40 @@ impl CoderHttpClient {
         Ok(response)
     }
 
+    /// Read one response body, refusing anything over [`RESPONSE_BODY_MAX`]
+    /// (chunked, so an endless body is dropped at the cap, never buffered).
+    async fn body(mut response: reqwest::Response, op: &'static str) -> Result<Vec<u8>> {
+        let mut body = Vec::new();
+        loop {
+            let chunk = response.chunk().await.map_err(|e| {
+                EngineError::InvalidState(format!(
+                    "coder substrate {op}: reading the response failed: {}",
+                    crate::scrub::scrub(&e.to_string())
+                ))
+            })?;
+            let Some(chunk) = chunk else {
+                return Ok(body);
+            };
+            if body.len() + chunk.len() > RESPONSE_BODY_MAX {
+                return Err(EngineError::InvalidState(format!(
+                    "coder substrate {op}: response body exceeds {RESPONSE_BODY_MAX} bytes"
+                )));
+            }
+            body.extend_from_slice(&chunk);
+        }
+    }
+
     /// Parse one response body as JSON.
     async fn json(response: reqwest::Response, op: &'static str) -> Result<serde_json::Value> {
-        response.json().await.map_err(|e| {
+        let body = Self::body(response, op).await?;
+        serde_json::from_slice(&body).map_err(|e| {
             EngineError::InvalidState(format!("coder substrate {op}: response was not JSON: {e}"))
         })
     }
 
     /// A workspace build transition (delete/stop share the shape).
     async fn transition(&self, id: &str, transition: &str, op: &'static str) -> Result<()> {
+        require_path_safe_id(id, op)?;
         let url = format!("{}/api/v2/workspaces/{id}/builds", self.base_url);
         self.send(
             self.client
@@ -720,6 +783,22 @@ impl CoderHttpClient {
         .await?;
         Ok(())
     }
+}
+
+/// A workspace id is substrate-reported and goes into request paths, so it
+/// must be one plain path segment: letters, digits, `.`, `_` and `-`, and
+/// not a dot segment. Anything else could address another API route.
+fn require_path_safe_id(id: &str, op: &'static str) -> Result<()> {
+    let plain = !id.is_empty()
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'));
+    if plain && id != "." && id != ".." {
+        return Ok(());
+    }
+    Err(EngineError::InvalidState(format!(
+        "coder substrate {op}: workspace id is not a plain path segment (owner: provider)"
+    )))
 }
 
 /// Parse one substrate-reported endpoint URL (`{"name", "url", "auth"?}`).
@@ -786,6 +865,7 @@ impl SubstrateClient for CoderHttpClient {
                         .to_string(),
                 )
             })?;
+        require_path_safe_id(id, "create_workspace")?;
         let urls = value
             .get("urls")
             .and_then(|v| v.as_array())
@@ -803,6 +883,7 @@ impl SubstrateClient for CoderHttpClient {
     }
 
     async fn workspace_status(&self, id: &str) -> Result<SubstrateStatus> {
+        require_path_safe_id(id, "workspace_status")?;
         let url = format!("{}/api/v2/workspaces/{id}", self.base_url);
         let response = self.send(self.client.get(&url), "workspace_status").await?;
         let value = Self::json(response, "workspace_status").await?;
@@ -836,14 +917,24 @@ mod tests {
         }
     }
 
+    /// The operator grants both names [`remote_contract`] declares.
     fn spec(root: &std::path::Path, contract: Option<WorkspaceContract>) -> ProvisionSpec {
+        spec_allowing(root, contract, &["DATABASE_URL", "STRIPE_API_KEY"])
+    }
+
+    fn spec_allowing(
+        root: &std::path::Path,
+        contract: Option<WorkspaceContract>,
+        passthrough: &[&str],
+    ) -> ProvisionSpec {
         let runtime_dir = root.join(".kranz").join("missions").join("m-test");
+        let passthrough: Vec<String> = passthrough.iter().map(|name| name.to_string()).collect();
         ProvisionSpec {
             mission_id: "m-test".to_string(),
             repo_root: root.to_path_buf(),
             gate_env: crate::workspace_provider::GateEnvPolicy::for_mission(
                 &runtime_dir,
-                &[],
+                &passthrough,
                 Default::default(),
             ),
             runtime_dir,
@@ -1022,6 +1113,66 @@ mod tests {
                     .contains("DATABASE_URL,STRIPE_API_KEY"),
             "the provisioned detail records the workspace and injected names: {:?}",
             handle.detail
+        );
+    }
+
+    /// A secret name the repo declares crosses to the substrate only when
+    /// the operator's `contractEnvPassthrough` also lists it.
+    #[tokio::test]
+    async fn remote_workspace_provision_requests_only_operator_granted_secret_names() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for (granted, expected) in [
+            (&["database_url"][..], vec!["DATABASE_URL".to_string()]),
+            (&[][..], Vec::new()),
+        ] {
+            let client = FakeSubstrateClient::new(vec![SubstrateStatus::Ready]);
+            let provider = provider_with(Arc::clone(&client));
+            let handle = provider
+                .provision(&spec_allowing(dir.path(), Some(remote_contract()), granted))
+                .await
+                .expect("provision");
+            assert_eq!(client.created.lock().unwrap()[0].env_names, expected);
+            let remote = handle.remote.as_ref().expect("remote state");
+            assert_eq!(remote.injected_env_names, expected);
+            assert!(
+                !handle.detail.as_deref().unwrap().contains("STRIPE_API_KEY"),
+                "an ungranted name is not recorded as injected: {:?}",
+                handle.detail
+            );
+        }
+    }
+
+    /// A data hook never runs on the local host for a remote workspace: it
+    /// is reported failed, unexecuted, so the reset drive blocks the mission.
+    #[tokio::test]
+    async fn remote_workspace_data_hook_is_refused_not_run_locally() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let client = FakeSubstrateClient::new(vec![SubstrateStatus::Ready]);
+        let provider = provider_with(Arc::clone(&client));
+        let handle = provisioned(&provider, dir.path()).await;
+        let marker = dir.path().join("ran-locally");
+        let command = format!("touch '{}'", marker.display());
+        let mut progress = Progress::default();
+        let failed = provider
+            .run_data_hook(
+                &handle,
+                crate::workspace_data::DataHookKind::Reset,
+                &command,
+                &mut progress.sink(),
+            )
+            .await
+            .expect("a refusal is a failed hook, not an engine error")
+            .expect("the hook must be reported failed");
+        assert!(!failed.ok());
+        assert!(!marker.exists(), "the hook ran on the local host");
+        assert!(
+            progress.0.iter().any(|line| line.contains("FAILED")),
+            "{:?}",
+            progress.0
+        );
+        assert!(
+            crate::workspace_data::reset_block_reason(&failed).contains("does not execute"),
+            "the block reason says why"
         );
     }
 
@@ -1471,6 +1622,126 @@ mod tests {
             .write_all(response.as_bytes())
             .await
             .expect("write response");
+    }
+
+    /// Like [`serve_once`], with the whole response supplied by the test. A
+    /// client that hangs up early (an over-cap body) is not an error here.
+    async fn serve_raw(listener: tokio::net::TcpListener, response: Vec<u8>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut socket, _) = listener.accept().await.expect("accept");
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        while find_subslice(&buf, b"\r\n\r\n").is_none() {
+            let n = socket.read(&mut chunk).await.expect("read request");
+            assert!(n > 0, "connection closed before the full request arrived");
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        let _ = socket.write_all(&response).await;
+    }
+
+    /// A redirect is an error, never followed: the session token must not
+    /// travel to a host the substrate names.
+    #[tokio::test]
+    async fn coder_http_client_does_not_follow_redirects() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let elsewhere = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let base_url = format!("http://{}", listener.local_addr().expect("addr"));
+        let location = format!("http://{}/stolen", elsewhere.local_addr().expect("addr"));
+        let client = CoderHttpClient::new(&base_url, "tok").expect("client");
+        let response = format!(
+            "HTTP/1.1 307 Temporary Redirect\r\nlocation: {location}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+        );
+        let ((), status) = tokio::join!(
+            serve_raw(listener, response.into_bytes()),
+            tokio::time::timeout(Duration::from_secs(10), client.workspace_status("ws-9"))
+        );
+        let err = status.expect("bounded").expect_err("a redirect is refused");
+        assert!(err.to_string().contains("HTTP 307"), "{err}");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), elsewhere.accept())
+                .await
+                .is_err(),
+            "the client followed the redirect"
+        );
+    }
+
+    /// A response body over the cap is refused instead of buffered.
+    #[tokio::test]
+    async fn coder_http_client_refuses_an_oversized_response_body() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let base_url = format!("http://{}", listener.local_addr().expect("addr"));
+        let client = CoderHttpClient::new(&base_url, "tok").expect("client");
+        // Valid JSON, so only the size can refuse it.
+        let body = format!(
+            r#"{{"status":"running","pad":"{}"}}"#,
+            "x".repeat(RESPONSE_BODY_MAX)
+        );
+        let mut response = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        response.extend_from_slice(body.as_bytes());
+        let ((), status) = tokio::join!(
+            serve_raw(listener, response),
+            tokio::time::timeout(Duration::from_secs(10), client.workspace_status("ws-9"))
+        );
+        let err = status.expect("bounded").expect_err("an oversized body");
+        assert!(err.to_string().contains("exceeds"), "{err}");
+    }
+
+    /// A workspace id that is not one plain path segment never reaches a
+    /// request path, whether it is passed in or reported by the substrate.
+    #[tokio::test]
+    async fn coder_http_client_refuses_a_workspace_id_that_is_not_a_path_segment() {
+        let client = CoderHttpClient::new("http://127.0.0.1:9", "tok").expect("client");
+        for id in [
+            "",
+            "..",
+            ".",
+            "ws/../../users",
+            "ws?x=1",
+            "ws#f",
+            "ws 9",
+            "ws%2f",
+        ] {
+            for result in [
+                client.workspace_status(id).await.map(|_| ()),
+                client.stop_workspace(id).await,
+                client.delete_workspace(id).await,
+            ] {
+                let err = result.expect_err("refused before any request");
+                assert!(
+                    err.to_string().contains("plain path segment"),
+                    "{id:?}: {err}"
+                );
+            }
+        }
+        assert!(require_path_safe_id("ws-9_a.b", "op").is_ok());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let base_url = format!("http://{}", listener.local_addr().expect("addr"));
+        let client = CoderHttpClient::new(&base_url, "tok").expect("client");
+        let spec = SubstrateWorkspaceSpec {
+            template: "tmpl-1".to_string(),
+            name: "kranz-remote-m-1".to_string(),
+            env_names: vec![],
+            idle_after_hours: None,
+        };
+        let ((), created) = tokio::join!(
+            serve_once(listener, r#"{"id":"../../users/me"}"#, Arc::default()),
+            tokio::time::timeout(Duration::from_secs(10), client.create_workspace(&spec))
+        );
+        let err = created.expect("bounded").expect_err("a hostile id");
+        assert!(err.to_string().contains("plain path segment"), "{err}");
     }
 
     /// The Coder-shaped wire mapping, proven against a loopback mock: auth
