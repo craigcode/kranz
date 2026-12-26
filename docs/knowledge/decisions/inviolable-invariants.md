@@ -2,7 +2,7 @@
 title: Inviolable invariants
 owner: agent
 freshness: check-on-touch
-last_verified: 2026-12-24
+last_verified: 2026-12-26
 verified_against:
   - crates/engine/src/build_output.rs
   - crates/engine/src/config.rs
@@ -49,6 +49,12 @@ verified_against:
   - crates/engine/src/reducer.rs
   - crates/engine/src/events.rs
 ---
+
+Rechecked 2026-12-26 (UTC) against `crates/engine/src/orchestrator.rs`,
+`paths.rs` and `review_packet.rs`. The engine no longer follows a link
+at a mission record or its directory when writing a checkout, which keeps
+a worker's writable tree from redirecting engine writes. The review packet
+lists pty-script commands and steps. The invariants are unchanged.
 
 Rechecked 2026-12-24 (UTC) against `crates/engine/src/sandbox.rs`. The
 Seatbelt profile now denies every process-information operation that names

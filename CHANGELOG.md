@@ -48,6 +48,12 @@ Notable user-visible changes are documented here. This project follows
   Slack escapes ticket titles, rejected slugs and error text before posting.
 - Ticket writes refuse a linked `.kranz` or `tickets` directory. A failed
   draft no longer resets a ticket whose queue entry a worker has claimed.
+- The engine no longer follows a link at a mission record such as
+  `report.md` or the missions index, or at its directory, when writing a
+  checkout. Negative controls that run at approval no longer receive
+  `contractEnvPassthrough` values. Plan review, `plan.md` and the review
+  packet show a `pty-script` assertion's command and steps, and plan review
+  shows pinned gate commands.
 - Workflow checks refuse multiline quoted YAML. Both trusted PR checks
   use the default branch policy and domain lint covers intermediate commits.
 
