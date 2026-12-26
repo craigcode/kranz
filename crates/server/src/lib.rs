@@ -441,7 +441,13 @@ fn router_with_serve_options(
             })
         }
         Some(DashboardStatic::Embedded(files)) => {
-            app.fallback(move |uri: Uri| async move { embedded_static_response(uri, files) })
+            app.fallback(move |method: Method, uri: Uri| async move {
+                // Static files answer reads only, as the directory form does.
+                if method != Method::GET && method != Method::HEAD {
+                    return StatusCode::METHOD_NOT_ALLOWED.into_response();
+                }
+                embedded_static_response(uri, files)
+            })
         }
         None => app.route("/", get(root_info)),
     };
@@ -513,6 +519,11 @@ async fn cache_response_headers(request: Request, next: Next) -> Response {
     headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
+    );
+    // Dashboard URLs can carry mission ids; never send them to another site.
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
     );
     response
 }
