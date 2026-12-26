@@ -51,8 +51,8 @@ pub fn render_ticket_notes(slug: &str, notes: &[TicketNote]) -> String {
         out.push_str(&format!(
             "{}  {}: {}\n",
             note.ts.to_rfc3339(),
-            note.author,
-            note.text
+            crate::output::sanitize_untrusted(&note.author),
+            crate::output::sanitize_untrusted(&note.text)
         ));
     }
     out

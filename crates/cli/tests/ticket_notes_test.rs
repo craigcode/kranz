@@ -87,6 +87,20 @@ fn ticket_note_cmd_round_trip_and_chronological_render() {
     assert!(first_at < second_at, "chronological order:\n{out}");
 }
 
+/// Notes are tracked repository content: escape sequences in them must not
+/// reach the operator's terminal.
+#[test]
+fn ticket_note_render_strips_terminal_control_sequences() {
+    let notes = vec![kranz_engine::ticket_notes::TicketNote {
+        ts: Timestamp::parse_from_rfc3339("2026-07-29T10:00:00Z").unwrap(),
+        author: "op\u{1b}[2Jerator".to_string(),
+        text: "done\u{1b}]0;owned\u{7}".to_string(),
+    }];
+    let out = render_ticket_notes("demo", &notes);
+    assert!(!out.contains('\u{1b}'), "{out:?}");
+    assert!(!out.contains('\u{7}'), "{out:?}");
+}
+
 #[test]
 fn ticket_note_render_shape() {
     let notes = vec![kranz_engine::ticket_notes::TicketNote {

@@ -383,6 +383,7 @@ pub fn cmd_ticket_ready(repo: &Path, include_deferred: bool) -> String {
 
 /// `kranz ticket show <slug>`.
 pub fn cmd_ticket_show(repo: &Path, slug: &str) -> Result<String> {
+    Ticket::ensure_valid_slug(slug)?;
     let path = Ticket::tickets_dir(repo).join(format!("{slug}.md"));
     if !path.is_file() {
         bail!("ticket '{slug}' not found at {}", path.display());
@@ -468,6 +469,7 @@ pub fn cmd_queue_remove(repo: &Path, mission_id: &str) -> Result<String> {
 
 /// Load a ticket by slug (error if missing).
 fn load_ticket(repo: &Path, slug: &str) -> Result<Ticket> {
+    Ticket::ensure_valid_slug(slug)?;
     let path = Ticket::tickets_dir(repo).join(format!("{slug}.md"));
     if !path.is_file() {
         bail!("ticket '{slug}' not found at {}", path.display());

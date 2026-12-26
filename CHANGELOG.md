@@ -23,6 +23,28 @@ Notable user-visible changes are documented here. This project follows
   and are omitted from automatic planning context.
 - Use [loopback forwarding](docs/deploy.md) for remote browser access.
   A public HTTPS router cannot satisfy the dashboard's origin checks.
+- Restart a running single-repo `kranz serve` after upgrading. `kranz
+  release` finds its token automatically only once the serve has recorded
+  its address; until then pass `--token-file`.
+- Move `workspace.provider` and `workspace.teardownMode` from a project's
+  `.kranz/config.json` to the operator's global config. The engine now
+  rejects them in project config.
+- If a gate, merge gate or workspace command on macOS allocates or
+  configures a terminal and its contract has no `pty-script` assertion, set
+  `"gatePty": true` under that role's `sandbox` in the operator's global
+  config. That lets gate code reach terminals opened while the gate runs.
+- Slack with a repository catalog: add a channel route for every channel
+  you send commands from, or include `repo:<id>` in the command. On
+  Enterprise Grid, events from a second workspace are ignored.
+- Remove underscores and trailing dots from egress allowlist hosts. Such
+  an entry is now a config error.
+- Remote workspaces: list every contract secret name in
+  `contractEnvPassthrough` in the operator's config. A name the contract
+  asks for that the operator has not listed is no longer injected.
+- A contract with a data reset hook cannot run on a remote workspace. The
+  mission blocks with the reason.
+- A wrapped gate on macOS that needs the Keychain, registers a Mach service
+  or opens an IOKit device now fails. Run that check outside the gate.
 
 - Rust clients now use `kranz_engine::timestamp::Timestamp` for event, mission,
   worker and workspace timestamps. Update callers that construct or match
@@ -56,6 +78,72 @@ Notable user-visible changes are documented here. This project follows
   shows pinned gate commands.
 - `kranz exec --push` refuses a remote whose URL changed after the
   pre-mission check. A mission cannot use the signal ledger's reserved id.
+- The orchestrator session can no longer run `git difftool` or pass git
+  options that write a file or run a program. Validators already had these
+  restrictions. `git diff --no-index` is denied to both.
+- `kranz release` offers the repository's serve token only to the address
+  that serve recorded in `.kranz/serve.addr`. A top-level link in a checkout
+  no longer adds its target to the validator's read restrictions or stops
+  validators from starting.
+- On macOS, wrapped gates get no Keychain services, register no Mach
+  services and open no IOKit devices. No sandboxed session or gate can read
+  the clipboard. Sessions cannot read `runs/pty-transcripts`, and the
+  parents of the operator's credential stores cannot be renamed from inside
+  a sandbox. A checkout path containing a double quote is refused with an
+  error that names the cause.
+- On macOS, a gate reaches pseudo-terminals only when the approved
+  contract has a `pty-script` assertion or the operator sets
+  `<role>.sandbox.gatePty`. Other gates are denied the terminal device
+  class, so gate code cannot read or write a terminal opened during the
+  round.
+- Slack: with a repository catalog, a command in a channel with no route
+  must name its repository with `repo:<id>`; the bridge no longer falls
+  back to the only healthy repository, and it ignores events from a
+  workspace other than the one it is installed in. Plain messages in
+  unrouted channels get no reply. Card text escapes Slack markup and code
+  fences, a failed notification no longer blocks later ones, and per-repo
+  `allowUsers` entries are trimmed.
+- The pty harness kills a target's process group before reaping it, so a
+  process the target left in the background does not outlive the round.
+  The failure tail is cut from the scrubbed transcript. The process tree
+  kill stops the leader before it looks for descendants.
+- The egress proxy accepts only bounded hostnames (letters, digits,
+  hyphens and dots, at most 253 bytes) in CONNECT requests and allowlist
+  entries, and only HTTP/1.0 or HTTP/1.1.
+- The remote workspace client follows no redirects, caps response bodies
+  at 1 MiB and refuses a workspace id that is not a plain path segment. It
+  requests only secret names that `contractEnvPassthrough` also lists. A
+  data hook on a remote workspace blocks the mission; it no longer runs on
+  the local host.
+- The hook gate record and the container mount proof sentinel are read
+  without following links, with size caps.
+- The dashboard's standards panel shows only visible entries, and a plan
+  whose text holds more than one estimate line shows no estimate.
+  `kranz-dispatch` validates bead ids and the release workflow check reads
+  `uses :` with a space.
+- Repository knowledge and lessons enter planning prompts fenced as
+  repository content with no operator or engine authority.
+- `workspace.provider` and `workspace.teardownMode` are operator-only. A
+  model name that starts with `-` or holds whitespace is not passed to an
+  agent CLI. Engine git commands never recurse into submodules.
+- A pack gate cannot take a name the engine reserves for its own contract
+  gates. A waived standards failure counts against coverage like a failed
+  one. `kranz draft` parks a ticket for review only when it still owns the
+  draft. Standards attestation and the review packet read the event log
+  with rollback checks.
+- A hook label quoted in a `>` line or a code fence in a GitHub comment no
+  longer triggers a mission.
+- Event log appends check the lock holder's identity as well as its
+  generation. The orchestrator session's scratch home is removed when the
+  session ends.
+- `kranz costs --all` reports a repository whose cost report fails as
+  unavailable and applies the window limit. `ticket show` and `draft`
+  refuse a path-shaped slug, `kranz otel` refuses an unsafe mission id, and
+  ticket notes are sanitised before printing.
+- The hook-status relay posts only to a loopback address, follows no
+  redirect and ignores proxy settings. `buildOutputDirs` refuses `.git` and
+  `.kranz`. Server responses carry `Referrer-Policy: no-referrer` and the
+  embedded dashboard answers `405` to anything but GET and HEAD.
 - Workflow checks refuse multiline quoted YAML. Both trusted PR checks
   use the default branch policy and domain lint covers intermediate commits.
 

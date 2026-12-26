@@ -458,6 +458,7 @@ export interface SandboxConfig {
   enforce: SandboxEnforce;
   extraWrite: string[];
   egress: string[];
+  gatePty?: boolean;
 }
 
 export interface RoleConfig {

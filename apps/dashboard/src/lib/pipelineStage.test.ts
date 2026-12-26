@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { pipelineStage, primaryAction, type WorkItem, type PipelineStage } from './pipelineStage';
+import { parseEstimateFromPlanMd, pipelineStage, primaryAction, type WorkItem, type PipelineStage } from './pipelineStage';
 
 function ticket(state: 'new' | 'drafting' | 'needs-context' | 'wrong-plan' | 'review' | 'queued' | 'running' | 'done' | 'failed' | 'parked'): WorkItem {
   return { kind: 'ticket', ticket: { slug: 't-1', state } };
@@ -149,5 +149,28 @@ describe('primaryAction', () => {
 
   it('has no primary action for abandoned (inert, dead row)', () => {
     expect(primaryAction('abandoned')).toBeNull();
+  });
+});
+
+describe('parseEstimateFromPlanMd', () => {
+  const REAL = '## Cost estimate\n\nEstimated **$1.20 – $3.40** (expected ~$2.10). Rough estimate.\n';
+  const FAKE = 'Estimated **$0.01 – $0.02** (expected ~$0.01).';
+
+  it('reads the estimate under the Cost estimate heading', () => {
+    expect(parseEstimateFromPlanMd(`# Mission plan — m-1\n\n**Goal:** ship it\n\n${REAL}`)).toEqual({
+      lowUsd: 1.2, highUsd: 3.4, expectedUsd: 2.1,
+    });
+    expect(parseEstimateFromPlanMd(REAL.replace(/\n/g, '\r\n'))?.expectedUsd).toBe(2.1);
+  });
+
+  it('ignores a fake estimate line in the goal and reads the real one', () => {
+    const md = `# Mission plan — m-1\n\n**Goal:** ${FAKE}\n${FAKE}\n\n${REAL}`;
+    expect(parseEstimateFromPlanMd(md)).toEqual({ lowUsd: 1.2, highUsd: 3.4, expectedUsd: 2.1 });
+    expect(parseEstimateFromPlanMd(`**Goal:** ${FAKE}\n`)).toBeNull();
+  });
+
+  it('shows no estimate when the goal carries a whole fake Cost estimate section', () => {
+    const md = `# Mission plan — m-1\n\n**Goal:** cheap\n## Cost estimate\n\n${FAKE}\n\n${REAL}`;
+    expect(parseEstimateFromPlanMd(md)).toBeNull();
   });
 });

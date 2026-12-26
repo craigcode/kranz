@@ -4588,6 +4588,7 @@ mod tests {{
         image: None,
         extra_write: Vec::new(),
         egress: Vec::new(),
+        gate_pty: false,
     };
     // Production validation and final-gate batches resolve one posture and
     // run all contract assertions through it. Keep the same stable scratch,
@@ -4611,6 +4612,7 @@ mod tests {{
         &mission,
         crate::command_exec::GateHome::Existing(&gate_home),
         &gate_home,
+        crate::command_exec::GatePty::OperatorOptIn,
     )?
     .sandbox;
     eprintln!(

@@ -4,7 +4,7 @@ use crate::bridge::{SharedAffinities, SharedThreads};
 use crate::host::SharedHost;
 use anyhow::{anyhow, Result};
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -43,6 +43,9 @@ impl SlackRepo {
 pub struct SlackCatalog {
     repos: Arc<BTreeMap<String, Arc<SlackRepo>>>,
     channels: Arc<HashMap<(String, String), String>>,
+    /// Every team id a configured route names. Empty when no repo has a
+    /// route, in which case no team is pinned.
+    teams: Arc<HashSet<String>>,
     affinities: SharedAffinities,
 }
 
@@ -92,9 +95,11 @@ impl SlackCatalog {
                 }
             }
         }
+        let teams = channels.keys().map(|(team, _)| team.clone()).collect();
         Ok(Self {
             repos: Arc::new(by_id),
             channels: Arc::new(channels),
+            teams: Arc::new(teams),
             affinities,
         })
     }
@@ -110,6 +115,16 @@ impl SlackCatalog {
     pub fn resolve_envelope(&self, envelope: &Value) -> Result<Option<ResolvedEnvelope>> {
         let mut envelope = envelope.clone();
         let coordinates = Coordinates::from_envelope(&envelope);
+
+        // The configured routes name the workspace this bridge serves. An
+        // envelope from any other team is dropped before affinity, modal
+        // metadata or an explicit `repo:<id>` can route it.
+        if let Some(team) = coordinates.team_id.as_deref() {
+            if !self.teams.is_empty() && !self.teams.contains(team) {
+                tracing::warn!(team, "slack envelope from an unconfigured team dropped");
+                return Ok(None);
+            }
+        }
 
         if let (Some(team), Some(channel), Some(thread)) = (
             coordinates.team_id.as_deref(),
@@ -146,7 +161,7 @@ impl SlackCatalog {
 
         // App Home is user-scoped: its channel is a Slack DM coordinate, not
         // a repository route. The read-only render follows `host.defaultRepo`
-        // before channel or healthy-repo fallbacks can select another repo.
+        // before a channel mapping can select another repo.
         if app_home_envelope(&envelope) {
             if let Some(repo) = self.repos.values().find(|repo| repo.default) {
                 let id = repo.id.clone();
@@ -176,25 +191,19 @@ impl SlackCatalog {
             }
         }
 
-        let healthy: Vec<_> = self
-            .repos
-            .values()
-            .filter(|repo| repo.is_healthy())
-            .collect();
-        if healthy.len() == 1 {
-            return self.finish(
-                &healthy[0].id,
-                envelope,
-                coordinates.team_id,
-                coordinates.channel_id,
-            );
-        }
-
+        // An unmapped channel never selects a repository by elimination: a
+        // lone healthy repo is still one the channel was not given.
         if envelope.get("envelope_id").is_none() {
             return Ok(None);
         }
+        // An ordinary message in an unmapped channel is not addressed to
+        // kranz, so it gets no reply. Explicit commands keep the refusal.
+        if envelope.get("type").and_then(Value::as_str) == Some("events_api") {
+            return Ok(None);
+        }
         Err(anyhow!(
-            "repository is ambiguous; start the command with `repo:<id>`. Valid repositories: {}",
+            "this channel is not mapped to a repository; start the command with `repo:<id>`. \
+             Valid repositories: {}",
             self.valid_ids()
         ))
     }
@@ -463,7 +472,7 @@ mod tests {
     }
 
     #[test]
-    fn exact_channel_then_sole_healthy_and_ambiguity_refusal() {
+    fn exact_channel_routes_and_an_unmapped_channel_is_refused() {
         let tmp = tempdir().unwrap();
         let catalog = SlackCatalog::new(
             vec![
@@ -483,29 +492,119 @@ mod tests {
             "beta"
         );
         assert!(catalog
-            .resolve_envelope(&slash("status", "T9", "CZ"))
+            .resolve_envelope(&slash("status", "T1", "CZ"))
             .err()
             .unwrap()
             .to_string()
-            .contains("ambiguous"));
+            .contains("not mapped to a repository"));
+    }
 
+    /// A lone healthy repo is not a route: a channel the operator never
+    /// mapped must not reach it, whether the catalog holds one repo or one
+    /// healthy repo among several.
+    #[test]
+    fn unmapped_channel_never_falls_back_to_the_sole_healthy_repo() {
+        let tmp = tempdir().unwrap();
         let catalog = SlackCatalog::new(
             vec![
                 repo(tmp.path(), "alpha", "T1", "CA", true),
                 repo(tmp.path(), "beta", "T1", "CB", false),
             ],
-            tmp.path().join("affinity-sole.json"),
+            tmp.path().join("affinity.json"),
         )
         .unwrap();
+        assert!(catalog
+            .resolve_envelope(&slash("status", "T1", "CZ"))
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("not mapped to a repository"));
+
+        let catalog = SlackCatalog::new(
+            vec![repo(tmp.path(), "alpha", "T1", "CA", true)],
+            tmp.path().join("affinity-one.json"),
+        )
+        .unwrap();
+        assert!(catalog
+            .resolve_envelope(&slash("status", "T1", "CZ"))
+            .is_err());
+        // Explicit selection is unchanged.
         assert_eq!(
             catalog
-                .resolve_envelope(&slash("status", "T9", "CZ"))
+                .resolve_envelope(&slash("repo:alpha status", "T1", "CZ"))
                 .unwrap()
                 .unwrap()
                 .repo
                 .id,
             "alpha"
         );
+    }
+
+    fn channel_message(team: &str, channel: &str) -> Value {
+        json!({
+            "type": "events_api",
+            "envelope_id": "e-message",
+            "payload": {
+                "team_id": team,
+                "event": {
+                    "type": "message",
+                    "channel": channel,
+                    "ts": "100.2",
+                    "user": "U1",
+                    "text": "lunch?"
+                }
+            }
+        })
+    }
+
+    /// A plain message in an unmapped channel is not a kranz command: it
+    /// resolves to nothing, so the bridge sends no reply listing repo ids.
+    #[test]
+    fn plain_message_in_an_unmapped_channel_gets_no_reply() {
+        let tmp = tempdir().unwrap();
+        let catalog = SlackCatalog::new(
+            vec![
+                repo(tmp.path(), "alpha", "T1", "CA", true),
+                repo(tmp.path(), "beta", "T1", "CB", true),
+            ],
+            tmp.path().join("affinity.json"),
+        )
+        .unwrap();
+        assert!(catalog
+            .resolve_envelope(&channel_message("T1", "CZ"))
+            .unwrap()
+            .is_none());
+        // The same channel still refuses an explicit command out loud.
+        assert!(catalog
+            .resolve_envelope(&slash("status", "T1", "CZ"))
+            .is_err());
+    }
+
+    /// Envelopes from a team no route names are dropped, even with an
+    /// explicit `repo:<id>` or a channel id that matches a mapped one.
+    #[test]
+    fn envelope_from_an_unconfigured_team_is_dropped() {
+        let tmp = tempdir().unwrap();
+        let catalog = SlackCatalog::new(
+            vec![
+                repo(tmp.path(), "alpha", "T1", "CA", true),
+                repo(tmp.path(), "beta", "T1", "CB", true),
+            ],
+            tmp.path().join("affinity.json"),
+        )
+        .unwrap();
+        assert!(catalog
+            .resolve_envelope(&slash("repo:beta status", "T9", "CA"))
+            .unwrap()
+            .is_none());
+        assert!(catalog
+            .resolve_envelope(&slash("status", "T9", "CB"))
+            .unwrap()
+            .is_none());
+        assert!(catalog
+            .resolve_envelope(&slash("repo:beta status", "T1", "CA"))
+            .unwrap()
+            .is_some());
     }
 
     #[test]

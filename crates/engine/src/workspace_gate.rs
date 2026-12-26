@@ -454,6 +454,7 @@ pub(crate) async fn run_workspace_command(
         &policy.mission_dir,
         crate::command_exec::GateHome::Existing(&policy.home),
         &policy.mission_dir.join("runs"),
+        crate::command_exec::GatePty::OperatorOptIn,
     )?;
     let outcome = crate::command_exec::run_shell_command_sandboxed_with_code(
         cwd,

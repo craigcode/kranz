@@ -14,6 +14,8 @@ verified_against:
   - docs/knowledge/decisions/inviolable-invariants.md
 ---
 
+Rechecked 2026-12-26 (UTC) against the security audit fixes in this release: macOS gates lose Keychain, Mach registration, IOKit and default pseudo-terminal access (`gatePty` or a `pty-script` contract grants it), every profile denies the clipboard, `runs/pty-transcripts` is session-denied, planning prompts fence repository knowledge and lessons, `workspace.provider` is operator-only, the Slack bridge no longer falls back to a sole healthy repository, and event log appends check the lock holder's token. The statements in this note still hold.
+
 Rechecked 2026-12-26 (UTC) against the invariants note, which gained only
 a dated recheck line for the mission record write change. The lessons
 index is unchanged.

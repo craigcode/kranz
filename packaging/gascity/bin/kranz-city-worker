@@ -383,6 +383,19 @@ if [ "$NATIVE_QUEUE" = "1" ]; then
     done
 fi
 
+# Remove one spool entry: exactly the files this worker and defer_entry
+# create for it. A `"$BASE".*` glob would also take a dotted child bead's
+# entry spooled in the same second (STAMP-bd-1.* matches STAMP-bd-1.2.json).
+# The markers go last, so an interrupted sweep never turns the receipt back
+# into runnable work.
+remove_entry() {
+    # $1 = the entry's path without its .json suffix
+    for EXT in md events.log json; do
+        rm -f "$1.$EXT" "$1.$EXT.deferred"
+    done
+    rm -f "$1.inflight.deferred" "$1.inflight" "$1.deferred"
+}
+
 # Crash/deferral recovery: reconcile any .inflight or .deferred entry left
 # by a previous worker. Terminal bead (closed/blocked) => the mission
 # completed — sweep the entry only. Still in_progress => the mission died
@@ -421,7 +434,7 @@ for MARKER in "$SPOOL"/*.inflight "$SPOOL"/*.deferred; do
     case $STATUS in
         closed | blocked)
             echo "kranz-city-worker: bead $ID reached '$STATUS'; sweeping $BASE"
-            rm -f "$BASE".*
+            remove_entry "$BASE"
             ;;
         in_progress)
             case $MARKER in
@@ -430,7 +443,7 @@ for MARKER in "$SPOOL"/*.inflight "$SPOOL"/*.deferred; do
                     ;;
                 *)
                     echo "kranz-city-worker: bead $ID died mid-mission; dropping stale entry (the reclaim sweep re-dispatches fresh)"
-                    rm -f "$BASE".*
+                    remove_entry "$BASE"
                     ;;
             esac
             ;;
@@ -489,7 +502,7 @@ drain_one() {
             "") echo "kranz-city-worker: bead $ID state unreadable; entry left for a later pass" >&2 ;;
             *)
                 echo "kranz-city-worker: bead $ID is '$STATUS' (not in_progress); dropping stale spool entry"
-                rm -f "$BASE".*
+                remove_entry "$BASE"
                 return 0
                 ;;
         esac
@@ -514,7 +527,7 @@ run_entry() {
     case $STATUS in
         closed | blocked | open)
             # Sweep the whole entry (brief, record, marker, events sidecar).
-            rm -f "${ENV_FILE%.json}".*
+            remove_entry "${ENV_FILE%.json}"
             ;;
         *)
             echo "kranz-city-worker: bead $ID terminal state UNCONFIRMED after the run ('${STATUS:-unknown}') — entry deferred aside, NOT re-run and NOT destroyed" >&2

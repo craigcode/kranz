@@ -211,7 +211,7 @@ impl AffinityMap {
 
 /// Atomic write via a sibling temp file + rename (mirrors the engine's helpers
 /// so behaviour matches on Windows, where rename-over-existing fails).
-fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(dir)?;
     let file_name = path

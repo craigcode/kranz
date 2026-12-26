@@ -419,6 +419,7 @@ fn run_case(
         &paths.mission_dir(),
         crate::command_exec::GateHome::Existing(&scratch),
         &profiles,
+        crate::command_exec::GatePty::OperatorOptIn,
     )?
     .sandbox;
     if sandbox.enforce() == SandboxEnforce::Off {

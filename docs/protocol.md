@@ -217,8 +217,10 @@ pasted token in sessionStorage. Missing/wrong
 token → `401 {"error":"missing or invalid token"}`. Rationale: 127.0.0.1
 binding + CORS stop the network and the browser; the token stops other local
 processes and link-borne CSRF from creating or steering missions that spend
-money. Single-repo compatibility stores it at `<repo>/.kranz/serve.token`;
-an operator-catalog serve stores the one process token at
+money. Single-repo compatibility stores it at `<repo>/.kranz/serve.token`,
+with the bound address in `.kranz/serve.addr`; automatic discovery offers
+that token only to a URL naming the recorded address. An
+operator-catalog serve stores the one process token at
 `~/.kranz/serve/<bound-endpoint>.token` with mode `0600`, never in every hosted
 repository. Automatic CLI discovery matches the URL's complete local endpoint
 and refuses host-ambiguous credentials. As a temporary compatibility fallback,

@@ -77,30 +77,11 @@ impl NotifyCursors {
     }
 
     fn save(&self, repo_root: &Path) -> Result<()> {
-        let path = Self::path(repo_root);
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
         let json = serde_json::to_string_pretty(self)?;
-        // Mirror ThreadMap's atomic write (temp + rename).
-        let dir = path.parent().unwrap_or_else(|| Path::new("."));
-        let file_name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("notify-cursors.json");
-        let tmp = dir.join(format!(".{file_name}.{}.tmp", std::process::id()));
-        std::fs::write(&tmp, json.as_bytes())?;
-        match std::fs::rename(&tmp, &path) {
-            Ok(()) => Ok(()),
-            Err(_) if cfg!(windows) => {
-                let _ = std::fs::remove_file(&path);
-                std::fs::rename(&tmp, &path).map_err(Into::into)
-            }
-            Err(e) => {
-                let _ = std::fs::remove_file(&tmp);
-                Err(e.into())
-            }
-        }
+        // ThreadMap's atomic write: an unpredictable temp name opened with
+        // `create_new`, so a planted file or link at the temp path is refused
+        // instead of written through.
+        crate::threads::atomic_write(&Self::path(repo_root), json.as_bytes())
     }
 
     fn set(&mut self, mission_id: impl Into<String>, last_seq: u64) {
@@ -300,6 +281,26 @@ pub async fn poll_signal_proposals(
     client: &SlackClient,
     repo_root: &Path,
 ) -> Result<usize> {
+    poll_signal_proposals_with(cfg, repo_root, |blocks| async move {
+        client
+            .post_message(&cfg.channel, &blocks, None)
+            .await
+            .map(|_| ())
+    })
+    .await
+}
+
+/// Testable implementation of [`poll_signal_proposals`], with Slack posting
+/// injected so the cursor semantics can be exercised without a live endpoint.
+async fn poll_signal_proposals_with<F, Fut>(
+    cfg: &SlackConfig,
+    repo_root: &Path,
+    mut post: F,
+) -> Result<usize>
+where
+    F: FnMut(Vec<serde_json::Value>) -> Fut,
+    Fut: Future<Output = Result<()>>,
+{
     use crate::format::{build_signal_proposal_ready, label_blocks, SignalProposalReady};
     use kranz_engine::signals::ledger::{SignalLedger, SignalRecordKind};
     use kranz_engine::ticket::Ticket;
@@ -310,12 +311,14 @@ pub async fn poll_signal_proposals(
     }
     let mut cursors = NotifyCursors::load(repo_root).unwrap_or_default();
     let mut posted = 0usize;
-    let mut max_seq = cursors.signal_ledger_seq;
+    let start_seq = cursors.signal_ledger_seq;
+    let mut saved_seq = start_seq;
 
     for entry in &entries {
-        if entry.seq <= cursors.signal_ledger_seq {
+        if entry.seq <= start_seq {
             continue;
         }
+        let mut posted_entry = false;
         if let SignalRecordKind::Proposed {
             signal_id,
             ticket_slug,
@@ -333,18 +336,39 @@ pub async fn poll_signal_proposals(
                         candidate_missions: ticket.signal_candidates.clone(),
                     });
                     let blocks = label_blocks(blocks, cfg.instance_name.as_deref());
-                    client.post_message(&cfg.channel, &blocks, None).await?;
-                    posted += 1;
+                    match post(blocks).await {
+                        Ok(()) => {
+                            posted += 1;
+                            posted_entry = true;
+                        }
+                        // Content Slack will never accept: skip it so the
+                        // proposals behind it still post.
+                        Err(e) if is_payload_rejection(&e) => {
+                            tracing::warn!(ticket = %ticket_slug, error = %e, "slack rejected a signal proposal card; skipping it");
+                        }
+                        // Retry this entry next poll. The cursor already
+                        // covers what posted, so none of it repeats.
+                        Err(e) => {
+                            if cursors.signal_ledger_seq > saved_seq {
+                                let _ = cursors.save(repo_root);
+                            }
+                            return Err(e);
+                        }
+                    }
                 }
             }
         }
-        if entry.seq > max_seq {
-            max_seq = entry.seq;
+        if entry.seq > cursors.signal_ledger_seq {
+            cursors.signal_ledger_seq = entry.seq;
+        }
+        // Persist behind every post: a crash or a later failure must not
+        // repost it.
+        if posted_entry && cursors.save(repo_root).is_ok() {
+            saved_seq = cursors.signal_ledger_seq;
         }
     }
 
-    if max_seq > cursors.signal_ledger_seq {
-        cursors.signal_ledger_seq = max_seq;
+    if cursors.signal_ledger_seq > saved_seq {
         let _ = cursors.save(repo_root);
     }
     Ok(posted)
@@ -1406,5 +1430,134 @@ mod tests {
                 .copied(),
             Some(2)
         );
+    }
+
+    /// Seed an unconsented signal proposal ticket and its ledger entry.
+    fn seed_signal_proposal(repo_root: &Path, slug: &str) {
+        use kranz_engine::signals::ledger::{SignalLedger, SignalRecordKind};
+        use kranz_engine::ticket::Ticket;
+        std::fs::create_dir_all(Ticket::tickets_dir(repo_root)).unwrap();
+        std::fs::write(
+            Ticket::md_path(repo_root, slug),
+            format!("---\nsignal: sig-{slug}\nsignal-proposal: unconsented\n---\n# {slug}\n\n## Goal\nFix it\n"),
+        )
+        .unwrap();
+        SignalLedger::append(
+            repo_root,
+            SignalRecordKind::Proposed {
+                signal_id: format!("sig-{slug}"),
+                ticket_slug: slug.into(),
+                fingerprint: format!("fp-{slug}"),
+                dedupe_count: 1,
+            },
+        )
+        .unwrap();
+    }
+
+    /// Poll once, recording each posted card's ticket slug and failing the
+    /// posts whose slug `fail` names.
+    async fn poll_signals(
+        repo_root: &Path,
+        posts: &std::sync::Mutex<Vec<String>>,
+        fail: impl Fn(&str) -> Option<&'static str>,
+    ) -> Result<usize> {
+        poll_signal_proposals_with(&test_cfg(), repo_root, |blocks| {
+            let text = serde_json::to_string(&blocks).unwrap();
+            let slug = ["sig-one", "sig-two", "sig-three"]
+                .into_iter()
+                .find(|s| text.contains(s))
+                .expect("card names its signal")
+                .trim_start_matches("sig-")
+                .to_string();
+            posts.lock().unwrap().push(slug.clone());
+            let outcome = match fail(&slug) {
+                Some(error) => Err(anyhow::anyhow!(error)),
+                None => Ok(()),
+            };
+            async move { outcome }
+        })
+        .await
+    }
+
+    /// A proposal whose post fails must not replay the proposals already
+    /// posted ahead of it: the cursor is persisted behind each post, and the
+    /// next poll resumes at the one that failed.
+    #[tokio::test]
+    async fn signal_cursor_persists_per_entry_so_a_failed_post_replays_nothing() {
+        let tmp = TempDir::new().unwrap();
+        for slug in ["one", "two", "three"] {
+            seed_signal_proposal(tmp.path(), slug);
+        }
+        let posts = std::sync::Mutex::new(Vec::new());
+
+        let err = poll_signals(tmp.path(), &posts, |slug| {
+            (slug == "two").then_some("chat.postMessage failed: ratelimited")
+        })
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("ratelimited"), "{err}");
+        assert_eq!(*posts.lock().unwrap(), ["one", "two"]);
+        assert_eq!(
+            NotifyCursors::load(tmp.path()).unwrap().signal_ledger_seq,
+            1,
+            "the cursor covers the proposal that posted, not the one that failed"
+        );
+
+        posts.lock().unwrap().clear();
+        let posted = poll_signals(tmp.path(), &posts, |_| None).await.unwrap();
+        assert_eq!(posted, 2);
+        assert_eq!(
+            *posts.lock().unwrap(),
+            ["two", "three"],
+            "the retry starts at the failed proposal; `one` is not reposted"
+        );
+        assert_eq!(
+            NotifyCursors::load(tmp.path()).unwrap().signal_ledger_seq,
+            3
+        );
+    }
+
+    /// A proposal card Slack will never accept is skipped, so it cannot hold
+    /// back the proposals behind it or be retried every poll.
+    #[tokio::test]
+    async fn signal_cursor_skips_a_proposal_slack_will_never_accept() {
+        let tmp = TempDir::new().unwrap();
+        for slug in ["one", "two", "three"] {
+            seed_signal_proposal(tmp.path(), slug);
+        }
+        let posts = std::sync::Mutex::new(Vec::new());
+
+        let posted = poll_signals(tmp.path(), &posts, |slug| {
+            (slug == "two").then_some("chat.postMessage failed: invalid_blocks")
+        })
+        .await
+        .unwrap();
+        assert_eq!(posted, 2);
+        assert_eq!(*posts.lock().unwrap(), ["one", "two", "three"]);
+
+        posts.lock().unwrap().clear();
+        assert_eq!(poll_signals(tmp.path(), &posts, |_| None).await.unwrap(), 0);
+        assert!(posts.lock().unwrap().is_empty());
+    }
+
+    /// The cursor file's temp is created fresh under an unpredictable name: a
+    /// link planted at the old `<pid>` temp path is never written through.
+    #[cfg(unix)]
+    #[test]
+    fn notify_cursor_save_does_not_write_through_a_planted_temp_link() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join(".kranz").join("slack");
+        std::fs::create_dir_all(&dir).unwrap();
+        let victim = tmp.path().join("victim");
+        std::fs::write(&victim, "untouched").unwrap();
+        let planted = dir.join(format!(".notify-cursors.json.{}.tmp", std::process::id()));
+        std::os::unix::fs::symlink(&victim, &planted).unwrap();
+
+        let mut cursors = NotifyCursors::default();
+        cursors.set("m-1", 7);
+        cursors.save(tmp.path()).unwrap();
+
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "untouched");
+        assert_eq!(NotifyCursors::load(tmp.path()).unwrap(), cursors);
     }
 }
