@@ -26,6 +26,11 @@ Notable user-visible changes are documented here. This project follows
 - Restart a running single-repo `kranz serve` after upgrading. `kranz
   release` finds its token automatically only once the serve has recorded
   its address; until then pass `--token-file`.
+- Move `workspace.provider` and `workspace.teardownMode` from a project's
+  `.kranz/config.json` to the operator's global config. The engine now
+  rejects them in project config.
+- A wrapped gate on macOS that needs the Keychain, registers a Mach service
+  or opens an IOKit device now fails. Run that check outside the gate.
 
 - Rust clients now use `kranz_engine::timestamp::Timestamp` for event, mission,
   worker and workspace timestamps. Update callers that construct or match
@@ -66,6 +71,35 @@ Notable user-visible changes are documented here. This project follows
   that serve recorded in `.kranz/serve.addr`. A top-level link in a checkout
   no longer adds its target to the validator's read restrictions or stops
   validators from starting.
+- On macOS, wrapped gates get no Keychain services, register no Mach
+  services and open no IOKit devices. No sandboxed session or gate can read
+  the clipboard. Sessions cannot read `runs/pty-transcripts`, and the
+  parents of the operator's credential stores cannot be renamed from inside
+  a sandbox. A checkout path containing a double quote is refused with an
+  error that names the cause.
+- Repository knowledge and lessons enter planning prompts fenced as
+  repository content with no operator or engine authority.
+- `workspace.provider` and `workspace.teardownMode` are operator-only. A
+  model name that starts with `-` or holds whitespace is not passed to an
+  agent CLI. Engine git commands never recurse into submodules.
+- A pack gate cannot take a name the engine reserves for its own contract
+  gates. A waived standards failure counts against coverage like a failed
+  one. `kranz draft` parks a ticket for review only when it still owns the
+  draft. Standards attestation and the review packet read the event log
+  with rollback checks.
+- A hook label quoted in a `>` line or a code fence in a GitHub comment no
+  longer triggers a mission.
+- Event log appends check the lock holder's identity as well as its
+  generation. The orchestrator session's scratch home is removed when the
+  session ends.
+- `kranz costs --all` reports a repository whose cost report fails as
+  unavailable and applies the window limit. `ticket show` and `draft`
+  refuse a path-shaped slug, `kranz otel` refuses an unsafe mission id, and
+  ticket notes are sanitised before printing.
+- The hook-status relay posts only to a loopback address, follows no
+  redirect and ignores proxy settings. `buildOutputDirs` refuses `.git` and
+  `.kranz`. Server responses carry `Referrer-Policy: no-referrer` and the
+  embedded dashboard answers `405` to anything but GET and HEAD.
 - Workflow checks refuse multiline quoted YAML. Both trusted PR checks
   use the default branch policy and domain lint covers intermediate commits.
 
