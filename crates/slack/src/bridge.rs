@@ -2348,17 +2348,19 @@ pub(crate) async fn permission_control(
     user_id: Option<&str>,
     response_url: Option<&str>,
 ) {
-    if !cfg.is_authorized(user_id) || user_id.is_none() {
+    // The answer is recorded against its actor, so a blank or
+    // whitespace-only id is no actor at all, `allowAllUsers` included.
+    let Some(user_id) = permission_actor(cfg, user_id) else {
         reply_ephemeral(cfg, client, response_url, &not_authorized_blocks_for(cfg)).await;
         return;
-    }
+    };
     let outcome = enqueue_permission_control(
         repo_root,
         mission_id,
         request_id,
         binding_digest,
         allow,
-        user_id.expect("checked above"),
+        user_id,
     );
     let message = match outcome {
         Ok(()) => {
@@ -2367,6 +2369,12 @@ pub(crate) async fn permission_control(
         Err(error) => format!("Could not queue one-call answer: {}", esc(&error)),
     };
     reply_ephemeral(cfg, client, response_url, &error_blocks(&message)).await;
+}
+
+/// The Slack user a one-call answer is attributed to: authorized and named.
+fn permission_actor<'a>(cfg: &SlackConfig, user_id: Option<&'a str>) -> Option<&'a str> {
+    let user_id = user_id.map(str::trim).filter(|u| !u.is_empty())?;
+    cfg.is_authorized(Some(user_id)).then_some(user_id)
 }
 
 fn enqueue_permission_control(
@@ -5645,4 +5653,21 @@ mod tests {
         );
     }
 
+    /// A one-call answer is recorded against its Slack user. A blank or
+    /// whitespace-only id names nobody, even when spend is open to everyone.
+    #[test]
+    fn permission_actor_treats_a_blank_user_id_as_absent() {
+        let mut cfg = test_cfg();
+        cfg.allow_users = Vec::new();
+        cfg.allow_all_users = true;
+        assert_eq!(permission_actor(&cfg, Some("U1")), Some("U1"));
+        assert_eq!(permission_actor(&cfg, None), None);
+        assert_eq!(permission_actor(&cfg, Some("")), None);
+        assert_eq!(permission_actor(&cfg, Some(" \t ")), None);
+
+        cfg.allow_all_users = false;
+        cfg.allow_users = vec!["U1".into()];
+        assert_eq!(permission_actor(&cfg, Some("U1")), Some("U1"));
+        assert_eq!(permission_actor(&cfg, Some("U2")), None);
+    }
 }
