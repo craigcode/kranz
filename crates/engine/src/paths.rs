@@ -67,6 +67,11 @@ pub const LOCKGEN_DIR: &str = "lockgen";
 /// `seals/<fp>/` MUST be added to this list.
 pub const SEAL_RESERVED_NAMES: &[&str] = &[HWM_DIR, CTL_DIR, LOCKGEN_DIR];
 
+/// The seal id the signal ledger records its own floor and high-water mark
+/// under. It shares the `seals/<fp>/` namespace with mission ids, so no
+/// mission may use it: `MissionPaths::is_safe_id` refuses it.
+pub const SIGNAL_LEDGER_SEAL_ID: &str = "__signal_ledger__";
+
 #[derive(Debug, Clone)]
 pub struct MissionPaths {
     pub repo_root: PathBuf,
@@ -93,6 +98,15 @@ impl MissionPaths {
     /// strips trailing dots from path components and macOS/Windows
     /// filesystems are case-insensitive by default.
     pub fn is_safe_id(id: &str) -> bool {
+        Self::is_safe_seal_id(id)
+            && !id
+                .trim_end_matches('.')
+                .eq_ignore_ascii_case(SIGNAL_LEDGER_SEAL_ID)
+    }
+
+    /// [`Self::is_safe_id`] without the signal ledger reservation, for the
+    /// seal paths the ledger itself uses.
+    fn is_safe_seal_id(id: &str) -> bool {
         !id.is_empty()
             && !id.starts_with('.')
             && !id.contains(['/', '\\', ':'])
@@ -872,7 +886,7 @@ pub fn authority_key_path(repo_root: &Path) -> Option<PathBuf> {
 /// attacker cannot write says "from seq N on, unsealed is forged", and it
 /// grandfathers the lines below N that legitimately predate the key.
 pub fn seal_floor_path(repo_root: &Path, mission_id: &str) -> Option<PathBuf> {
-    if !MissionPaths::is_safe_id(mission_id) {
+    if !MissionPaths::is_safe_seal_id(mission_id) {
         return None;
     }
     global_kranz_dir().map(|dir| {
@@ -1440,6 +1454,24 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn signal_ledger_seal_id_is_not_a_mission_id() {
+        let repo = tempfile::TempDir::new().unwrap();
+        for id in [
+            "__signal_ledger__",
+            "__SIGNAL_LEDGER__",
+            "__signal_ledger__.",
+        ] {
+            assert!(!MissionPaths::is_safe_id(id), "{id:?} should be unsafe");
+            assert!(MissionPaths::new(repo.path(), id)
+                .open_mission_dir_nofollow(true)
+                .is_err());
+        }
+        // The ledger still resolves its own seal paths.
+        assert!(seal_floor_path(repo.path(), SIGNAL_LEDGER_SEAL_ID).is_some());
+        assert!(MissionPaths::is_safe_id("__signal_ledger__2"));
     }
 
     #[test]

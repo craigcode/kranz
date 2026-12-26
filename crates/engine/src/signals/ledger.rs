@@ -34,7 +34,7 @@ pub const MAX_RAW_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
 pub const DEFAULT_SOURCE_RATE_LIMIT_PER_MIN: usize = 120;
 
 const LEDGER_DOMAIN_PREFIX: &str = "kranz.signal-ledger.v1\n";
-const LEDGER_SEAL_ID: &str = "__signal_ledger__";
+const LEDGER_SEAL_ID: &str = crate::paths::SIGNAL_LEDGER_SEAL_ID;
 const LOCK_WAIT: Duration = Duration::from_secs(10);
 
 /// High-level triage outcome recorded in the ledger.

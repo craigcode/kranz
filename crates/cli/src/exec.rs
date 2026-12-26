@@ -255,10 +255,17 @@ async fn cmd_exec_with_backend(
     // discovered only after the mission has already run. This is read-only
     // (ls-remote) and proves reachability, not write access — the real push
     // still runs, and can still fail, after the mission completes.
+    // The URL resolved here, before any worker runs, is the only one the
+    // push below accepts: a worker that can write this repository's config
+    // must not be able to redirect the push.
+    let mut push_url = None;
     if let Some(remote) = &options.push {
-        if let Err(e) = GitRepo::open(&repo).and_then(|git| git.preflight_push_remote(remote)) {
-            eprintln!("kranz exec: refusing --push {remote} before starting the mission: {e}");
-            return Ok(EXIT_PUSH_FAILED);
+        match GitRepo::open(&repo).and_then(|git| git.preflight_push_remote(remote)) {
+            Ok(url) => push_url = Some(url),
+            Err(e) => {
+                eprintln!("kranz exec: refusing --push {remote} before starting the mission: {e}");
+                return Ok(EXIT_PUSH_FAILED);
+            }
         }
     }
 
@@ -398,7 +405,7 @@ async fn cmd_exec_with_backend(
         return Ok(0);
     }
 
-    run_and_reconcile(engine, repo, mission_id, branch, options.push).await
+    run_and_reconcile(engine, repo, mission_id, branch, options.push.zip(push_url)).await
 }
 
 /// Put an enqueue-only invocation back on the branch from which it started.
@@ -459,7 +466,8 @@ async fn run_and_reconcile(
     repo: PathBuf,
     mission_id: String,
     branch: String,
-    push: Option<String>,
+    // The `--push` remote and its URL as resolved before the mission ran.
+    push: Option<(String, String)>,
 ) -> Result<i32> {
     // Live stderr feed for CI logs: tail events.jsonl from the pre-run head seq.
     let color = std::io::stderr().is_terminal();
@@ -526,7 +534,7 @@ async fn run_and_reconcile(
     // failure naming every offending key.
     let mut pushed = false;
     let mut push_failed = false;
-    if let (Some(remote), MissionStatus::Complete) = (&push, status) {
+    if let (Some((remote, pinned_url)), MissionStatus::Complete) = (&push, status) {
         // Scan everything the mission added before it leaves the machine:
         // worker-authored commits are not covered by the checkpoint scan and
         // a pushed branch never reaches the local merge scan.
@@ -534,7 +542,14 @@ async fn run_and_reconcile(
             let paths = kranz_engine::paths::MissionPaths::new(&repo, &mission_id);
             let events = kranz_engine::event_log::read_events_checked(&paths)?;
             let sealed = kranz_engine::merge::validated_tip(&events);
-            push_scanned(&r, remote, &branch, base_sha.as_deref(), sealed.as_deref())
+            push_scanned(
+                &r,
+                remote,
+                pinned_url,
+                &branch,
+                base_sha.as_deref(),
+                sealed.as_deref(),
+            )
         }) {
             Ok(()) => {
                 pushed = true;
@@ -579,6 +594,7 @@ fn summary_line(mission_id: &str, label: &str, cost: f64, branch: &str, pushed: 
 fn push_scanned(
     repo: &kranz_engine::git_ops::GitRepo,
     remote: &str,
+    pinned_url: &str,
     branch: &str,
     base_sha: Option<&str>,
     sealed: Option<&str>,
@@ -600,7 +616,7 @@ fn push_scanned(
             "refusing to push {branch}: {refusal}"
         )));
     }
-    repo.push_mission_branch_at(remote, branch, &tip)
+    repo.push_mission_branch_pinned(remote, branch, &tip, pinned_url)
 }
 
 #[cfg(test)]
@@ -666,6 +682,7 @@ mod tests {
         let err = push_scanned(
             &handle,
             "origin",
+            "unused",
             "kranz/mission-m1",
             Some(&base),
             Some(&handle.head_sha().unwrap()),
@@ -675,7 +692,7 @@ mod tests {
         assert!(err.contains("secret scan"), "{err}");
         assert!(err.contains("anthropic-api-key"), "{err}");
 
-        let err = push_scanned(&handle, "origin", "kranz/mission-m1", None, None)
+        let err = push_scanned(&handle, "origin", "unused", "kranz/mission-m1", None, None)
             .unwrap_err()
             .to_string();
         assert!(err.contains("no pinned base"), "{err}");

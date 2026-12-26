@@ -1802,6 +1802,61 @@ fn mission_publication_rejects_moved_source_before_push() {
     assert!(!repo.remote_has_branch("origin", branch).unwrap());
 }
 
+/// A worker that can write the repository config must not redirect the
+/// push: the URL resolved before the mission is the only one accepted.
+#[cfg(unix)]
+#[test]
+fn mission_publication_refuses_a_remote_url_changed_after_preflight() {
+    use std::os::unix::fs::PermissionsExt as _;
+    if !setup() {
+        return;
+    }
+    let (dir, repo, _base) = seeded_repo();
+    let remote = tempfile::tempdir().unwrap();
+    raw_git(remote.path(), &["init", "--bare"]);
+    let remote_url = remote.path().to_str().unwrap();
+    raw_git(dir.path(), &["remote", "add", "origin", remote_url]);
+    let pinned = repo.preflight_push_remote("origin").unwrap();
+    assert_eq!(pinned, remote_url);
+
+    let branch = "kranz/verified";
+    raw_git(dir.path(), &["checkout", "-b", branch]);
+    raw_git(dir.path(), &["commit", "--allow-empty", "-qm", "work"]);
+    let tip = repo.branch_tip(branch).unwrap();
+
+    // The worker's repository, with a hook that would run on receipt.
+    let planted = tempfile::tempdir().unwrap();
+    raw_git(planted.path(), &["init", "--bare"]);
+    let marker = planted.path().join("hook-ran");
+    let hook = planted.path().join("hooks/pre-receive");
+    std::fs::write(&hook, format!("#!/bin/sh\ntouch '{}'\n", marker.display())).unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    raw_git(
+        dir.path(),
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            planted.path().to_str().unwrap(),
+        ],
+    );
+
+    let err = repo
+        .push_mission_branch_pinned("origin", branch, &tip, &pinned)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("URL changed after the pre-mission check"),
+        "{err}"
+    );
+    assert!(!marker.exists(), "the planted hook ran");
+
+    raw_git(dir.path(), &["remote", "set-url", "origin", remote_url]);
+    repo.push_mission_branch_pinned("origin", branch, &tip, &pinned)
+        .unwrap();
+    assert!(repo.remote_has_branch("origin", branch).unwrap());
+}
+
 #[test]
 fn secret_scan_range_reads_allowlist_from_a_separate_commit() {
     if !setup() {
