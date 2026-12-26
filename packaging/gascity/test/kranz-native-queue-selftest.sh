@@ -427,6 +427,25 @@ GC_CITY="$CITY" KRANZ_NATIVE_QUEUE=0 KRANZ_SPOOL="$SPOOL" \
     fail deferred "swept terminal entry" "receipt remains"
 echo "WORKER-DEFERRED: PASS (terminal receipt reconciled)"
 
+# Sweeping a terminal entry must not take a dotted child bead's entry that
+# was spooled in the same second: 100-rig-1.* also matches 100-rig-1.2.json.
+# The child record has no rigDir, so the drain leaves it in place.
+printf '%s\n' '{"id":"rig-1"}' > "$SPOOL/100-rig-1.json.deferred"
+: > "$SPOOL/100-rig-1.md.deferred"
+: > "$SPOOL/100-rig-1.events.log.deferred"
+: > "$SPOOL/100-rig-1.deferred"
+printf '%s\n' '{"id":"rig-1.2"}' > "$SPOOL/100-rig-1.2.json"
+: > "$SPOOL/100-rig-1.2.md"
+GC_CITY="$CITY" KRANZ_NATIVE_QUEUE=0 KRANZ_SPOOL="$SPOOL" \
+    "$BIN_DIR/kranz-city-worker" --once >/dev/null 2>&1
+[ ! -e "$SPOOL/100-rig-1.deferred" ] && [ ! -e "$SPOOL/100-rig-1.json.deferred" ] &&
+    [ ! -e "$SPOOL/100-rig-1.md.deferred" ] && [ ! -e "$SPOOL/100-rig-1.events.log.deferred" ] ||
+    fail dotted-child "the parent entry swept whole" "$(ls "$SPOOL")"
+[ -f "$SPOOL/100-rig-1.2.json" ] && [ -f "$SPOOL/100-rig-1.2.md" ] ||
+    fail dotted-child "the child bead's entry kept" "$(ls "$SPOOL")"
+rm -f "$SPOOL/100-rig-1.2.json" "$SPOOL/100-rig-1.2.md"
+echo "WORKER-DOTTED-CHILD: PASS (a sweep removes only its own entry's files)"
+
 # An unknown recovery lookup must leave its receipt quarantined even if
 # the next lookup would succeed. A healthy neighbor can still be drained.
 LEGACY_BIN="$SANDBOX/legacy-bin"
