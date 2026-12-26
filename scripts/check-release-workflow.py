@@ -65,8 +65,8 @@ def find_cache_restores(path: Path) -> list[str]:
         uses_value = code
         if uses_value.startswith("- "):
             uses_value = uses_value[2:].strip()
-        if uses_value.startswith("uses:"):
-            value = uses_value[len("uses:"):].strip()
+        if mapping_key(uses_value) == "uses":
+            value = uses_value.partition(":")[2].strip()
             if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
                 value = value[1:-1]
             if value.lower().startswith(CACHE_USES_PREFIXES):
@@ -173,6 +173,20 @@ class CheckReleaseWorkflowTests(unittest.TestCase):
                     self.assertEqual(len(find_cache_restores(path)), 1)
             finally:
                 path.unlink()
+
+    def test_spaced_and_quoted_uses_key_refused(self) -> None:
+        for uses in ("uses :", '"uses":', "'uses' :"):
+            path = self._write(
+                "jobs:\n"
+                "  build:\n"
+                "    steps:\n"
+                f"      - {uses} Swatinem/rust-cache@abc\n"
+            )
+            try:
+                findings = find_cache_restores(path)
+            finally:
+                path.unlink()
+            self.assertEqual(len(findings), 1, uses)
 
     def test_commented_out_rust_cache_not_refused(self) -> None:
         path = self._write(
