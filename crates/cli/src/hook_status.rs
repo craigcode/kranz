@@ -256,9 +256,9 @@ mod tests {
             panic!("the stop payload maps to a signal");
         };
         for endpoint in [
-            "http://203.0.113.7:4560/api/hook-status",
+            "https://203.0.113.7:4560/api/hook-status",
             "https://example.com/api/hook-status",
-            "http://127.0.0.1@example.com/api/hook-status",
+            "https://127.0.0.1@example.com/api/hook-status",
         ] {
             let err = post_signal(endpoint, &post).await.unwrap_err();
             assert!(err.contains("loopback"), "{endpoint}: {err}");

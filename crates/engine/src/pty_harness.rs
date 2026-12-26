@@ -1442,6 +1442,7 @@ mod tests {
     /// A secret that straddles the failure-tail cut is redacted: the
     /// transcript is scrubbed before the tail is taken, so the cut cannot
     /// strip the prefix the scrubber recognises.
+    #[cfg(unix)]
     #[test]
     fn pty_failure_tail_scrubs_a_secret_straddling_the_cut() {
         let dir = tempfile::tempdir().unwrap();
