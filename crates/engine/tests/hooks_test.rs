@@ -278,6 +278,30 @@ fn ghook_parse_comment_queue_label_pre_consents_and_wins_over_fix_label() {
     assert_eq!(trigger.consent, Consent::PreConsentedQueue);
 }
 
+/// A label inside a quoted reply or a code fence is someone else's text, not
+/// the commenter's request.
+#[test]
+fn ghook_label_in_a_quote_or_code_fence_is_not_a_trigger() {
+    let cfg = HooksConfig {
+        auto_queue: true,
+        ..cfg_with_secret()
+    };
+    for body in [
+        "> kranz:fix-and-queue\n\nI would not do that.",
+        "  > please kranz:fix this\nno",
+        "the label is:\n```\nkranz:fix-and-queue\n```\n",
+    ] {
+        let payload = issue_comment_payload(body, true);
+        assert!(
+            hooks::parse_trigger("issue_comment", &payload, &cfg).is_none(),
+            "{body:?}"
+        );
+    }
+    let payload = issue_comment_payload("> earlier comment\n\nkranz:fix-and-queue", true);
+    let trigger = hooks::parse_trigger("issue_comment", &payload, &cfg).unwrap();
+    assert_eq!(trigger.consent, Consent::PreConsentedQueue);
+}
+
 /// Audit M1: without the operator's `hooks.autoQueue`, the queue label must
 /// not queue anything. The draft parks for review like a plain fix label.
 #[test]

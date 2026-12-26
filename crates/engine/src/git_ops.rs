@@ -617,6 +617,9 @@ impl GitRepo {
             "sequence.editor=",
             "uploadpack.packObjectsHook=",
             "protocol.ext.allow=never",
+            // A repo-local `submodule.recurse=true` would make diff, status
+            // and checkout read a submodule's own, unhardened config.
+            "submodule.recurse=false",
         ];
         let mut flags = Vec::with_capacity(BASE.len() * 2 + 16);
         for kv in BASE {
@@ -3919,6 +3922,7 @@ mod tests {
             "sequence.editor=",
             "uploadpack.packObjectsHook=",
             "protocol.ext.allow=never",
+            "submodule.recurse=false",
         ] {
             assert!(
                 flags.iter().any(|f| f == expected),

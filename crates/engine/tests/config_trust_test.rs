@@ -66,6 +66,8 @@ fn sensitive_keys_and_children_preserve_project_operator_and_inbox_policies() {
         "hooks.allowUsers",
         "hooksByRepository",
         "workspace.remote",
+        "workspace.provider",
+        "workspace.teardownMode",
     ] {
         cases.push((key.to_owned(), false, false));
     }
