@@ -59,6 +59,9 @@ Notable user-visible changes are documented here. This project follows
   shows pinned gate commands.
 - `kranz exec --push` refuses a remote whose URL changed after the
   pre-mission check. A mission cannot use the signal ledger's reserved id.
+- The orchestrator session can no longer run `git difftool` or pass git
+  options that write a file or run a program. Validators already had these
+  restrictions. `git diff --no-index` is denied to both.
 - `kranz release` offers the repository's serve token only to the address
   that serve recorded in `.kranz/serve.addr`. A top-level link in a checkout
   no longer adds its target to the validator's read restrictions or stops
