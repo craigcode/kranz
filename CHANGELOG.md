@@ -54,6 +54,8 @@ Notable user-visible changes are documented here. This project follows
   `contractEnvPassthrough` values. Plan review, `plan.md` and the review
   packet show a `pty-script` assertion's command and steps, and plan review
   shows pinned gate commands.
+- `kranz exec --push` refuses a remote whose URL changed after the
+  pre-mission check. A mission cannot use the signal ledger's reserved id.
 - Workflow checks refuse multiline quoted YAML. Both trusted PR checks
   use the default branch policy and domain lint covers intermediate commits.
 

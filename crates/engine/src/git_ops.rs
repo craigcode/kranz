@@ -2747,14 +2747,24 @@ impl GitRepo {
     /// need not exist). Reachability is as far as this goes: write
     /// permission is proven only by the push itself, in
     /// [`Self::push_mission_branch`].
-    pub fn preflight_push_remote(&self, remote: &str) -> Result<()> {
+    ///
+    /// Returns the remote's URL as resolved here, before any worker has run.
+    /// Hand it to [`Self::push_mission_branch_pinned`] so a URL rewritten
+    /// during the mission is refused.
+    pub fn preflight_push_remote(&self, remote: &str) -> Result<String> {
         self.validate_push_remote(remote)?;
+        let url = self.remote_url(remote)?.ok_or_else(|| {
+            EngineError::Git(format!(
+                "refusing to push to unconfigured remote {:?}",
+                diagnostic_remote(remote)
+            ))
+        })?;
         self.run_network(
             "ls-remote",
             remote,
             &["ls-remote", "--heads", remote, "refs/heads/kranz/preflight"],
         )?;
-        Ok(())
+        Ok(url)
     }
 
     /// Push a single `kranz/*` mission ref to `remote` — **the one and only
@@ -2791,6 +2801,27 @@ impl GitRepo {
 
     /// The exact object verified by the caller is the only push source.
     pub fn push_mission_branch_at(&self, remote: &str, branch: &str, tip: &str) -> Result<()> {
+        self.push_mission_branch_inner(remote, branch, Some(tip))
+    }
+
+    /// [`Self::push_mission_branch_at`], refused unless `remote` still
+    /// resolves to `pinned_url`, the URL [`Self::preflight_push_remote`]
+    /// returned before the mission ran. An uncontained worker can write this
+    /// repository's config; without the pin it could point the remote at a
+    /// local repository with its own hooks, or at another host.
+    pub fn push_mission_branch_pinned(
+        &self,
+        remote: &str,
+        branch: &str,
+        tip: &str,
+        pinned_url: &str,
+    ) -> Result<()> {
+        if self.remote_url(remote)?.as_deref() != Some(pinned_url) {
+            return Err(EngineError::Git(format!(
+                "refusing to push to remote {:?}: its URL changed after the pre-mission check",
+                diagnostic_remote(remote)
+            )));
+        }
         self.push_mission_branch_inner(remote, branch, Some(tip))
     }
 
