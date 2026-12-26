@@ -1878,6 +1878,30 @@ fn lock_generation_never_repeats_across_release_and_reacquire() {
 /// a missing file as generation 0) would let A's own generation-0 append
 /// through. C then acquires fresh: A must still be refused, and C must
 /// succeed.
+/// Two engines can compute the same generation when a forced steal lands
+/// inside another acquire. The holder's identity token must then decide:
+/// a lock file with our generation but another holder's token is not ours.
+#[test]
+fn lock_generation_match_with_another_holders_token_fails_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = paths(dir.path());
+    let mut a = EventLog::acquire(&p, MISSION, NEVER, LockForce::No).unwrap();
+    a.append(lifecycle("ours")).unwrap();
+
+    let lock = p.mission_dir().join("events.jsonl.lock");
+    let record = std::fs::read_to_string(&lock).unwrap();
+    let mut lines: Vec<String> = record.lines().map(str::to_owned).collect();
+    if lines.len() < 4 || lines[2].trim().is_empty() {
+        // No identity token on this platform: generation is the only fence.
+        return;
+    }
+    lines[2] = format!("{}-other", lines[2]);
+    std::fs::write(&lock, lines.join("\n") + "\n").unwrap();
+
+    a.append(lifecycle("after an equal-generation steal"))
+        .expect_err("same generation, different holder: refuse the append");
+}
+
 #[test]
 fn lock_generation_released_holder_append_fails_closed() {
     let dir = tempfile::tempdir().unwrap();
