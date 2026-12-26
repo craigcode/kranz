@@ -38,6 +38,9 @@ Notable user-visible changes are documented here. This project follows
   Enterprise Grid, events from a second workspace are ignored.
 - Remove underscores and trailing dots from egress allowlist hosts. Such
   an entry is now a config error.
+- Remote workspaces: list every contract secret name in
+  `contractEnvPassthrough` in the operator's config. A name the contract
+  asks for that the operator has not listed is no longer injected.
 - A contract with a data reset hook cannot run on a remote workspace. The
   mission blocks with the reason.
 - A wrapped gate on macOS that needs the Keychain, registers a Mach service
