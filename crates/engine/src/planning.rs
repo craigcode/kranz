@@ -257,7 +257,10 @@ impl MissionEngine {
         // stay on the initial planning-seed path only.
         if let Some(block) = self.render_knowledge_for_planning() {
             message.push_str("\n\n");
-            message.push_str(&block);
+            message.push_str(&crate::presentation::fence_repository_context(
+                "REPOSITORY KNOWLEDGE",
+                &block,
+            ));
         }
         let text = self.orch_turn(&message).await?;
         if let Some(plan) = runner::parse_report::<Plan>(&text) {

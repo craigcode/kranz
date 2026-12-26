@@ -8446,11 +8446,17 @@ impl MissionEngine {
         }
         if let Some(block) = self.render_knowledge_for_planning() {
             seed.push_str("\n\n");
-            seed.push_str(&block);
+            seed.push_str(&crate::presentation::fence_repository_context(
+                "REPOSITORY KNOWLEDGE",
+                &block,
+            ));
         }
         if let Some(index) = self.render_lessons_for_planning() {
             seed.push_str("\n\n");
-            seed.push_str(&index);
+            seed.push_str(&crate::presentation::fence_repository_context(
+                "REPOSITORY LESSONS",
+                &index,
+            ));
         }
         Ok(())
     }
