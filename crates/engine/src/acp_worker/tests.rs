@@ -27,6 +27,7 @@ fn config(profile: AcpWorkerProfile) -> MissionConfig {
         image: Some(definition.image.into()),
         extra_write: vec![],
         egress: definition.egress.iter().map(|s| (*s).into()).collect(),
+        gate_pty: false,
     };
     cfg
 }
@@ -1700,6 +1701,7 @@ async fn acp_v2_pre_admission_runs_before_any_docker_spawn_and_preserves_v1_gold
         image: Some(RESOURCE_IMAGE.into()),
         extra_write: vec![],
         egress: vec!["api.openai.com:443".into()],
+        gate_pty: false,
     };
     let mission_dir = f.primary.join(".kranz/missions/m-profile");
     let proof = admit_or_prove_session_mounts(

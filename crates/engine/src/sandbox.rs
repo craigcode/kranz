@@ -5587,6 +5587,7 @@ mod tests {
             image: None,
             extra_write: vec![],
             egress: vec![],
+            gate_pty: false,
         };
         let session = tempfile::tempdir().unwrap();
         let mission = tempfile::tempdir().unwrap();
@@ -5604,6 +5605,7 @@ mod tests {
             image: None,
             extra_write: vec![],
             egress: vec![],
+            gate_pty: false,
         };
         let session = tempfile::tempdir().unwrap();
         let mission = tempfile::tempdir().unwrap();
@@ -5649,6 +5651,7 @@ mod tests {
             image: None,
             extra_write: vec![],
             egress,
+            gate_pty: false,
         }
     }
 
@@ -5806,6 +5809,7 @@ mod tests {
                 image: None,
                 extra_write: vec![],
                 egress: vec![],
+                gate_pty: false,
             };
             let (resolved, warning) = resolve_for_session_target(
                 &process,
@@ -5969,6 +5973,7 @@ mod tests {
             image: None,
             extra_write: vec![],
             egress: vec![],
+            gate_pty: false,
         };
         let session = tempfile::tempdir().unwrap();
         let mission = tempfile::tempdir().unwrap();
@@ -6008,6 +6013,7 @@ mod tests {
             image: None,
             extra_write: vec![],
             egress: vec![],
+            gate_pty: false,
         };
 
         // Resolution performs the bounded host-side prewarm before the
@@ -6045,6 +6051,7 @@ mod tests {
             image: None,
             extra_write: vec!["~/.cargo".to_string()],
             egress: vec![],
+            gate_pty: false,
         };
         let session = tempfile::tempdir().unwrap();
         let mission = tempfile::tempdir().unwrap();
@@ -6067,6 +6074,7 @@ mod tests {
             image: None,
             extra_write: vec![],
             egress: vec![],
+            gate_pty: false,
         };
         let session = tempfile::tempdir().unwrap();
         let mission = tempfile::tempdir().unwrap();

@@ -1796,6 +1796,8 @@ impl MissionEngine {
                     &self.paths.mission_dir(),
                     crate::command_exec::GateHome::Existing(&scratch),
                     &self.paths.runs_dir(),
+                    // Lint runs before the human has seen the contract.
+                    crate::command_exec::GatePty::OperatorOptIn,
                 ) {
                     Ok(resolution) => {
                         let mut sandbox = resolution.sandbox;
@@ -6309,6 +6311,9 @@ impl MissionEngine {
             &self.paths.mission_dir(),
             crate::command_exec::GateHome::Fresh(snapshot.home()),
             &self.paths.runs_dir(),
+            // The pty harness drives the approved contract's pty-script
+            // assertions inside this wrap, due or not.
+            crate::command_exec::GatePty::for_contract(&self.state.mission.validation_contract),
         )?;
         match &resolution.note {
             Some(note) => {
