@@ -604,6 +604,9 @@ fn clear_target(target: &str) -> bool {
             .any(|w| w.iter().all(u8::is_ascii_whitespace))
 }
 
+/// Block Kit rejects a section whose text object exceeds 3000 characters.
+const MAX_SECTION_TEXT: usize = 3000;
+
 /// Slack rejects a button whose `value` exceeds 2000 characters.
 const MAX_BUTTON_VALUE: usize = 2000;
 
@@ -1157,12 +1160,17 @@ pub fn build_signal_proposal_ready(s: &SignalProposalReady) -> Vec<Value> {
     };
     vec![
         header(&format!("Signal proposal waiting — {}", s.ticket_slug)),
-        section(&format!(
-            "*{}*\nSignal `{}` → ticket `{}` (undrafted; awaiting human consent).{}",
-            escape_mrkdwn(&s.title),
-            escape_mrkdwn(&s.signal_id),
-            escape_mrkdwn(&s.ticket_slug),
-            candidates_line
+        // The title is authored outside kranz (the monitoring source), so it
+        // and the whole text object stay under Slack's limits.
+        section(&clip_to(
+            &format!(
+                "*{}*\nSignal `{}` → ticket `{}` (undrafted; awaiting human consent).{}",
+                clip(&escape_mrkdwn(s.title.trim())),
+                escape_mrkdwn(&s.signal_id),
+                escape_mrkdwn(&s.ticket_slug),
+                candidates_line
+            ),
+            MAX_SECTION_TEXT,
         )),
         json!({
             "type": "actions",
@@ -3953,4 +3961,30 @@ mod tests {
             "mission row deep-links to the dashboard when configured"
         );
     }
+
+    /// The signal title is authored outside kranz. However long it is, the
+    /// card's section stays inside Block Kit's 3000-character text limit, so
+    /// Slack cannot reject the post and wedge the proposal cursor.
+    #[test]
+    fn signal_proposal_card_clips_an_oversized_title_and_candidates() {
+        let blocks = build_signal_proposal_ready(&SignalProposalReady {
+            ticket_slug: "sig-ticket".into(),
+            signal_id: "sig-1".into(),
+            title: "<!channel> ".repeat(2000),
+            candidate_missions: (0..400).map(|i| format!("m-{i:06}")).collect(),
+        });
+        for block in &blocks {
+            if let Some(text) = block["text"]["text"].as_str() {
+                assert!(
+                    text.chars().count() <= 3000,
+                    "section text is {} chars",
+                    text.chars().count()
+                );
+            }
+        }
+        let text = all_text(&blocks);
+        assert!(!text.contains("<!channel>"), "{text}");
+        assert!(text.contains("sig-1"), "{text}");
+    }
+
 }
