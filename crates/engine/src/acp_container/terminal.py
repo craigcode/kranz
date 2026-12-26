@@ -27,6 +27,14 @@ def send(value):
         data = data[written:]
 
 
+def signal_name(number):
+    # Most Linux real-time signals (35-63) have no signal.Signals member.
+    try:
+        return signal.Signals(number).name
+    except ValueError:
+        return "SIG" + str(number)
+
+
 def children():
     # Linux supplies the kernel's direct-child list for this single-threaded
     # subreaper. Reparented descendants appear here even after setsid/double-fork.
@@ -260,7 +268,7 @@ def main():
             code = peer.returncode
             send({"event": "exit", "status": {
                 "exitCode": code if code >= 0 else None,
-                "signal": signal.Signals(-code).name if code < 0 else None},
+                "signal": signal_name(-code) if code < 0 else None},
                 "descendantsReaped": True, "outputDrained": True, "budget": budget})
             exit_sent = True
             retention_deadline = min(session_deadline, time.monotonic() + retention_ms / 1000)
