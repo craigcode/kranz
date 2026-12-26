@@ -1935,6 +1935,9 @@ pub(crate) fn validator_read_deny_entries(
         // The roots are the active and primary checkouts. Neither is
         // optional, even if one disappears between resolution and spawn.
         let read_dir = std::fs::read_dir(root).map_err(|e| refusal(root, e))?;
+        // Resolve the trusted root once. Entries below it are worker-written,
+        // so they are classified without following links.
+        let canonical_root = std::fs::canonicalize(root).map_err(|e| refusal(root, e))?;
         let kranz_carved_out = session_cwd.starts_with(absolutize(&root.join(".kranz")));
         for entry in read_dir {
             let entry = entry.map_err(|e| refusal(root, e))?;
@@ -1943,9 +1946,18 @@ pub(crate) fn validator_read_deny_entries(
                 continue;
             }
             let path = entry.path();
-            let metadata = std::fs::metadata(&path).map_err(|e| refusal(&path, e))?;
-            let is_dir = metadata.is_dir();
-            let canonical = std::fs::canonicalize(&path).map_err(|e| refusal(&path, e))?;
+            let file_type = entry.file_type().map_err(|e| refusal(&path, e))?;
+            // A link holds no checkout content of its own, and its target is
+            // worker-chosen: following it would put a host path outside the
+            // checkout into the profile (on Windows, into an ACL change), and
+            // a dangling or looping link would refuse every validator. A
+            // target inside the checkout is denied through its own top-level
+            // entry. A target outside it was never in this set.
+            if file_type.is_symlink() {
+                continue;
+            }
+            let is_dir = file_type.is_dir();
+            let canonical = canonical_root.join(&name);
             if path.to_str().is_none() || canonical.to_str().is_none() {
                 return Err(crate::error::EngineError::Backend(
                     "cannot represent a mandatory validator read restriction as UTF-8".into(),
@@ -7202,12 +7214,37 @@ mod tests {
         inputs.validator_read_deny_roots.push(root.join("missing"));
         assert_refused(&inputs);
         inputs.validator_read_deny_roots.pop();
-        #[cfg(unix)]
-        {
-            // A symlink loop makes metadata fail after listing succeeds.
-            std::os::unix::fs::symlink("loop", root.join("loop")).unwrap();
-            assert_refused(&inputs);
-        }
+    }
+
+    /// A worker can plant a top-level link. Its target never enters the deny
+    /// set, and a dangling or looping link does not refuse the validator.
+    #[cfg(unix)]
+    #[test]
+    fn validator_read_deny_entries_never_follow_top_level_links() {
+        let (dir, root, snapshot, mission) = validator_containment_fixture();
+        let scratch = tempfile::tempdir().unwrap();
+        let inputs = validator_containment_inputs(&root, &snapshot, &mission, scratch.path());
+        let before = validator_read_deny_entries(&inputs).unwrap();
+
+        let outside = dir.path().join("outside-the-checkout");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("escape")).unwrap();
+        std::os::unix::fs::symlink(root.join("missing"), root.join("dangling")).unwrap();
+        std::os::unix::fs::symlink("loop", root.join("loop")).unwrap();
+        // A link to checkout content stays covered by the target's own entry.
+        std::os::unix::fs::symlink("src", root.join("alias")).unwrap();
+
+        assert_eq!(validator_read_deny_entries(&inputs).unwrap(), before);
+        assert!(before
+            .iter()
+            .any(|e| e.path == root.join("src") && e.is_dir));
+        let profile = try_generate_profile(&inputs, None).unwrap();
+        assert!(!profile.contains("outside-the-checkout"), "{profile}");
+        let argv = bubblewrap_args(&inputs, Path::new("/bin/sh"), &[]).unwrap();
+        assert!(
+            argv.iter().all(|a| !a.contains("outside-the-checkout")),
+            "{argv:?}"
+        );
     }
 
     /// The read-deny set covers the whole source tree — dirs classified as
