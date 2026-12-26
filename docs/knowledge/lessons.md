@@ -2,7 +2,7 @@
 title: Lessons — curated index
 owner: mixed
 freshness: check-on-touch
-last_verified: 2026-12-24
+last_verified: 2026-12-26
 verified_against:
   - .kranz/lessons/index.md
   - crates/engine/src/lessons.rs
@@ -13,6 +13,10 @@ verified_against:
   - AGENTS.md
   - docs/knowledge/decisions/inviolable-invariants.md
 ---
+
+Rechecked 2026-12-26 (UTC) against the invariants note, which gained only
+a dated recheck line for the mission record write change. The lessons
+index is unchanged.
 
 Rechecked 2026-12-24 (UTC) against `crates/engine/src/judgement.rs` and
 the invariants note's recheck line. Check-line parsing no longer panics on
