@@ -77,30 +77,11 @@ impl NotifyCursors {
     }
 
     fn save(&self, repo_root: &Path) -> Result<()> {
-        let path = Self::path(repo_root);
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
         let json = serde_json::to_string_pretty(self)?;
-        // Mirror ThreadMap's atomic write (temp + rename).
-        let dir = path.parent().unwrap_or_else(|| Path::new("."));
-        let file_name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("notify-cursors.json");
-        let tmp = dir.join(format!(".{file_name}.{}.tmp", std::process::id()));
-        std::fs::write(&tmp, json.as_bytes())?;
-        match std::fs::rename(&tmp, &path) {
-            Ok(()) => Ok(()),
-            Err(_) if cfg!(windows) => {
-                let _ = std::fs::remove_file(&path);
-                std::fs::rename(&tmp, &path).map_err(Into::into)
-            }
-            Err(e) => {
-                let _ = std::fs::remove_file(&tmp);
-                Err(e.into())
-            }
-        }
+        // ThreadMap's atomic write: an unpredictable temp name opened with
+        // `create_new`, so a planted file or link at the temp path is refused
+        // instead of written through.
+        crate::threads::atomic_write(&Self::path(repo_root), json.as_bytes())
     }
 
     fn set(&mut self, mission_id: impl Into<String>, last_seq: u64) {
@@ -1559,4 +1540,24 @@ mod tests {
         assert!(posts.lock().unwrap().is_empty());
     }
 
+    /// The cursor file's temp is created fresh under an unpredictable name: a
+    /// link planted at the old `<pid>` temp path is never written through.
+    #[cfg(unix)]
+    #[test]
+    fn notify_cursor_save_does_not_write_through_a_planted_temp_link() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join(".kranz").join("slack");
+        std::fs::create_dir_all(&dir).unwrap();
+        let victim = tmp.path().join("victim");
+        std::fs::write(&victim, "untouched").unwrap();
+        let planted = dir.join(format!(".notify-cursors.json.{}.tmp", std::process::id()));
+        std::os::unix::fs::symlink(&victim, &planted).unwrap();
+
+        let mut cursors = NotifyCursors::default();
+        cursors.set("m-1", 7);
+        cursors.save(tmp.path()).unwrap();
+
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "untouched");
+        assert_eq!(NotifyCursors::load(tmp.path()).unwrap(), cursors);
+    }
 }
