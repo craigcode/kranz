@@ -151,7 +151,7 @@ pub fn approve_attestation(
         ));
     }
     let paths = MissionPaths::new(repo_root, mission_id);
-    let initial = EventLog::read_events(&paths.events_file())?;
+    let initial = crate::event_log::read_events_checked(&paths)?;
     let initial_state = crate::reducer::fold(&initial)?;
     let mut log = EventLog::acquire(
         &paths,
@@ -159,7 +159,7 @@ pub fn approve_attestation(
         Duration::from_millis(initial_state.config.event_stream_throttle_ms),
         force,
     )?;
-    let events = EventLog::read_events(&paths.events_file())?;
+    let events = crate::event_log::read_events_checked(&paths)?;
     let mut state = crate::reducer::fold(&events)?;
     let (approval_seq, pin) = approval_pin(&events, mission_id).ok_or_else(|| {
         EngineError::InvalidState(format!(

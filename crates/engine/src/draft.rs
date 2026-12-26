@@ -316,7 +316,7 @@ fn approve(
             plan: Some(approved_plan),
         })
     } else {
-        Ticket::write_state(repo, slug, TicketState::Review, None)?;
+        Ticket::park_draft_for_review(repo, slug, mission_id)?;
         Ok(DraftDrive {
             outcome: DraftOutcome::ParkedForReview {
                 mission_id: mission_id.to_string(),

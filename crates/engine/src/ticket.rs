@@ -1330,6 +1330,30 @@ impl Ticket {
         }
     }
 
+    /// Park a finished draft for review. Refused unless the ticket is still
+    /// `Drafting` under `mission_id`: another actor may have moved or
+    /// re-drafted it while the planner ran.
+    pub(crate) fn park_draft_for_review(repo: &Path, slug: &str, mission_id: &str) -> Result<()> {
+        let _guard = Self::lock_status(repo, slug)?;
+        let current = Self::read_status_file(repo, slug);
+        if current.as_ref().map(|sf| sf.state) != Some(TicketState::Drafting)
+            || current.and_then(|sf| sf.mission_id).as_deref() != Some(mission_id)
+        {
+            return Err(EngineError::InvalidState(format!(
+                "ticket '{slug}' no longer belongs to draft {mission_id}"
+            )));
+        }
+        Self::write_status_file(
+            repo,
+            slug,
+            &StatusFile {
+                state: TicketState::Review,
+                note: None,
+                mission_id: Some(mission_id.to_string()),
+            },
+        )
+    }
+
     /// Write the pipeline state (plus an optional note) as JSON. Nothing
     /// time-based is recorded, so the file is a pure function of its inputs.
     pub fn write_state(
@@ -2379,6 +2403,32 @@ mod tests {
             Some((TicketState::Review, Some("original".into())))
         );
         assert_eq!(Ticket::mission_for(repo, slug).as_deref(), Some("m-before"));
+    }
+
+    /// A draft that finishes after the ticket moved on must not flip it to
+    /// Review: only the mission that still owns the draft may park it.
+    #[test]
+    fn park_for_review_requires_the_owning_draft() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path();
+        let slug = "draft-park";
+        let path = Ticket::scaffold(repo, slug, "Title", Some("Goal"), None).unwrap();
+        let ticket = Ticket::load(&path).unwrap();
+        let _reservation = ticket.reserve_draft(repo, "m-owner").unwrap();
+
+        let err = Ticket::park_draft_for_review(repo, slug, "m-other").unwrap_err();
+        assert!(
+            err.to_string().contains("no longer belongs to draft"),
+            "{err}"
+        );
+        assert_eq!(Ticket::read_state(repo, slug), TicketState::Drafting);
+
+        Ticket::park_draft_for_review(repo, slug, "m-owner").unwrap();
+        assert_eq!(Ticket::read_state(repo, slug), TicketState::Review);
+        assert_eq!(Ticket::mission_for(repo, slug).as_deref(), Some("m-owner"));
+
+        // Already parked: a late second draft result is refused too.
+        assert!(Ticket::park_draft_for_review(repo, slug, "m-owner").is_err());
     }
 
     #[test]
