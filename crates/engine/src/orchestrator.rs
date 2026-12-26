@@ -314,6 +314,9 @@ pub struct MissionEngine {
     pub(crate) repo: GitRepo,
     /// Long-lived streaming orchestrator session (lazy; None until needed).
     orch: Option<Box<dyn AgentSession>>,
+    /// Owner of the live orchestrator session's scratch home, which holds a
+    /// credential copy. Declared after `orch` so the session ends first.
+    orch_scratch: Option<crate::session_scratch::SessionScratch>,
     /// Sdk session id of the current/most recent orchestrator session, used
     /// for `--resume` across engine restarts.
     orch_session_id: Option<String>,
@@ -583,6 +586,7 @@ impl MissionEngine {
             state,
             repo,
             orch: None,
+            orch_scratch: None,
             orch_session_id: None,
             orch_run_id: None,
             orch_transcript: None,
@@ -720,6 +724,7 @@ impl MissionEngine {
             state,
             repo,
             orch: None,
+            orch_scratch: None,
             orch_session_id,
             orch_run_id: None,
             orch_transcript: None,
@@ -861,6 +866,7 @@ impl MissionEngine {
     /// `kill_on_drop`; the mock simply drops.
     pub fn force_reseed(&mut self) {
         self.orch = None;
+        self.orch_scratch = None;
         self.orch_run_id = None;
         self.orch_transcript = None;
         self.orch_session_id = None;
@@ -8747,6 +8753,8 @@ impl MissionEngine {
             spec
         };
 
+        // Owned from before the start, so a failed start removes it too.
+        let scratch = crate::session_scratch::SessionScratch::for_session(&session_id);
         let session = self.backend.start(spec).await?;
 
         // Bookkeeping mirrors runner::run_session: the recorded sdk id is the
@@ -8783,6 +8791,7 @@ impl MissionEngine {
         })?;
 
         self.orch = Some(session);
+        self.orch_scratch = Some(scratch);
         self.orch_session_id = Some(sdk_session_id);
         self.orch_run_id = Some(run_id);
         self.orch_transcript = Some(transcript);
@@ -8801,6 +8810,7 @@ impl MissionEngine {
             }
             Err(e) => {
                 self.orch = None;
+                self.orch_scratch = None;
                 self.orch_run_id = None;
                 self.orch_transcript = None;
                 Err(e)
