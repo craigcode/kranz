@@ -149,12 +149,31 @@ mod tests {
     use super::*;
     use std::os::fd::IntoRawFd;
 
+    /// `channel` drops its writer, but a child another test thread forked
+    /// before that drop holds a copy until it execs, and until then the
+    /// non-blocking `receive` sees `WouldBlock` in place of end of file. The
+    /// real handoff has no such sibling: it runs before any thread exists.
+    fn wait_for_writer_close(fd: libc::c_int) {
+        let mut poll = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while poll.revents & libc::POLLHUP == 0 {
+            assert!(std::time::Instant::now() < deadline, "writer never closed");
+            // SAFETY: one live pollfd, and the count matches.
+            unsafe { libc::poll(&mut poll, 1, 100) };
+        }
+    }
+
     #[test]
     fn launch_channel_preserves_non_utf8_empty_and_long_values() {
         let mut payload = b"A=\xff\0B=\0C=a=b\0D=".to_vec();
         payload.extend(vec![b'x'; 48000]);
         payload.push(0);
         let fd = channel(&payload).unwrap().into_raw_fd();
+        wait_for_writer_close(fd);
         assert_eq!(receive(fd).unwrap(), payload);
     }
 
