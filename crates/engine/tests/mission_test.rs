@@ -83,8 +83,10 @@ fn write_line_contract(text: &str, path: &str) -> String {
     format!("echo {text} > {path}")
 }
 
-/// Generous bound proving the engine loop cannot hang in tests.
-const TEST_TIMEOUT: Duration = Duration::from_secs(60);
+/// Generous bound proving the engine loop cannot hang in tests. Windows CI
+/// runs this binary several times slower than the other hosts, and missions
+/// that finish there have taken longer than a minute.
+const TEST_TIMEOUT: Duration = Duration::from_secs(if cfg!(windows) { 180 } else { 60 });
 
 // ---------------------------------------------------------------------------
 // Git fixtures (same isolation discipline as git_ops_test.rs)
@@ -1310,10 +1312,7 @@ async fn run_contract_timeout_validation_fixture() -> Option<(Arc<MockBackend>, 
     let mut engine = make_engine(&backend, &root, cfg);
     engine.approve_plan(simple_plan(1, contract)).unwrap();
 
-    // Four commands each run to their one-second limit and have their tree
-    // killed, across five sessions. Windows CI has exceeded TEST_TIMEOUT on
-    // this run while the rest of the binary competes for the same cores.
-    let status = timeout(TEST_TIMEOUT * 3, engine.run())
+    let status = timeout(TEST_TIMEOUT, engine.run())
         .await
         .expect("run must not hang")
         .unwrap();
