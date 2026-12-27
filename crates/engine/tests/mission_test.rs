@@ -1310,7 +1310,10 @@ async fn run_contract_timeout_validation_fixture() -> Option<(Arc<MockBackend>, 
     let mut engine = make_engine(&backend, &root, cfg);
     engine.approve_plan(simple_plan(1, contract)).unwrap();
 
-    let status = timeout(TEST_TIMEOUT, engine.run())
+    // Four commands each run to their one-second limit and have their tree
+    // killed, across five sessions. Windows CI has exceeded TEST_TIMEOUT on
+    // this run while the rest of the binary competes for the same cores.
+    let status = timeout(TEST_TIMEOUT * 3, engine.run())
         .await
         .expect("run must not hang")
         .unwrap();
