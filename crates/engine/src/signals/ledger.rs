@@ -994,5 +994,36 @@ mod tests {
                 && err.to_string().contains("saw_mac=true"),
             "{err:?}"
         );
+
+        // The floor already rejects that line, so prove the monotonic rule on
+        // its own: a ledger with no floor file, a signed first entry written
+        // by hand and an unsigned second one.
+        let other = tempfile::tempdir().unwrap();
+        let repo = other.path();
+        std::fs::create_dir_all(SignalLedger::raw_dir(repo)).unwrap();
+        let key = crate::paths::load_or_create_authority_key(repo).unwrap();
+        let first = SignalLedgerEntry {
+            seq: 1,
+            ..legacy.clone()
+        };
+        let (signed_line1, signed_h1) =
+            seal_ledger_entry(&first, "", Some(key.as_slice())).unwrap();
+        let second = SignalLedgerEntry {
+            seq: 2,
+            ..unsigned_entry3.clone()
+        };
+        let (unsigned_line2, _) = seal_ledger_entry(&second, &signed_h1, None).unwrap();
+        std::fs::write(
+            SignalLedger::ledger_path(repo),
+            format!("{signed_line1}\n{unsigned_line2}\n"),
+        )
+        .unwrap();
+        assert_eq!(crate::paths::read_seal_floor(repo, LEDGER_SEAL_ID), None);
+        let err = SignalLedger::read_entries(repo).unwrap_err();
+        assert!(
+            matches!(err, EngineError::LogCorruption(_))
+                && err.to_string().contains("seal floor None, saw_mac=true"),
+            "{err:?}"
+        );
     }
 }

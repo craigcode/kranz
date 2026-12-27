@@ -1071,13 +1071,14 @@ impl Ticket {
     fn frontmatter_lifecycle(repo_root: &Path, slug: &str) -> Option<TicketLifecycle> {
         let text = read_nofollow_to_string(&Self::md_path(repo_root, slug)).ok()?;
         let (front, _) = split_frontmatter(slug, &text).ok()?;
-        // Use last-key-wins matching `Ticket::parse`, so duplicate `state:`
-        // keys in frontmatter can never diverge between listing and state
-        // resolution.
+        // The last non-empty key wins, as in `Ticket::parse`, so duplicate
+        // `state:` keys in frontmatter can never diverge between listing and
+        // state resolution.
         let mut last_value: Option<String> = None;
         for (key, value) in front {
-            if key == "state" {
-                last_value = Some(value.scalar().trim().to_string());
+            let value = value.scalar().trim().to_string();
+            if key == "state" && !value.is_empty() {
+                last_value = Some(value);
             }
         }
         let v = last_value?;

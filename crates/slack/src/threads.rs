@@ -209,8 +209,9 @@ impl AffinityMap {
     }
 }
 
-/// Atomic write via UUID-named temp file (`O_CREAT|O_EXCL|O_NOFOLLOW`) +
-/// rename, pinning `.kranz/` directory components no-follow.
+/// Atomic write via an owner-only temp file (`O_CREAT|O_EXCL|O_NOFOLLOW`,
+/// synced) + rename. A path under a repository's `.kranz/` has its directory
+/// components pinned no-follow; the operator-home affinity file does not.
 pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     kranz_engine::paths::write_kranz_runtime_file(path, bytes).map_err(Into::into)
 }

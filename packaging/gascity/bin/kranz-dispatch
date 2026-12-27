@@ -249,7 +249,10 @@ runtime_file() {
         [ ! -L "$_rf_cur" ] || return 1
     done
     [ -f "$1/$2" ] || return 1
-    _rf_tracked=$(git -C "$1" -c core.fsmonitor= ls-files -- ":(literal,icase)$2" 2>/dev/null) || return 1
+    _rf_tracked=$(git -C "$1" -c core.fsmonitor= ls-files -- ":(literal,icase)$2" 2>/dev/null) || {
+        echo "kranz: git could not say whether $2 is tracked in $1; refusing it as a runtime file" >&2
+        return 1
+    }
     [ -z "$_rf_tracked" ] || return 1
     return 0
 }

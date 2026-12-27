@@ -1597,5 +1597,12 @@ mod tests {
 
         assert_eq!(std::fs::read_to_string(&victim).unwrap(), "untouched");
         assert_eq!(NotifyCursors::load(tmp.path()).unwrap(), cursors);
+        // Bridge state is owner-only, as it was before the shared writer.
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(dir.join("notify-cursors.json"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
     }
 }

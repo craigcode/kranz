@@ -944,3 +944,71 @@ pub fn trigger_ticket_template(trigger: &Trigger) -> String {
         excerpt = crate::signals::fence_untrusted_signal_evidence(&trigger.excerpt),
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LABEL: &str = "kranz:fix";
+
+    fn triggers(body: &str) -> bool {
+        authored_contains_trigger(&authored_comment_text(body), LABEL)
+    }
+
+    #[test]
+    fn authored_label_on_its_own_line_or_in_a_sentence_triggers() {
+        assert!(triggers("kranz:fix"));
+        assert!(triggers("please kranz:fix, thanks"));
+        assert!(triggers("some context\n\n   kranz:fix\n"));
+    }
+
+    #[test]
+    fn quoted_and_code_text_never_triggers() {
+        for body in [
+            "> kranz:fix",
+            "   > kranz:fix",
+            "```\nkranz:fix\n```",
+            "~~~~\nkranz:fix\n~~~\nstill fenced kranz:fix\n~~~~",
+            "```text\nkranz:fix",
+            "    kranz:fix",
+            "\tkranz:fix",
+            "use `kranz:fix` to ask",
+            "use ``kranz:fix `` to ask",
+            "<!-- kranz:fix -->",
+            "<!-- kranz:fix",
+            "<pre>kranz:fix</pre>",
+            "<PRE class=\"x\">\nkranz:fix\n</PRE>",
+            "<code>kranz:fix</code>",
+            "<blockquote><blockquote>a</blockquote> kranz:fix</blockquote>",
+            "<pre>unclosed\n\nkranz:fix",
+        ] {
+            assert!(!triggers(body), "must not trigger: {body:?}");
+        }
+    }
+
+    #[test]
+    fn authored_text_after_a_closed_quote_or_fence_still_triggers() {
+        assert!(triggers("> quoted\n\nkranz:fix"));
+        assert!(triggers("```\ncode\n```\nkranz:fix"));
+        assert!(triggers("```inline``` then\nkranz:fix"));
+        assert!(triggers("<pre>code</pre> kranz:fix"));
+        assert!(triggers("<!-- note --> kranz:fix"));
+        assert!(triggers("a lone ` backtick and kranz:fix"));
+        assert!(triggers("<preview> is not a pre tag: kranz:fix"));
+    }
+
+    #[test]
+    fn label_must_stand_alone_as_a_token() {
+        let hit = |text: &str| authored_contains_trigger(text, LABEL);
+        assert!(hit("kranz:fix."));
+        assert!(hit("(see below) kranz:fix)"));
+        assert!(!hit("xkranz:fix"));
+        assert!(!hit("kranz:fixes"));
+        assert!(!hit("kranz:fix-later"));
+        // The left boundary is whitespace or the start of the text.
+        assert!(!hit("(kranz:fix)"));
+        assert!(!hit("**kranz:fix**"));
+        assert!(hit("xkranz:fix kranz:fix"));
+        assert!(!authored_contains_trigger("anything", "  "));
+    }
+}

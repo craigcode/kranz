@@ -533,13 +533,16 @@ pub fn load_for_config_at_ref(
     for entry in &entries {
         let display = format!("{base_ref}:{}", entry.path);
         // Reject git C-quoted paths (`"..."`), backslashes, and non-normal
-        // components (`..`, absolute roots) before joining into `tmp`.
-        if entry.path.starts_with('"')
-            || entry.path.ends_with('"')
-            || entry.path.contains('\\')
-            || Path::new(&entry.path)
-                .components()
-                .any(|c| !matches!(c, std::path::Component::Normal(_)))
+        // components (`..`, absolute roots) before joining into `tmp`. With
+        // `packDir: "."` the listing is the whole repository, where an
+        // oddly named file outside the pack is not a pack-authoring concern.
+        if !prefix.is_empty()
+            && (entry.path.starts_with('"')
+                || entry.path.ends_with('"')
+                || entry.path.contains('\\')
+                || Path::new(&entry.path)
+                    .components()
+                    .any(|c| !matches!(c, std::path::Component::Normal(_))))
         {
             return Err(format!(
                 "refusing unsafe or C-quoted path {display} while materializing packDir `{configured}`"
@@ -575,7 +578,7 @@ pub fn load_for_config_at_ref(
             rel
         };
         materialized_files += 1;
-        if materialized_files > MAX_MATERIALIZED_FILES {
+        if !prefix.is_empty() && materialized_files > MAX_MATERIALIZED_FILES {
             return Err(format!(
                 "packDir `{configured}` at `{base_ref}` exceeds file materialization cap ({MAX_MATERIALIZED_FILES} files)"
             ));
@@ -585,7 +588,7 @@ pub fn load_for_config_at_ref(
             .map_err(|e| format!("{display} cannot be read: {e}"))?
             .ok_or_else(|| format!("{display} vanished between listing and read"))?;
         materialized_bytes = materialized_bytes.saturating_add(bytes.len());
-        if materialized_bytes > MAX_MATERIALIZED_BYTES {
+        if !prefix.is_empty() && materialized_bytes > MAX_MATERIALIZED_BYTES {
             return Err(format!(
                 "packDir `{configured}` at `{base_ref}` exceeds byte materialization cap ({MAX_MATERIALIZED_BYTES} bytes)"
             ));

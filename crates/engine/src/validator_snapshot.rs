@@ -536,12 +536,16 @@ fn copy_untracked(
             skipped.push(format!("{} ({kind})", rel.to_string_lossy()));
             continue;
         }
+        // Past the budget the entry is left out and named, like any other
+        // entry the snapshot cannot carry: one large untracked artifact must
+        // not fail every validator round.
         if metadata.len() > remaining_bytes {
-            return Err(EngineError::Git(format!(
-                "snapshot untracked copy {}: total untracked bytes exceed {} MiB budget",
-                src.display(),
+            skipped.push(format!(
+                "{} (over the {} MiB untracked budget)",
+                rel.to_string_lossy(),
                 UNTRACKED_COPY_MAX_BYTES / (1024 * 1024)
-            )));
+            ));
+            continue;
         }
         if let Some(parent) = dst.parent() {
             std::fs::create_dir_all(parent).map_err(|e| {

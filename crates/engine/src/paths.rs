@@ -398,10 +398,12 @@ pub(crate) fn write_mission_record(path: impl AsRef<Path>, bytes: impl AsRef<[u8
 }
 
 /// Atomically write a runtime file under `<repo>/.kranz/...` (e.g.
-/// `.kranz/slack-threads.json`, `.kranz/slack/notify-cursors.json`) with
-/// UUID temp names (`O_CREAT|O_EXCL|O_NOFOLLOW`) and no-follow directory
-/// walking from `.kranz` downward. Non-`.kranz` test/global scratch paths
-/// still get UUID-named atomic replacement under their parent directory.
+/// `.kranz/slack-threads.json`, `.kranz/slack/notify-cursors.json`) through
+/// an owner-only, synced temp file (`O_CREAT|O_EXCL|O_NOFOLLOW`, named by pid
+/// and a process-wide counter) and no-follow directory walking from `.kranz`
+/// downward. A path outside that layout (the operator-home affinity file,
+/// test scratch) gets the same replacement under its parent directory, which
+/// is opened as given.
 pub fn write_kranz_runtime_file(path: &Path, bytes: &[u8]) -> Result<()> {
     let refuse = || unsafe_mission_dir_path(path);
     let name = path
@@ -431,7 +433,7 @@ pub fn write_kranz_runtime_file(path: &Path, bytes: &[u8]) -> Result<()> {
                 walked.push(segment);
                 dir = open_child_dir_nofollow(&dir, segment, &walked, true)?;
             }
-            return crate::lessons::atomic_replace(&dir, name, bytes);
+            return crate::lessons::atomic_replace_private(&dir, name, bytes);
         }
         LayoutMatch::Outside => {}
     }
@@ -441,7 +443,7 @@ pub fn write_kranz_runtime_file(path: &Path, bytes: &[u8]) -> Result<()> {
         .unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent)?;
     let dir = Dir::open_ambient_dir(parent, ambient_authority())?;
-    crate::lessons::atomic_replace(&dir, name, bytes)
+    crate::lessons::atomic_replace_private(&dir, name, bytes)
 }
 
 /// Read a mission record without following links. A missing file or
@@ -700,6 +702,7 @@ fn mission_layout_anchor(components: &[std::path::Component<'_>]) -> LayoutMatch
                             | "lessons"
                             | "hook-status"
                             | "slack"
+                            | "slack-threads.json"
                             | "config.json"
                             | "serve.token"
                             | "serve.read.token"

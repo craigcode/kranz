@@ -142,6 +142,33 @@ fn ticket_state_frontmatter_terminal_states_win_over_a_cold_cache() {
     }
 }
 
+/// Duplicate `state:` keys resolve the way [`Ticket::parse`] reads them:
+/// the last non-empty value wins, so a trailing bare `state:` cannot reopen
+/// a ticket the listing still shows as done.
+#[test]
+fn ticket_state_frontmatter_trailing_empty_duplicate_keeps_the_terminal_state() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+    write_ticket(
+        repo,
+        "dup-t",
+        "---\ntitle: dup\nstate: done\nstate:\n---\n## Goal\nx\n",
+    );
+    assert_eq!(
+        Ticket::resolve_state(repo, "dup-t").state,
+        TicketState::Done
+    );
+    write_ticket(
+        repo,
+        "dup-last",
+        "---\ntitle: dup\nstate: open\nstate: wontfix\n---\n## Goal\nx\n",
+    );
+    assert_eq!(
+        Ticket::resolve_state(repo, "dup-last").state,
+        TicketState::Wontfix
+    );
+}
+
 #[test]
 fn ticket_state_frontmatter_explicit_open_defers_to_sidecar() {
     let tmp = tempfile::tempdir().unwrap();
