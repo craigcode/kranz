@@ -800,7 +800,12 @@ impl EventLog {
         match open() {
             Ok(log) => Ok(log),
             Err(e) => {
-                let _ = mission_dir.remove_file("events.jsonl.lock");
+                // Release only a lock that is still ours: a forced steal may
+                // have replaced it while this acquisition was failing.
+                let holder = read_lock_info_at(&mission_dir, "events.jsonl.lock").pid;
+                if holder.is_none() || holder == Some(std::process::id() as i32) {
+                    let _ = mission_dir.remove_file("events.jsonl.lock");
+                }
                 Err(e)
             }
         }
@@ -924,8 +929,17 @@ impl EventLog {
         // Fail closed on a MISSING lock file too, not just a mismatched one:
         // a missing file reads as generation `None` here, which must never
         // equal `Some(self.lock_generation)` even when that generation is 0.
-        let current_gen = read_lock_info_at(&self.mission_dir, "events.jsonl.lock").generation;
-        if current_gen != Some(self.lock_generation) {
+        // The generation alone is not the whole fence: a forced steal that
+        // lands inside another engine's acquire can compute the same
+        // generation. The holder's identity token tells the two apart, as
+        // it does on drop.
+        let info = read_lock_info_at(&self.mission_dir, "events.jsonl.lock");
+        let current_gen = info.generation;
+        let token_matches = match (&self.lock_token, &info.token) {
+            (Some(ours), Some(theirs)) => ours == theirs,
+            _ => true,
+        };
+        if current_gen != Some(self.lock_generation) || !token_matches {
             return Err(EngineError::LockHeld(format!(
                 "event log lock for '{}' was stolen (generation {} → {:?}); refusing append",
                 self.mission_id, self.lock_generation, current_gen

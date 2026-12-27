@@ -149,7 +149,7 @@ pub fn compute_review_packet(repo_root: &Path, mission_id: &str) -> Result<Revie
     }
     let paths = MissionPaths::new(repo_root, mission_id);
     paths.require_no_follow()?;
-    let events = crate::event_log::EventLog::read_events(&paths.events_file())?;
+    let events = crate::event_log::read_events_checked(&paths)?;
     let state = crate::reducer::fold(&events)?;
     let root = match state.config.isolation() {
         WorkerIsolation::Worktree => {
@@ -841,8 +841,19 @@ pub fn render_markdown(packet: &ReviewPacket) -> String {
                 "- {}: {} ({})",
                 literal(&a.id),
                 literal(&a.statement),
-                literal(a.command.as_deref().unwrap_or("judgment"))
+                literal(match (&a.command, &a.pty_script) {
+                    (Some(command), _) => command.as_str(),
+                    (None, Some(script)) => script.command.as_str(),
+                    (None, None) => "judgment",
+                })
             );
+            for step in a.pty_script.iter().flat_map(|script| &script.steps) {
+                let (verb, text) = match step {
+                    crate::types::PtyStep::Send { text } => ("send", text),
+                    crate::types::PtyStep::Expect { pattern, .. } => ("expect", pattern),
+                };
+                let _ = writeln!(out, "  - pty {verb}: {}", literal(&format!("{text:?}")));
+            }
         }
         for m in &plan.milestones {
             for f in &m.features {

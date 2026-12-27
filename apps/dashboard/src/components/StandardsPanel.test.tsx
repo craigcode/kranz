@@ -117,6 +117,22 @@ describe('StandardsPanel', () => {
     expect(screen.getByLabelText('Expires')).toBeTruthy();
   });
 
+  it('shows bidi and invisible characters in waiver evidence and affected paths', async () => {
+    const hostile = view();
+    Object.assign(hostile.waiverCandidates![0], {
+      findingEvidence: 'passed \u202eeliaf\u202c check',
+      affectedPaths: ['src/auth/\u200blogin.ts', 'src/a.ts\nsrc/b.ts'],
+    });
+    vi.mocked(api.standards).mockResolvedValue(hostile);
+    const { container } = render(<StandardsPanel />);
+    fireEvent.click(await screen.findByRole('button', { name: /Review exact waiver/ }));
+    expect(screen.getByText('Evidence: passed \\u202eeliaf\\u202c check')).toBeTruthy();
+    expect(container.querySelector('details pre')?.textContent).toBe(
+      'src/auth/\\u200blogin.ts\nsrc/a.ts\\u000asrc/b.ts',
+    );
+    expect(container.textContent).not.toMatch(/[\u200b\u202c\u202e]/);
+  });
+
   it('discards a selected waiver and its reason when the same subject gets new evidence', async () => {
     render(<StandardsPanel />);
     fireEvent.click(await screen.findByRole('button', { name: /Review exact waiver/ }));

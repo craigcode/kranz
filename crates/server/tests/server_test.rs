@@ -1824,6 +1824,11 @@ async fn every_response_forbids_framing_and_content_sniffing() {
             "nosniff",
             "{uri}"
         );
+        assert_eq!(
+            headers.get(header::REFERRER_POLICY).unwrap(),
+            "no-referrer",
+            "{uri}"
+        );
     }
 
     // `nosniff` makes the browser trust the declared type, so the dashboard's
@@ -1883,6 +1888,20 @@ async fn embedded_static_serves_files_with_spa_fallback() {
         response.headers().get(header::CONTENT_TYPE).unwrap(),
         "application/javascript"
     );
+
+    // The embedded bundle answers reads only.
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/assets/app.js")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
 
     let response = app
         .clone()

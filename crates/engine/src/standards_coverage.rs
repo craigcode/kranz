@@ -398,9 +398,11 @@ pub fn standards_coverage(mission_id: &str, events: &[Event]) -> Option<Standard
             .filter(|entry| entry.bearing == "pass")
             .map(|entry| entry.seq)
             .max();
+        // A waived finding is still a failure of the rule: only a pass
+        // recorded after it supersedes it.
         let latest_failure = evidence
             .iter()
-            .filter(|entry| entry.bearing == "fail")
+            .filter(|entry| entry.bearing == "fail" || entry.bearing == "waived")
             .map(|entry| entry.seq)
             .max();
         let mode = crate::standards_enforcement::rule_mode(pinned);
@@ -1392,6 +1394,39 @@ mod tests {
             surface: "cli".to_string(),
             expires_at: ts() + time::SignedDuration::hours(1),
         }
+    }
+
+    /// A pass recorded BEFORE a waived finding does not make the rule
+    /// `passed`: the latest checker state is the waived failure. A pass
+    /// recorded after it still supersedes it.
+    #[test]
+    fn flight_rules_waiver_earlier_pass_does_not_hide_a_later_waived_failure() {
+        let earlier_pass = ev(
+            3,
+            gate_result(
+                "zz-gate",
+                GateVerdict::Pass,
+                "inline:passed before the finding",
+                vec!["ZZ-FAIL-001".to_string()],
+            ),
+        );
+        let mut events = waiver_matrix_events();
+        events.insert(2, earlier_pass);
+        events.push(ev(7, valid_waiver(&waiver_fingerprint("a-1"))));
+        let coverage = standards_coverage("m-1", &events).expect("a pin folds");
+        assert_eq!(fail_row(&coverage).disposition, RuleDisposition::Waived);
+
+        events.push(ev(
+            8,
+            gate_result(
+                "zz-gate",
+                GateVerdict::Pass,
+                "inline:passed after repair",
+                vec!["ZZ-FAIL-001".to_string()],
+            ),
+        ));
+        let coverage = standards_coverage("m-1", &events).expect("a pin folds");
+        assert_eq!(fail_row(&coverage).disposition, RuleDisposition::Passed);
     }
 
     /// `valid_waiver` with one field mutated — each invalidation clause of

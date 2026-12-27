@@ -126,6 +126,10 @@ const MAX_PASSES: usize = 8;
 #[cfg(unix)]
 pub(crate) fn kill_tree(leader: i32) -> bool {
     debug_assert!(leader > 0, "kill_tree needs a positive leader pid");
+    // Stop the leader first: a leader left running can fork between a
+    // discovery pass and the kill, and a child that has already left the
+    // group would then be missed by both.
+    signal(leader, libc::SIGSTOP);
     let mut found: Vec<i32> = Vec::new();
     for _ in 0..MAX_PASSES {
         let fresh: Vec<i32> = descendants(leader)
@@ -142,9 +146,18 @@ pub(crate) fn kill_tree(leader: i32) -> bool {
         }
         found.extend(fresh);
     }
-    let delivered = crate::backend_claude::kill_group(leader);
+    // Descendants die before the leader does: the leader's death can
+    // orphan a stopped group, which the kernel then continues, and a
+    // continued descendant could fork before its own signal arrived.
     for pid in found {
         signal(pid, libc::SIGKILL);
+    }
+    let delivered = crate::backend_claude::kill_group(leader);
+    if !delivered {
+        // No group answers to the leader's pid (it moved itself to another
+        // group), so the group kill did not end it. Leave it as it was
+        // found, running, for the caller's own kill.
+        signal(leader, libc::SIGCONT);
     }
     delivered
 }
@@ -177,6 +190,31 @@ fn descendants(root: i32) -> Vec<i32> {
     out
 }
 
+/// Largest pid buffer the listing grows to; far above any real pid count.
+#[cfg(target_os = "macos")]
+const MAX_PID_CAPACITY: usize = 1 << 20;
+
+/// Every pid libproc lists, starting from a buffer of `capacity` pids. A
+/// count that fills the buffer may have been cut short, so the listing is
+/// retried with the buffer doubled until it fits.
+#[cfg(target_os = "macos")]
+fn list_all_pids(mut capacity: usize) -> Vec<libc::pid_t> {
+    loop {
+        let mut pids = vec![0 as libc::pid_t; capacity];
+        let bytes = (pids.len() * std::mem::size_of::<libc::pid_t>()) as libc::c_int;
+        // SAFETY: the buffer is valid for `bytes` bytes of pid_t.
+        let filled = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), bytes) };
+        if filled <= 0 {
+            return Vec::new();
+        }
+        pids.truncate((filled as usize).min(capacity));
+        if pids.len() < capacity || capacity >= MAX_PID_CAPACITY {
+            return pids;
+        }
+        capacity *= 2;
+    }
+}
+
 /// `(pid, parent pid)` for every process this user can see.
 #[cfg(target_os = "macos")]
 fn parent_links() -> Vec<(i32, i32)> {
@@ -186,14 +224,7 @@ fn parent_links() -> Vec<(i32, i32)> {
         return Vec::new();
     }
     // Headroom for processes created between the two calls.
-    let mut pids = vec![0 as libc::pid_t; count as usize + 64];
-    let bytes = (pids.len() * std::mem::size_of::<libc::pid_t>()) as libc::c_int;
-    // SAFETY: the buffer is valid for `bytes` bytes of pid_t.
-    let filled = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), bytes) };
-    if filled <= 0 {
-        return Vec::new();
-    }
-    pids.truncate((filled as usize).min(pids.len()));
+    let pids = list_all_pids(count as usize + 64);
     let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
     pids.into_iter()
         .filter(|pid| *pid > 0)
@@ -344,6 +375,86 @@ mod tests {
         assert!(
             gone_within(escapee, std::time::Duration::from_secs(5)),
             "the tree kill must reach a descendant outside the group"
+        );
+    }
+
+    /// A leader that answers a child's stop or death by reporting it and
+    /// forking another child, in its own session, gets no chance to: the
+    /// leader is stopped before discovery, so it never runs again, nothing
+    /// is born between the last pass and the kill, and it reports nothing.
+    /// Every descendant holds the leader's stdout, so end of file on it
+    /// means all of them are gone.
+    #[test]
+    fn a_leader_that_forks_when_a_child_stops_gets_no_chance_to() {
+        use std::io::Read as _;
+        if Command::new("perl").arg("-e").arg("1").status().is_err() {
+            eprintln!("SKIP: perl is not available to call setsid");
+            return;
+        }
+        const LEADER: &str = "use POSIX; \
+             sub escapee { if (fork() == 0) { POSIX::setsid(); sleep 20; exit 0 } } \
+             escapee(); syswrite(STDOUT, \"ready\\n\"); \
+             while (1) { if (waitpid(-1, WUNTRACED) > 0) { syswrite(STDOUT, \"ran\\n\"); escapee() } }";
+        for _ in 0..5 {
+            let mut child = Command::new("perl")
+                .arg("-e")
+                .arg(LEADER)
+                .stdout(Stdio::piped())
+                .process_group(0)
+                .spawn()
+                .expect("spawn leader");
+            let mut stdout = BufReader::new(child.stdout.take().expect("stdout"));
+            let mut line = String::new();
+            stdout.read_line(&mut line).expect("leader is ready");
+            kill_tree(child.id() as i32);
+            let _ = child.wait();
+            let (done, closed) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let mut rest = String::new();
+                let _ = stdout.read_to_string(&mut rest);
+                let _ = done.send(rest);
+            });
+            let rest = closed
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("a process forked during the tree kill survived it");
+            assert_eq!(rest, "", "the leader ran after the tree kill began");
+        }
+    }
+
+    /// A leader with no group of its own is not ended by the group kill,
+    /// so it must not be left stopped either: it runs on to its own exit.
+    #[test]
+    fn a_leader_without_its_own_group_is_not_left_stopped() {
+        let mut child = Command::new("sleep").arg("1").spawn().expect("spawn");
+        let pid = child.id() as i32;
+        assert!(!kill_tree(pid), "no group is led by a plain child");
+        let (done, exited) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done.send(child.wait().map(|status| status.success()).ok());
+        });
+        let exited = exited.recv_timeout(std::time::Duration::from_secs(10));
+        if exited.is_err() {
+            signal(pid, libc::SIGKILL);
+        }
+        assert_eq!(
+            exited.ok().flatten(),
+            Some(true),
+            "the leader stayed stopped"
+        );
+    }
+
+    /// A buffer that comes back full is not trusted: the listing grows it
+    /// until every pid fits.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn pid_listing_retries_when_the_buffer_fills() {
+        let own = std::process::id() as libc::pid_t;
+        let pids = list_all_pids(1);
+        assert!(pids.len() > 1, "listing stopped at the first buffer");
+        assert!(
+            pids.contains(&own),
+            "own pid missing from {} pids",
+            pids.len()
         );
     }
 

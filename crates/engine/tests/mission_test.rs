@@ -2330,7 +2330,9 @@ async fn remote_workspace_ready_mission_completes_and_records_substrate_urls() {
             no_lesson(),
         ]),
     ]));
-    let cfg = remote_workspace_cfg(&substrate.base_url, "KRANZ_TEST_REMOTE_TOKEN_READY");
+    // A contract secret crosses only when the operator also lists its name.
+    let mut cfg = remote_workspace_cfg(&substrate.base_url, "KRANZ_TEST_REMOTE_TOKEN_READY");
+    cfg.contract_env_passthrough = vec!["DATABASE_URL".to_string()];
     let mut engine = make_engine(&backend, &root, cfg);
     engine.approve_plan(simple_plan(1, vec![])).unwrap();
 

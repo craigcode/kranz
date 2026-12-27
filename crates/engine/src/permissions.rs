@@ -160,11 +160,12 @@ const READ_ONLY_DENY: &[&str] = &[
     "Bash(git push*)",
 ];
 
-/// Validator-only deny rules closing the write/run options the broad
-/// `GIT_INSPECT` allows (`Bash(git diff*)`, `Bash(git log*)`,
-/// `Bash(git show*)`) already admit (ticket `validator-diff-inspection-grant`,
-/// m-dd7d22). Validators are prompt-injectable, so every rule below is judged
-/// by the worst command it matches:
+/// Deny rules closing the write/run options the broad `GIT_INSPECT` allows
+/// (`Bash(git diff*)`, `Bash(git log*)`, `Bash(git show*)`) already admit
+/// (ticket `validator-diff-inspection-grant`, m-dd7d22). They apply to every
+/// role holding those allows: the validators and the orchestrator, which
+/// runs unsandboxed in the repo root. Both are prompt-injectable, so every
+/// rule below is judged by the worst command it matches:
 ///
 /// - `--output`, `--ext-diff` and `--textconv` write a file or run an
 ///   arbitrary program named as the diff/textconv driver; git accepts
@@ -175,6 +176,11 @@ const READ_ONLY_DENY: &[&str] = &[
 /// - `git difftool` runs an arbitrary program via `-x <cmd>`, and the
 ///   existing `Bash(git diff*)` allow also matches `git difftool`, so it
 ///   needs its own deny.
+/// - `git diff --no-index` compares two arbitrary host paths, which reads
+///   files the `Read` deny rules cover (they do not apply to Bash). git
+///   also enters this mode unasked when a path argument lies outside the
+///   working tree; no pattern can name that form, so this rule is a
+///   narrowing and not a boundary.
 ///
 /// `--no-ext-diff` and `--no-textconv` do NOT match these rules — the
 /// substring `--ext`/`--textc` needs two leading dashes — and stay usable.
@@ -198,6 +204,8 @@ const VALIDATOR_GIT_DENY: &[&str] = &[
     "Bash(git show*--textc*)",
     "Bash(git show --textc*)",
     "Bash(git difftool*)",
+    "Bash(git diff*--no-index*)",
+    "Bash(git diff --no-index*)",
 ];
 
 /// The CLI `--tools` restriction for read-only roles (design.md table).
@@ -287,11 +295,14 @@ pub fn for_role(
         Role::Orchestrator => {
             let mut allowed = to_strings(&["Read", "Glob", "Grep"]);
             allowed.extend(to_strings(GIT_INSPECT));
+            let mut deny = read_only_deny();
+            deny.extend(to_strings(VALIDATOR_GIT_DENY));
+            dedup_preserving_order(&mut deny);
             PermissionProfile {
                 permission_mode: Some("default".to_string()),
                 tools: Some(to_strings(INSPECT_TOOLS)),
                 allowed_tools: allowed,
-                disallowed_tools: read_only_deny(),
+                disallowed_tools: deny,
             }
         }
 
@@ -622,6 +633,33 @@ mod tests {
         saw_segment
     }
 
+    /// The orchestrator runs unsandboxed in the repo root and reads
+    /// worker-authored text, so the git options that run a program or write
+    /// a file must be denied to it exactly as they are to validators.
+    #[test]
+    fn orchestrator_git_inspection_cannot_run_programs_or_write_files() {
+        let profile = for_role(Role::Orchestrator, &MissionConfig::default(), &[], &[], &[]);
+        for allowed_cmd in [
+            "git diff HEAD~1..HEAD",
+            "git diff --no-ext-diff --no-textconv HEAD~1..HEAD",
+            "git log --oneline -5",
+            "git show HEAD",
+        ] {
+            assert!(profile_allows(&profile, allowed_cmd), "{allowed_cmd}");
+        }
+        for denied_cmd in [
+            "git difftool -y -x sh HEAD~1..HEAD",
+            "git diff HEAD~1..HEAD --output=/tmp/x",
+            "git diff --out=/tmp/x HEAD~1..HEAD",
+            "git diff --ext-diff HEAD~1..HEAD",
+            "git log -p --textconv",
+            "git show --output=/tmp/x HEAD",
+            "git diff --no-index /dev/null /tmp/x",
+        ] {
+            assert!(!profile_allows(&profile, denied_cmd), "{denied_cmd}");
+        }
+    }
+
     /// Ticket `validator-diff-inspection-grant` (m-dd7d22): validators may
     /// read the mission diff via the one sanctioned form
     /// `git diff $KRANZ_BASE_SHA..HEAD [-- <paths>]`, without a grant
@@ -671,6 +709,8 @@ mod tests {
                 "git log -p --output=/tmp/x",
                 "git show --textconv HEAD",
                 "git difftool -y -x sh $KRANZ_BASE_SHA..HEAD",
+                "git diff --no-index /dev/null /tmp/x",
+                "git diff --stat --no-index a b",
                 "GIT_EXTERNAL_DIFF=/tmp/x git diff $KRANZ_BASE_SHA..HEAD",
                 "git diff $KRANZ_BASE_SHA..HEAD -- a.rs | grep -nE x",
                 "git diff $KRANZ_BASE_SHA..HEAD | head -20",
@@ -686,13 +726,12 @@ mod tests {
             }
         }
 
-        // Orchestrator is unchanged: no new allow, deny set equals
-        // read_only_deny(), none of the new validator git deny rules.
+        // Orchestrator: no base-SHA allow of its own, but it holds the same
+        // broad git allows unsandboxed, so it carries the same git denies.
         let orchestrator = for_role(Role::Orchestrator, &cfg, &[], &[], &[]);
-        assert_eq!(orchestrator.disallowed_tools, read_only_deny());
         assert!(!orchestrator.allowed_tools.iter().any(|r| r == SANCTIONED));
         for rule in VALIDATOR_GIT_DENY {
-            assert!(!orchestrator.disallowed_tools.iter().any(|r| r == rule));
+            assert!(orchestrator.disallowed_tools.iter().any(|r| r == rule));
         }
 
         // Worker is unchanged: no-grant allow is exactly `["Bash"]`, and it

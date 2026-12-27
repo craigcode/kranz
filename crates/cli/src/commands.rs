@@ -153,6 +153,10 @@ pub async fn run_cli(cli: Cli) -> Result<i32> {
             all,
             window_days,
         } => {
+            anyhow::ensure!(
+                window_days <= kranz_engine::outcomes::MAX_MERGED_CHANGE_WINDOW_DAYS,
+                "outcome reason window is too large"
+            );
             if all {
                 // KRZ-329: the same fold, grouped by repo across the M8 host
                 // catalog (mirrors `kranz ready --all`).
@@ -166,10 +170,6 @@ pub async fn run_cli(cli: Cli) -> Result<i32> {
                     print!("{}", crate::merged_costs::render_org(&report));
                 }
             } else {
-                anyhow::ensure!(
-                    window_days <= kranz_engine::outcomes::MAX_MERGED_CHANGE_WINDOW_DAYS,
-                    "outcome reason window is too large"
-                );
                 let mut options = kranz_engine::outcomes::OutcomesOptions::resolve(&repo);
                 options.reason_window = Some((window_days, Timestamp::now()));
                 let outcomes =
@@ -3006,6 +3006,7 @@ fn write_serve_credential_files(
     } else {
         let token_file =
             write_serve_token(repo, token).context("cannot securely store the serve token")?;
+        write_serve_addr(repo, address).context("cannot record the serve address")?;
         let read_token_file = write_serve_read_token(repo, read_token)
             .context("cannot securely store the serve read token")?;
         let grant_key_file = kranz_engine::sgian::rotate_grant_key(repo)
@@ -3038,6 +3039,13 @@ async fn serve_multi_with_token_cleanup(
     )
     .await;
     remove_token_file(&token_file);
+    // Single-repo serves record their address beside the repo token.
+    if token_file
+        .file_name()
+        .is_some_and(|name| name == "serve.token")
+    {
+        remove_token_file(&token_file.with_file_name("serve.addr"));
+    }
     remove_token_file(&read_token_file);
     if let Some(grant_key_file) = &grant_key_file {
         remove_token_file(grant_key_file);
@@ -3090,6 +3098,44 @@ async fn serve_with_token_cleanup(
 /// `.kranz/` directory itself, so it is written owner-only (0600 on Unix).
 fn write_serve_token(repo: &Path, token: &str) -> std::io::Result<PathBuf> {
     write_token_file(&repo.join(".kranz").join("serve.token"), token)
+}
+
+/// Record the address a single-repo serve bound, beside `serve.token`.
+/// `kranz release` offers the repo token only to a URL that names this
+/// address: a loopback host alone says nothing about which process is
+/// listening on the port.
+fn write_serve_addr(repo: &Path, address: std::net::SocketAddr) -> std::io::Result<PathBuf> {
+    write_token_file(&serve_addr_path(repo), &address.to_string())
+}
+
+fn serve_addr_path(repo: &Path) -> PathBuf {
+    repo.join(".kranz").join("serve.addr")
+}
+
+/// Whether `url` names the address the repo's live single-repo serve
+/// recorded. No record (an older serve, or none running) is a refusal.
+fn repo_token_matches_url(repo: &Path, url: &reqwest::Url) -> bool {
+    let Some(bound) = read_token_file(&serve_addr_path(repo))
+        .and_then(|recorded| recorded.parse::<std::net::SocketAddr>().ok())
+    else {
+        return false;
+    };
+    if url.port_or_known_default() != Some(bound.port()) {
+        return false;
+    }
+    let Some(host) = normalized_url_host(url) else {
+        return false;
+    };
+    let bound_ip = bound.ip();
+    if host.eq_ignore_ascii_case("localhost") {
+        return bound_ip.is_loopback() || bound_ip.is_unspecified();
+    }
+    host.parse::<std::net::IpAddr>().is_ok_and(|ip| {
+        ip.is_loopback()
+            && (bound_ip == ip
+                || (bound_ip.is_unspecified()
+                    && (bound_ip.is_ipv6() || bound_ip.is_ipv4() == ip.is_ipv4())))
+    })
 }
 
 /// Write the per-serve READ-ONLY token to `<repo>/.kranz/serve.read.token`.
@@ -3300,7 +3346,8 @@ fn open_browser(url: &str) {
 /// registry directly, so this always goes over HTTP — never the event log.
 /// Resolve the mutation token for `kranz release`, in precedence order:
 /// `--token` > `$KRANZ_TOKEN` > operator process token for `--url` > the
-/// single-repo compatibility file (loopback URLs only).
+/// single-repo compatibility file (only for a loopback URL naming the
+/// address that serve recorded in `.kranz/serve.addr`).
 fn resolve_release_token(
     repo: &Path,
     url: &str,
@@ -3315,7 +3362,9 @@ fn resolve_release_token(
                 .map(|global| operator_token_for_url(global, url))
         })
         .unwrap_or(OperatorTokenLookup::Absent);
-    let allow_repo_fallback = parsed.as_ref().is_some_and(automatic_repo_token_allowed);
+    let allow_repo_fallback = parsed
+        .as_ref()
+        .is_some_and(|url| automatic_repo_token_allowed(url) && repo_token_matches_url(repo, url));
     resolve_release_token_from_sources(repo, operator_lookup, allow_repo_fallback, flag)
 }
 
@@ -3517,7 +3566,8 @@ async fn cmd_release(
             bail!(
                 "no mutation token available — pass --token-file, set $KRANZ_TOKEN, or use a local URL matching \
                  a live ~/.kranz/serve/<endpoint>.token / single-repo .kranz/serve.token \
-                 (the file `kranz serve` writes on startup; pass --show-tokens to print its value)"
+                 (the file `kranz serve` writes on startup; pass --show-tokens to print its value). \
+                 The single-repo token is offered only to the address that serve recorded in .kranz/serve.addr"
             );
         }
     };
@@ -3885,6 +3935,44 @@ mod tests {
             operator_token_for_url(&global, &url),
             OperatorTokenLookup::Found("ipv6-token".to_string())
         );
+    }
+
+    /// The repo token goes only to the address the serve recorded: another
+    /// loopback port may be any local process.
+    #[test]
+    fn repo_token_discovery_is_scoped_to_the_recorded_serve_address() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        write_serve_token(&repo, "repo-token").unwrap();
+        let matches = |url: &str| repo_token_matches_url(&repo, &reqwest::Url::parse(url).unwrap());
+
+        // No recorded address: refuse to guess.
+        assert!(!matches("http://127.0.0.1:4560"));
+
+        write_serve_addr(&repo, "127.0.0.1:4560".parse().unwrap()).unwrap();
+        for url in ["http://127.0.0.1:4560", "http://localhost:4560/"] {
+            assert!(matches(url), "{url}");
+        }
+        for url in [
+            "http://127.0.0.1:4561",
+            "http://localhost:9",
+            "http://[::1]:4560",
+            "http://192.0.2.1:4560",
+        ] {
+            assert!(!matches(url), "{url}");
+        }
+
+        // A wildcard bind is reachable on any loopback address of that port.
+        write_serve_addr(&repo, "0.0.0.0:4560".parse().unwrap()).unwrap();
+        assert!(matches("http://127.0.0.1:4560"));
+        assert!(!matches("http://127.0.0.1:4561"));
+        assert!(!matches("http://[::1]:4560"));
+        write_serve_addr(&repo, "[::]:4560".parse().unwrap()).unwrap();
+        assert!(matches("http://[::1]:4560"));
+        assert!(matches("http://127.0.0.1:4560"));
+
+        std::fs::write(serve_addr_path(&repo), "not an address").unwrap();
+        assert!(!matches("http://127.0.0.1:4560"));
     }
 
     #[test]

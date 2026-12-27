@@ -2,7 +2,7 @@
 title: Mission pipeline & event-sourced core
 owner: agent
 freshness: check-on-touch
-last_verified: 2026-12-24
+last_verified: 2026-12-26
 verified_against:
   - crates/engine/src/git_ops.rs
   - crates/engine/src/contract_standard_gates.rs
@@ -56,6 +56,15 @@ verified_against:
   - crates/engine/src/build_output.rs
   - crates/engine/src/config.rs
 ---
+
+Rechecked 2026-12-26 (UTC) against the security audit fixes in this release: macOS gates lose Keychain, Mach registration, IOKit and default pseudo-terminal access (`gatePty` or a `pty-script` contract grants it), every profile denies the clipboard, `runs/pty-transcripts` is session-denied, planning prompts fence repository knowledge and lessons, `workspace.provider` is operator-only, the Slack bridge no longer falls back to a sole healthy repository, and event log appends check the lock holder's token. The statements in this note still hold.
+
+Rechecked 2026-12-26 (UTC) against `crates/engine/src/orchestrator.rs`,
+`paths.rs` and `review_packet.rs`. Mission records in a checkout
+(`plan.json`, `plan.md`, `report.md`, the missions index and their
+siblings) are written and read without following links. Approval runs
+negative controls without `contractEnvPassthrough` values. The pipeline
+stages are unchanged.
 
 Rechecked 2026-12-24 (UTC) against `crates/engine/src/outcomes.rs` and
 `crates/engine/src/escalation_metrics.rs`. Ratio fields changed from a

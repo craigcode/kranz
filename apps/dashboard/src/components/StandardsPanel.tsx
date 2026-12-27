@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { api, ApiError } from '../lib/api';
+import { sizeNote, visible } from '../lib/presentation';
 import { useKranzStore } from '../lib/store';
 import { useRouteAction } from '../lib/useRouteAction';
 import type {
@@ -11,6 +12,11 @@ function defaultExpiry(): string {
   const date = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
   const local = new Date(date.getTime() - date.getTimezoneOffset() * 60_000);
   return local.toISOString().slice(0, 16);
+}
+
+// One path per line: a line break inside a path would read as a second path.
+function visiblePath(path: string): string {
+  return visible(path).replace(/\n/g, '\\u000a');
 }
 
 export function StandardsPanel() {
@@ -188,11 +194,12 @@ function MissionStandards({ missionId }: { missionId: string }) {
         <div className="standards-waiver-form">
           <strong>Approve exact human waiver</strong>
           <p><code>{selected.rule.id} r{selected.rule.revision}</code> — {selected.rule.statement}</p>
-          <p className="standards-evidence">Evidence: {selected.findingEvidence}</p>
+          <p className="standards-evidence">Evidence: {visible(selected.findingEvidence)}</p>
+          {sizeNote(selected.findingEvidence) !== null && <div className="dim">{sizeNote(selected.findingEvidence)}</div>}
           <p className="standards-evidence">Run {selected.runId} · diff sha256:{selected.diffDigest}</p>
           <details>
             <summary>Affected paths ({selected.affectedPaths.length})</summary>
-            <pre>{selected.affectedPaths.join('\n')}</pre>
+            <pre>{selected.affectedPaths.map(visiblePath).join('\n')}</pre>
           </details>
           <label>
             Reason
