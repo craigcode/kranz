@@ -390,17 +390,30 @@ pub fn consent_signal_proposal(
 }
 
 fn resolve_signal_ticket(repo_root: &Path, slug_or_signal_id: &str) -> Result<Ticket> {
-    if Ticket::valid_slug(slug_or_signal_id) {
-        let direct = Ticket::md_path(repo_root, slug_or_signal_id);
-        if direct.exists() {
-            let t = Ticket::load(&direct)?;
-            if t.signal.is_some() || t.signal_proposal.is_some() {
-                return Ok(t);
+    let check_direct = || -> Result<Option<Ticket>> {
+        if Ticket::valid_slug(slug_or_signal_id) {
+            let direct = Ticket::md_path(repo_root, slug_or_signal_id);
+            if direct.exists() {
+                let t = Ticket::load(&direct)?;
+                if t.signal.is_some() || t.signal_proposal.is_some() {
+                    return Ok(Some(t));
+                }
+                return Err(EngineError::InvalidState(format!(
+                    "ticket '{}' is not a signal proposal",
+                    t.slug
+                )));
             }
-            return Err(EngineError::InvalidState(format!(
-                "ticket '{}' is not a signal proposal",
-                t.slug
-            )));
+        }
+        Ok(None)
+    };
+
+    // For plain ticket slugs, resolve directly before consulting the ledger.
+    // For `sig-*` inputs, consult the signed SignalLedger FIRST so an
+    // untrusted `.kranz/tickets/sig-<id>.md` cannot shadow a real signal id.
+    let is_signal_id_like = slug_or_signal_id.starts_with("sig-");
+    if !is_signal_id_like {
+        if let Some(t) = check_direct()? {
+            return Ok(t);
         }
     }
     // Each delivery gets its own id. A deduplicated delivery points at a
@@ -445,6 +458,11 @@ fn resolve_signal_ticket(repo_root: &Path, slug_or_signal_id: &str) -> Result<Ti
             )));
         }
         return Ok(ticket);
+    }
+    if is_signal_id_like {
+        if let Some(t) = check_direct()? {
+            return Ok(t);
+        }
     }
     // Legacy signal tickets may predate the first Proposed record.
     for t in Ticket::list(repo_root) {

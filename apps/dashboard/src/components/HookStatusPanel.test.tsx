@@ -46,7 +46,7 @@ beforeEach(() => {
 describe('HookStatusPanel (hook_status_signal)', () => {
   it('does not render when no run carries a signal', async () => {
     render(<HookStatusPanel />);
-    await waitFor(() => expect(api.hookStatus).toHaveBeenCalledWith('m-1'));
+    await waitFor(() => expect(api.hookStatus).toHaveBeenCalledWith('m-1', { tokenGate: false }));
     expect(screen.queryByText(/hook-derived/)).toBeNull();
   });
 
@@ -77,5 +77,26 @@ describe('HookStatusPanel (hook_status_signal)', () => {
     render(<HookStatusPanel />);
     expect(api.hookStatus).not.toHaveBeenCalled();
     expect(screen.queryByText(/hook-derived/)).toBeNull();
+  });
+
+  it('polls with tokenGate:false and escapes invisible or bidi characters in signal detail', async () => {
+    vi.mocked(api.hookStatus).mockResolvedValue(
+      projection([
+        {
+          runId: 'r-bidi1234',
+          registeredAt: '2026-08-06T00:00:00Z',
+          signal: {
+            signal: 'needs-input',
+            detail: 'Approve \u202eyned\u202c \u200bnow',
+            receivedAt: '2026-08-06T00:01:00Z',
+          },
+        },
+      ]),
+    );
+    const { container } = render(<HookStatusPanel />);
+
+    expect(await screen.findByText('Approve \\u202eyned\\u202c \\u200bnow')).toBeTruthy();
+    expect(api.hookStatus).toHaveBeenCalledWith('m-1', { tokenGate: false });
+    expect(container.textContent).not.toMatch(/[\u200b\u202c\u202e]/);
   });
 });

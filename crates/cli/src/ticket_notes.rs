@@ -26,6 +26,7 @@ pub fn note_author() -> String {
 /// discussion. Refuses on an unknown ticket (a typo'd slug must not orphan a
 /// notes sidecar with no ticket behind it).
 pub fn cmd_ticket_note(repo: &Path, slug: &str, text: &str) -> Result<String> {
+    Ticket::ensure_valid_slug(slug)?;
     let path = Ticket::tickets_dir(repo).join(format!("{slug}.md"));
     if !path.is_file() {
         bail!("ticket '{slug}' not found at {}", path.display());

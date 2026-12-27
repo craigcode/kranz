@@ -281,7 +281,12 @@ pub fn drain(paths: &MissionPaths) -> Result<Vec<(PathBuf, ControlCommand)>> {
         let content = match read_control_file(&control_dir, &name) {
             Ok(c) => c,
             Err(EngineError::Io(ref io_err))
-                if io_err.kind() == std::io::ErrorKind::InvalidData =>
+                if matches!(
+                    io_err.kind(),
+                    std::io::ErrorKind::InvalidData
+                        | std::io::ErrorKind::FileTooLarge
+                        | std::io::ErrorKind::InvalidInput
+                ) =>
             {
                 quarantine(&control_dir, &name, &path, &io_err.to_string());
                 continue;
@@ -380,7 +385,7 @@ pub fn acknowledge(paths: &MissionPaths, path: &Path) -> Result<()> {
 /// Fold one mission's status; `None` when its log is unreadable or absent.
 fn mission_status(repo_root: &Path, id: &str) -> Option<MissionStatus> {
     let paths = MissionPaths::new(repo_root, id);
-    let events = crate::event_log::EventLog::read_events(&paths.events_file()).ok()?;
+    let events = crate::event_log::read_events_checked(&paths).ok()?;
     Some(crate::reducer::fold(&events).ok()?.mission.status)
 }
 
@@ -476,6 +481,11 @@ fn read_control_file(dir: &cap_std::fs::Dir, name: &OsStr) -> Result<String> {
     use cap_primitives::fs::FollowSymlinks;
     let mut options = cap_std::fs::OpenOptions::new();
     options.read(true).follow(FollowSymlinks::No);
+    #[cfg(unix)]
+    {
+        use cap_fs_ext::OpenOptionsSyncExt as _;
+        options.nonblock(true);
+    }
     let file = dir.open_with(name, &options)?.into_std();
     Ok(crate::paths::read_regular_file_bounded(
         file,
@@ -862,20 +872,21 @@ mod tests {
         )
         .unwrap();
         let traversal_id = "../../../outside-target";
-        // Fixture liveness: the traversal id really folds to an active
-        // mission, so a reverted `is_safe_id` guard would ACCEPT it. The
-        // check cannot hold when the scratch dir is itself inside a mission
-        // directory (the contract gate's TMPDIR): the no-follow open then
-        // anchors on that outer mission and refuses the `..` components
-        // before the log is read.
-        let nested_in_mission = tmp.path().components().any(|c| c.as_os_str() == ".kranz");
-        if !nested_in_mission {
-            assert!(
-                mission_status(&repo_root, traversal_id)
-                    .is_some_and(|status| !crate::mission_catalog::is_terminal_status(status)),
-                "fixture: traversal target must fold as an active mission"
-            );
-        }
+        // Fixture liveness: the target file itself genuinely folds to an active
+        // mission, while `mission_status` via `read_events_checked` /
+        // `open_read_nofollow` now refuses `..` traversal under `.kranz/missions/`
+        // (defense in depth alongside `resolve_active_mission`'s `is_safe_id` check).
+        let target_events =
+            crate::event_log::EventLog::read_events(&outside.join("events.jsonl")).unwrap();
+        let target_status = crate::reducer::fold(&target_events).unwrap().mission.status;
+        assert!(
+            !crate::mission_catalog::is_terminal_status(target_status),
+            "fixture: target events file must fold as an active mission"
+        );
+        assert!(
+            mission_status(&repo_root, traversal_id).is_none(),
+            "open_read_nofollow must fail closed on .. traversal under .kranz/missions"
+        );
 
         for id in [traversal_id, "a/b", r"a\b", "C:escape"] {
             let error = resolve_active_mission(&repo_root, Some(id))

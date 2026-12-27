@@ -557,7 +557,7 @@ impl Drop for Helper {
     }
 }
 
-fn owner_pid_is_provably_dead(owner_pid: u32, owner_identity: Option<&str>) -> bool {
+pub(crate) fn owner_pid_is_provably_dead(owner_pid: u32, owner_identity: Option<&str>) -> bool {
     let Ok(pid_i32) = i32::try_from(owner_pid) else {
         return false;
     };
@@ -576,7 +576,7 @@ fn owner_pid_is_provably_dead(owner_pid: u32, owner_identity: Option<&str>) -> b
 }
 
 /// Owned by this user and not writable by group or other.
-fn owned_private(meta: &std::fs::Metadata) -> bool {
+pub(crate) fn owned_private(meta: &std::fs::Metadata) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -590,7 +590,7 @@ fn owned_private(meta: &std::fs::Metadata) -> bool {
 }
 
 /// A `unix://` endpoint whose socket exists and belongs to this user.
-fn owned_local_socket(endpoint: &str) -> bool {
+pub(crate) fn owned_local_socket(endpoint: &str) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::{FileTypeExt, MetadataExt};

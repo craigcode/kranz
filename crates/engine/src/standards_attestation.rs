@@ -135,6 +135,22 @@ pub fn approve_attestation(
     surface: &str,
     force: LockForce,
 ) -> crate::error::Result<AttestationRecord> {
+    approve_attestation_bound(repo_root, mission_id, rule_id, reason, surface, None, force)
+}
+
+/// Record the current positive human verdict for one manual-attestation rule,
+/// verifying `expected_diff_digest` under the event-log lock when provided (and
+/// requiring it for `"rest"` calls so a racing commit cannot slip under a
+/// reviewed attestation).
+pub fn approve_attestation_bound(
+    repo_root: &Path,
+    mission_id: &str,
+    rule_id: &str,
+    reason: &str,
+    surface: &str,
+    expected_diff_digest: Option<&str>,
+    force: LockForce,
+) -> crate::error::Result<AttestationRecord> {
     if !MissionPaths::is_safe_id(mission_id) {
         return Err(EngineError::InvalidState(format!(
             "unsafe mission id `{mission_id}` — attestation targets must be one local mission id"
@@ -144,6 +160,16 @@ pub fn approve_attestation(
         return Err(EngineError::InvalidState(format!(
             "surface `{surface}` is not authorized to approve a manual attestation"
         )));
+    }
+    if surface == "rest"
+        && expected_diff_digest
+            .map(str::trim)
+            .is_none_or(str::is_empty)
+    {
+        return Err(EngineError::InvalidState(
+            "REST manual attestation requires expectedDiffDigest matching the reviewed diff"
+                .to_string(),
+        ));
     }
     if reason.trim().is_empty() {
         return Err(EngineError::InvalidState(
@@ -185,19 +211,19 @@ pub fn approve_attestation(
         EngineError::InvalidState(format!("mission `{mission_id}` has no pinned base sha"))
     })?;
     let repo = crate::git_ops::GitRepo::open(repo_root)?;
-    let (affected, diff_digest) =
-        current_binding(&repo, &pin, rule, base, &state.mission.mission_branch)?;
-    if active_attestation(
-        &repo,
-        &events,
-        mission_id,
-        &pin,
-        rule,
-        base,
-        &state.mission.mission_branch,
-    )?
-    .is_some()
-    {
+    // Pin `refs/heads/<mission_branch>` to one immutable commit SHA once so
+    // neither tag shadowing nor an inter-call commit can drift between
+    // `changed_paths` and `diff_range_paths`.
+    let tip = repo.branch_tip(&state.mission.mission_branch)?;
+    let (affected, diff_digest) = current_binding(&repo, &pin, rule, base, &tip)?;
+    if let Some(expected) = expected_diff_digest.map(str::trim) {
+        if expected != diff_digest {
+            return Err(EngineError::InvalidState(format!(
+                "rule `{rule_id}` diff changed since review (expected {expected}, current {diff_digest}); review the current diff and retry"
+            )));
+        }
+    }
+    if active_attestation(&repo, &events, mission_id, &pin, rule, base, &tip)?.is_some() {
         return Err(EngineError::InvalidState(format!(
             "rule `{rule_id}` already has a current manual attestation for this exact diff"
         )));
@@ -246,5 +272,23 @@ mod tests {
         assert!(json.contains("standards.attestation.approved"), "{json}");
         let back: EventKind = serde_json::from_str(&json).unwrap();
         assert_eq!(back.type_name(), "standards.attestation.approved");
+    }
+
+    #[test]
+    fn rest_attestation_requires_expected_diff_digest() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = approve_attestation(
+            dir.path(),
+            "m-1",
+            "ZZ-MANUAL-001",
+            "reviewed",
+            "rest",
+            LockForce::No,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("expectedDiffDigest"),
+            "REST attestation without digest must be refused: {err}"
+        );
     }
 }

@@ -2,7 +2,7 @@
 title: Mission gates and deterministic safety nets
 owner: agent
 freshness: check-on-touch
-last_verified: 2026-12-26
+last_verified: 2026-12-27
 verified_against:
   - crates/engine/src/build_output.rs
   - crates/engine/src/config.rs
@@ -84,6 +84,8 @@ verified_against:
   - crates/engine/src/pack.rs
   - docs/pack-contract.md
 ---
+
+Rechecked 2026-12-27 (UTC) against the Beta 7 security audit remediation across `git_ops.rs`, `config.rs`, `validator_snapshot.rs`, `container_egress.rs`, `acp_container.rs`, `command_exec.rs`, `contract_controls/readback.rs`, `scrub.rs`, `event_log.rs`, `orchestrator.rs`, `orchestrator/finalization.rs`, `orchestrator/external_gates.rs`, `orchestrator/live_permissions.rs`, `pack.rs`, and `cli/src/commands.rs`. The gate architecture and contracts in this note still hold.
 
 Rechecked 2026-12-26 (UTC) against the security audit fixes in this release: macOS gates lose Keychain, Mach registration, IOKit and default pseudo-terminal access (`gatePty` or a `pty-script` contract grants it), every profile denies the clipboard, `runs/pty-transcripts` is session-denied, planning prompts fence repository knowledge and lessons, `workspace.provider` is operator-only, the Slack bridge no longer falls back to a sole healthy repository, and event log appends check the lock holder's token. The statements in this note still hold.
 

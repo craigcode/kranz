@@ -210,7 +210,7 @@ pub fn host_mount_contract_proof(runtime: ContainerRuntime) -> MountProof {
 pub const MOUNT_PROOF_GUEST_DIR: &str = "/kranz-mount-proof";
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-mod mount_proof;
+pub(crate) mod mount_proof;
 
 /// Whether this host's runtime actually shares a bind-mounted directory with
 /// the container, as opposed to accepting the `-v` flag and sharing nothing.

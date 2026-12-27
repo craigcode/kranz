@@ -2082,18 +2082,66 @@ fn prepare_redirected_profile_temp(
             local_app_data.display()
         )));
     }
-    let temp = local_app_data
-        .join("Packages")
-        .join(profile_name)
-        .join("AC")
-        .join("Temp");
-    std::fs::create_dir_all(&temp).map_err(|error| {
-        EngineError::Backend(format!(
-            "failed to create redirected AppContainer temp {}: {error}",
-            temp.display()
-        ))
-    })?;
-    Ok(temp)
+    // Walk and create `<LOCALAPPDATA>\Packages\<profile>\AC\Temp` one segment
+    // at a time without following symlinks or NTFS directory junctions (a
+    // prior command in a reused gate batch had write access to LOCALAPPDATA).
+    let mut current = local_app_data;
+    for segment in ["Packages", profile_name, "AC", "Temp"] {
+        current = current.join(segment);
+        match std::fs::symlink_metadata(&current) {
+            Ok(meta) => {
+                if !meta.is_dir() || is_reparse_point_or_symlink(&meta) {
+                    return Err(EngineError::Backend(format!(
+                        "refusing redirected AppContainer temp component {} (reparse point or non-directory)",
+                        current.display()
+                    )));
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::create_dir(&current).map_err(|error| {
+                    EngineError::Backend(format!(
+                        "failed to create redirected AppContainer temp {}: {error}",
+                        current.display()
+                    ))
+                })?;
+                let meta = std::fs::symlink_metadata(&current).map_err(|error| {
+                    EngineError::Backend(format!(
+                        "failed to stat redirected AppContainer temp {}: {error}",
+                        current.display()
+                    ))
+                })?;
+                if !meta.is_dir() || is_reparse_point_or_symlink(&meta) {
+                    return Err(EngineError::Backend(format!(
+                        "refusing redirected AppContainer temp component {} (reparse point or non-directory)",
+                        current.display()
+                    )));
+                }
+            }
+            Err(error) => {
+                return Err(EngineError::Backend(format!(
+                    "failed to stat redirected AppContainer temp {}: {error}",
+                    current.display()
+                )));
+            }
+        }
+    }
+    Ok(current)
+}
+
+fn is_reparse_point_or_symlink(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        const FILE_ATTRIBUTE_REPARSE_POINT_RAW: u32 = 0x0400;
+        meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT_RAW != 0
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
 }
 
 // The contained PATH includes writable workspace directories. A well-known
@@ -2740,6 +2788,9 @@ fn validate_recursive_roots(
             .chain(git.dirs)
             .chain(crate::sandbox::cargo_cache_write_deny_paths())
             .chain(std::iter::once(shared_git))
+            .chain(std::iter::once(
+                std::env::temp_dir().join("kranz-appcontainer-plans"),
+            ))
             .map(|path| (crate::sandbox::absolutize(&path), true)),
     );
     for root in &write_roots {
@@ -3607,14 +3658,21 @@ fn quote_arg(value: &OsStr, force_quotes: bool) -> Vec<u16> {
     out
 }
 
-fn command_line(executable: &Path, args: &[String]) -> Vec<u16> {
+fn command_line(executable: &Path, args: &[String]) -> Result<Vec<u16>> {
+    if executable.as_os_str().encode_wide_contains_nul()
+        || args.iter().any(|arg| arg.contains('\0'))
+    {
+        return Err(EngineError::Backend(
+            "AppContainer command line contains an embedded NUL".to_string(),
+        ));
+    }
     let mut out = quote_arg(executable.as_os_str(), true);
     for arg in args {
         out.push(b' ' as u16);
         out.extend(quote_arg(OsStr::new(arg), false));
     }
     out.push(0);
-    out
+    Ok(out)
 }
 
 /// Sibling to [`command_line`] for the raw-tail AppContainer gate path: the
@@ -3622,12 +3680,27 @@ fn command_line(executable: &Path, args: &[String]) -> Vec<u16> {
 /// is appended VERBATIM — no quote escaping at all, matching
 /// `command_exec::apply_raw_tail`'s `raw_arg` hand-off for the uncontained
 /// cmd.exe path. Used only when [`LaunchPlan::raw_command_tail`] is set.
-fn raw_tail_command_line(executable: &Path, tail: &str) -> Vec<u16> {
+fn raw_tail_command_line(executable: &Path, tail: &str) -> Result<Vec<u16>> {
+    if executable.as_os_str().encode_wide_contains_nul() || tail.contains('\0') {
+        return Err(EngineError::Backend(
+            "AppContainer raw command line contains an embedded NUL".to_string(),
+        ));
+    }
     let mut out = quote_arg(executable.as_os_str(), true);
     out.push(b' ' as u16);
     out.extend(tail.encode_utf16());
     out.push(0);
-    out
+    Ok(out)
+}
+
+trait OsStrNulExt {
+    fn encode_wide_contains_nul(&self) -> bool;
+}
+
+impl OsStrNulExt for OsStr {
+    fn encode_wide_contains_nul(&self) -> bool {
+        self.encode_wide().any(|unit| unit == 0)
+    }
 }
 
 /// Convert a canonical local-drive path (`\\?\D:\...`) into the ordinary DOS
@@ -3833,9 +3906,9 @@ fn run_plan(plan: LaunchPlan) -> Result<u32> {
                     "AppContainer plan carries both a raw command tail and an argv".to_string(),
                 ));
             }
-            raw_tail_command_line(&plan.executable, tail)
+            raw_tail_command_line(&plan.executable, tail)?
         }
-        None => command_line(&plan.executable, &plan.args),
+        None => command_line(&plan.executable, &plan.args)?,
     };
     let environment = environment_block(
         &process_cwd,
@@ -4924,15 +4997,20 @@ pub fn run_internal_launcher() -> std::result::Result<u32, String> {
             .open(&plan_path)
             .map_err(|error| format!("failed to open AppContainer launch plan: {error}"))?
     };
+    const MAX_LAUNCH_PLAN_BYTES: u64 = 1024 * 1024;
     let meta = plan_file
         .metadata()
         .map_err(|error| format!("failed to stat AppContainer launch plan: {error}"))?;
-    if !meta.is_file() || meta.file_type().is_symlink() {
-        return Err("AppContainer launch plan is not a regular file".to_string());
+    if !meta.is_file() || is_reparse_point_or_symlink(&meta) || meta.len() > MAX_LAUNCH_PLAN_BYTES {
+        return Err("AppContainer launch plan is not a bounded regular file".to_string());
     }
     let mut bytes = Vec::new();
-    std::io::Read::read_to_end(&mut plan_file, &mut bytes)
+    std::io::Read::take(&mut plan_file, MAX_LAUNCH_PLAN_BYTES + 1)
+        .read_to_end(&mut bytes)
         .map_err(|error| format!("failed to read AppContainer launch plan: {error}"))?;
+    if bytes.len() as u64 > MAX_LAUNCH_PLAN_BYTES {
+        return Err("AppContainer launch plan exceeds size cap".to_string());
+    }
     drop(plan_file);
     // Remove before any hostile instruction runs. The child receives the plan's
     // arguments and environment, never the engine-only launch file.
@@ -6021,24 +6099,28 @@ mod tests {
         let encoded = command_line(
             Path::new(r"C:\Windows\System32\cmd.exe"),
             &["/C".to_string(), "set X=1&& echo ok".to_string()],
-        );
+        )
+        .expect("command line without embedded NUL");
         let rendered = String::from_utf16(&encoded[..encoded.len() - 1])
             .expect("the command line is valid UTF-16");
         assert_eq!(
             rendered,
             r#""C:\Windows\System32\cmd.exe" /C "set X=1&& echo ok""#
         );
+        assert!(command_line(Path::new("cmd"), &["a\0b".to_string()]).is_err());
     }
 
     #[test]
     fn raw_tail_command_line_keeps_inner_quotes_verbatim_with_no_inserted_backslashes() {
         let command = r#"prog -e "a 'b' c""#;
         let tail = crate::command_exec::cmd_raw_tail(command);
-        let encoded = raw_tail_command_line(Path::new("cmd"), &tail);
+        let encoded =
+            raw_tail_command_line(Path::new("cmd"), &tail).expect("raw tail without embedded NUL");
         let rendered = String::from_utf16(&encoded[..encoded.len() - 1])
             .expect("the command line is valid UTF-16");
         assert_eq!(rendered, r#""cmd" /S /C "prog -e "a 'b' c"""#);
         assert!(!rendered.contains('\\'));
+        assert!(raw_tail_command_line(Path::new("cmd"), "/C echo\0hi").is_err());
     }
 
     #[test]

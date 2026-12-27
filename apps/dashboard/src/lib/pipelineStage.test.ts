@@ -173,4 +173,19 @@ describe('parseEstimateFromPlanMd', () => {
     const md = `# Mission plan — m-1\n\n**Goal:** cheap\n## Cost estimate\n\n${FAKE}\n\n${REAL}`;
     expect(parseEstimateFromPlanMd(md)).toBeNull();
   });
+
+  it('rejects malformed or non-finite numeric values such as $1.2.3 and $.', () => {
+    expect(
+      parseEstimateFromPlanMd('## Cost estimate\n\nEstimated **$1.2.3 – $3.40** (expected ~$2.10).\n'),
+    ).toBeNull();
+    expect(
+      parseEstimateFromPlanMd('## Cost estimate\n\nEstimated **$. – $3.40** (expected ~$2.10).\n'),
+    ).toBeNull();
+    expect(
+      parseEstimateFromPlanMd('## Cost estimate\n\nEstimated **$1.20 – $3.40** (expected ~$2.123).\n'),
+    ).toBeNull();
+    expect(
+      parseEstimateFromPlanMd(`## Cost estimate\n\nEstimated **$1.00 – $${'9'.repeat(400)}** (expected ~$2.00).\n`),
+    ).toBeNull();
+  });
 });

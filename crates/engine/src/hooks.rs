@@ -450,16 +450,16 @@ fn parse_comment(event: &str, payload: &Value, cfg: &HooksConfig) -> Option<Trig
     if cfg.queue_label.trim().is_empty() || cfg.fix_label.trim().is_empty() {
         return None;
     }
-    // Only the commenter's own words trigger. Quoting a comment that holds
-    // the label is not a request.
+    // Only the commenter's own words trigger. Quoting a comment or citing a
+    // label inside code/HTML blocks is not a request.
     let authored = authored_comment_text(body);
-    let consent = if authored.contains(&cfg.queue_label) {
+    let consent = if authored_contains_trigger(&authored, &cfg.queue_label) {
         if cfg.auto_queue {
             Consent::PreConsentedQueue
         } else {
             Consent::QueueNotEnabled
         }
-    } else if authored.contains(&cfg.fix_label) {
+    } else if authored_contains_trigger(&authored, &cfg.fix_label) {
         Consent::DraftOnly
     } else {
         return None;
@@ -538,23 +538,222 @@ pub enum TriggerDraft {
     Duplicate { slug: String },
 }
 
-/// A comment body without its quoted lines (`>`) and fenced code blocks.
+/// Strip HTML comments (`<!-- ... -->`) and inert quoted/code HTML containers
+/// (`<pre>`, `<code>`, `<blockquote>`) fail-closed (an unclosed tag drops the
+/// remainder of the body).
+fn strip_html_inert_blocks(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let lower = input.to_ascii_lowercase();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if lower[i..].starts_with("<!--") {
+            match lower[i + 4..].find("-->") {
+                Some(rel) => {
+                    i += 4 + rel + 3;
+                    out.push(' ');
+                    continue;
+                }
+                None => break,
+            }
+        }
+        let mut matched_tag = None;
+        for tag in ["pre", "code", "blockquote"] {
+            let prefix = format!("<{tag}");
+            if lower[i..].starts_with(&prefix) {
+                let after = lower.as_bytes().get(i + prefix.len()).copied();
+                if matches!(after, Some(b'>' | b' ' | b'\t' | b'\n' | b'\r' | b'/')) {
+                    matched_tag = Some(tag);
+                    break;
+                }
+            }
+        }
+        if let Some(tag) = matched_tag {
+            let close_pat = format!("</{tag}");
+            let open_pat = format!("<{tag}");
+            let Some(open_end_rel) = lower[i..].find('>') else {
+                break;
+            };
+            let self_closing = lower[i..i + open_end_rel].trim_end().ends_with('/');
+            i += open_end_rel + 1;
+            if self_closing {
+                out.push(' ');
+                continue;
+            }
+            let mut depth = 1usize;
+            while i < lower.len() && depth > 0 {
+                let next_open = lower[i..].find(&open_pat).and_then(|rel| {
+                    let after = lower.as_bytes().get(i + rel + open_pat.len()).copied();
+                    matches!(after, Some(b'>' | b' ' | b'\t' | b'\n' | b'\r' | b'/')).then_some(rel)
+                });
+                let next_close = lower[i..].find(&close_pat).and_then(|rel| {
+                    let after = lower.as_bytes().get(i + rel + close_pat.len()).copied();
+                    matches!(after, Some(b'>' | b' ' | b'\t' | b'\n' | b'\r')).then_some(rel)
+                });
+                match (next_open, next_close) {
+                    (Some(o), Some(c)) if o < c => {
+                        let Some(end) = lower[i + o..].find('>') else {
+                            i = lower.len();
+                            break;
+                        };
+                        if !lower[i + o..i + o + end].trim_end().ends_with('/') {
+                            depth += 1;
+                        }
+                        i += o + end + 1;
+                    }
+                    (_, Some(c)) => {
+                        let Some(end) = lower[i + c..].find('>') else {
+                            i = lower.len();
+                            break;
+                        };
+                        depth -= 1;
+                        i += c + end + 1;
+                    }
+                    (_, None) => {
+                        i = lower.len();
+                        break;
+                    }
+                }
+            }
+            out.push(' ');
+            continue;
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Strip CommonMark inline backtick code spans (`` `code` ``, ```` ``code`` ````).
+fn strip_inline_code_spans(line: &str) -> String {
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            let mut ticks = 0usize;
+            while i + ticks < bytes.len() && bytes[i + ticks] == b'`' {
+                ticks += 1;
+            }
+            // Find an exact-length matching closing backtick run.
+            let mut j = i + ticks;
+            let mut closed = None;
+            while j < bytes.len() {
+                if bytes[j] == b'`' {
+                    let mut run = 0usize;
+                    while j + run < bytes.len() && bytes[j + run] == b'`' {
+                        run += 1;
+                    }
+                    if run == ticks {
+                        closed = Some(j + run);
+                        break;
+                    }
+                    j += run;
+                } else {
+                    j += 1;
+                }
+            }
+            if let Some(end) = closed {
+                out.push(' ');
+                i = end;
+                continue;
+            }
+            out.push_str(&line[i..i + ticks]);
+            i += ticks;
+            continue;
+        }
+        let ch = line[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// A comment body without CommonMark blockquotes (`>`), fenced code blocks
+/// (tracking fence char/length/3-space indent), 4-space/tab indented code
+/// blocks, inline code spans, HTML comments, and `<pre>`/`<code>`/`<blockquote>`.
 fn authored_comment_text(body: &str) -> String {
-    let mut in_fence = false;
+    let stripped_html = strip_html_inert_blocks(body);
+    let mut open_fence: Option<(char, usize)> = None;
     let mut out = String::new();
-    for line in body.lines() {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            in_fence = !in_fence;
+    for line in stripped_html.lines() {
+        let leading_spaces = line.chars().take_while(|&c| c == ' ').count();
+        let trimmed = &line[leading_spaces..];
+        if let Some((fence_ch, open_len)) = open_fence {
+            // CommonMark closing fence: up to 3 leading spaces, >= open_len
+            // copies of the matching fence char, and only trailing spaces/tabs.
+            if leading_spaces <= 3 {
+                let run_len = trimmed.chars().take_while(|&c| c == fence_ch).count();
+                let rest = &trimmed[run_len..];
+                if run_len >= open_len && rest.chars().all(|c| matches!(c, ' ' | '\t')) {
+                    open_fence = None;
+                }
+            }
             continue;
         }
-        if in_fence || trimmed.starts_with('>') {
+        // Indented code block (4+ spaces or leading tab).
+        if leading_spaces >= 4 || trimmed.starts_with('\t') {
             continue;
         }
-        out.push_str(line);
+        // Blockquote (up to 3 leading spaces before `>`).
+        if trimmed.starts_with('>') {
+            continue;
+        }
+        // CommonMark opening fence: up to 3 leading spaces, 3+ ` or ~.
+        // Backtick info strings must not contain backticks (so ```x``` stays
+        // an inline code span, not an unclosed fence).
+        if let Some(first) = trimmed.chars().next() {
+            if matches!(first, '`' | '~') {
+                let run_len = trimmed.chars().take_while(|&c| c == first).count();
+                let info = &trimmed[run_len..];
+                if run_len >= 3 && (first == '~' || !info.contains('`')) {
+                    open_fence = Some((first, run_len));
+                    continue;
+                }
+            }
+        }
+        out.push_str(&strip_inline_code_spans(line));
         out.push('\n');
     }
     out
+}
+
+/// Match `label` as a standalone line or whitespace/punctuation-delimited
+/// token rather than a raw substring match inside another word.
+fn authored_contains_trigger(authored: &str, label: &str) -> bool {
+    let needle = label.trim();
+    if needle.is_empty() {
+        return false;
+    }
+    let is_word = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
+    let starts_word = needle.chars().next().is_some_and(is_word);
+    let ends_word = needle.chars().last().is_some_and(is_word);
+    let mut search_start = 0;
+    while let Some(rel) = authored[search_start..].find(needle) {
+        let start = search_start + rel;
+        let end = start + needle.len();
+        let prev = authored[..start].chars().next_back();
+        let next = authored[end..].chars().next();
+        let left_ok = match prev {
+            None => true,
+            Some(c) if c.is_whitespace() => true,
+            Some(c) if !starts_word && !is_word(c) => true,
+            _ => false,
+        };
+        let right_ok = match next {
+            None => true,
+            Some(c) if c.is_whitespace() => true,
+            Some('.' | ',' | '!' | '?' | ':' | ';' | ')') => true,
+            Some(c) if !ends_word && !is_word(c) => true,
+            _ => false,
+        };
+        if left_ok && right_ok {
+            return true;
+        }
+        search_start = start + needle.chars().next().map_or(1, char::len_utf8);
+    }
+    false
 }
 
 /// Deterministic ticket slug for a trigger: `trigger-ci-<run id>` /

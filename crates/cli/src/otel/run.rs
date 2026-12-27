@@ -8,8 +8,8 @@
 use super::emit::build_exporter;
 use super::map::{map_mission, MissionSpan};
 use anyhow::Result;
-use kranz_engine::event_log::EventLog;
-use kranz_engine::events::Event;
+use kranz_engine::event_log::{read_events_after_checked, read_events_checked};
+use kranz_engine::events::{Event, EventKind};
 use kranz_engine::paths::MissionPaths;
 use opentelemetry_otlp::SpanExporter;
 use std::collections::{HashMap, HashSet};
@@ -63,9 +63,12 @@ pub async fn run_otel(
                     Some(id) => vec![id.clone()],
                     None => MissionPaths::list_missions(&repo),
                 };
-                for mission_id in missions {
+                // Prune cursors for missions that have been deleted/abandoned.
+                let live: HashSet<&str> = missions.iter().map(String::as_str).collect();
+                cursors.retain(|id, _| live.contains(id.as_str()));
+                for mission_id in &missions {
                     if let Err(error) =
-                        poll_mission(&repo, &mission_id, from_start, &exporter, &mut cursors).await
+                        poll_mission(&repo, mission_id, from_start, &exporter, &mut cursors).await
                     {
                         tracing::warn!(mission = %mission_id, %error, "kranz otel: poll failed, retrying next tick");
                     }
@@ -93,8 +96,11 @@ async fn poll_mission(
 
     if !cursors.contains_key(mission_id) {
         if from_start {
-            let events = EventLog::read_events(&events_path)?;
+            let mut events = read_events_checked(&paths)?;
             let last_seq = events.last().map(|e| e.seq).unwrap_or(0);
+            // Stream deltas (`WorkerMessage`) never open or close any OTel
+            // span — drop them before storing so long missions do not leak memory.
+            events.retain(|e| !matches!(e.kind, EventKind::WorkerMessage { .. }));
             let spans = map_mission(&events);
             let span_ids: Vec<[u8; 8]> = spans.iter().map(|s| s.span_id).collect();
             let exported: HashSet<[u8; 8]> = if super::emit::export_spans(exporter, spans).await {
@@ -114,7 +120,7 @@ async fn poll_mission(
             // First sighting in live mode: seed the cursor at the current
             // head without replaying — only spans whose opening AND closing
             // events arrive during the tail get built and exported.
-            let events = EventLog::read_events(&events_path)?;
+            let events = read_events_checked(&paths)?;
             let last_seq = events.last().map(|e| e.seq).unwrap_or(0);
             cursors.insert(
                 mission_id.to_string(),
@@ -131,18 +137,26 @@ async fn poll_mission(
     let cursor = cursors
         .get_mut(mission_id)
         .expect("just checked contains_key");
-    let new_events = EventLog::read_events_after(&events_path, cursor.last_seq)?;
-    if new_events.is_empty() {
-        return Ok(());
+    let new_events = read_events_after_checked(&paths, cursor.last_seq)?;
+    if !new_events.is_empty() {
+        cursor.last_seq = new_events.last().map(|e| e.seq).unwrap_or(cursor.last_seq);
+        cursor.events.extend(
+            new_events
+                .into_iter()
+                .filter(|e| !matches!(e.kind, EventKind::WorkerMessage { .. })),
+        );
     }
 
-    cursor.last_seq = new_events.last().map(|e| e.seq).unwrap_or(cursor.last_seq);
-    cursor.events.extend(new_events);
-
+    // Always inspect for unexported spans even when `new_events.is_empty()` so
+    // a transient collector outage retries on subsequent ticks instead of
+    // permanently dropping spans.
     let spans: Vec<MissionSpan> = map_mission(&cursor.events)
         .into_iter()
         .filter(|s| !cursor.exported.contains(&s.span_id))
         .collect();
+    if spans.is_empty() {
+        return Ok(());
+    }
     let span_ids: Vec<[u8; 8]> = spans.iter().map(|s| s.span_id).collect();
     if super::emit::export_spans(exporter, spans).await {
         for span_id in span_ids {

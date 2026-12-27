@@ -1750,6 +1750,7 @@ esac
     let write_ledger = |suffix: &str, value: serde_json::Value| -> PathBuf {
         let dir = scratch.join(format!("kranz-acp-owned-{suffix}"));
         std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         private_write(
             &dir.join("container.json"),
             &serde_json::to_vec(&value).unwrap(),
@@ -1875,7 +1876,21 @@ async fn acp_recovery_ledger_pins_recorded_endpoint_and_rejects_malformed_endpoi
     let pinned_owner = "1".repeat(32);
     let empty_ep_owner = "2".repeat(32);
     let badtype_ep_owner = "3".repeat(32);
-    let expected_ep = "unix:///pinned/colima/docker.sock";
+    // Real user-owned Unix socket under the test's own writable tempdir
+    // (stays inside `TMPDIR` so `rust-macos-wrapped-suite` can bind it too;
+    // CTR-3 refuses nonexistent or non-socket endpoints).
+    let sock_dir = tempfile::tempdir().unwrap();
+    let sock_path = sock_dir.path().join("d.sock");
+    let sock_canonical = sock_dir.path().canonicalize().unwrap().join("d.sock");
+    let _sock_listener = match std::os::unix::net::UnixListener::bind(&sock_path) {
+        Ok(listener) => listener,
+        Err(error) if sock_canonical.as_os_str().len() >= 100 => {
+            eprintln!("SKIP-UNDER-WRAP (socket path too long for sun_path): {error}");
+            return;
+        }
+        Err(error) => panic!("bind test docker socket {}: {error}", sock_path.display()),
+    };
+    let expected_ep = format!("unix://{}", sock_canonical.display());
 
     std::fs::write(
         &docker,
@@ -1927,6 +1942,7 @@ esac
     let write_ledger = |suffix: &str, value: serde_json::Value| -> PathBuf {
         let dir = scratch.join(format!("kranz-acp-owned-{suffix}"));
         std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         private_write(
             &dir.join("container.json"),
             &serde_json::to_vec(&value).unwrap(),

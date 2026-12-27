@@ -524,10 +524,27 @@ pub fn load_for_config_at_ref(
         .ls_tree_recursive(&oid, ls_tree_pathspec)
         .map_err(|e| format!("cannot list packDir `{configured}` at `{base_ref}`: {e}"))?;
 
+    const MAX_MATERIALIZED_FILES: usize = 2_000;
+    const MAX_MATERIALIZED_BYTES: usize = 64 * 1024 * 1024;
     let tmp = tempfile::tempdir()
         .map_err(|e| format!("cannot create a temp dir to materialize the base pack: {e}"))?;
+    let mut materialized_files = 0usize;
+    let mut materialized_bytes = 0usize;
     for entry in &entries {
         let display = format!("{base_ref}:{}", entry.path);
+        // Reject git C-quoted paths (`"..."`), backslashes, and non-normal
+        // components (`..`, absolute roots) before joining into `tmp`.
+        if entry.path.starts_with('"')
+            || entry.path.ends_with('"')
+            || entry.path.contains('\\')
+            || Path::new(&entry.path)
+                .components()
+                .any(|c| !matches!(c, std::path::Component::Normal(_)))
+        {
+            return Err(format!(
+                "refusing unsafe or C-quoted path {display} while materializing packDir `{configured}`"
+            ));
+        }
         let rel = if prefix.is_empty() {
             // The whole repo is the materialized tree here, not just the
             // pack — a tracked symlink/gitlink anywhere else in the repo is
@@ -557,10 +574,22 @@ pub fn load_for_config_at_ref(
             }
             rel
         };
+        materialized_files += 1;
+        if materialized_files > MAX_MATERIALIZED_FILES {
+            return Err(format!(
+                "packDir `{configured}` at `{base_ref}` exceeds file materialization cap ({MAX_MATERIALIZED_FILES} files)"
+            ));
+        }
         let bytes = repo
             .show_file(&oid, &entry.path)
             .map_err(|e| format!("{display} cannot be read: {e}"))?
             .ok_or_else(|| format!("{display} vanished between listing and read"))?;
+        materialized_bytes = materialized_bytes.saturating_add(bytes.len());
+        if materialized_bytes > MAX_MATERIALIZED_BYTES {
+            return Err(format!(
+                "packDir `{configured}` at `{base_ref}` exceeds byte materialization cap ({MAX_MATERIALIZED_BYTES} bytes)"
+            ));
+        }
         let out_path = tmp.path().join(rel);
         if let Some(parent) = out_path.parent() {
             std::fs::create_dir_all(parent)

@@ -40,7 +40,6 @@
 
 use crate::command_exec::run_shell_command_with_code_cleared;
 use crate::error::{EngineError, Result};
-use crate::event_log::EventLog;
 use crate::events::{Event, EventKind};
 use crate::orchestrator::{first_incomplete, MissionEngine};
 use crate::types::{BlockContext, MilestoneStatus, MissionStatus};
@@ -177,7 +176,7 @@ impl MissionEngine {
         }
         let milestone_id = self.state.mission.milestones[mi].id.clone();
         self.log.flush()?;
-        let events = EventLog::read_events(&self.paths.events_file())?;
+        let events = crate::event_log::read_events_checked(&self.paths)?;
         if latest_block_is_gate_owned(&events, &milestone_id) {
             self.emit(EventKind::MilestoneUnblocked {
                 block_context: Some(BlockContext::WORKSPACE_GATE),

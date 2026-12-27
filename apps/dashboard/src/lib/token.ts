@@ -146,15 +146,21 @@ export function tokenGateSnapshot(): TokenGateState {
 /**
  * Called by api.ts after a 401: blocks until the user provides a token via
  * provideToken() (resolve → caller retries) or cancels (reject). Clears any
- * cached token first so a stale post-restart value cannot be retried.
+ * cached token first so a stale post-restart value cannot be retried — unless
+ * a fresher token has already replaced `attemptedToken` while this request was
+ * in flight, in which case the caller retries immediately without clearing it.
  */
-export function awaitToken(signal?: AbortSignal): Promise<void> {
+export function awaitToken(signal?: AbortSignal, attemptedToken?: string | null): Promise<void> {
   if (signal?.aborted) return Promise.reject(signal.reason);
+  const current = resolveToken();
+  if (attemptedToken !== undefined && current !== null && current !== attemptedToken) {
+    return Promise.resolve();
+  }
   // Escalate-only: with two concurrent 401s the second waiter arrives after
   // the first already cleared the stored token, and must not downgrade the
   // prompt from "token invalid or expired" back to the generic wording.
   // provideToken/cancelTokenPrompt reset the flag when the gate resolves.
-  if (resolveToken() !== null) {
+  if (current !== null) {
     rejectedLast = true;
     clearToken();
   }

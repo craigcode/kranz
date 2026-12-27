@@ -2,6 +2,8 @@ import type { GrantDecision, KranzApi, MissionState, MissionSummary, RepoSummary
 
 const TOKEN_KEY = 'kranz-even-g2-mutation-token'
 
+let cachedToken: string | null = null
+
 export class ApiError extends Error {
   constructor(
     readonly status: number,
@@ -13,14 +15,21 @@ export class ApiError extends Error {
 }
 
 export function setMutationToken(token: string): void {
+  const trimmed = token.trim()
+  cachedToken = trimmed !== '' ? trimmed : null
   try {
-    sessionStorage.setItem(TOKEN_KEY, token.trim())
+    if (cachedToken === null) {
+      sessionStorage.removeItem(TOKEN_KEY)
+    } else {
+      sessionStorage.setItem(TOKEN_KEY, cachedToken)
+    }
   } catch {
-    // Privacy modes can disable storage. The companion UI will ask again.
+    // Privacy modes can disable storage. Keep the in-memory copy.
   }
 }
 
 export function clearMutationToken(): void {
+  cachedToken = null
   try {
     sessionStorage.removeItem(TOKEN_KEY)
   } catch {
@@ -29,9 +38,14 @@ export function clearMutationToken(): void {
 }
 
 export function mutationToken(): string | null {
+  if (cachedToken !== null) return cachedToken
   try {
     const stored = sessionStorage.getItem(TOKEN_KEY)
-    return stored && stored.trim() !== '' ? stored : null
+    if (stored && stored.trim() !== '') {
+      cachedToken = stored.trim()
+      return cachedToken
+    }
+    return null
   } catch {
     return null
   }
@@ -65,7 +79,7 @@ export class HttpKranzApi implements KranzApi {
       ...init, headers, signal: AbortSignal.timeout(8_000), redirect: 'error',
     })
     if (!response.ok) {
-      if (response.status === 401) clearMutationToken()
+      if (response.status === 401 && mutationToken() === authority) clearMutationToken()
       throw await responseError(response)
     }
     const contentType = response.headers.get('content-type') ?? ''

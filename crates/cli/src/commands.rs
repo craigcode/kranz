@@ -2781,24 +2781,18 @@ async fn cmd_serve(
     // each run holds a process-wide maxConcurrentRepos permit until it ends.
     multi_host.ensure_auto_work_started();
 
-    // Write the credential files BEFORE printing anything about them: the
-    // path named below must be the path actually written (single-repo vs.
-    // operator catalog).
-    let (token_file, read_token_file, grant_key_file) =
-        write_serve_credential_files(&repo, &multi_host, local_addr, &token, &read_token)?;
-
-    // Opt-in Slack bridge, spawned alongside the server and stopped when the
-    // process exits. serve_slack is a no-op (logs) when Slack is unconfigured,
-    // so `--slack` is safe to pass unconditionally.
-    if slack {
+    // Validate/prepare optional Slack bridge BEFORE writing serve credential
+    // files so a failed `--slack` startup never strands `serve.token` /
+    // `serve.read.token` / `serve.addr` on disk.
+    enum PreparedSlack {
+        Catalog(kranz_slack::SlackCatalog),
+        SingleRepo(PathBuf, kranz_slack::SharedHost),
+    }
+    let prepared_slack = if slack {
         if multi_host.uses_operator_catalog() {
-            let catalog = multi_repo_slack_catalog(&multi_host)?;
-            tokio::spawn(async move {
-                let never = std::future::pending::<()>();
-                if let Err(error) = kranz_slack::serve_slack_catalog(catalog, never).await {
-                    tracing::error!(%error, "slack catalog bridge exited with an error");
-                }
-            });
+            Some(PreparedSlack::Catalog(multi_repo_slack_catalog(
+                &multi_host,
+            )?))
         } else {
             let context = single_repo_slack_context(&multi_host)?;
             let repo_slack = context.root().to_path_buf();
@@ -2811,6 +2805,31 @@ async fn cmd_serve(
             })?;
             let bridge_host: kranz_slack::SharedHost =
                 Arc::new(crate::host_bridge::HostedPlanning(hosted.clone()));
+            Some(PreparedSlack::SingleRepo(repo_slack, bridge_host))
+        }
+    } else {
+        None
+    };
+
+    // Write the credential files BEFORE printing anything about them: the
+    // path named below must be the path actually written (single-repo vs.
+    // operator catalog).
+    let (token_file, read_token_file, grant_key_file) =
+        write_serve_credential_files(&repo, &multi_host, local_addr, &token, &read_token)?;
+
+    // Opt-in Slack bridge, spawned alongside the server and stopped when the
+    // process exits. serve_slack is a no-op (logs) when Slack is unconfigured,
+    // so `--slack` is safe to pass unconditionally.
+    match prepared_slack {
+        Some(PreparedSlack::Catalog(catalog)) => {
+            tokio::spawn(async move {
+                let never = std::future::pending::<()>();
+                if let Err(error) = kranz_slack::serve_slack_catalog(catalog, never).await {
+                    tracing::error!(%error, "slack catalog bridge exited with an error");
+                }
+            });
+        }
+        Some(PreparedSlack::SingleRepo(repo_slack, bridge_host)) => {
             tokio::spawn(async move {
                 // No graceful-shutdown wiring for the CLI's long-lived server:
                 // this future never resolves, so the bridge runs until the
@@ -2823,6 +2842,7 @@ async fn cmd_serve(
                 }
             });
         }
+        None => {}
     }
 
     let dashboard_assets = resolve_dashboard_assets(&repo, dashboard);
@@ -3112,30 +3132,61 @@ fn serve_addr_path(repo: &Path) -> PathBuf {
     repo.join(".kranz").join("serve.addr")
 }
 
-/// Whether `url` names the address the repo's live single-repo serve
-/// recorded. No record (an older serve, or none running) is a refusal.
-fn repo_token_matches_url(repo: &Path, url: &reqwest::Url) -> bool {
-    let Some(bound) = read_token_file(&serve_addr_path(repo))
-        .and_then(|recorded| recorded.parse::<std::net::SocketAddr>().ok())
-    else {
-        return false;
-    };
-    if url.port_or_known_default() != Some(bound.port()) {
-        return false;
+/// Whether `url` is a clean `http`/`https` base URL carrying no userinfo,
+/// query, or fragment.
+fn release_url_is_clean(url: &reqwest::Url) -> bool {
+    matches!(url.scheme(), "http" | "https")
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none()
+}
+
+/// Resolve the exact loopback `SocketAddr` the repo's live single-repo serve
+/// recorded in `.kranz/serve.addr` when it matches `url`. For `localhost`,
+/// restricts to `127.0.0.1`/`::1`/unspecified (never `127.0.0.2`) and returns
+/// the exact connect address so reqwest pins `localhost` to that address
+/// family instead of racing IPv6 `[::1]` against an IPv4 `127.0.0.1` serve.
+fn repo_token_bound_addr(repo: &Path, url: &reqwest::Url) -> Option<std::net::SocketAddr> {
+    if !release_url_is_clean(url) {
+        return None;
     }
-    let Some(host) = normalized_url_host(url) else {
-        return false;
-    };
+    let bound = read_token_file(&serve_addr_path(repo))
+        .and_then(|recorded| recorded.parse::<std::net::SocketAddr>().ok())?;
+    if url.port_or_known_default() != Some(bound.port()) {
+        return None;
+    }
+    let host = normalized_url_host(url)?;
     let bound_ip = bound.ip();
     if host.eq_ignore_ascii_case("localhost") {
-        return bound_ip.is_loopback() || bound_ip.is_unspecified();
+        let pinned_ip = match bound_ip {
+            std::net::IpAddr::V4(v4)
+                if v4 == std::net::Ipv4Addr::LOCALHOST || v4.is_unspecified() =>
+            {
+                std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+            }
+            std::net::IpAddr::V6(v6)
+                if v6 == std::net::Ipv6Addr::LOCALHOST || v6.is_unspecified() =>
+            {
+                std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
+            }
+            _ => return None,
+        };
+        return Some(std::net::SocketAddr::new(pinned_ip, bound.port()));
     }
-    host.parse::<std::net::IpAddr>().is_ok_and(|ip| {
-        ip.is_loopback()
-            && (bound_ip == ip
-                || (bound_ip.is_unspecified()
-                    && (bound_ip.is_ipv6() || bound_ip.is_ipv4() == ip.is_ipv4())))
-    })
+    let ip = host.parse::<std::net::IpAddr>().ok()?;
+    let matches = ip.is_loopback()
+        && (bound_ip == ip
+            || (bound_ip.is_unspecified()
+                && (bound_ip.is_ipv6() || bound_ip.is_ipv4() == ip.is_ipv4())));
+    matches.then_some(std::net::SocketAddr::new(ip, bound.port()))
+}
+
+/// Whether `url` names the address the repo's live single-repo serve
+/// recorded. No record (an older serve, or none running) is a refusal.
+#[cfg(test)]
+fn repo_token_matches_url(repo: &Path, url: &reqwest::Url) -> bool {
+    repo_token_bound_addr(repo, url).is_some()
 }
 
 /// Write the per-serve READ-ONLY token to `<repo>/.kranz/serve.read.token`.
@@ -3348,24 +3399,56 @@ fn open_browser(url: &str) {
 /// `--token` > `$KRANZ_TOKEN` > operator process token for `--url` > the
 /// single-repo compatibility file (only for a loopback URL naming the
 /// address that serve recorded in `.kranz/serve.addr`).
+struct ResolvedReleaseTarget {
+    token: String,
+    pinned_localhost: Option<std::net::SocketAddr>,
+}
+
+#[cfg(test)]
 fn resolve_release_token(
     repo: &Path,
     url: &str,
     flag: Option<String>,
 ) -> Result<String, ReleaseTokenError> {
+    resolve_release_target(repo, url, flag).map(|resolved| resolved.token)
+}
+
+fn resolve_release_target(
+    repo: &Path,
+    url: &str,
+    flag: Option<String>,
+) -> Result<ResolvedReleaseTarget, ReleaseTokenError> {
     let parsed = reqwest::Url::parse(url).ok();
-    let operator_lookup = parsed
+    let (operator_lookup, operator_addr) = parsed
         .as_ref()
         .and_then(|url| {
             kranz_engine::paths::global_config()
                 .as_deref()
-                .map(|global| operator_token_for_url(global, url))
+                .map(|global| operator_token_and_addr_for_url(global, url))
         })
-        .unwrap_or(OperatorTokenLookup::Absent);
-    let allow_repo_fallback = parsed
+        .unwrap_or((OperatorTokenLookup::Absent, None));
+    let repo_bound = parsed
         .as_ref()
-        .is_some_and(|url| automatic_repo_token_allowed(url) && repo_token_matches_url(repo, url));
-    resolve_release_token_from_sources(repo, operator_lookup, allow_repo_fallback, flag)
+        .filter(|url| automatic_repo_token_allowed(url))
+        .and_then(|url| repo_token_bound_addr(repo, url));
+    let is_localhost = parsed
+        .as_ref()
+        .and_then(normalized_url_host)
+        .is_some_and(|h| h.eq_ignore_ascii_case("localhost"));
+    let pinned_localhost = if is_localhost {
+        match &operator_lookup {
+            OperatorTokenLookup::Found(_) => operator_addr,
+            _ => repo_bound,
+        }
+    } else {
+        None
+    };
+    let token =
+        resolve_release_token_from_sources(repo, operator_lookup, repo_bound.is_some(), flag)?;
+    Ok(ResolvedReleaseTarget {
+        token,
+        pinned_localhost,
+    })
 }
 
 /// Outcome of scanning endpoint-scoped and legacy operator token files for a
@@ -3418,44 +3501,64 @@ fn resolve_release_token_from_sources(
     }
 }
 
-fn scan_operator_token_addresses(
+fn scan_operator_token_addresses_with_addr(
     global_config: &Path,
     addresses: &[std::net::SocketAddr],
-) -> OperatorTokenLookup {
-    let mut authority = None;
+) -> (OperatorTokenLookup, Option<std::net::SocketAddr>) {
+    let mut authority: Option<(String, std::net::SocketAddr)> = None;
     for address in addresses {
         if let Some(found) = read_token_file(&operator_serve_token_path(global_config, *address)) {
             if authority.is_some() {
                 // Several local servers match this URL (for example both v4
                 // and v6 localhost). Refuse to guess which authority to send.
-                return OperatorTokenLookup::Ambiguous;
+                return (OperatorTokenLookup::Ambiguous, None);
             }
-            authority = Some(found);
+            let connect_ip = match address.ip() {
+                std::net::IpAddr::V4(v4) if v4.is_unspecified() => {
+                    std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+                }
+                std::net::IpAddr::V6(v6) if v6.is_unspecified() => {
+                    std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
+                }
+                other => other,
+            };
+            authority = Some((found, std::net::SocketAddr::new(connect_ip, address.port())));
         }
     }
     match authority {
-        Some(authority) => OperatorTokenLookup::Found(authority),
-        None => OperatorTokenLookup::Absent,
+        Some((authority, addr)) => (OperatorTokenLookup::Found(authority), Some(addr)),
+        None => (OperatorTokenLookup::Absent, None),
     }
 }
 
+#[cfg(test)]
 fn operator_token_for_url(global_config: &Path, url: &reqwest::Url) -> OperatorTokenLookup {
+    operator_token_and_addr_for_url(global_config, url).0
+}
+
+fn operator_token_and_addr_for_url(
+    global_config: &Path,
+    url: &reqwest::Url,
+) -> (OperatorTokenLookup, Option<std::net::SocketAddr>) {
+    if !release_url_is_clean(url) {
+        return (OperatorTokenLookup::Absent, None);
+    }
     let Some(port) = url.port_or_known_default() else {
-        return OperatorTokenLookup::Absent;
+        return (OperatorTokenLookup::Absent, None);
     };
     let Some(host) = normalized_url_host(url) else {
-        return OperatorTokenLookup::Absent;
+        return (OperatorTokenLookup::Absent, None);
     };
     // Exact named endpoints first; only if none match, fall back to
     // unspecified-bind aliases. That keeps a live 127.0.0.1 token usable
     // even when a stale 0.0.0.0 file from an earlier bind remains on disk.
-    let endpoint_lookup = if host.eq_ignore_ascii_case("localhost") {
+    let (endpoint_lookup, pinned_addr) = if host.eq_ignore_ascii_case("localhost") {
         let primary = [
             std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port)),
             std::net::SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port)),
         ];
-        match scan_operator_token_addresses(global_config, &primary) {
-            OperatorTokenLookup::Absent => scan_operator_token_addresses(
+        match scan_operator_token_addresses_with_addr(global_config, &primary) {
+            (OperatorTokenLookup::Absent, _) => scan_operator_token_addresses_with_addr(
                 global_config,
                 &[
                     std::net::SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, port)),
@@ -3466,16 +3569,16 @@ fn operator_token_for_url(global_config: &Path, url: &reqwest::Url) -> OperatorT
         }
     } else {
         let Ok(ip) = host.parse::<std::net::IpAddr>() else {
-            return OperatorTokenLookup::Absent;
+            return (OperatorTokenLookup::Absent, None);
         };
         // Automatic discovery is loopback-only — same trust boundary as
         // automatic_repo_token_allowed. Non-loopback URLs require --token.
         if !ip.is_loopback() {
-            return OperatorTokenLookup::Absent;
+            return (OperatorTokenLookup::Absent, None);
         }
         let primary = [std::net::SocketAddr::new(ip, port)];
-        match scan_operator_token_addresses(global_config, &primary) {
-            OperatorTokenLookup::Absent => {
+        match scan_operator_token_addresses_with_addr(global_config, &primary) {
+            (OperatorTokenLookup::Absent, _) => {
                 let unspecified = match ip {
                     std::net::IpAddr::V4(_) => {
                         std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
@@ -3484,7 +3587,7 @@ fn operator_token_for_url(global_config: &Path, url: &reqwest::Url) -> OperatorT
                         std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)
                     }
                 };
-                scan_operator_token_addresses(
+                scan_operator_token_addresses_with_addr(
                     global_config,
                     &[std::net::SocketAddr::new(unspecified, port)],
                 )
@@ -3496,21 +3599,22 @@ fn operator_token_for_url(global_config: &Path, url: &reqwest::Url) -> OperatorT
         OperatorTokenLookup::Absent => {
             // Deprecated port-only filename from before endpoint scoping.
             match read_token_file(&legacy_operator_serve_token_path(global_config, port)) {
-                Some(token) => OperatorTokenLookup::Legacy(token),
-                None => OperatorTokenLookup::Absent,
+                Some(token) => (OperatorTokenLookup::Legacy(token), None),
+                None => (OperatorTokenLookup::Absent, None),
             }
         }
-        other => other,
+        other => (other, pinned_addr),
     }
 }
 
 fn automatic_repo_token_allowed(url: &reqwest::Url) -> bool {
-    normalized_url_host(url).is_some_and(|host| {
-        host.eq_ignore_ascii_case("localhost")
-            || host
-                .parse::<std::net::IpAddr>()
-                .is_ok_and(|ip| ip.is_loopback())
-    })
+    release_url_is_clean(url)
+        && normalized_url_host(url).is_some_and(|host| {
+            host.eq_ignore_ascii_case("localhost")
+                || host
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+        })
 }
 
 fn normalized_url_host(url: &reqwest::Url) -> Option<&str> {
@@ -3523,7 +3627,8 @@ fn normalized_url_host(url: &reqwest::Url) -> Option<&str> {
 }
 
 fn read_token_file(path: &Path) -> Option<String> {
-    let contents = std::fs::read_to_string(path).ok()?;
+    let file = kranz_engine::paths::open_read_nofollow(path).ok()?;
+    let contents = kranz_engine::paths::read_regular_file_bounded(file, 4096).ok()?;
     let authority = contents.trim_end().to_string();
     if authority.is_empty() {
         None
@@ -3532,13 +3637,24 @@ fn read_token_file(path: &Path) -> Option<String> {
     }
 }
 
-fn release_http_client() -> Result<reqwest::Client> {
-    reqwest::Client::builder()
+fn release_http_client(
+    url: &str,
+    pinned_localhost: Option<std::net::SocketAddr>,
+) -> Result<reqwest::Client> {
+    let mut builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(30))
-        .build()
-        .context("building release HTTP client")
+        .timeout(Duration::from_secs(30));
+    if reqwest::Url::parse(url)
+        .ok()
+        .is_some_and(|parsed| automatic_repo_token_allowed(&parsed))
+    {
+        builder = builder.no_proxy();
+    }
+    if let Some(addr) = pinned_localhost {
+        builder = builder.resolve("localhost", addr);
+    }
+    builder.build().context("building release HTTP client")
 }
 
 fn release_repo_id_is_valid(id: &str) -> bool {
@@ -3554,8 +3670,8 @@ async fn cmd_release(
     url: &str,
     token: Option<String>,
 ) -> Result<i32> {
-    let token = match resolve_release_token(repo, url, token) {
-        Ok(token) => token,
+    let resolved = match resolve_release_target(repo, url, token) {
+        Ok(resolved) => resolved,
         Err(ReleaseTokenError::Ambiguous) => {
             bail!(
                 "multiple ~/.kranz/serve/<endpoint>.token files match {url}; \
@@ -3571,8 +3687,9 @@ async fn cmd_release(
             );
         }
     };
+    let token = resolved.token;
 
-    let client = release_http_client()?;
+    let client = release_http_client(url, resolved.pinned_localhost)?;
     let repo_id = resolve_release_repo_id(repo, url, &client, &token).await?;
     if let Some(id) = repo_id.as_deref() {
         if !release_repo_id_is_valid(id) {
@@ -4247,8 +4364,8 @@ mod tests {
         let server = tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
-        let client = release_http_client().unwrap();
         let url = format!("http://{address}");
+        let client = release_http_client(&url, None).unwrap();
 
         let repo_id = live_release_repo_id(&repo, &url, &client, "catalog-token")
             .await
@@ -4291,8 +4408,8 @@ mod tests {
         let server = tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
-        let client = release_http_client().unwrap();
         let url = format!("http://{address}");
+        let client = release_http_client(&url, None).unwrap();
 
         let repo_id = live_release_repo_id(&repo, &url, &client, "catalog-token")
             .await
@@ -4309,6 +4426,67 @@ mod tests {
         let path = tmp.path().join("serve.token");
         std::fs::write(&path, "").unwrap();
         assert_eq!(read_token_file(&path), None);
+    }
+
+    #[test]
+    fn repo_token_bound_addr_pins_localhost_and_rejects_dirty_urls_and_127_0_0_2() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path();
+        std::fs::create_dir_all(repo.join(".kranz")).unwrap();
+
+        // 127.0.0.2 must NOT match `http://localhost:4560`.
+        std::fs::write(repo.join(".kranz/serve.addr"), "127.0.0.2:4560\n").unwrap();
+        let localhost_url = reqwest::Url::parse("http://localhost:4560").unwrap();
+        assert_eq!(repo_token_bound_addr(repo, &localhost_url), None);
+
+        // 127.0.0.1 pins localhost specifically to IPv4 127.0.0.1:4560.
+        std::fs::write(repo.join(".kranz/serve.addr"), "127.0.0.1:4560\n").unwrap();
+        assert_eq!(
+            repo_token_bound_addr(repo, &localhost_url),
+            Some(std::net::SocketAddr::from((
+                std::net::Ipv4Addr::LOCALHOST,
+                4560
+            )))
+        );
+
+        // ::1 pins localhost specifically to IPv6 [::1]:4560.
+        std::fs::write(repo.join(".kranz/serve.addr"), "[::1]:4560\n").unwrap();
+        assert_eq!(
+            repo_token_bound_addr(repo, &localhost_url),
+            Some(std::net::SocketAddr::from((
+                std::net::Ipv6Addr::LOCALHOST,
+                4560
+            )))
+        );
+
+        // Non-http(s), userinfo, query, and fragment URLs are refused.
+        for bad in [
+            "ftp://localhost:4560",
+            "http://user@localhost:4560",
+            "http://localhost:4560?a=1",
+            "http://localhost:4560#frag",
+        ] {
+            let parsed = reqwest::Url::parse(bad).unwrap();
+            assert_eq!(
+                repo_token_bound_addr(repo, &parsed),
+                None,
+                "dirty URL must be refused: {bad}"
+            );
+            assert!(
+                !automatic_repo_token_allowed(&parsed),
+                "dirty URL must not allow automatic repo token: {bad}"
+            );
+        }
+
+        // Symlinked serve.token is refused by read_token_file.
+        #[cfg(unix)]
+        {
+            let target = tmp.path().join("outside.secret");
+            std::fs::write(&target, "leaked-token\n").unwrap();
+            let link = repo.join(".kranz/serve.token");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            assert_eq!(read_token_file(&link), None);
+        }
     }
 
     #[cfg(unix)]

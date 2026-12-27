@@ -698,21 +698,29 @@ pub fn label_blocks(mut blocks: Vec<Value>, instance_name: Option<&str>) -> Vec<
     blocks
 }
 
-/// Prefix `[name] ` onto a block's `/text/text`, escaping for mrkdwn and
-/// re-clipping headers to their 150-char cap. Returns false when the block has
-/// no direct text field (e.g. an `actions` or `context` block).
+/// Prefix `[name] ` onto a block's `/text/text`, escaping for mrkdwn when the
+/// text object is not `plain_text` and re-clipping to Slack's per-block limit
+/// (`MAX_HEADER` for headers, `MAX_SECTION_TEXT` for sections). Returns false
+/// when the block has no direct text field (e.g. an `actions` or `context`
+/// block).
 fn prefix_first_text(block: &mut Value, name: &str) -> bool {
-    let is_plain_header = block["type"] == "header";
+    let is_header = block["type"] == "header";
+    let is_plain_text = block.pointer("/text/type").and_then(Value::as_str) == Some("plain_text");
     let Some(text) = block.pointer_mut("/text/text") else {
         return false;
     };
     let Some(old) = text.as_str() else {
         return false;
     };
-    *text = if is_plain_header {
-        Value::String(clip_to(&format!("[{name}] {old}"), MAX_HEADER))
+    let limit = if is_header {
+        MAX_HEADER
     } else {
-        Value::String(format!("[{}] {old}", escape_mrkdwn(name)))
+        MAX_SECTION_TEXT
+    };
+    *text = if is_plain_text || is_header {
+        Value::String(clip_to(&format!("[{name}] {old}"), limit))
+    } else {
+        Value::String(clip_to(&format!("[{}] {old}", escape_mrkdwn(name)), limit))
     };
     true
 }

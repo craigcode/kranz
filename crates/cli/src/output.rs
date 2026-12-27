@@ -1230,7 +1230,10 @@ pub fn sanitize_untrusted(text: &str) -> String {
             '\r' if chars.get(i + 1) == Some(&'\n') => i += 1,
             '\u{1b}' => match chars.get(i + 1).copied() {
                 Some('[') => {
-                    i = eat_csi(&chars, i + 2);
+                    // Malformed or unterminated CSI: drop only the two-char
+                    // introducer so subsequent digits, IPs, newlines, or
+                    // non-ASCII text are never swallowed.
+                    i = eat_csi(&chars, i + 2).unwrap_or(i + 2);
                     out.push(SANITIZED_MARKER);
                 }
                 Some(']' | 'P' | '_' | '^' | 'X') => {
@@ -1248,7 +1251,7 @@ pub fn sanitize_untrusted(text: &str) -> String {
             },
             // 8-bit CSI.
             '\u{9b}' => {
-                i = eat_csi(&chars, i + 1);
+                i = eat_csi(&chars, i + 1).unwrap_or(i + 1);
                 out.push(SANITIZED_MARKER);
             }
             // 8-bit DCS, SOS, OSC, PM, APC.
@@ -1274,40 +1277,43 @@ pub fn sanitize_untrusted(text: &str) -> String {
     out
 }
 
-/// Bidi controls, zero-width characters, and the line/paragraph separators.
-///
-/// Threat (follow-up review M-5): `char::is_control` is general-category `Cc`
-/// only, so U+202E RLO and friends used to pass through the sanitizer
-/// verbatim and reach the terminal.
+/// Invisible / reordering / tag / control characters shared with the engine's
+/// presentation guard (`kranz_engine::presentation::ambiguous`), including
+/// U+061C (ALM), U+00AD, U+180E, U+2061..=U+206F, U+FFF9..=U+FFFB, and Unicode
+/// Tag characters (`U+E0001`, `U+E0020..=U+E007F`).
 fn is_invisible_control(c: char) -> bool {
-    matches!(c,
-        // Explicit bidi embeddings and overrides (deprecated in Unicode).
-        '\u{202a}'..='\u{202e}'
-        // Bidi isolates.
-        | '\u{2066}'..='\u{2069}'
-        // Implicit bidi marks.
-        | '\u{200e}' | '\u{200f}'
-        // Zero-width space, non-joiner, joiner.
-        | '\u{200b}'..='\u{200d}'
-        // Word joiner, byte-order mark / zero-width no-break space.
-        | '\u{2060}' | '\u{feff}'
-        // Line and paragraph separators.
-        | '\u{2028}' | '\u{2029}')
+    kranz_engine::presentation::ambiguous(c)
 }
 
-/// Index just past a CSI parameter/intermediate run's final byte
-/// (`0x40..=0x7e`), starting at `from`. Already bounded: every ASCII letter
-/// is a final byte, so this can only ever eat digits and punctuation.
-fn eat_csi(chars: &[char], from: usize) -> usize {
+/// Index just past a valid ECMA-48 CSI sequence (`0x30..=0x3f`* parameter
+/// bytes, then `0x20..=0x2f`* intermediate bytes, terminated by one
+/// `0x40..=0x7e` final byte), capped at 64 characters. Returns `None` on
+/// malformed or unterminated sequences (newlines, non-ASCII, stray punctuation,
+/// or out-of-order bytes) so the caller drops only the introducer and never
+/// conceals surrounding text (IPs, dollar amounts, non-ASCII text).
+fn eat_csi(chars: &[char], from: usize) -> Option<usize> {
+    const MAX_CSI_LEN: usize = 64;
+    let limit = from.saturating_add(MAX_CSI_LEN).min(chars.len());
     let mut i = from;
-    while i < chars.len() {
+    let mut in_intermediates = false;
+    while i < limit {
         let c = chars[i];
-        i += 1;
         if ('\u{40}'..='\u{7e}').contains(&c) {
-            break;
+            return Some(i + 1);
+        }
+        if ('\u{30}'..='\u{3f}').contains(&c) {
+            if in_intermediates {
+                return None;
+            }
+            i += 1;
+        } else if ('\u{20}'..='\u{2f}').contains(&c) {
+            in_intermediates = true;
+            i += 1;
+        } else {
+            return None;
         }
     }
-    i
+    None
 }
 
 /// Index just past a string-terminated sequence (OSC/DCS/APC/PM/SOS), whose
@@ -3101,5 +3107,23 @@ mod standards_metrics_output_tests {
             text.contains("no approval-pinned Flight Rules evidence"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn sanitize_untrusted_malformed_csi_preserves_text_and_strips_alm_and_tags() {
+        // Malformed / unterminated CSI must drop ONLY the introducer, never
+        // swallow IPs, dollar amounts, newlines, or non-ASCII text.
+        let input = "\x1b[192.168.1.1 $100\n日本語\x1b[31mred\x1b[0m";
+        let clean = sanitize_untrusted(input);
+        assert!(clean.contains("192.168.1.1 $100\n日本語"), "{clean:?}");
+        assert!(clean.contains("red"), "{clean:?}");
+        assert!(!clean.contains('\x1b'), "{clean:?}");
+
+        // U+061C (ALM), soft hyphen, and Unicode Tag chars must be replaced.
+        let hidden = "ok\u{061c}a\u{00ad}b\u{e0041}c";
+        let clean_hidden = sanitize_untrusted(hidden);
+        assert!(!clean_hidden.contains('\u{061c}'), "{clean_hidden:?}");
+        assert!(!clean_hidden.contains('\u{00ad}'), "{clean_hidden:?}");
+        assert!(!clean_hidden.contains('\u{e0041}'), "{clean_hidden:?}");
     }
 }

@@ -30,6 +30,9 @@ pub const MAX_RAW_FILES: usize = 1_000;
 /// Maximum aggregate bytes across `.kranz/signals/raw/`.
 pub const MAX_RAW_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
 
+/// Maximum bytes read from `.kranz/signals/ledger.jsonl` per read/append.
+const MAX_LEDGER_BYTES: u64 = 16 * 1024 * 1024;
+
 /// Default per-source intake rate limit within a 60-second rolling window.
 pub const DEFAULT_SOURCE_RATE_LIMIT_PER_MIN: usize = 120;
 
@@ -335,9 +338,12 @@ impl SignalLedger {
         let raw_dir = crate::paths::open_real_subdir(&signals_dir, "raw", &raw_path, create)?;
         #[cfg(unix)]
         if create {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&signals_path, std::fs::Permissions::from_mode(0o700));
-            let _ = std::fs::set_permissions(&raw_path, std::fs::Permissions::from_mode(0o700));
+            use std::os::fd::AsRawFd as _;
+            // Descriptor-based chmod so a concurrent rename/symlink swap on
+            // the checkout path can never redirect permission changes.
+            // SAFETY: descriptors belong to the live capabilities above.
+            let _ = unsafe { libc::fchmod(signals_dir.as_raw_fd(), 0o700) };
+            let _ = unsafe { libc::fchmod(raw_dir.as_raw_fd(), 0o700) };
         }
         Ok((signals_dir, raw_dir))
     }
@@ -541,26 +547,52 @@ impl SignalLedger {
         Ok(())
     }
 
-    fn read_and_verify_raw_unlocked(raw_dir: &Dir, sha256: &str) -> Result<Vec<u8>> {
-        let meta = raw_dir.symlink_metadata(sha256).map_err(|e| {
-            EngineError::LogCorruption(format!("missing raw signal payload {sha256}: {e}"))
-        })?;
-        if meta.is_symlink() || !meta.is_file() {
-            return Err(EngineError::LogCorruption(format!(
-                "raw signal payload {sha256} is not a regular file"
-            )));
+    fn open_regular_read_nonblock(dir: &Dir, name: &str) -> std::io::Result<std::fs::File> {
+        let mut opts = OpenOptions::new();
+        opts.read(true).follow(FollowSymlinks::No);
+        #[cfg(unix)]
+        {
+            use cap_fs_ext::OpenOptionsSyncExt as _;
+            opts.nonblock(true);
         }
-        if meta.len() > MAX_RAW_SIGNAL_BYTES as u64 {
+        let file = dir.open_with(name, &opts)?.into_std();
+        if !file.metadata()?.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("signal runtime path '{name}' is not a regular file"),
+            ));
+        }
+        Ok(file)
+    }
+
+    fn read_bounded_bytes(file: std::fs::File, limit: u64, label: &str) -> Result<Vec<u8>> {
+        let meta = file.metadata()?;
+        if meta.len() > limit {
             return Err(EngineError::LogCorruption(format!(
-                "raw signal payload {sha256} exceeds max size ({} bytes)",
+                "{label} exceeds max size ({} > {limit} bytes)",
                 meta.len()
             )));
         }
-        let mut opts = OpenOptions::new();
-        opts.read(true).follow(FollowSymlinks::No);
-        let mut file = raw_dir.open_with(sha256, &opts)?;
-        let mut buf = Vec::with_capacity(meta.len() as usize);
-        file.read_to_end(&mut buf)?;
+        let mut buf = Vec::with_capacity(meta.len().min(limit) as usize);
+        file.take(limit.saturating_add(1)).read_to_end(&mut buf)?;
+        if buf.len() as u64 > limit {
+            return Err(EngineError::LogCorruption(format!(
+                "{label} exceeds max size ({} > {limit} bytes)",
+                buf.len()
+            )));
+        }
+        Ok(buf)
+    }
+
+    fn read_and_verify_raw_unlocked(raw_dir: &Dir, sha256: &str) -> Result<Vec<u8>> {
+        let file = Self::open_regular_read_nonblock(raw_dir, sha256).map_err(|e| {
+            EngineError::LogCorruption(format!("cannot open raw signal payload {sha256}: {e}"))
+        })?;
+        let buf = Self::read_bounded_bytes(
+            file,
+            MAX_RAW_SIGNAL_BYTES as u64,
+            &format!("raw signal payload {sha256}"),
+        )?;
         let actual = crate::standards_waiver::sha256_hex(&buf);
         if actual != sha256 {
             return Err(EngineError::LogCorruption(format!(
@@ -587,9 +619,10 @@ impl SignalLedger {
         };
         let (line, _hash) = seal_ledger_entry(&entry, &prev_hash, Some(key.as_slice()))?;
 
-        if next_seq == 1 {
-            crate::paths::record_seal_floor(repo_root, LEDGER_SEAL_ID, 1)?;
-        }
+        // Always establish the seal floor on the first sealed append, even if
+        // an unsealed prefix already occupied seq 1..next_seq-1 (`create_new`
+        // keeps subsequent calls idempotent).
+        crate::paths::record_seal_floor(repo_root, LEDGER_SEAL_ID, next_seq)?;
 
         let mut opts = OpenOptions::new();
         opts.create(true)
@@ -601,14 +634,11 @@ impl SignalLedger {
             use cap_fs_ext::OpenOptionsExt as _;
             opts.mode(0o600);
         }
-        let mut file = signals_dir.open_with("ledger.jsonl", &opts)?;
+        let mut file = signals_dir.open_with("ledger.jsonl", &opts)?.into_std();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(
-                Self::ledger_path(repo_root),
-                std::fs::Permissions::from_mode(0o600),
-            );
+            let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
         }
         let mut payload = line.into_bytes();
         payload.push(b'\n');
@@ -620,15 +650,14 @@ impl SignalLedger {
     }
 
     fn last_chain_hash(signals_dir: &Dir) -> Result<String> {
-        let mut opts = OpenOptions::new();
-        opts.read(true).follow(FollowSymlinks::No);
-        let mut file = match signals_dir.open_with("ledger.jsonl", &opts) {
+        let file = match Self::open_regular_read_nonblock(signals_dir, "ledger.jsonl") {
             Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
             Err(e) => return Err(e.into()),
         };
-        let mut text = String::new();
-        file.read_to_string(&mut text)?;
+        let bytes = Self::read_bounded_bytes(file, MAX_LEDGER_BYTES, "signal ledger")?;
+        let text = String::from_utf8(bytes)
+            .map_err(|e| EngineError::LogCorruption(format!("non-utf8 signal ledger: {e}")))?;
         let Some(last_line) = text.lines().rev().find(|l| !l.trim().is_empty()) else {
             return Ok(String::new());
         };
@@ -646,9 +675,7 @@ impl SignalLedger {
         signals_dir: &Dir,
         raw_dir: &Dir,
     ) -> Result<Vec<SignalLedgerEntry>> {
-        let mut opts = OpenOptions::new();
-        opts.read(true).follow(FollowSymlinks::No);
-        let mut file = match signals_dir.open_with("ledger.jsonl", &opts) {
+        let file = match Self::open_regular_read_nonblock(signals_dir, "ledger.jsonl") {
             Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 if let Some(hwm) = crate::paths::read_high_water(repo_root, LEDGER_SEAL_ID) {
@@ -662,14 +689,16 @@ impl SignalLedger {
             }
             Err(e) => return Err(e.into()),
         };
-        let mut text = String::new();
-        file.read_to_string(&mut text)?;
+        let bytes = Self::read_bounded_bytes(file, MAX_LEDGER_BYTES, "signal ledger")?;
+        let text = String::from_utf8(bytes)
+            .map_err(|e| EngineError::LogCorruption(format!("non-utf8 signal ledger: {e}")))?;
 
         let key = crate::paths::load_authority_key(repo_root);
         let floor = crate::paths::read_seal_floor(repo_root, LEDGER_SEAL_ID);
         let hwm = crate::paths::read_high_water(repo_root, LEDGER_SEAL_ID);
 
         let mut prev_hash = String::new();
+        let mut saw_mac = false;
         let mut out = Vec::new();
 
         for (idx, line) in text.lines().enumerate() {
@@ -709,13 +738,17 @@ impl SignalLedger {
                 )));
             }
             if sealed.m.is_none()
-                && (floor.is_some_and(|f| sealed.entry.seq >= f)
+                && (saw_mac
+                    || floor.is_some_and(|f| sealed.entry.seq >= f)
                     // Both receipts and the delivery-to-ticket mappings
                     // consulted at consent time require signed provenance.
-                    || matches!(sealed.entry.record, SignalRecordKind::Consented { .. } | SignalRecordKind::Proposed { .. }))
+                    || matches!(
+                        sealed.entry.record,
+                        SignalRecordKind::Consented { .. } | SignalRecordKind::Proposed { .. }
+                    ))
             {
                 return Err(EngineError::LogCorruption(format!(
-                    "signal ledger missing MAC at seq {} (seal floor {:?})",
+                    "signal ledger missing MAC at seq {} (seal floor {:?}, saw_mac={saw_mac})",
                     sealed.entry.seq, floor
                 )));
             }
@@ -733,6 +766,7 @@ impl SignalLedger {
                         sealed.entry.seq
                     )));
                 }
+                saw_mac = true;
             }
             if let SignalRecordKind::Received { raw_sha256, .. } = &sealed.entry.record {
                 Self::read_and_verify_raw_unlocked(raw_dir, raw_sha256)?;
@@ -887,5 +921,78 @@ mod tests {
         assert!(!clean.contains("private-"), "{clean}");
         let invalid = scrub_raw_signal_payload(br#"{"cookies":{"sid":"private-truncated"#);
         assert!(!String::from_utf8(invalid).unwrap().contains("private-"));
+    }
+
+    #[test]
+    fn seal_floor_records_after_unsealed_prefix_and_enforces_monotonic_mac() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        std::fs::create_dir_all(SignalLedger::raw_dir(repo)).unwrap();
+        // Plant an unsealed legacy seq=1 entry before the engine's first append.
+        let legacy = SignalLedgerEntry {
+            seq: 1,
+            timestamp: Timestamp::now(),
+            record: SignalRecordKind::Dropped {
+                source: "sentry".into(),
+                reason: "legacy".into(),
+                delivery_id: None,
+            },
+        };
+        let (line1, h1) = seal_ledger_entry(&legacy, "", None).unwrap();
+        std::fs::write(SignalLedger::ledger_path(repo), format!("{line1}\n")).unwrap();
+
+        // First engine append starts at seq 2 and MUST still record seal floor=2.
+        let appended = SignalLedger::append(
+            repo,
+            SignalRecordKind::Dropped {
+                source: "sentry".into(),
+                reason: "sealed".into(),
+                delivery_id: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(appended.seq, 2);
+        assert_eq!(
+            crate::paths::read_seal_floor(repo, LEDGER_SEAL_ID),
+            Some(2),
+            "seal floor must be recorded even when next_seq > 1"
+        );
+
+        // Stripping MAC off seq 2 (recomputing h) must be rejected by the seal floor.
+        let (forged_line2, h2) = seal_ledger_entry(&appended, &h1, None).unwrap();
+        std::fs::write(
+            SignalLedger::ledger_path(repo),
+            format!("{line1}\n{forged_line2}\n"),
+        )
+        .unwrap();
+        let err = SignalLedger::read_entries(repo).unwrap_err();
+        assert!(matches!(err, EngineError::LogCorruption(_)), "{err:?}");
+
+        // Even with a fresh sealed line 2 and an unsigned line 3, saw_mac rejects line 3.
+        let key = crate::paths::load_authority_key(repo).unwrap();
+        let (signed_line2, signed_h2) =
+            seal_ledger_entry(&appended, &h1, Some(key.as_slice())).unwrap();
+        let unsigned_entry3 = SignalLedgerEntry {
+            seq: 3,
+            timestamp: Timestamp::now(),
+            record: SignalRecordKind::Dropped {
+                source: "sentry".into(),
+                reason: "downgraded".into(),
+                delivery_id: None,
+            },
+        };
+        let (unsigned_line3, _) = seal_ledger_entry(&unsigned_entry3, &signed_h2, None).unwrap();
+        let _ = h2;
+        std::fs::write(
+            SignalLedger::ledger_path(repo),
+            format!("{line1}\n{signed_line2}\n{unsigned_line3}\n"),
+        )
+        .unwrap();
+        let err = SignalLedger::read_entries(repo).unwrap_err();
+        assert!(
+            matches!(err, EngineError::LogCorruption(_))
+                && err.to_string().contains("saw_mac=true"),
+            "{err:?}"
+        );
     }
 }

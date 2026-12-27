@@ -231,11 +231,17 @@ pub fn effective_model(role: Role, kind: BackendKind, configured: &str) -> Strin
 /// supported model for the selected backend.
 pub fn model_tier(kind: BackendKind, model: &str) -> Option<ModelTier> {
     let m = model.trim().to_ascii_lowercase();
-    // The model is handed to the backend CLI as an argument: a leading dash
-    // would read as a flag, and no model name holds whitespace.
+    // The model is handed to the backend CLI as an argument (including via
+    // `.cmd` wrappers on Windows): a leading dash reads as a flag, and shell
+    // metacharacters (`%`, `!`, `&`, `|`, `^`, `<`, `>`, `;`, `$`, quotes,
+    // backslashes) or `..` must never appear in a model id.
     if m.is_empty()
         || model.starts_with('-')
-        || model.chars().any(|c| c.is_whitespace() || c.is_control())
+        || model.contains("..")
+        || !model.chars().all(|c| {
+            c.is_ascii_alphanumeric()
+                || matches!(c, '.' | '_' | '-' | ':' | '/' | '@' | '+' | '[' | ']')
+        })
     {
         return None;
     }

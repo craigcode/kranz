@@ -38,7 +38,7 @@ impl MissionEngine {
     /// copies. Only pins preceding an actual approval can authorize a change.
     fn verify_plan_records(&mut self, tip: &str) -> Result<()> {
         self.log.flush()?;
-        let events = EventLog::read_events(self.log.events_path())?;
+        let events = crate::event_log::read_events_checked(&self.paths)?;
         let mut pending = None;
         let mut approved = None;
         for event in &events {
@@ -117,7 +117,7 @@ impl MissionEngine {
             return Ok(true);
         }
         self.log.flush()?;
-        let events = EventLog::read_events(self.log.events_path())?;
+        let events = crate::event_log::read_events_checked(&self.paths)?;
         match crate::reviewer_independence::check_completion(&self.state, &events, milestone_id) {
             Ok(()) => Ok(true),
             Err(blocked) => {
@@ -539,7 +539,7 @@ impl MissionEngine {
                 gate_sandbox.cleanup()?;
                 return Err(error);
             }
-            match EventLog::read_events(self.log.events_path()) {
+            match crate::event_log::read_events_checked(&self.paths) {
                 Ok(events) => events,
                 Err(error) => {
                     gate_sandbox.cleanup()?;
@@ -947,7 +947,7 @@ impl MissionEngine {
             // Missing evidence in the current round is non-waivable, even
             // if the same assertion passed against an earlier candidate.
             self.log.flush()?;
-            let events = EventLog::read_events(self.log.events_path())?;
+            let events = crate::event_log::read_events_checked(&self.paths)?;
             for assertion in unexecuted_pty_assertions(&contract, &events) {
                 findings.push(pty_finding(assertion, true));
             }

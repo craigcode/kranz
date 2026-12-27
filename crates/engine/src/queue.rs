@@ -92,9 +92,10 @@ pub fn read_enqueue_source(repo_root: &Path, mission_id: &str) -> Option<Enqueue
     let path = MissionPaths::new(repo_root, mission_id)
         .mission_dir()
         .join(ENQUEUE_SOURCE_FILE);
-    std::fs::read_to_string(path)
+    let file = crate::paths::open_read_nofollow(&path).ok()?;
+    let text = crate::paths::read_regular_file_bounded(file, 64 * 1024).ok()?;
+    serde_json::from_str::<EnqueueSource>(&text)
         .ok()
-        .and_then(|text| serde_json::from_str::<EnqueueSource>(&text).ok())
         .filter(|source| {
             source.schema_version == 1
                 && source.mission_id == mission_id
@@ -258,6 +259,12 @@ fn next_seq(repo_root: &Path) -> Result<u64> {
 /// counter (any incoming `seq` is overwritten). Write is atomic (temp + rename).
 /// A no-op if the mission is already queued.
 pub fn enqueue(repo_root: &Path, entry: QueueEntry) -> Result<QueueEntry> {
+    if !MissionPaths::is_safe_id(&entry.mission_id) {
+        return Err(EngineError::Config(format!(
+            "unsafe mission id for queue entry: {:?}",
+            entry.mission_id
+        )));
+    }
     let linked_slug = entry
         .ticket_slug
         .clone()
@@ -267,7 +274,7 @@ pub fn enqueue(repo_root: &Path, entry: QueueEntry) -> Result<QueueEntry> {
     }
 
     let dir = queue_dir(repo_root);
-    std::fs::create_dir_all(&dir)?;
+    let _ = open_queue_dir(repo_root, true)?;
 
     // Serialize the dedupe-check + seq-reserve + entry-write critical section
     // against same-process tasks AND sibling processes (review P1).
@@ -545,8 +552,8 @@ fn works_in_own_worktree(repo_root: &Path, mission_id: &str) -> bool {
     if !MissionPaths::is_safe_id(mission_id) {
         return false;
     }
-    let events_file = MissionPaths::new(repo_root, mission_id).events_file();
-    crate::event_log::EventLog::read_events(&events_file)
+    let paths = MissionPaths::new(repo_root, mission_id);
+    crate::event_log::read_events_checked(&paths)
         .ok()
         .and_then(|events| crate::reducer::fold(&events).ok())
         .is_some_and(|state| state.config.isolation() == crate::types::WorkerIsolation::Worktree)
@@ -956,15 +963,49 @@ fn lock_pid_is_alive(lock_path: &Path) -> bool {
     crate::event_log::lock_holder_is_alive(lock_path)
 }
 
-/// Atomic write via a sibling temp file + rename.
+fn open_queue_dir(repo_root: &Path, create: bool) -> Result<cap_std::fs::Dir> {
+    let repo_root = if repo_root.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        repo_root
+    };
+    let repo = cap_std::fs::Dir::open_ambient_dir(repo_root, cap_std::ambient_authority())?;
+    let kranz = crate::paths::open_real_subdir(&repo, ".kranz", &repo_root.join(".kranz"), create)?;
+    crate::paths::open_real_subdir(&kranz, "queue", &queue_dir(repo_root), create)
+}
+
+/// Atomic write via a sibling temp file + rename, pinned no-follow beneath
+/// `.kranz/queue/` or `.kranz/missions/<id>/`.
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
-    let dir = path.parent().unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(dir)?;
-    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("entry");
-    // Pid + process-wide counter: concurrent tasks in ONE process must not
-    // share a temp file (review P1 — Slack spawns parallel approvals).
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let file_name = path.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
+        EngineError::InvalidState(format!("invalid queue path {}", path.display()))
+    })?;
+    // Pin `.kranz/queue/<file>` no-follow.
+    if parent.file_name() == Some(std::ffi::OsStr::new("queue"))
+        && parent.parent().and_then(Path::file_name) == Some(std::ffi::OsStr::new(".kranz"))
+    {
+        let repo_root = parent
+            .parent()
+            .and_then(Path::parent)
+            .unwrap_or_else(|| Path::new("."));
+        let dir = open_queue_dir(repo_root, true)?;
+        return crate::lessons::atomic_replace(&dir, file_name, bytes);
+    }
+    // Pin `.kranz/missions/<id>/<file>` (e.g. `enqueue-source.json`) no-follow.
+    if parent.parent().and_then(Path::file_name) == Some(std::ffi::OsStr::new("missions"))
+        && parent
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::file_name)
+            == Some(std::ffi::OsStr::new(".kranz"))
+    {
+        return crate::paths::write_mission_record(path, bytes);
+    }
+    // Fallback for non-kranz test paths.
+    std::fs::create_dir_all(parent)?;
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-    let tmp = dir.join(format!(
+    let tmp = parent.join(format!(
         ".{file_name}.{}.{}.tmp",
         std::process::id(),
         TMP_SEQ.fetch_add(1, Ordering::Relaxed)
