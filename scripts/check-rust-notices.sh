@@ -8,11 +8,32 @@ if [ "$(cargo about --version)" != 'cargo-about 0.9.2' ]; then
 fi
 generated="$(mktemp)"
 inventory="$(mktemp)"
-trap 'rm -f "$generated" "$inventory"' EXIT
+messages="$(mktemp)"
+trap 'rm -f "$generated" "$inventory" "$messages"' EXIT
+# cargo-about fetches some license files from the crate's git host and only
+# warns when that fails, leaving the text out. Retry a failed fetch so a
+# passing host error is not reported as a missing or stale notice.
+generate() {
+  local attempt
+  for attempt in 1 2 3 4; do
+    local status=0
+    cargo about generate --locked --fail --manifest-path crates/cli/Cargo.toml \
+      -c packaging/release/about.toml "$@" 2>"$messages" || status=$?
+    cat "$messages" >&2
+    if ! grep -q 'unable to retrieve' "$messages"; then
+      return "$status"
+    fi
+    if [ "$attempt" -lt 4 ]; then
+      echo "license fetch failed (attempt $attempt of 4); retrying" >&2
+      sleep $((attempt * 20))
+    fi
+  done
+  echo 'license fetch from the upstream host failed four times' >&2
+  return 1
+}
 # --fail alone still permits generic SPDX text without upstream copyright
 # notices. Require a harvested or checksum-verified source for every text.
-cargo about generate --locked --fail --manifest-path crates/cli/Cargo.toml \
-  -c packaging/release/about.toml --format json -o "$inventory"
+generate --format json -o "$inventory"
 python3 - "$inventory" <<'PY'
 import json
 import sys
@@ -25,8 +46,7 @@ missing = sorted({u['crate']['name'] for text in data['licenses']
 if missing:
     sys.exit('upstream license text missing: ' + ', '.join(missing))
 PY
-cargo about generate --locked --fail --manifest-path crates/cli/Cargo.toml \
-  -c packaging/release/about.toml packaging/release/about.hbs -o "$generated"
+generate packaging/release/about.hbs -o "$generated"
 # Registry license files have mixed line endings; match the repository's
 # LF checkout policy without altering the checksum-verified upstream files.
 python3 - "$generated" <<'PY'

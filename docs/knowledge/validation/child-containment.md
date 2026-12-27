@@ -115,6 +115,8 @@ time of each check.
 
 Rechecked 2026-12-27 (UTC) by an agent under the human-note rule in `CONVENTIONS.md`, against the Beta 7 security audit remediation (`sandbox.rs` denies `/dev/tty[p-t][0-9a-f]+` and `/dev/tty` in session profiles, adds `serve.addr` to `KRANZ_AUTHORITY_FILES`, masks sibling `control/` and future-sibling reads, remounts bwrap `--tmpfs` overlays read-only, and makes `escape_sbpl_regex` fallible; `command_exec.rs` bounds Windows child wait inside the timeout; `validator_snapshot.rs` bounds size walks and copies; `workspace_container.rs` checks bidirectional `$KRANZ_HOME` overlap and pins `compose.json`; `process_tree.rs` waits briefly after `SIGSTOP`). The containment rules in this note are unchanged.
 
+Rechecked 2026-12-27 (UTC) by an agent under the human-note rule against a test-only change in `crates/engine/src/launch_env.rs`: the launch channel test waits for the writer to close before reading. No product code changed, and the statements in this note still hold.
+
 Rechecked 2026-12-26 (UTC) against the security audit fixes in this release: macOS gates lose Keychain, Mach registration, IOKit and default pseudo-terminal access (`gatePty` or a `pty-script` contract grants it), every profile denies the clipboard, `runs/pty-transcripts` is session-denied, planning prompts fence repository knowledge and lessons, `workspace.provider` is operator-only, the Slack bridge no longer falls back to a sole healthy repository, and event log appends check the lock holder's token. The statements in this note still hold.
 
 Rechecked 2026-12-26 (UTC) against `crates/engine/src/sandbox.rs`. The
