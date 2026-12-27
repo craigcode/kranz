@@ -83,8 +83,10 @@ fn write_line_contract(text: &str, path: &str) -> String {
     format!("echo {text} > {path}")
 }
 
-/// Generous bound proving the engine loop cannot hang in tests.
-const TEST_TIMEOUT: Duration = Duration::from_secs(60);
+/// Generous bound proving the engine loop cannot hang in tests. Windows CI
+/// runs this binary several times slower than the other hosts, and missions
+/// that finish there have taken longer than a minute.
+const TEST_TIMEOUT: Duration = Duration::from_secs(if cfg!(windows) { 180 } else { 60 });
 
 // ---------------------------------------------------------------------------
 // Git fixtures (same isolation discipline as git_ops_test.rs)
