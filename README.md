@@ -94,19 +94,19 @@ Desktop app: `cd apps/dashboard && npm install && npm run build && npx tauri dev
 
 ## Install
 
-**With Cargo.** This checkout targets v0.7.0. Until that version is
+**With Cargo.** This checkout targets v0.7.1. Until that version is
 published, use the source command in [Quick start](#quick-start). Once
-[v0.7.0 is available on crates.io](https://crates.io/crates/kranz/0.7.0),
+[v0.7.1 is available on crates.io](https://crates.io/crates/kranz/0.7.1),
 install the CLI and embedded dashboard with
 
 ```sh
-cargo install kranz --version 0.7.0 --locked
+cargo install kranz --version 0.7.1 --locked
 ```
 
 Most users install only `kranz`; Cargo builds its library dependencies
 automatically.
 
-**Prebuilt binaries.** After publication, [download v0.7.0 from GitHub Releases](https://github.com/craigcode/kranz/releases/tag/v0.7.0)
+**Prebuilt binaries.** After publication, [download v0.7.1 from GitHub Releases](https://github.com/craigcode/kranz/releases/tag/v0.7.1)
 for Linux x86_64, macOS Apple Silicon or Intel, and Windows ARM64 or x86_64.
 Extract the archive and put `kranz` (`kranz.exe` on Windows) on your `PATH`.
 On Windows, open a new shell afterwards: a running PowerShell or Git Bash
@@ -167,14 +167,14 @@ are reusable components of the product:
 
 | Crate | Provides |
 |---|---|
-| [`kranz`](https://crates.io/crates/kranz/0.7.0) | The CLI, `kranz serve`, and embedded Mission Control dashboard. |
-| [`kranz-acp`](https://crates.io/crates/kranz-acp/0.7.0) | Bounded ACP v1 framing and session protocol for independent clients. |
-| [`kranz-engine`](https://crates.io/crates/kranz-engine/0.7.0) | Mission orchestration, isolation, gates, validation, evidence, and controlled local merging. |
-| [`kranz-server`](https://crates.io/crates/kranz-server/0.7.0) | The REST/WebSocket mission host used by `kranz serve` and custom front ends. |
-| [`kranz-slack`](https://crates.io/crates/kranz-slack/0.7.0) | The Slack Socket Mode bridge for operating and observing missions. |
+| [`kranz`](https://crates.io/crates/kranz/0.7.1) | The CLI, `kranz serve`, and embedded Mission Control dashboard. |
+| [`kranz-acp`](https://crates.io/crates/kranz-acp/0.7.1) | Bounded ACP v1 framing and session protocol for independent clients. |
+| [`kranz-engine`](https://crates.io/crates/kranz-engine/0.7.1) | Mission orchestration, isolation, gates, validation, evidence, and controlled local merging. |
+| [`kranz-server`](https://crates.io/crates/kranz-server/0.7.1) | The REST/WebSocket mission host used by `kranz serve` and custom front ends. |
+| [`kranz-slack`](https://crates.io/crates/kranz-slack/0.7.1) | The Slack Socket Mode bridge for operating and observing missions. |
 
 The four library crates are public for reuse, but their Rust APIs are early
-and evolving. Pin exact versions if embedding them. In v0.7.0, public
+and evolving. Pin exact versions if embedding them. Since v0.7.0, public
 timestamps use `kranz_engine::timestamp::Timestamp`. The serialized form
 and event signatures remain compatible. See the [upgrade notes](CHANGELOG.md).
 
