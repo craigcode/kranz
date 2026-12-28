@@ -1,7 +1,8 @@
 # kranz-acp
 
-ACP v1 framing and a single-session protocol client shared by Kranz and future
-desktop consumers. This crate is source-only until the next Kranz release.
+`kranz-acp` provides message framing and a single-session client for the Agent
+Client Protocol (ACP) v1. The crate is available on
+[crates.io](https://crates.io/crates/kranz-acp).
 
 `Client` builds and correlates initialization, session creation, prompt and
 cancel messages. `Frame` preserves raw JSON-RPC requests and notifications;
