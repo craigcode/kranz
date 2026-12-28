@@ -2,7 +2,7 @@
 title: Child containment (children are hostile by default)
 owner: human
 freshness: check-on-touch
-last_verified: 2026-12-26
+last_verified: 2026-12-27
 verified_against:
   - AGENTS.md
   - crates/engine/src/agent_env.rs
@@ -112,6 +112,8 @@ fingerprint on the real checkout signals an isolation failure.
 The operator-approved update on 2026-12-14 (UTC) supersedes the socket
 guidance from 2026-11-11. Earlier entries describe the behavior at the
 time of each check.
+
+Rechecked 2026-12-27 (UTC) by an agent under the human-note rule against a test-only change in `crates/engine/src/launch_env.rs`: the launch channel test waits for the writer to close before reading. No product code changed, and the statements in this note still hold.
 
 Rechecked 2026-12-26 (UTC) against the security audit fixes in this release: macOS gates lose Keychain, Mach registration, IOKit and default pseudo-terminal access (`gatePty` or a `pty-script` contract grants it), every profile denies the clipboard, `runs/pty-transcripts` is session-denied, planning prompts fence repository knowledge and lessons, `workspace.provider` is operator-only, the Slack bridge no longer falls back to a sole healthy repository, and event log appends check the lock holder's token. The statements in this note still hold.
 
