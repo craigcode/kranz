@@ -1116,6 +1116,10 @@ button {
   margin: 0;
 }
 
+.standards-waiver-form .standards-evidence {
+  color: var(--text);
+}
+
 .standards-waiver-form label {
   display: grid;
   gap: 2px;
@@ -2446,6 +2450,29 @@ button {
 .token-prompt-input:focus {
   outline: none;
   border-color: var(--accent);
+}
+
+@media (max-width: 640px) {
+  .token-prompt {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    width: 94vw;
+  }
+
+  .token-prompt-text,
+  .token-prompt-input {
+    grid-column: 1 / -1;
+  }
+
+  .token-prompt-input {
+    width: 100%;
+    font-size: 16px;
+  }
+
+  .token-prompt-input,
+  .token-prompt .btn-small {
+    height: 44px;
+  }
 }
 
 /* -------------------------------------------------------- flight surgeon */
