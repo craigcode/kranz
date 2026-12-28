@@ -5,6 +5,40 @@ Notable user-visible changes are documented here. This project follows
 
 ## Unreleased
 
+## 0.7.1 - 2026-12-28
+
+### Upgrade notes
+
+- For cloud handoff, use a named Git remote with one unambiguous URL for
+  both fetch and push. Remove duplicate URLs and repository-local TLS or
+  cookie overrides. A URL that also names a remote or group is refused.
+- Check custom model IDs. Use ASCII letters, digits and `._-:/@+[]`. A
+  leading dash, two consecutive dots or shell metacharacters are refused.
+- Put GitHub fix and queue labels on a separate, unquoted line. Leave a
+  blank line after a quotation. Code examples and quoted requests do not
+  grant consent. Slack actions require a verified workspace identity.
+- Send unique JSON keys for hook status and waiver requests. WebSocket
+  clients must not supply multiple Origin headers.
+- Check the size of `.kranz/signals/ledger.jsonl` before upgrading. The
+  reader refuses ledgers over 16 MiB. New appends that would cross the
+  limit fail without invalidating earlier receipts. Preserve the original
+  ledger and its seals if already over the limit. Do not truncate it.
+
+### Security and fixes
+
+- Pin Git handoff destinations, protect mission files and queue claims from
+  symlink substitution, and check event writer ownership before flushing
+  buffered data or releasing a lock.
+- Tighten macOS terminal access, Linux temporary mounts, Windows launcher
+  and process cleanup, container workspaces and validator snapshot limits.
+- Bind dashboard queue actions to the selected repository. Keep newer
+  credentials when an older request returns 401 and expose ambiguous text
+  in standards and hook evidence. Harden desktop and Even G2 token handling.
+- Constrain Slack routing, GitHub comment triggers and Gas City inputs.
+  Separate the read-only CI secret scan from status reporting.
+- Stabilize macOS and Windows test timing, retry upstream license fetches,
+  refresh pinned GitHub Actions and replace a yanked desktop dependency.
+
 ## 0.7.0 - 2026-12-26
 
 ### Upgrade notes

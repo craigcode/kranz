@@ -2014,15 +2014,9 @@ fn ask_context(repo_root: &Path) -> String {
         // ask-session LLM context. The read pins the `.kranz` chain AND the
         // leaf; a refused read simply contributes no excerpt.
         let report = paths.report_file();
-        let mut text = String::new();
-        let read = kranz_engine::paths::open_read_nofollow(&report)
-            .and_then(|mut file| {
-                use std::io::Read as _;
-                file.read_to_string(&mut text)?;
-                Ok(())
-            })
-            .is_ok();
-        if read {
+        if let Ok(text) = kranz_engine::paths::open_read_nofollow(&report).and_then(|file| {
+            kranz_engine::paths::read_regular_file_bounded(file, 64 * 1024).map_err(Into::into)
+        }) {
             out.push_str(&format!(
                 "  report excerpt: {}\n",
                 truncate(&one_line(&text), 500)

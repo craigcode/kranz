@@ -665,6 +665,7 @@ mod imp {
             transcript: Vec::new(),
             truncated: false,
             child_eof: false,
+            reaped: None,
             cancelled,
         };
         let mut steps = Vec::new();
@@ -702,7 +703,7 @@ mod imp {
         // target has its group killed before it is reaped, so a process it
         // left in the background goes with it. The outer lease checks the
         // guest in both cases.
-        let exited = reap_exited(&mut child);
+        let exited = reap_exited(&mut child, &mut session);
         let note = match exited {
             Some(status) => {
                 if wrapped.container_name.is_some() && !status.success() {
@@ -769,7 +770,17 @@ mod imp {
     /// the leader's pid still names its process group when the kill lands;
     /// reaping first would leave a backgrounded process (one ignoring
     /// SIGHUP) running past the round. `None` means still running.
-    fn reap_exited(child: &mut std::process::Child) -> Option<std::process::ExitStatus> {
+    ///
+    /// Once reaped, `session.reaped` short-circuits all future calls so
+    /// `child.id()` (which `std::process::Child` keeps returning after reap)
+    /// can never touch a recycled PID owned by another thread.
+    fn reap_exited(
+        child: &mut std::process::Child,
+        session: &mut Session,
+    ) -> Option<std::process::ExitStatus> {
+        if let Some(status) = session.reaped {
+            return Some(status);
+        }
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         match crate::process_tree::leader_has_exited(child.id()) {
             Ok(true) => {
@@ -780,7 +791,11 @@ mod imp {
             // the pid is no longer ours to signal.
             Err(_) => {}
         }
-        child.try_wait().ok().flatten()
+        let status = child.try_wait().ok().flatten();
+        if let Some(s) = status {
+            session.reaped = Some(s);
+        }
+        status
     }
 
     fn spawn_failure(reason: String) -> PtyRunOutcome {
@@ -800,6 +815,9 @@ mod imp {
         /// The master returned EOF/EIO — the target closed the pty, so
         /// later expects can never match and sends can never land.
         child_eof: bool,
+        /// Cached exit status once the target has been reaped, preventing
+        /// `leader_has_exited` / `kill_tree` from ever targeting a recycled PID.
+        reaped: Option<std::process::ExitStatus>,
         cancelled: Arc<AtomicBool>,
     }
 
@@ -849,6 +867,7 @@ mod imp {
             transcript: Vec::new(),
             truncated: false,
             child_eof: false,
+            reaped: None,
             cancelled: Arc::new(AtomicBool::new(false)),
         };
         let first = drain(&mut input, &mut session);
@@ -984,7 +1003,7 @@ mod imp {
                 };
             }
             if session.child_eof {
-                let status = reap_exited(child);
+                let status = reap_exited(child, session);
                 return PtyStepOutcome {
                     step: index,
                     ok: false,

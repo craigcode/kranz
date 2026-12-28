@@ -97,15 +97,18 @@ impl NotifyCursors {
     }
 }
 
-/// Persist one mission's advanced cursor. Best-effort: a save failure is
-/// logged, never fatal — the in-memory cursor still advances, and the next
-/// successful save recovers the map.
+/// Persist one mission's advanced cursor. Best-effort: a load or save failure
+/// is logged without ever overwriting `notify-cursors.json` with an empty
+/// default map (which would wipe other missions' cursors and replay signals).
 fn persist_notify_cursor(repo_root: &Path, mission_id: &str, last_seq: u64) {
     let mut cursors = match NotifyCursors::load(repo_root) {
         Ok(c) => c,
         Err(e) => {
-            tracing::warn!(error = %e, "failed to load slack notify cursors before save");
-            NotifyCursors::default()
+            tracing::warn!(
+                error = %e,
+                "failed to load slack notify cursors before save; skipping write to preserve existing cursors"
+            );
+            return;
         }
     };
     cursors.set(mission_id, last_seq);
@@ -244,9 +247,36 @@ pub async fn run_bridge(
                 return;
             }
             _ = ticker.tick() => {
+                // Offload mission directory listing + cursor pruning off Tokio
+                // worker threads so `kranz serve` stays responsive.
+                let prune_repo = repo_root.clone();
+                let mut prune_cursors = std::mem::take(&mut cursors);
+                let mut prune_last_live = last_live.take();
+                let mut prune_listing_failed = listing_failed;
+                let (live, next_cursors, next_last_live, next_listing_failed) =
+                    match tokio::task::spawn_blocking(move || {
+                        let live = prune_tick(
+                            &prune_repo,
+                            &mut prune_cursors,
+                            &mut prune_last_live,
+                            &mut prune_listing_failed,
+                        );
+                        (live, prune_cursors, prune_last_live, prune_listing_failed)
+                    })
+                    .await
+                    {
+                        Ok(result) => result,
+                        Err(e) => {
+                            tracing::warn!(error = %e, "slack outbound prune task panicked");
+                            continue;
+                        }
+                    };
+                cursors = next_cursors;
+                last_live = next_last_live;
+                listing_failed = next_listing_failed;
                 // On a listing failure `prune_tick` prunes nothing and we skip
                 // the whole tick (there is no trustworthy live set to poll).
-                let Some(live) = prune_tick(&repo_root, &mut cursors, &mut last_live, &mut listing_failed) else {
+                let Some(live) = live else {
                     continue;
                 };
                 for mission_id in &live {
@@ -305,11 +335,19 @@ where
     use kranz_engine::signals::ledger::{SignalLedger, SignalRecordKind};
     use kranz_engine::ticket::Ticket;
 
-    let entries = SignalLedger::read_entries(repo_root)?;
+    let read_repo = repo_root.to_path_buf();
+    let (entries, mut cursors) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let entries = SignalLedger::read_entries(&read_repo)?;
+        // Propagate cursor load errors rather than resetting to default (which
+        // would replay historical proposals and wipe mission cursors).
+        let cursors = NotifyCursors::load(&read_repo)?;
+        Ok((entries, cursors))
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("signal proposal poll task panicked: {e}"))??;
     if entries.is_empty() {
         return Ok(0);
     }
-    let mut cursors = NotifyCursors::load(repo_root).unwrap_or_default();
     let mut posted = 0usize;
     let start_seq = cursors.signal_ledger_seq;
     let mut saved_seq = start_seq;
@@ -1559,5 +1597,12 @@ mod tests {
 
         assert_eq!(std::fs::read_to_string(&victim).unwrap(), "untouched");
         assert_eq!(NotifyCursors::load(tmp.path()).unwrap(), cursors);
+        // Bridge state is owner-only, as it was before the shared writer.
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(dir.join("notify-cursors.json"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
     }
 }

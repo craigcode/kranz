@@ -948,12 +948,11 @@ dependencies = [
 
 [[package]]
 name = "field-offset"
-version = "0.3.6"
+version = "0.3.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "38e2275cc4e4fc009b0669731a1e5ab7ebf11f469eaede2bab9309a5b4d6057f"
+checksum = "ad8997c5852f91b33ca373ba3682ce7bb3f17e42f92b801a138cd9ecec0b596c"
 dependencies = [
  "memoffset",
- "rustc_version",
 ]
 
 [[package]]
@@ -1901,7 +1900,7 @@ dependencies = [
 
 [[package]]
 name = "kranz-acp"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -1910,7 +1909,7 @@ dependencies = [
 
 [[package]]
 name = "kranz-dashboard"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "anyhow",
  "kranz-engine",
@@ -1926,7 +1925,7 @@ dependencies = [
 
 [[package]]
 name = "kranz-engine"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1953,7 +1952,7 @@ dependencies = [
 
 [[package]]
 name = "kranz-server"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "anyhow",
  "axum",

@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { api, ApiError } from '../lib/api';
-import { sizeNote, visible } from '../lib/presentation';
+import { hasAmbiguous, sizeNote, visible } from '../lib/presentation';
 import { useKranzStore } from '../lib/store';
 import { useRouteAction } from '../lib/useRouteAction';
 import type {
@@ -136,22 +136,22 @@ function MissionStandards({ missionId }: { missionId: string }) {
         {rows.map((row) => (
           <li key={`${row.id}-r${row.revision}`}>
             <div className="standards-rule-head">
-              <code>{row.id} r{row.revision}</code>
+              <code>{visible(row.id)} r{row.revision}</code>
               <strong className={`standards-disposition disposition-${row.disposition}`}>
-                {row.disposition}
+                {visible(row.disposition)}
               </strong>
             </div>
-            <div>{row.statement}</div>
+            <div>{row.statement !== undefined ? visible(row.statement) : null}</div>
             <div className="standards-rule-meta">
-              {row.lifecycle} · {row.level.toUpperCase()} · {row.checker ?? 'no checker'}
+              {visible(row.lifecycle)} · {visible(row.level.toUpperCase())} · {visible(row.checker ?? 'no checker')}
             </div>
             {(row.evidence ?? []).map((evidence) => (
               <div className="standards-evidence" key={`${evidence.seq}-${evidence.reference}`}>
-                seq {evidence.seq} · {evidence.mechanism} · {evidence.bearing} ·{' '}
-                <code>{evidence.reference}</code>
+                seq {evidence.seq} · {visible(evidence.mechanism)} · {visible(evidence.bearing)} ·{' '}
+                <code>{visible(evidence.reference)}</code>
                 {evidence.waiver !== undefined && (
                   <span>
-                    {' '}— waiver by {evidence.waiver.approver}, expires {evidence.waiver.expiresAt}
+                    {' '}— waiver by {visible(evidence.waiver.approver)}, expires {visible(evidence.waiver.expiresAt)}
                   </span>
                 )}
               </div>
@@ -163,9 +163,9 @@ function MissionStandards({ missionId }: { missionId: string }) {
       {(view.coverage?.drift ?? []).map((drift) => (
         <div className="standards-drift" role="alert" key={drift.seq}>
           <strong>Policy drift refused merge.</strong>
-          <div>approved sha256:{drift.approvedDigest}</div>
-          <div>current {drift.currentDigest === undefined ? 'unreadable' : `sha256:${drift.currentDigest}`}</div>
-          <ul>{drift.changedRules.map((change) => <li key={change}>{change}</li>)}</ul>
+          <div>approved sha256:{visible(drift.approvedDigest)}</div>
+          <div>current {drift.currentDigest === undefined ? 'unreadable' : `sha256:${visible(drift.currentDigest)}`}</div>
+          <ul>{drift.changedRules.map((change) => <li key={change}>{visible(change)}</li>)}</ul>
           <p>Revise and re-approve the mission against current policy; there is no bypass.</p>
         </div>
       ))}
@@ -186,17 +186,24 @@ function MissionStandards({ missionId }: { missionId: string }) {
             setError(null);
           }}
         >
-          Review exact waiver for {candidate.rule.id} r{candidate.rule.revision}
+          Review exact waiver for {visible(candidate.rule.id)} r{candidate.rule.revision}
         </button>
       ))}
 
       {selected !== null && (
         <div className="standards-waiver-form">
           <strong>Approve exact human waiver</strong>
-          <p><code>{selected.rule.id} r{selected.rule.revision}</code> — {selected.rule.statement}</p>
+          {hasAmbiguous(selected) && (
+            <p role="status" className="plan-review-hidden-chars">
+              This waiver contains hidden or control characters. Each is shown below as a{' '}
+              <code>\uXXXX</code> escape where it occurs; check those places before approving.
+            </p>
+          )}
+          <p><code>{visible(selected.rule.id)} r{selected.rule.revision}</code> — {visible(selected.rule.statement)}</p>
+          <p className="standards-evidence">Subject: <code>{visible(selected.findingSubject)}</code></p>
           <p className="standards-evidence">Evidence: {visible(selected.findingEvidence)}</p>
           {sizeNote(selected.findingEvidence) !== null && <div className="dim">{sizeNote(selected.findingEvidence)}</div>}
-          <p className="standards-evidence">Run {selected.runId} · diff sha256:{selected.diffDigest}</p>
+          <p className="standards-evidence">Run {visible(selected.runId)} · diff sha256:{visible(selected.diffDigest)}</p>
           <details>
             <summary>Affected paths ({selected.affectedPaths.length})</summary>
             <pre>{selected.affectedPaths.map(visiblePath).join('\n')}</pre>
@@ -221,8 +228,8 @@ function MissionStandards({ missionId }: { missionId: string }) {
           </button>
         </div>
       )}
-      {recorded !== null && <p className="standards-recorded">{recorded}</p>}
-      {error !== null && <div className="composer-error" role="alert">{error}</div>}
+      {recorded !== null && <p className="standards-recorded">{visible(recorded)}</p>}
+      {error !== null && <div className="composer-error" role="alert">{visible(error)}</div>}
     </section>
   );
 }

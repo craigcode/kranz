@@ -233,4 +233,77 @@ describe('StandardsPanel', () => {
     expect(reasonInput.value).toBe('');
     expect(expiresInput.value).not.toBe('2026-01-01T00:00');
   });
+
+  it('renders findingSubject in the waiver form and warns on hidden or bidi characters across all fields', async () => {
+    const hostile = view();
+    hostile.coverage!.rules[0].id = 'ENG-SEC-\u200b007';
+    hostile.coverage!.rules[0].statement = 'Check \u202ehtua\u202c proof.';
+    hostile.coverage!.rules[0].evidence![0].reference = 'flight-rule:ENG-\u200b007';
+    hostile.coverage!.rules[0].evidence![0].waiver = {
+      seq: 10,
+      approver: 'alice\u200b',
+      surface: 'rest',
+      reason: 'ok',
+      expiresAt: '2099-01-01T00:00:00Z',
+    };
+    hostile.coverage!.drift![0].changedRules = ['ENG-SEC-007 \u202echanged\u202c'];
+    Object.assign(hostile.waiverCandidates![0], {
+      rule: {
+        ...hostile.waiverCandidates![0].rule,
+        id: 'ENG-SEC-\u200b007',
+        statement: 'Check \u202ehtua\u202c proof.',
+      },
+      findingSubject: 'flight-rule:ENG-\u200b007',
+      findingEvidence: 'failed \u202ekcehc\u202c',
+      runId: 'run-\u200b42',
+    });
+    vi.mocked(api.standards).mockResolvedValue(hostile);
+    vi.mocked(api.approveStandardsWaiver).mockRejectedValueOnce(
+      new ApiError(400, 'rejected \u202ereason\u202c'),
+    );
+
+    const { container } = render(<StandardsPanel />);
+    fireEvent.click(await screen.findByRole('button', { name: /Review exact waiver/ }));
+
+    const form = container.querySelector('.standards-waiver-form');
+    expect(form?.textContent).toContain('Subject: flight-rule:ENG-\\u200b007');
+    expect(form?.textContent).toContain('Run run-\\u200b42');
+    expect(screen.getByRole('status').textContent).toContain('hidden or control characters');
+    expect(container.textContent).toContain('waiver by alice\\u200b');
+    expect(container.textContent).toContain('ENG-SEC-007 \\u202echanged\\u202c');
+
+    fireEvent.change(screen.getByLabelText('Reason'), { target: { value: 'reviewed' } });
+    fireEvent.click(screen.getByRole('button', { name: /Approve this exact/ }));
+    expect(await screen.findByText('rejected \\u202ereason\\u202c')).toBeTruthy();
+
+    expect(container.textContent).not.toMatch(/[\u200b\u202c\u202e]/);
+  });
+
+  it('escapes recorded waiver confirmations and omits the hidden-char warning for clean candidates', async () => {
+    const base = view();
+    const candidate = base.waiverCandidates![0];
+    vi.mocked(api.approveStandardsWaiver).mockResolvedValueOnce({
+      recorded: true,
+      seq: 19,
+      rule: { ...candidate.rule, id: 'ENG-SEC-\u200b007', revision: 2 },
+      findingSubject: candidate.findingSubject,
+      findingEvidence: candidate.findingEvidence,
+      runId: candidate.runId,
+      affectedPaths: candidate.affectedPaths,
+      diffDigest: candidate.diffDigest,
+      findingFingerprint: '11'.repeat(32),
+    });
+
+    const { container } = render(<StandardsPanel />);
+    fireEvent.click(await screen.findByRole('button', { name: /Review exact waiver/ }));
+    expect(screen.queryByRole('status')).toBeNull();
+    expect(container.querySelector('.standards-waiver-form')?.textContent).toContain(
+      'Subject: flight-rule:ENG-SEC-007',
+    );
+
+    fireEvent.change(screen.getByLabelText('Reason'), { target: { value: 'approved' } });
+    fireEvent.click(screen.getByRole('button', { name: /Approve this exact/ }));
+    expect(await screen.findByText(/ENG-SEC-\\u200b007 r2/)).toBeTruthy();
+    expect(container.textContent).not.toContain('\u200b');
+  });
 });

@@ -116,13 +116,31 @@ impl SlackCatalog {
         let mut envelope = envelope.clone();
         let coordinates = Coordinates::from_envelope(&envelope);
 
-        // The configured routes name the workspace this bridge serves. An
-        // envelope from any other team is dropped before affinity, modal
-        // metadata or an explicit `repo:<id>` can route it.
-        if let Some(team) = coordinates.team_id.as_deref() {
-            if !self.teams.is_empty() && !self.teams.contains(team) {
-                tracing::warn!(team, "slack envelope from an unconfigured team dropped");
-                return Ok(None);
+        // The configured routes name the workspace(s) this bridge serves.
+        // Fail closed whenever teams are configured: both an unconfigured
+        // `team_id` AND a missing `team_id` (or an external Slack Connect
+        // `event.user_team` / `event.source_team` / `event.team`) are dropped
+        // before affinity, modal metadata, App Home, or `repo:<id>` can route.
+        if !self.teams.is_empty() {
+            match coordinates.team_id.as_deref() {
+                Some(team) if self.teams.contains(team) => {}
+                Some(team) => {
+                    tracing::warn!(team, "slack envelope from an unconfigured team dropped");
+                    return Ok(None);
+                }
+                None => {
+                    tracing::warn!("slack envelope missing authenticated team_id dropped");
+                    return Ok(None);
+                }
+            }
+            if let Some(ext_team) = coordinates.event_user_team.as_deref() {
+                if !self.teams.contains(ext_team) {
+                    tracing::warn!(
+                        team = ext_team,
+                        "slack envelope from an external Slack Connect team dropped"
+                    );
+                    return Ok(None);
+                }
             }
         }
 
@@ -251,6 +269,7 @@ impl SlackCatalog {
 #[derive(Default)]
 struct Coordinates {
     team_id: Option<String>,
+    event_user_team: Option<String>,
     channel_id: Option<String>,
     thread_ts: Option<String>,
 }
@@ -260,14 +279,27 @@ impl Coordinates {
         let payload = envelope.get("payload").unwrap_or(&Value::Null);
         let event = payload.get("event").unwrap_or(&Value::Null);
         let metadata = modal_metadata(payload);
+        // Extract team_id ONLY from Slack-authenticated payload fields —
+        // never from `view.private_metadata.teamId` (client/modal data).
+        // Supports Enterprise Grid org-wide apps (`payload.user.team_id`,
+        // `payload.authorizations[0].team_id`) where `payload.team` may be null.
+        let auth_team = payload
+            .get("authorizations")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.first())
+            .and_then(|first| string_at(first, &["team_id"]));
+        let team_id = string_at(payload, &["team_id"])
+            .or_else(|| string_at(payload, &["team", "id"]))
+            .or_else(|| string_at(payload, &["user", "team_id"]))
+            .or(auth_team);
+        // On Slack Connect shared channels, inspect the event's originating
+        // user/source team so external-workspace messages cannot cross routes.
+        let event_user_team = string_at(event, &["user_team"])
+            .or_else(|| string_at(event, &["source_team"]))
+            .or_else(|| string_at(event, &["team"]));
         Self {
-            team_id: string_at(payload, &["team_id"])
-                .or_else(|| string_at(payload, &["team", "id"]))
-                .or_else(|| {
-                    metadata
-                        .as_ref()
-                        .and_then(|value| string_at(value, &["teamId"]))
-                }),
+            team_id,
+            event_user_team,
             channel_id: string_at(payload, &["channel_id"])
                 .or_else(|| string_at(payload, &["channel", "id"]))
                 .or_else(|| string_at(payload, &["container", "channel_id"]))
@@ -666,5 +698,84 @@ mod tests {
                 .id,
             "alpha"
         );
+    }
+
+    #[test]
+    fn missing_team_id_and_external_slack_connect_team_fail_closed() {
+        let tmp = tempdir().unwrap();
+        let catalog = SlackCatalog::new(
+            vec![
+                repo(tmp.path(), "alpha", "T1", "CA", true),
+                repo(tmp.path(), "beta", "T1", "CB", true),
+            ],
+            tmp.path().join("affinity.json"),
+        )
+        .unwrap();
+
+        // Missing team_id with explicit repo:<id> must be dropped (fail closed).
+        let missing_team = json!({
+            "type": "slash_commands",
+            "envelope_id": "e-missing",
+            "payload": {
+                "command": "/kranz",
+                "text": "repo:alpha status",
+                "channel_id": "CA",
+                "response_url": "https://example.invalid/response"
+            }
+        });
+        assert!(catalog.resolve_envelope(&missing_team).unwrap().is_none());
+
+        // Modal private_metadata.teamId alone is NOT a trusted team source.
+        let metadata_only = json!({
+            "type": "interactive",
+            "envelope_id": "e-modal",
+            "payload": {
+                "type": "view_submission",
+                "view": {
+                    "private_metadata": "{\"repoId\":\"alpha\",\"teamId\":\"T1\",\"channelId\":\"CA\"}"
+                }
+            }
+        });
+        assert!(catalog.resolve_envelope(&metadata_only).unwrap().is_none());
+
+        // Enterprise Grid org-wide app: payload.team is null, payload.user.team_id is T1.
+        let enterprise = json!({
+            "type": "interactive",
+            "envelope_id": "e-grid",
+            "payload": {
+                "type": "view_submission",
+                "team": null,
+                "user": { "id": "U1", "team_id": "T1" },
+                "view": {
+                    "private_metadata": "{\"repoId\":\"alpha\",\"channelId\":\"CA\"}"
+                }
+            }
+        });
+        assert_eq!(
+            catalog
+                .resolve_envelope(&enterprise)
+                .unwrap()
+                .unwrap()
+                .repo
+                .id,
+            "alpha"
+        );
+
+        // Slack Connect message from an external team (event.user_team = T_EXT).
+        let slack_connect = json!({
+            "type": "events_api",
+            "envelope_id": "e-connect",
+            "payload": {
+                "team_id": "T1",
+                "event": {
+                    "type": "message",
+                    "channel": "CA",
+                    "user": "U_EXT",
+                    "user_team": "T_EXT",
+                    "text": "hello"
+                }
+            }
+        });
+        assert!(catalog.resolve_envelope(&slack_connect).unwrap().is_none());
     }
 }

@@ -3,7 +3,6 @@
 //! cycle) while a dependency is outstanding.
 
 use crate::error::{EngineError, Result};
-use crate::event_log::EventLog;
 use crate::paths::MissionPaths;
 use crate::reducer;
 use crate::ticket::{Ticket, TicketState};
@@ -16,7 +15,7 @@ use std::path::Path;
 /// slug's recorded `missionId` is stale).
 fn mission_status(repo_root: &Path, mission_id: &str) -> Option<MissionStatus> {
     let paths = MissionPaths::new(repo_root, mission_id);
-    let events = EventLog::read_events(&paths.events_file()).ok()?;
+    let events = crate::event_log::read_events_checked(&paths).ok()?;
     let state = reducer::fold(&events).ok()?;
     Some(state.mission.status)
 }
@@ -271,7 +270,7 @@ fn find_mission_for_ticket(repo_root: &Path, ticket: &Ticket) -> Option<String> 
     let mut best: Option<(std::time::SystemTime, String)> = None;
     for id in MissionPaths::list_missions(repo_root) {
         let paths = MissionPaths::new(repo_root, &id);
-        let Ok(events) = EventLog::read_events(&paths.events_file()) else {
+        let Ok(events) = crate::event_log::read_events_checked(&paths) else {
             continue;
         };
         let Ok(state) = reducer::fold(&events) else {

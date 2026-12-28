@@ -381,10 +381,19 @@ pub fn evaluate(spec: &HookGateSpec, tool_name: &str, file_path: Option<&str>) -
 /// Resolve the longest existing prefix before appending any not-yet-created
 /// suffix. Hook targets are often new files, so `canonicalize(path)` alone is
 /// insufficient; resolving the parent still collapses macOS's
-/// `/var` -> `/private/var` alias and existing symlink escapes. If no prefix
-/// resolves, retain the lexical path so the guard keeps its fail-closed
-/// `strip_prefix` posture.
+/// `/var` -> `/private/var` alias and existing symlink escapes. Dangling
+/// symlinks are followed explicitly via `read_link` (bounded to avoid loops)
+/// so a planted dangling symlink inside `touch_set` cannot bypass containment.
 fn resolve_existing_prefix(path: &Path) -> PathBuf {
+    resolve_existing_prefix_bounded(path, 0)
+}
+
+fn resolve_existing_prefix_bounded(path: &Path, depth: u8) -> PathBuf {
+    const MAX_SYMLINK_DEPTH: u8 = 16;
+    if depth >= MAX_SYMLINK_DEPTH {
+        // Symlink loop: fail closed with a path outside any worktree.
+        return PathBuf::new();
+    }
     let components: Vec<std::path::Component<'_>> = path.components().collect();
     for idx in (1..=components.len()).rev() {
         let probe: PathBuf = components[..idx].iter().collect();
@@ -393,6 +402,25 @@ fn resolve_existing_prefix(path: &Path) -> PathBuf {
                 resolved.push(component.as_os_str());
             }
             return normalize_lexical(&resolved);
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(&probe) {
+            if meta.file_type().is_symlink() {
+                let Ok(target) = std::fs::read_link(&probe) else {
+                    return PathBuf::new();
+                };
+                let mut redirected = if target.is_absolute() {
+                    target
+                } else {
+                    probe
+                        .parent()
+                        .unwrap_or_else(|| Path::new("."))
+                        .join(target)
+                };
+                for component in &components[idx..] {
+                    redirected.push(component.as_os_str());
+                }
+                return resolve_existing_prefix_bounded(&redirected, depth + 1);
+            }
         }
     }
     normalize_lexical(path)

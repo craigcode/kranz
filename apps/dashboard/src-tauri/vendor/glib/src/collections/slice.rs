@@ -613,17 +613,21 @@ impl<T: TransparentType> Slice<T> {
     // rustdoc-stripper-ignore-next
     /// Reserves at least this much additional capacity.
     pub fn reserve(&mut self, additional: usize) {
+        let required = self.len.checked_add(additional).expect("capacity overflow");
         // Nothing new to reserve as there's still enough space
-        if self.len + additional <= self.capacity {
+        if required <= self.capacity {
             return;
         }
 
-        let new_capacity = usize::next_power_of_two(std::cmp::max(
-            self.len + additional,
-            MIN_SIZE / mem::size_of::<T>(),
-        ));
+        let new_capacity = std::cmp::max(required, MIN_SIZE / mem::size_of::<T>())
+            .checked_next_power_of_two()
+            .expect("capacity overflow");
         assert_ne!(new_capacity, 0);
         assert!(new_capacity > self.capacity);
+        let new_bytes = mem::size_of::<T>()
+            .checked_mul(new_capacity)
+            .filter(|&b| b <= isize::MAX as usize)
+            .expect("capacity overflow");
 
         unsafe {
             let ptr = if self.capacity == 0 {
@@ -631,9 +635,7 @@ impl<T: TransparentType> Slice<T> {
             } else {
                 self.ptr.as_ptr() as *mut _
             };
-            let new_ptr =
-                ffi::g_realloc(ptr, mem::size_of::<T>().checked_mul(new_capacity).unwrap())
-                    as *mut T::GlibType;
+            let new_ptr = ffi::g_realloc(ptr, new_bytes) as *mut T::GlibType;
             self.ptr = ptr::NonNull::new_unchecked(new_ptr);
             self.capacity = new_capacity;
         }
@@ -669,23 +671,22 @@ impl<T: TransparentType> Slice<T> {
     /// Removes all items from the slice.
     #[inline]
     pub fn clear(&mut self) {
-        unsafe {
-            if mem::needs_drop::<T>() {
-                for i in 0..self.len {
-                    ptr::drop_in_place::<T>(self.ptr.as_ptr().add(i) as *mut T);
-                }
-            }
-
-            self.len = 0;
-        }
+        self.truncate(0);
     }
 
     // rustdoc-stripper-ignore-next
     /// Clones and appends all elements in `slice` to the slice.
     #[inline]
     pub fn extend_from_slice(&mut self, other: &[T]) {
+        if other.is_empty() {
+            return;
+        }
         // Nothing new to reserve as there's still enough space
-        if self.len + other.len() > self.capacity {
+        if self
+            .len
+            .checked_add(other.len())
+            .map_or(true, |required| required > self.capacity)
+        {
             self.reserve(other.len());
         }
 
@@ -701,12 +702,15 @@ impl<T: TransparentType> Slice<T> {
     /// Inserts `item` at position `index` of the slice, shifting all elements after it to the
     /// right.
     #[inline]
-    #[allow(clippy::int_plus_one)]
     pub fn insert(&mut self, index: usize, item: T) {
         assert!(index <= self.len);
 
         // Nothing new to reserve as there's still enough space
-        if self.len + 1 > self.capacity {
+        if self
+            .len
+            .checked_add(1)
+            .map_or(true, |required| required > self.capacity)
+        {
             self.reserve(1);
         }
 
@@ -726,10 +730,13 @@ impl<T: TransparentType> Slice<T> {
     // rustdoc-stripper-ignore-next
     /// Pushes `item` to the end of the slice.
     #[inline]
-    #[allow(clippy::int_plus_one)]
     pub fn push(&mut self, item: T) {
         // Nothing new to reserve as there's still enough space
-        if self.len + 1 > self.capacity {
+        if self
+            .len
+            .checked_add(1)
+            .map_or(true, |required| required > self.capacity)
+        {
             self.reserve(1);
         }
 
@@ -875,6 +882,9 @@ impl<T: TransparentType + 'static> IntoGlibPtr<*mut T::GlibType> for Slice<T> {
 
 impl<T: TransparentPtrType> From<super::PtrSlice<T>> for Slice<T> {
     fn from(value: super::PtrSlice<T>) -> Self {
+        if value.is_empty() {
+            return Slice::new();
+        }
         let len = value.len();
         let capacity = value.capacity();
         unsafe {

@@ -10,7 +10,6 @@
 
 use crate::backend_readiness::{self, DrainDecision};
 use crate::deps;
-use crate::event_log::EventLog;
 use crate::paths::MissionPaths;
 use crate::queue::{self, QueueEntry};
 use crate::reducer;
@@ -133,7 +132,7 @@ pub fn reconcile_ticket_for_mission(
     if !paths.events_file().is_file() {
         return Ok(None);
     }
-    let Ok(events) = EventLog::read_events(&paths.events_file()) else {
+    let Ok(events) = crate::event_log::read_events_checked(&paths) else {
         return Ok(None);
     };
     let Ok(state) = reducer::fold(&events) else {

@@ -2,7 +2,7 @@
 title: Mission gates and deterministic safety nets
 owner: agent
 freshness: check-on-touch
-last_verified: 2026-12-27
+last_verified: 2026-12-28
 verified_against:
   - crates/engine/src/build_output.rs
   - crates/engine/src/config.rs
@@ -84,6 +84,10 @@ verified_against:
   - crates/engine/src/pack.rs
   - docs/pack-contract.md
 ---
+
+Rechecked 2026-12-28 (UTC) for 0.7.1. Git handoff checks the exact destination and rejects remote aliases. The launcher closes the Windows plan reader before cleanup. The validation gates and their authority are unchanged.
+
+Rechecked 2026-12-27 (UTC) against the Beta 7 security audit remediation across `git_ops.rs`, `config.rs`, `validator_snapshot.rs`, `container_egress.rs`, `acp_container.rs`, `command_exec.rs`, `contract_controls/readback.rs`, `scrub.rs`, `event_log.rs`, `orchestrator.rs`, `orchestrator/finalization.rs`, `orchestrator/external_gates.rs`, `orchestrator/live_permissions.rs`, `pack.rs`, and `cli/src/commands.rs`. The gate architecture and contracts in this note still hold.
 
 Rechecked 2026-12-27 (UTC) against `scripts/check-rust-notices.sh`: the notices check now retries a failed upstream license fetch up to four times and fails if every attempt fails. What it checks and rejects is unchanged, and the statements in this note still hold.
 

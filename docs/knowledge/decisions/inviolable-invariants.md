@@ -2,7 +2,7 @@
 title: Inviolable invariants
 owner: agent
 freshness: check-on-touch
-last_verified: 2026-12-26
+last_verified: 2026-12-28
 verified_against:
   - crates/engine/src/build_output.rs
   - crates/engine/src/config.rs
@@ -49,6 +49,10 @@ verified_against:
   - crates/engine/src/reducer.rs
   - crates/engine/src/events.rs
 ---
+
+Rechecked 2026-12-28 (UTC) for 0.7.1. Git handoff checks for ambiguous remote names, and queue operations keep directory handles. The delivery, consent and isolation rules are unchanged.
+
+Rechecked 2026-12-27 (UTC) against the Beta 7 security audit remediation: multi-URL remote pinning and `http.sslVerify` refusal in `git_ops.rs`, Seatbelt session PTY/terminal denies and `serve.addr` authority protection in `sandbox.rs`, strict `(pid, generation, token)` fencing across `EventLog::flush`/`Drop`, fail-closed `.kranz/` layout anchoring in `paths.rs`, CTR-3 parity in `acp_container.rs`, and bounded no-follow writes in `orchestrator.rs`, `queue.rs`, and `pack.rs`. The invariants in this note still hold.
 
 Rechecked 2026-12-26 (UTC) against the security audit fixes in this release: macOS gates lose Keychain, Mach registration, IOKit and default pseudo-terminal access (`gatePty` or a `pty-script` contract grants it), every profile denies the clipboard, `runs/pty-transcripts` is session-denied, planning prompts fence repository knowledge and lessons, `workspace.provider` is operator-only, the Slack bridge no longer falls back to a sole healthy repository, and event log appends check the lock holder's token. The statements in this note still hold.
 

@@ -487,12 +487,21 @@ fn is_link_refusal(error: &std::io::Error) -> bool {
 /// skipped and recorded in the returned note (never opened), so the build
 /// neither follows nor hangs; the CoW design means the real checkout is
 /// untouched regardless.
+/// Cumulative byte budget for copying worker-authored untracked files into
+/// a validator snapshot (prevents sparse-file disk exhaustion on the host).
+const UNTRACKED_COPY_MAX_BYTES: u64 = 512 * 1024 * 1024;
+/// Depth and entry ceilings for `dir_size_bytes` / `dir_size_exceeds`.
+const MAX_DIR_WALK_DEPTH: usize = 64;
+const MAX_DIR_WALK_ENTRIES: usize = 500_000;
+
 fn copy_untracked(
     session_root: &Path,
     snapshot_root: &Path,
     untracked: &[std::ffi::OsString],
 ) -> Result<Option<String>> {
+    use std::io::Read as _;
     let mut skipped: Vec<String> = Vec::new();
+    let mut remaining_bytes: u64 = UNTRACKED_COPY_MAX_BYTES;
     for rel in untracked {
         let src = session_root.join(rel);
         let dst = snapshot_root.join(rel);
@@ -501,7 +510,7 @@ fn copy_untracked(
         // check and the bytes both come from that handle. A stat followed by
         // a path copy left a window to swap the entry, or a directory above
         // it, for a link to a file the validator must not read (audit M13).
-        let mut source = match open_beneath_no_follow(session_root, Path::new(rel)) {
+        let source = match open_beneath_no_follow(session_root, Path::new(rel)) {
             Ok(file) => file,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) if is_link_refusal(&e) => {
@@ -527,20 +536,48 @@ fn copy_untracked(
             skipped.push(format!("{} ({kind})", rel.to_string_lossy()));
             continue;
         }
+        // Past the budget the entry is left out and named, like any other
+        // entry the snapshot cannot carry: one large untracked artifact must
+        // not fail every validator round.
+        if metadata.len() > remaining_bytes {
+            skipped.push(format!(
+                "{} (over the {} MiB untracked budget)",
+                rel.to_string_lossy(),
+                UNTRACKED_COPY_MAX_BYTES / (1024 * 1024)
+            ));
+            continue;
+        }
         if let Some(parent) = dst.parent() {
             std::fs::create_dir_all(parent).map_err(|e| {
                 EngineError::Git(format!("snapshot untracked {}: {e}", parent.display()))
             })?;
         }
-        let copied = std::fs::File::create(&dst)
-            .and_then(|mut out| std::io::copy(&mut source, &mut out).map(|_| ()))
-            .and_then(|()| std::fs::set_permissions(&dst, metadata.permissions()));
-        if let Err(e) = copied {
-            return Err(EngineError::Git(format!(
-                "snapshot untracked copy {} -> {}: {e}",
-                src.display(),
-                dst.display()
-            )));
+        let budget = remaining_bytes;
+        let copied = std::fs::File::create(&dst).and_then(|mut out| {
+            let mut limited = source.take(budget.saturating_add(1));
+            let written = std::io::copy(&mut limited, &mut out)?;
+            if written > budget {
+                let _ = std::fs::remove_file(&dst);
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::FileTooLarge,
+                    format!(
+                        "untracked snapshot files exceed {} MiB budget",
+                        UNTRACKED_COPY_MAX_BYTES / (1024 * 1024)
+                    ),
+                ));
+            }
+            out.set_permissions(metadata.permissions())?;
+            Ok(written)
+        });
+        match copied {
+            Ok(written) => remaining_bytes = remaining_bytes.saturating_sub(written),
+            Err(e) => {
+                return Err(EngineError::Git(format!(
+                    "snapshot untracked copy {} -> {}: {e}",
+                    src.display(),
+                    dst.display()
+                )));
+            }
         }
     }
     Ok((!skipped.is_empty()).then(|| {
@@ -709,18 +746,28 @@ fn run_cp(extra_flags: &[&str], src: &Path, dst: &Path) -> bool {
 
 /// Total byte size of `dir` (metadata walk, best-effort: unreadable entries
 /// count as zero). Cheap even on a large `target/` or Cargo cache — it reads
-/// no file contents.
+/// no file contents. Saturates on `u64` overflow and fails safe to `u64::MAX`
+/// if depth or entry ceilings are exceeded so sparse files or deep trees can
+/// never wrap below the plain-copy cap.
 pub(crate) fn dir_size_bytes(dir: &Path) -> u64 {
     let mut total = 0u64;
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(dir) = stack.pop() {
+    let mut seen = 0usize;
+    let mut stack = vec![(dir.to_path_buf(), 0usize)];
+    while let Some((dir, depth)) = stack.pop() {
+        if depth > MAX_DIR_WALK_DEPTH {
+            return u64::MAX;
+        }
         if let Ok(entries) = std::fs::read_dir(&dir) {
             for entry in entries.flatten() {
+                seen += 1;
+                if seen > MAX_DIR_WALK_ENTRIES {
+                    return u64::MAX;
+                }
                 if let Ok(meta) = entry.metadata() {
                     if meta.is_dir() {
-                        stack.push(entry.path());
+                        stack.push((entry.path(), depth + 1));
                     } else {
-                        total += meta.len();
+                        total = total.saturating_add(meta.len());
                     }
                 }
             }
@@ -736,15 +783,23 @@ pub(crate) fn dir_size_bytes(dir: &Path) -> u64 {
 /// copy ceiling exists to avoid.
 pub(crate) fn dir_size_exceeds(dir: &Path, limit: u64) -> bool {
     let mut total = 0u64;
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(dir) = stack.pop() {
+    let mut seen = 0usize;
+    let mut stack = vec![(dir.to_path_buf(), 0usize)];
+    while let Some((dir, depth)) = stack.pop() {
+        if depth > MAX_DIR_WALK_DEPTH {
+            return true;
+        }
         if let Ok(entries) = std::fs::read_dir(&dir) {
             for entry in entries.flatten() {
+                seen += 1;
+                if seen > MAX_DIR_WALK_ENTRIES {
+                    return true;
+                }
                 if let Ok(meta) = entry.metadata() {
                     if meta.is_dir() {
-                        stack.push(entry.path());
+                        stack.push((entry.path(), depth + 1));
                     } else {
-                        total += meta.len();
+                        total = total.saturating_add(meta.len());
                         if total > limit {
                             return true;
                         }
@@ -760,6 +815,10 @@ pub(crate) fn dir_size_exceeds(dir: &Path, limit: u64) -> bool {
 /// each directory and open files no-follow: worker-controlled cache links
 /// must never make the engine copy denied authority into a readable snapshot.
 pub(crate) fn copy_dir_plain(src: &Path, dst: &Path) -> std::io::Result<()> {
+    copy_dir_plain_bounded(src, dst, PLAIN_COPY_MAX_BYTES)
+}
+
+fn copy_dir_plain_bounded(src: &Path, dst: &Path, max_bytes: u64) -> std::io::Result<()> {
     use cap_fs_ext::DirExt as _;
     let (src_parent, src_name) =
         crate::paths::open_parent_nofollow(src).map_err(std::io::Error::other)?;
@@ -772,12 +831,24 @@ pub(crate) fn copy_dir_plain(src: &Path, dst: &Path) -> std::io::Result<()> {
         Err(e) => return Err(e),
     }
     let destination = dst_parent.open_dir_nofollow(dst_name)?;
-    copy_dir_contents(&source, &destination)
+    let mut remaining = max_bytes;
+    copy_dir_contents(&source, &destination, &mut remaining, 0)
 }
 
-fn copy_dir_contents(src: &cap_std::fs::Dir, dst: &cap_std::fs::Dir) -> std::io::Result<()> {
+fn copy_dir_contents(
+    src: &cap_std::fs::Dir,
+    dst: &cap_std::fs::Dir,
+    remaining: &mut u64,
+    depth: usize,
+) -> std::io::Result<()> {
     use cap_fs_ext::{DirExt as _, OpenOptionsFollowExt as _};
     use cap_primitives::fs::FollowSymlinks;
+    use std::io::Read as _;
+    if depth > MAX_DIR_WALK_DEPTH {
+        return Err(std::io::Error::other(
+            "directory tree exceeds copy depth limit",
+        ));
+    }
     for entry in src.entries()? {
         let entry = entry?;
         let name = entry.file_name();
@@ -786,7 +857,7 @@ fn copy_dir_contents(src: &cap_std::fs::Dir, dst: &cap_std::fs::Dir) -> std::io:
             let source = src.open_dir_nofollow(&name)?;
             dst.create_dir(&name)?;
             let destination = dst.open_dir_nofollow(&name)?;
-            copy_dir_contents(&source, &destination)?;
+            copy_dir_contents(&source, &destination, remaining, depth + 1)?;
         } else if kind.is_file() {
             let mut options = cap_std::fs::OpenOptions::new();
             options.read(true).follow(FollowSymlinks::No);
@@ -796,10 +867,16 @@ fn copy_dir_contents(src: &cap_std::fs::Dir, dst: &cap_std::fs::Dir) -> std::io:
                 // A racing replacement with a FIFO must not block the engine.
                 options.custom_flags(libc::O_NONBLOCK);
             }
-            let mut source = src.open_with(&name, &options)?.into_std();
+            let source = src.open_with(&name, &options)?.into_std();
             let metadata = source.metadata()?;
             if !metadata.is_file() {
                 return Err(std::io::Error::other("cache entry is not a regular file"));
+            }
+            if metadata.len() > *remaining {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::FileTooLarge,
+                    "plain directory copy exceeds byte cap",
+                ));
             }
             let mut options = cap_std::fs::OpenOptions::new();
             options
@@ -807,7 +884,16 @@ fn copy_dir_contents(src: &cap_std::fs::Dir, dst: &cap_std::fs::Dir) -> std::io:
                 .create_new(true)
                 .follow(FollowSymlinks::No);
             let mut destination = dst.open_with(&name, &options)?.into_std();
-            std::io::copy(&mut source, &mut destination)?;
+            let budget = *remaining;
+            let mut limited = source.take(budget.saturating_add(1));
+            let written = std::io::copy(&mut limited, &mut destination)?;
+            if written > budget {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::FileTooLarge,
+                    "plain directory copy exceeds byte cap",
+                ));
+            }
+            *remaining = remaining.saturating_sub(written);
             destination.set_permissions(metadata.permissions())?;
         } else {
             return Err(std::io::Error::other(
@@ -1353,5 +1439,17 @@ mod tests {
             std::fs::symlink_metadata(snap.join("target")).is_err(),
             "failed warm_target must leave no target/ in snapshot"
         );
+    }
+
+    #[test]
+    fn copy_dir_plain_bounded_refuses_bytes_exceeding_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        let dst = dir.path().join("dst");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("a.bin"), vec![0u8; 64]).unwrap();
+        std::fs::write(src.join("b.bin"), vec![0u8; 64]).unwrap();
+        let err = copy_dir_plain_bounded(&src, &dst, 100).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::FileTooLarge, "{err}");
     }
 }

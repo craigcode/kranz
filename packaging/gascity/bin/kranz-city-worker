@@ -196,13 +196,37 @@ write_native_rigs() {
     fi
 }
 
-valid_mission_id() {
-    printf '%s\n' "$1" | grep -qE '^m-[0-9a-f]{6}$'
-}
+valid_mission_id() (
+    LC_ALL=C
+    export LC_ALL
+    _id=${1:-}
+    _nl='
+'
+    case $_id in
+        "" | *"$_nl"*) exit 1 ;;
+        m-[0123456789abcdef][0123456789abcdef][0123456789abcdef][0123456789abcdef][0123456789abcdef][0123456789abcdef])
+            exit 0
+            ;;
+        *) exit 1 ;;
+    esac
+)
 
-valid_bead_id() {
-    printf '%s\n' "$1" | grep -qE '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$'
-}
+valid_bead_id() (
+    LC_ALL=C
+    export LC_ALL
+    _id=${1:-}
+    _nl='
+'
+    case $_id in
+        "" | *"$_nl"*) exit 1 ;;
+        [ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789]*) ;;
+        *) exit 1 ;;
+    esac
+    case $_id in
+        *[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-]*) exit 1 ;;
+    esac
+    [ "${#_id}" -le 128 ]
+)
 
 # A runtime file this adapter may act on: a regular file, not a link (nor under
 # any symlinked ancestor directory from .kranz down to the leaf), that git does
@@ -233,9 +257,11 @@ runtime_file() {
         [ ! -L "$_rf_cur" ] || return 1
     done
     [ -f "$1/$2" ] || return 1
-    if git -C "$1" ls-files --error-unmatch -- "$2" >/dev/null 2>&1; then
+    _rf_tracked=$(git -C "$1" -c core.fsmonitor= ls-files -- ":(literal,icase)$2" 2>/dev/null) || {
+        echo "kranz: git could not say whether $2 is tracked in $1; refusing it as a runtime file" >&2
         return 1
-    fi
+    }
+    [ -z "$_rf_tracked" ] || return 1
     return 0
 }
 
@@ -426,8 +452,8 @@ for MARKER in "$SPOOL"/*.inflight "$SPOOL"/*.deferred; do
         fi
     fi
     ID=$(jq -r '.id // empty' < "$RECEIPT" 2>/dev/null) || ID=""
-    if [ -z "$ID" ]; then
-        echo "kranz-city-worker: recovery entry $BASE is unreadable; left in place" >&2
+    if [ -z "$ID" ] || ! valid_bead_id "$ID"; then
+        echo "kranz-city-worker: recovery entry $BASE is unreadable or has invalid bead id; left in place" >&2
         continue
     fi
     STATUS=$(bead_status "$ID")
@@ -492,6 +518,10 @@ drain_one() {
         MAX_CYCLES=$(jq -r '.maxCycles // "1"' < "$ENV_FILE") || MAX_CYCLES="1"
         if [ -z "$ID" ] || [ -z "$RIG_DIR" ]; then
             echo "kranz-city-worker: $ENV_FILE is not a parseable spool record; left in place" >&2
+            continue
+        fi
+        if ! valid_bead_id "$ID"; then
+            echo "kranz-city-worker: $ENV_FILE has invalid bead id; left in place" >&2
             continue
         fi
         # Only an in_progress bead is ours. A concrete other state is

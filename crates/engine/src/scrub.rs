@@ -227,7 +227,7 @@ fn generic_assignment_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r#"(?i)((?:api[_-]?key|secret|token|password|passwd|credential)["']?\s*[:=]\s*["']?)([^\s"']{8,})"#,
+            r#"(?i)((?:api[_-]?key|secret|token|password|passwd|credential)["']?\s*[:=]\s*["']?\s*)([^\s"']{8,})"#,
         )
         .expect("generic assignment regex must compile")
     })
@@ -242,7 +242,7 @@ fn entropy_assignment_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r#"(?i)((?:access[_-]?token|auth[_-]?token|auth|client[_-]?secret|private[_-]?key)["']?\s*[:=]\s*["']?)([A-Za-z0-9+/_=-]{24,})"#,
+            r#"(?i)((?:access[_-]?token|auth[_-]?token|auth|client[_-]?secret|private[_-]?key)["']?\s*[:=]\s*["']?\s*)([A-Za-z0-9+/_=-]{24,})"#,
         )
         .expect("entropy assignment regex must compile")
     })
@@ -638,7 +638,8 @@ fn scrub_json_assignment(mut value: String, key: Option<&str>) -> String {
                 continue;
             };
             let candidate = caps.get(2).expect("assignment value capture");
-            if candidate.start() == prefix.len()
+            let leading_ws = value.len() - value.trim_start().len();
+            if candidate.start() == prefix.len() + leading_ws
                 && if entropy_only {
                     is_high_entropy_secret(candidate.as_str())
                 } else {
@@ -648,7 +649,7 @@ fn scrub_json_assignment(mut value: String, key: Option<&str>) -> String {
                 if value.trim().len() >= 8 {
                     return REDACTED.to_string();
                 }
-                value.replace_range(..candidate.len(), REDACTED);
+                value.replace_range(leading_ws..leading_ws + candidate.len(), REDACTED);
                 break;
             }
         }

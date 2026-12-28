@@ -12,7 +12,8 @@
 //! (falling back to legacy live `events.jsonl.lock` detection).
 
 use crate::error::{EngineError, Result};
-use crate::paths::MissionPaths;
+use crate::paths::{read_regular_file_under, MissionPaths};
+use cap_std::fs::Dir;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -79,7 +80,7 @@ pub fn write_enqueue_source(
     let path = MissionPaths::new(repo_root, mission_id)
         .mission_dir()
         .join(ENQUEUE_SOURCE_FILE);
-    atomic_write(&path, serde_json::to_string_pretty(&source)?.as_bytes())?;
+    crate::paths::write_mission_record(&path, serde_json::to_string_pretty(&source)?.as_bytes())?;
     Ok(source)
 }
 
@@ -92,9 +93,10 @@ pub fn read_enqueue_source(repo_root: &Path, mission_id: &str) -> Option<Enqueue
     let path = MissionPaths::new(repo_root, mission_id)
         .mission_dir()
         .join(ENQUEUE_SOURCE_FILE);
-    std::fs::read_to_string(path)
+    let file = crate::paths::open_read_nofollow(&path).ok()?;
+    let text = crate::paths::read_regular_file_bounded(file, 64 * 1024).ok()?;
+    serde_json::from_str::<EnqueueSource>(&text)
         .ok()
-        .and_then(|text| serde_json::from_str::<EnqueueSource>(&text).ok())
         .filter(|source| {
             source.schema_version == 1
                 && source.mission_id == mission_id
@@ -110,10 +112,9 @@ pub fn remove_enqueue_source(repo_root: &Path, mission_id: &str) {
     if !MissionPaths::is_safe_id(mission_id) {
         return;
     }
-    let path = MissionPaths::new(repo_root, mission_id)
-        .mission_dir()
-        .join(ENQUEUE_SOURCE_FILE);
-    let _ = std::fs::remove_file(path);
+    if let Ok(dir) = MissionPaths::new(repo_root, mission_id).open_mission_dir_nofollow(false) {
+        let _ = dir.remove_file(ENQUEUE_SOURCE_FILE);
+    }
 }
 
 /// One queued mission.
@@ -145,9 +146,16 @@ pub fn queue_dir(repo_root: &Path) -> PathBuf {
     repo_root.join(".kranz").join("queue")
 }
 
-/// Path of the monotonic sequence counter file.
-fn seq_file(repo_root: &Path) -> PathBuf {
-    queue_dir(repo_root).join(".seq")
+const MAX_ENTRY_BYTES: u64 = 64 * 1024;
+const MUTATION_LOCK: &str = ".mutate.lock";
+const BUSY_LOCK: &str = ".repo.busy.lock";
+const BUSY_MISSION: &str = ".repo.busy.mission";
+const MERGE_LOCK: &str = ".repo.merge.lock";
+
+fn create_lock(dir: &Dir, name: &str) -> std::io::Result<cap_std::fs::File> {
+    let mut options = cap_std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    dir.open_with(name, &options)
 }
 
 /// Same-process serialization of queue mutations (Slack spawns concurrent
@@ -162,8 +170,8 @@ static LOCAL_MUTATION_LOCK: Mutex<()> = Mutex::new(());
 /// age. Dropped = deleted.
 const LOCK_STALE: Duration = Duration::from_secs(10);
 
-struct MutationLock {
-    path: PathBuf,
+struct MutationLock<'a> {
+    dir: &'a Dir,
     /// Written into the lock file at acquire; Drop deletes the file only if
     /// it still holds OUR token, so a holder whose lock was stale-stolen
     /// cannot delete the stealer's lock and cascade-break mutual exclusion.
@@ -173,9 +181,8 @@ struct MutationLock {
     token: String,
 }
 
-impl MutationLock {
-    fn acquire(repo_root: &Path) -> Result<MutationLock> {
-        let path = queue_dir(repo_root).join(".mutate.lock");
+impl<'a> MutationLock<'a> {
+    fn acquire(dir: &'a Dir) -> Result<Self> {
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         loop {
             let token = format!(
@@ -183,30 +190,31 @@ impl MutationLock {
                 std::process::id(),
                 LOCK_TOKEN_SEQ.fetch_add(1, Ordering::Relaxed)
             );
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path)
-            {
+            match create_lock(dir, MUTATION_LOCK) {
                 Ok(mut f) => {
                     use std::io::Write as _;
                     let _ = f.write_all(token.as_bytes());
-                    return Ok(MutationLock { path, token });
+                    return Ok(MutationLock { dir, token });
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let stale = std::fs::metadata(&path)
+                    let stale = dir
+                        .symlink_metadata(MUTATION_LOCK)
                         .and_then(|m| m.modified())
                         .ok()
-                        .and_then(|t| t.elapsed().ok())
+                        .and_then(|t| t.into_std().elapsed().ok())
                         .is_some_and(|age| age > LOCK_STALE);
                     if stale {
-                        let _ = std::fs::remove_file(&path);
+                        match dir.remove_file(MUTATION_LOCK) {
+                            Ok(()) => {}
+                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                            Err(error) => return Err(error.into()),
+                        }
                         continue;
                     }
                     if std::time::Instant::now() > deadline {
                         return Err(crate::error::EngineError::Io(std::io::Error::new(
                             std::io::ErrorKind::TimedOut,
-                            format!("queue mutation lock busy: {}", path.display()),
+                            "queue mutation lock busy",
                         )));
                     }
                     std::thread::sleep(Duration::from_millis(25));
@@ -217,13 +225,13 @@ impl MutationLock {
     }
 }
 
-impl Drop for MutationLock {
+impl Drop for MutationLock<'_> {
     fn drop(&mut self) {
-        let ours = std::fs::read_to_string(&self.path)
+        let ours = read_regular_file_under(self.dir, Path::new(MUTATION_LOCK), 128)
             .map(|c| c == self.token)
             .unwrap_or(false);
         if ours {
-            let _ = std::fs::remove_file(&self.path);
+            let _ = self.dir.remove_file(MUTATION_LOCK);
         }
     }
 }
@@ -236,21 +244,20 @@ static LOCK_TOKEN_SEQ: AtomicU64 = AtomicU64::new(0);
 /// it back. Falls back to `max(existing entry seq) + 1` if the counter file is
 /// missing or corrupt, so a wiped counter can never hand out a duplicate that
 /// would reorder existing entries.
-fn next_seq(repo_root: &Path) -> Result<u64> {
-    let path = seq_file(repo_root);
-    let from_file = std::fs::read_to_string(&path)
+fn next_seq(dir: &Dir, entries: &[QueueEntry]) -> Result<u64> {
+    let from_file = read_regular_file_under(dir, Path::new(".seq"), 128)
         .ok()
         .and_then(|s| s.trim().parse::<u64>().ok());
 
     let next = match from_file {
         Some(current) => current.saturating_add(1),
         None => {
-            let max_existing = list(repo_root).iter().map(|e| e.seq).max();
+            let max_existing = entries.iter().map(|e| e.seq).max();
             max_existing.map(|m| m.saturating_add(1)).unwrap_or(0)
         }
     };
 
-    atomic_write(&path, next.to_string().as_bytes())?;
+    crate::lessons::atomic_replace(dir, ".seq", next.to_string().as_bytes())?;
     Ok(next)
 }
 
@@ -258,6 +265,12 @@ fn next_seq(repo_root: &Path) -> Result<u64> {
 /// counter (any incoming `seq` is overwritten). Write is atomic (temp + rename).
 /// A no-op if the mission is already queued.
 pub fn enqueue(repo_root: &Path, entry: QueueEntry) -> Result<QueueEntry> {
+    if !MissionPaths::is_safe_id(&entry.mission_id) {
+        return Err(EngineError::Config(format!(
+            "unsafe mission id for queue entry: {:?}",
+            entry.mission_id
+        )));
+    }
     let linked_slug = entry
         .ticket_slug
         .clone()
@@ -266,60 +279,67 @@ pub fn enqueue(repo_root: &Path, entry: QueueEntry) -> Result<QueueEntry> {
         crate::ticket::Ticket::check_linked_consent(repo_root, slug)?;
     }
 
-    let dir = queue_dir(repo_root);
-    std::fs::create_dir_all(&dir)?;
+    let dir = open_queue_dir(repo_root, true)?;
 
     // Serialize the dedupe-check + seq-reserve + entry-write critical section
     // against same-process tasks AND sibling processes (review P1).
     let _local = LOCAL_MUTATION_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    let _cross = MutationLock::acquire(repo_root)?;
-
-    if contains(repo_root, &entry.mission_id) {
-        // Already queued: return the existing entry unchanged.
-        if let Some(existing) = list(repo_root)
-            .into_iter()
-            .find(|e| e.mission_id == entry.mission_id)
-        {
-            return Ok(existing);
-        }
+    let _cross = MutationLock::acquire(&dir)?;
+    let entries = list_in(&dir)?;
+    if let Some(existing) = entries.iter().find(|e| e.mission_id == entry.mission_id) {
+        return Ok(existing.clone());
     }
 
-    let seq = next_seq(repo_root)?;
+    let seq = next_seq(&dir, &entries)?;
     let entry = QueueEntry { seq, ..entry };
     let json = serde_json::to_string_pretty(&entry)?;
-    atomic_write(&dir.join(entry.file_name()), json.as_bytes())?;
+    crate::lessons::atomic_replace(&dir, &entry.file_name(), json.as_bytes())?;
     crate::queue_timing::record_enqueue(repo_root, &entry.mission_id);
     Ok(entry)
 }
 
-/// All queued entries, sorted by `(priority, seq)` (== filename order).
-pub fn list(repo_root: &Path) -> Vec<QueueEntry> {
-    let dir = queue_dir(repo_root);
+/// Read a queue file (or a claim) under its retained directory. Neither the
+/// JSON nor a claim suffix may select another entry's rename destination.
+fn read_entry(dir: &Dir, name: &str, original: &str) -> Result<QueueEntry> {
+    let text = read_regular_file_under(dir, Path::new(name), MAX_ENTRY_BYTES)?;
+    let entry: QueueEntry = serde_json::from_str(&text)?;
+    if !MissionPaths::is_safe_id(&entry.mission_id)
+        || entry
+            .ticket_slug
+            .as_deref()
+            .is_some_and(|s| !crate::ticket::Ticket::valid_slug(s))
+        || entry.file_name() != original
+    {
+        return Err(EngineError::InvalidState(
+            "unsafe or mismatched queue entry".into(),
+        ));
+    }
+    Ok(entry)
+}
+
+fn list_in(dir: &Dir) -> Result<Vec<QueueEntry>> {
     let mut out = Vec::new();
-    let Ok(rd) = std::fs::read_dir(&dir) else {
-        return out;
-    };
-    for entry in rd.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+    for entry in dir.entries()? {
+        let name = entry?.file_name();
+        let Some(name) = name.to_str().filter(|n| n.ends_with(".json")) else {
             continue;
-        }
-        match std::fs::read_to_string(&path) {
-            Ok(text) => match serde_json::from_str::<QueueEntry>(&text) {
-                Ok(qe) => out.push(qe),
-                Err(e) => {
-                    tracing::warn!(path = %path.display(), error = %e, "skipping unparseable queue entry");
-                }
-            },
-            Err(e) => {
-                tracing::warn!(path = %path.display(), error = %e, "unreadable queue entry, skipping");
-            }
+        };
+        match read_entry(dir, name, name) {
+            Ok(qe) => out.push(qe),
+            Err(_) => tracing::warn!(?name, "skipping invalid or unreadable queue entry"),
         }
     }
-    out.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.seq.cmp(&b.seq)));
-    out
+    out.sort_by_key(|e| (e.priority, e.seq));
+    Ok(out)
+}
+
+/// All queued entries, sorted by (priority, seq) in filename order.
+pub fn list(repo_root: &Path) -> Vec<QueueEntry> {
+    open_queue_dir(repo_root, false)
+        .and_then(|dir| list_in(&dir))
+        .unwrap_or_default()
 }
 
 /// The front of the queue (highest priority, then earliest insertion), if any.
@@ -329,21 +349,15 @@ pub fn peek(repo_root: &Path) -> Option<QueueEntry> {
 
 /// Remove the entry for `mission_id`. Returns true if something was removed.
 pub fn remove(repo_root: &Path, mission_id: &str) -> bool {
-    let dir = queue_dir(repo_root);
-    let Ok(rd) = std::fs::read_dir(&dir) else {
+    let Ok(dir) = open_queue_dir(repo_root, false) else {
+        return false;
+    };
+    let Ok(entries) = list_in(&dir) else {
         return false;
     };
     let mut removed = false;
-    for entry in rd.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("json") {
-            continue;
-        }
-        let is_match = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|text| serde_json::from_str::<QueueEntry>(&text).ok())
-            .is_some_and(|qe| qe.mission_id == mission_id);
-        if is_match && std::fs::remove_file(&path).is_ok() {
+    for entry in entries {
+        if entry.mission_id == mission_id && dir.remove_file(entry.file_name()).is_ok() {
             removed = true;
         }
     }
@@ -358,10 +372,7 @@ pub(crate) fn has_queued_or_claimed_draft(
     mission_id: &str,
     slug: &str,
 ) -> Result<bool> {
-    use crate::paths::{open_real_subdir, read_regular_file_under};
-    let repo = cap_std::fs::Dir::open_ambient_dir(repo_root, cap_std::ambient_authority())?;
-    let kranz = open_real_subdir(&repo, ".kranz", &repo_root.join(".kranz"), false)?;
-    let dir = match open_real_subdir(&kranz, "queue", &queue_dir(repo_root), false) {
+    let dir = match open_queue_dir(repo_root, false) {
         Ok(dir) => dir,
         Err(EngineError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
             return Ok(false);
@@ -374,8 +385,11 @@ pub(crate) fn has_queued_or_claimed_draft(
         if !text.ends_with(".json") && !text.contains(".json.claimed.") {
             continue;
         }
-        let entry: QueueEntry =
-            serde_json::from_str(&read_regular_file_under(&dir, Path::new(&name), 64 * 1024)?)?;
+        let entry: QueueEntry = serde_json::from_str(&read_regular_file_under(
+            &dir,
+            Path::new(&name),
+            MAX_ENTRY_BYTES,
+        )?)?;
         if entry.mission_id == mission_id || entry.ticket_slug.as_deref() == Some(slug) {
             return Ok(true);
         }
@@ -395,19 +409,11 @@ pub fn contains(repo_root: &Path, mission_id: &str) -> bool {
 // and exclude a run only when that run works in the primary checkout.
 // ---------------------------------------------------------------------------
 
-fn repo_busy_lock(repo_root: &Path) -> PathBuf {
-    queue_dir(repo_root).join(".repo.busy.lock")
-}
-
-fn repo_busy_mission_file(repo_root: &Path) -> PathBuf {
-    queue_dir(repo_root).join(".repo.busy.mission")
-}
-
-fn repo_busy_mission(repo_root: &Path) -> Option<String> {
-    std::fs::read_to_string(repo_busy_mission_file(repo_root))
+fn repo_busy_mission(dir: &Dir) -> Option<String> {
+    read_regular_file_under(dir, Path::new(BUSY_MISSION), 1024)
         .ok()
         .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+        .filter(|s| MissionPaths::is_safe_id(s))
 }
 
 fn lock_held_for_repo(repo_root: &Path) -> EngineError {
@@ -417,8 +423,7 @@ fn lock_held_for_repo(repo_root: &Path) -> EngineError {
 
 #[derive(Debug)]
 struct RepoBusyGuard {
-    lock_path: PathBuf,
-    mission_path: PathBuf,
+    dir: Dir,
 }
 
 impl RepoBusyGuard {
@@ -436,9 +441,8 @@ impl RepoBusyGuard {
         mission_id: &str,
         allow_own_legacy: bool,
     ) -> Result<Self> {
-        std::fs::create_dir_all(queue_dir(repo_root))?;
-        let lock_path = repo_busy_lock(repo_root);
-        let mission_path = repo_busy_mission_file(repo_root);
+        let dir = open_queue_dir(repo_root, true)?;
+        let lock_path = queue_dir(repo_root).join(BUSY_LOCK);
 
         for _ in 0..16 {
             if let Some(holder) = legacy_mission_lock_busy(repo_root) {
@@ -447,23 +451,18 @@ impl RepoBusyGuard {
                 }
             }
 
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&lock_path)
-            {
+            match create_lock(&dir, BUSY_LOCK) {
                 Ok(mut file) => {
                     use std::io::Write as _;
                     write!(file, "{}", crate::event_log::current_lock_holder_record())?;
                     file.sync_data()?;
-                    if let Err(e) = atomic_write(&mission_path, mission_id.as_bytes()) {
-                        let _ = std::fs::remove_file(&lock_path);
+                    if let Err(e) =
+                        crate::lessons::atomic_replace(&dir, BUSY_MISSION, mission_id.as_bytes())
+                    {
+                        let _ = dir.remove_file(BUSY_LOCK);
                         return Err(e);
                     }
-                    let guard = Self {
-                        lock_path,
-                        mission_path,
-                    };
+                    let guard = Self { dir };
                     // A merge advances the base branch in the primary
                     // checkout. A mission whose workers write in that same
                     // checkout must not start under it; one that works in
@@ -485,8 +484,8 @@ impl RepoBusyGuard {
                     if lock_pid_is_alive(&lock_path) {
                         return Err(lock_held_for_repo(repo_root));
                     }
-                    let _ = std::fs::remove_file(&mission_path);
-                    let _ = std::fs::remove_file(&lock_path);
+                    let _ = dir.remove_file(BUSY_MISSION);
+                    let _ = dir.remove_file(BUSY_LOCK);
                 }
                 Err(e) => return Err(e.into()),
             }
@@ -500,8 +499,8 @@ impl RepoBusyGuard {
 
 impl Drop for RepoBusyGuard {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.mission_path);
-        let _ = std::fs::remove_file(&self.lock_path);
+        let _ = self.dir.remove_file(BUSY_MISSION);
+        let _ = self.dir.remove_file(BUSY_LOCK);
     }
 }
 
@@ -529,12 +528,8 @@ pub fn acquire_repo_busy(repo_root: &Path, mission_id: &str) -> Result<RepoBusyH
 // Merge lock: one merge at a time, independent of the run lock
 // ---------------------------------------------------------------------------
 
-fn repo_merge_lock(repo_root: &Path) -> PathBuf {
-    queue_dir(repo_root).join(".repo.merge.lock")
-}
-
 fn merge_in_progress(repo_root: &Path) -> bool {
-    let lock = repo_merge_lock(repo_root);
+    let lock = queue_dir(repo_root).join(MERGE_LOCK);
     lock.exists() && lock_pid_is_alive(&lock)
 }
 
@@ -545,8 +540,8 @@ fn works_in_own_worktree(repo_root: &Path, mission_id: &str) -> bool {
     if !MissionPaths::is_safe_id(mission_id) {
         return false;
     }
-    let events_file = MissionPaths::new(repo_root, mission_id).events_file();
-    crate::event_log::EventLog::read_events(&events_file)
+    let paths = MissionPaths::new(repo_root, mission_id);
+    crate::event_log::read_events_checked(&paths)
         .ok()
         .and_then(|events| crate::reducer::fold(&events).ok())
         .is_some_and(|state| state.config.isolation() == crate::types::WorkerIsolation::Worktree)
@@ -555,12 +550,12 @@ fn works_in_own_worktree(repo_root: &Path, mission_id: &str) -> bool {
 /// RAII hold on the repository's merge lock.
 #[derive(Debug)]
 pub struct RepoMergeHold {
-    lock_path: PathBuf,
+    dir: Dir,
 }
 
 impl Drop for RepoMergeHold {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.lock_path);
+        let _ = self.dir.remove_file(MERGE_LOCK);
     }
 }
 
@@ -575,22 +570,16 @@ impl Drop for RepoMergeHold {
 /// "checkout"`) or whose isolation cannot be read. A live log lock held for
 /// `mission_id` itself is not a conflict, as with [`acquire_repo_busy`].
 pub fn acquire_repo_merge(repo_root: &Path, mission_id: &str) -> Result<RepoMergeHold> {
-    std::fs::create_dir_all(queue_dir(repo_root))?;
-    let lock_path = repo_merge_lock(repo_root);
+    let dir = open_queue_dir(repo_root, true)?;
+    let lock_path = queue_dir(repo_root).join(MERGE_LOCK);
     let mut hold = None;
     for _ in 0..16 {
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&lock_path)
-        {
+        match create_lock(&dir, MERGE_LOCK) {
             Ok(mut file) => {
                 use std::io::Write as _;
                 write!(file, "{}", crate::event_log::current_lock_holder_record())?;
                 file.sync_data()?;
-                hold = Some(RepoMergeHold {
-                    lock_path: lock_path.clone(),
-                });
+                hold = Some(RepoMergeHold { dir });
                 break;
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -599,7 +588,7 @@ pub fn acquire_repo_merge(repo_root: &Path, mission_id: &str) -> Result<RepoMerg
                         "another merge is in progress in this repository".to_string(),
                     ));
                 }
-                let _ = std::fs::remove_file(&lock_path);
+                let _ = dir.remove_file(MERGE_LOCK);
             }
             Err(e) => return Err(e.into()),
         }
@@ -632,6 +621,7 @@ pub fn acquire_repo_merge(repo_root: &Path, mission_id: &str) -> Result<RepoMerg
 #[derive(Debug)]
 pub struct Claim {
     pub entry: QueueEntry,
+    dir: Dir,
     claimed_path: PathBuf,
     original_path: PathBuf,
     _repo_guard: Option<RepoBusyGuard>,
@@ -649,11 +639,12 @@ pub enum ClaimFront {
 /// Atomically claim the front entry, if any. A lost rename race (a sibling
 /// claimed first) retries with the next front.
 pub fn claim_front(repo_root: &Path) -> Option<Claim> {
+    let dir = open_queue_dir(repo_root, false).ok()?;
     // Bounded: a lost race retries, but a PERSISTENT rename failure
     // (read-only fs, permissions) must not spin forever.
     for _ in 0..16 {
-        let entry = peek(repo_root)?;
-        let original = queue_dir(repo_root).join(entry.file_name());
+        let entry = list_in(&dir).ok()?.into_iter().next()?;
+        let original = entry.file_name();
         // The claim name carries the claimant's process IDENTITY TOKEN (the
         // event-log lock idiom) when the platform can compute one: after a
         // crash, a recycled pid then proves itself different from the
@@ -662,25 +653,31 @@ pub fn claim_front(repo_root: &Path) -> Option<Claim> {
         // unrelated long-lived processes). No token available: the legacy
         // pid-only name, which forgoes reuse detection exactly like the
         // legacy lock-file formats.
-        let claimed = queue_dir(repo_root).join(format!(
-            "{}.claimed.{}{}",
-            entry.file_name(),
+        let claimed = format!(
+            "{original}.claimed.{}{}",
             std::process::id(),
             claim_identity_suffix()
-        ));
-        match std::fs::rename(&original, &claimed) {
+        );
+        match dir.rename(&original, &dir, &claimed) {
             Ok(()) => {
+                // Re-read under the claimed name. If the entry changed during
+                // the rename, do not dispatch a stale ticket/mission binding.
+                if read_entry(&dir, &claimed, &original).ok().as_ref() != Some(&entry) {
+                    tracing::warn!("queue entry changed during claim; leaving it for review");
+                    continue;
+                }
                 return Some(Claim {
                     entry,
-                    claimed_path: claimed,
-                    original_path: original,
+                    dir,
+                    claimed_path: claimed.into(),
+                    original_path: original.into(),
                     _repo_guard: None,
-                })
+                });
             }
             Err(_) => {
                 // Raced: the front changed under us. Re-peek; a missing queue
                 // means nothing left to claim.
-                peek(repo_root)?;
+                continue;
             }
         }
     }
@@ -721,14 +718,18 @@ pub fn claim_front_when_repo_free(repo_root: &Path) -> Result<ClaimFront> {
 
 /// The mission ran to a terminal state (any outcome): retire the claim.
 pub fn finish_claim(mut claim: Claim) {
-    let _ = std::fs::remove_file(&claim.claimed_path);
+    let _ = claim.dir.remove_file(&claim.claimed_path);
     claim.disarm();
 }
 
 /// The mission could NOT be run (start failure, lock held, config error):
 /// put the entry back so the work is not lost.
 pub fn release_claim(mut claim: Claim) {
-    if std::fs::rename(&claim.claimed_path, &claim.original_path).is_err() {
+    if claim
+        .dir
+        .rename(&claim.claimed_path, &claim.dir, &claim.original_path)
+        .is_err()
+    {
         tracing::warn!(
             path = %claim.claimed_path.display(),
             "failed to release queue claim; entry remains claimed on disk"
@@ -753,8 +754,11 @@ impl Drop for Claim {
         if self.claimed_path.as_os_str().is_empty() {
             return;
         }
-        if self.claimed_path.exists()
-            && std::fs::rename(&self.claimed_path, &self.original_path).is_err()
+        if self.dir.symlink_metadata(&self.claimed_path).is_ok()
+            && self
+                .dir
+                .rename(&self.claimed_path, &self.dir, &self.original_path)
+                .is_err()
         {
             tracing::warn!(
                 path = %self.claimed_path.display(),
@@ -847,28 +851,34 @@ fn identity_token_hash(token: &str) -> String {
 /// pre-token rule (alive stands at any age): a false stand delays work, a
 /// false requeue runs a mission twice.
 pub fn recover_dead_claims(repo_root: &Path) -> usize {
-    let dir = queue_dir(repo_root);
-    let Ok(rd) = std::fs::read_dir(&dir) else {
+    let Ok(dir) = open_queue_dir(repo_root, false) else {
+        return 0;
+    };
+    let Ok(rd) = dir.entries() else {
         return 0;
     };
     let mut recovered = 0;
     for f in rd.flatten() {
-        let path = f.path();
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        let name = f.file_name();
+        let Some(name) = name.to_str() else {
             continue;
         };
-        let Some((entry_name, claim_suffix)) = name.split_once(".claimed.") else {
+        let Some((entry_name, claim_suffix)) = name.rsplit_once(".claimed.") else {
             continue;
         };
+        if !entry_name.ends_with(".json") || read_entry(&dir, name, entry_name).is_err() {
+            continue;
+        }
         // Suffix shape: `<pid>` (legacy) or `<pid>.<token-hash>`.
         let (pid_str, recorded_token) = match claim_suffix.split_once('.') {
             Some((pid, token)) => (pid, Some(token.to_string())),
             None => (claim_suffix, None),
         };
-        let aged_out = std::fs::metadata(&path)
+        let aged_out = dir
+            .symlink_metadata(name)
             .and_then(|m| m.modified())
             .ok()
-            .and_then(|t| t.elapsed().ok())
+            .and_then(|t| t.into_std().elapsed().ok())
             .is_some_and(|age| age > Duration::from_secs(3600));
         let dead = match pid_str.parse::<i32>() {
             Ok(pid) => match probe_claim_pid(pid) {
@@ -898,7 +908,7 @@ pub fn recover_dead_claims(repo_root: &Path) -> usize {
             // behind an unanswerable probe (existing rule, unchanged).
             Err(_) => true,
         };
-        if dead && std::fs::rename(&path, dir.join(entry_name)).is_ok() {
+        if dead && dir.rename(name, &dir, entry_name).is_ok() {
             recovered += 1;
         }
     }
@@ -909,13 +919,14 @@ pub fn recover_dead_claims(repo_root: &Path) -> usize {
 /// repo-wide busy guard, falling back to any legacy
 /// `.kranz/missions/*/events.jsonl.lock` whose recorded pid is still alive.
 pub fn is_repo_busy(repo_root: &Path) -> Option<String> {
-    let repo_lock = repo_busy_lock(repo_root);
-    if repo_lock.exists() {
-        if lock_pid_is_alive(&repo_lock) {
-            return repo_busy_mission(repo_root).or_else(|| Some("unknown".to_string()));
+    if let Ok(dir) = open_queue_dir(repo_root, false) {
+        if dir.symlink_metadata(BUSY_LOCK).is_ok() {
+            if lock_pid_is_alive(&queue_dir(repo_root).join(BUSY_LOCK)) {
+                return repo_busy_mission(&dir).or_else(|| Some("unknown".to_string()));
+            }
+            let _ = dir.remove_file(BUSY_MISSION);
+            let _ = dir.remove_file(BUSY_LOCK);
         }
-        let _ = std::fs::remove_file(repo_busy_mission_file(repo_root));
-        let _ = std::fs::remove_file(repo_lock);
     }
     legacy_mission_lock_busy(repo_root)
 }
@@ -956,32 +967,15 @@ fn lock_pid_is_alive(lock_path: &Path) -> bool {
     crate::event_log::lock_holder_is_alive(lock_path)
 }
 
-/// Atomic write via a sibling temp file + rename.
-fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
-    let dir = path.parent().unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(dir)?;
-    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("entry");
-    // Pid + process-wide counter: concurrent tasks in ONE process must not
-    // share a temp file (review P1 — Slack spawns parallel approvals).
-    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-    let tmp = dir.join(format!(
-        ".{file_name}.{}.{}.tmp",
-        std::process::id(),
-        TMP_SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::write(&tmp, bytes)?;
-    match std::fs::rename(&tmp, path) {
-        Ok(()) => Ok(()),
-        Err(_) if cfg!(windows) => {
-            let _ = std::fs::remove_file(path);
-            std::fs::rename(&tmp, path)?;
-            Ok(())
-        }
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
-            Err(e.into())
-        }
-    }
+fn open_queue_dir(repo_root: &Path, create: bool) -> Result<Dir> {
+    let repo_root = if repo_root.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        repo_root
+    };
+    let repo = Dir::open_ambient_dir(repo_root, cap_std::ambient_authority())?;
+    let kranz = crate::paths::open_real_subdir(&repo, ".kranz", &repo_root.join(".kranz"), create)?;
+    crate::paths::open_real_subdir(&kranz, "queue", &queue_dir(repo_root), create)
 }
 
 #[cfg(test)]
@@ -995,6 +989,106 @@ mod tests {
             priority: 2,
             seq: 0,
         }
+    }
+
+    #[test]
+    fn queue_skips_unsafe_mismatched_and_oversized_entries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path();
+        let dir = queue_dir(repo);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, contents) in [
+            ("m-unsafe", entry("../other")),
+            ("m-wrong", entry("m-mismatch")),
+            ("m..bad", entry("m..bad")),
+            (
+                "m-slug",
+                QueueEntry {
+                    ticket_slug: Some("../other".into()),
+                    ..entry("m-slug")
+                },
+            ),
+        ] {
+            std::fs::write(
+                dir.join(entry(name).file_name()),
+                serde_json::to_vec(&contents).unwrap(),
+            )
+            .unwrap();
+        }
+        let large = entry("m-large");
+        let mut body = serde_json::to_vec(&large).unwrap();
+        body.resize(MAX_ENTRY_BYTES as usize + 1, b' ');
+        std::fs::write(dir.join(large.file_name()), body).unwrap();
+        // Neither an invalid entry nor its claimed form can hide a real job.
+        std::fs::write(
+            dir.join(format!(
+                "{}.claimed.invalid",
+                entry("m-claimed").file_name()
+            )),
+            serde_json::to_vec(&entry("m-wrong")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(recover_dead_claims(repo), 0);
+        assert!(!remove(repo, "m-mismatch"));
+        let good = enqueue(repo, entry("m-good")).unwrap();
+        assert_eq!(list(repo), std::slice::from_ref(&good));
+        let claimed = claim_front(repo).unwrap();
+        assert_eq!(claimed.entry, good);
+        finish_claim(claimed);
+        assert!(list(repo).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn queue_ignores_linked_entries_and_counter() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path();
+        let dir = queue_dir(repo);
+        let first = enqueue(repo, entry("m-first")).unwrap();
+        let linked = entry("m-link");
+        let outside = repo.join("elsewhere.json");
+        std::fs::write(&outside, serde_json::to_vec(&linked).unwrap()).unwrap();
+        symlink(&outside, dir.join(linked.file_name())).unwrap();
+        std::fs::write(repo.join("counter"), b"55").unwrap();
+        std::fs::remove_file(dir.join(".seq")).unwrap();
+        symlink(repo.join("counter"), dir.join(".seq")).unwrap();
+        assert!(!remove(repo, "m-link"));
+        let second = enqueue(repo, entry("m-next")).unwrap();
+        assert_eq!(second.seq, first.seq + 1);
+        assert_eq!(std::fs::read(repo.join("counter")).unwrap(), b"55");
+        assert_eq!(list(repo), [first, second]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn queue_claim_stays_in_its_pinned_directory_after_swap() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path();
+        let queued = enqueue(repo, entry("m-pinned")).unwrap();
+        let claim = claim_front(repo).unwrap();
+        let original = repo.join("original");
+        let replacement = repo.join("replacement");
+        std::fs::create_dir(&replacement).unwrap();
+        std::fs::rename(queue_dir(repo), &original).unwrap();
+        symlink(&replacement, queue_dir(repo)).unwrap();
+        let foreign = replacement.join(&claim.claimed_path);
+        std::fs::write(&foreign, b"untouched").unwrap();
+        release_claim(claim);
+        assert_eq!(std::fs::read(&foreign).unwrap(), b"untouched");
+        assert!(original.join(queued.file_name()).is_file());
+        std::fs::write(
+            replacement.join(queued.file_name()),
+            serde_json::to_vec(&queued).unwrap(),
+        )
+        .unwrap();
+        assert!(list(repo).is_empty());
+        assert!(claim_front(repo).is_none());
+        assert!(!remove(repo, &queued.mission_id));
+        assert!(acquire_repo_busy(repo, "m-test").is_err());
+        assert!(acquire_repo_merge(repo, "m-test").is_err());
+        assert!(replacement.join(queued.file_name()).is_file());
     }
 
     #[test]
