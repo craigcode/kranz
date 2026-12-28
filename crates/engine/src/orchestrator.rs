@@ -1952,9 +1952,6 @@ impl MissionEngine {
             let commit_result = (|| -> Result<()> {
                 let wt_paths = MissionPaths::new(wt_path.clone(), self.state.mission.id.clone());
                 let plan_file = wt_paths.plan_file();
-                if let Some(parent) = plan_file.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
                 crate::paths::write_mission_record(&plan_file, &plan_json)?;
                 let plan_md = wt_paths.plan_md_file();
                 crate::paths::write_mission_record(&plan_md, &plan_md_body)?;
@@ -1991,9 +1988,6 @@ impl MissionEngine {
             // checkout. Never committed here — the canonical copies live on
             // the mission branch above.
             let primary_plan = self.paths.plan_file();
-            if let Some(parent) = primary_plan.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
             crate::paths::write_mission_record(&primary_plan, &plan_json)?;
             crate::paths::write_mission_record(self.paths.plan_md_file(), &plan_md_body)?;
             // Do NOT write missions/index.md on the primary: that catalog is
@@ -2007,9 +2001,6 @@ impl MissionEngine {
             }
         } else {
             let plan_file = self.paths.plan_file();
-            if let Some(parent) = plan_file.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
             crate::paths::write_mission_record(&plan_file, &plan_json)?;
             let plan_md = self.paths.plan_md_file();
             crate::paths::write_mission_record(&plan_md, &plan_md_body)?;
@@ -2837,9 +2828,6 @@ impl MissionEngine {
     /// number the operator actually approved, not one recomputed later.
     fn persist_approved_estimate(&self, estimate: &cost::CostEstimate) -> Result<()> {
         let path = self.paths.estimate_file();
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
         crate::paths::write_mission_record(&path, serde_json::to_string_pretty(estimate)?)?;
         Ok(())
     }
@@ -2882,9 +2870,6 @@ impl MissionEngine {
         let plan_file = active_paths.plan_file();
         let plan_md = active_paths.plan_md_file();
         let revised_md = active_paths.mission_dir().join("revised-plan.md");
-        if let Some(parent) = plan_file.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
         crate::paths::write_mission_record(&plan_file, &plan_json)?;
         crate::paths::write_mission_record(&plan_md, &plan_md_body)?;
         crate::paths::write_mission_record(&revised_md, &revised_md_body)?;
@@ -2917,9 +2902,6 @@ impl MissionEngine {
 
         if self.active_tree.is_some() {
             let primary_plan_file = self.paths.plan_file();
-            if let Some(parent) = primary_plan_file.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
             crate::paths::write_mission_record(&primary_plan_file, &plan_json)?;
             crate::paths::write_mission_record(self.paths.plan_md_file(), &plan_md_body)?;
             crate::paths::write_mission_record(
@@ -3107,9 +3089,6 @@ impl MissionEngine {
             let commit_result = (|| -> Result<()> {
                 let wt_paths = MissionPaths::new(wt_path.clone(), self.state.mission.id.clone());
                 let revised_md = wt_paths.mission_dir().join("revised-plan.md");
-                if let Some(parent) = revised_md.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
                 crate::paths::write_mission_record(&revised_md, &revised_md_body)?;
                 wt_repo.commit_paths(
                     &[revised_md.as_path()],
@@ -3123,15 +3102,9 @@ impl MissionEngine {
             // Untracked human-readable twin in the primary runtime dir, same
             // rationale as `approve_plan`'s `primary_plan_md` twin.
             let primary_revised_md = self.paths.mission_dir().join("revised-plan.md");
-            if let Some(parent) = primary_revised_md.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
             crate::paths::write_mission_record(&primary_revised_md, &revised_md_body)?;
         } else {
             let revised_md = self.paths.mission_dir().join("revised-plan.md");
-            if let Some(parent) = revised_md.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
             crate::paths::write_mission_record(&revised_md, &revised_md_body)?;
             self.repo.commit_paths(
                 &[revised_md.as_path()],
@@ -8238,9 +8211,6 @@ impl MissionEngine {
 
         let active_paths = self.active_paths();
         let report_file = active_paths.mission_dir().join("report.md");
-        if let Some(parent) = report_file.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
         crate::paths::write_mission_record(&report_file, &report)?;
 
         // Index line: append " · [report](<id>/report.md)" to this mission's
@@ -8278,9 +8248,6 @@ impl MissionEngine {
 
         if self.state.config.isolation() == WorkerIsolation::Worktree {
             let primary_report = self.paths.mission_dir().join("report.md");
-            if let Some(parent) = primary_report.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
             crate::paths::write_mission_record(&primary_report, &report)?;
         }
         Ok(tip)
@@ -8304,7 +8271,9 @@ impl MissionEngine {
     pub(crate) fn render_knowledge_for_planning(&self) -> Option<String> {
         let ticket_body = Ticket::slug_for_mission(&self.paths.repo_root, &self.state.mission.id)
             .and_then(|slug| {
-                std::fs::read_to_string(Ticket::md_path(&self.paths.repo_root, &slug)).ok()
+                let path = Ticket::md_path(&self.paths.repo_root, &slug);
+                let file = crate::paths::open_read_nofollow(&path).ok()?;
+                crate::paths::read_regular_file_bounded(file, 2 * 1024 * 1024).ok()
             });
         let changed = self.knowledge_changed_files();
         knowledge::render_knowledge_for_planning(
@@ -8773,11 +8742,28 @@ impl MissionEngine {
             .count();
         let run_id = format!("orch-{}", orch_count + 1);
 
-        std::fs::create_dir_all(self.paths.runs_dir())?;
-        let transcript = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(self.paths.transcript_file(&run_id))?;
+        let transcript = {
+            use cap_fs_ext::OpenOptionsFollowExt as _;
+            use cap_primitives::fs::FollowSymlinks;
+            let mission_dir = self.paths.open_mission_dir_nofollow(true)?;
+            let runs_dir =
+                crate::paths::open_real_subdir(&mission_dir, "runs", &self.paths.runs_dir(), true)?;
+            let mut opts = cap_std::fs::OpenOptions::new();
+            opts.create(true)
+                .append(true)
+                .write(true)
+                .follow(FollowSymlinks::No);
+            let file = runs_dir
+                .open_with(format!("{run_id}.jsonl"), &opts)?
+                .into_std();
+            if !file.metadata()?.is_file() {
+                return Err(EngineError::InvalidState(format!(
+                    "refusing non-regular orchestrator transcript {}",
+                    self.paths.transcript_file(&run_id).display()
+                )));
+            }
+            file
+        };
 
         self.emit(EventKind::WorkerSpawned {
             backend: Some(BackendKind::Claude),
@@ -9729,14 +9715,35 @@ fn pty_finding(assertion: &Assertion, missing: bool) -> Finding {
 }
 
 /// A skipped session, setup failure or missing artifact in the current
-/// round must never inherit a verdict from a previous candidate. All
-/// assertions are due by the final milestone.
+/// round must never inherit a verdict from a previous candidate. Any
+/// milestone start, feature completion, fix creation, or unblock after the
+/// last `MilestoneValidating` invalidates earlier PTY verdicts.
 fn latest_pty_round(events: &[Event]) -> &[Event] {
-    let start = events
+    let is_work_after_validation = |e: &Event| {
+        matches!(
+            e.kind,
+            EventKind::MilestoneStarted { .. }
+                | EventKind::FeatureCompleted { .. }
+                | EventKind::FixFeatureCreated { .. }
+                | EventKind::MilestoneUnblocked { .. }
+        )
+    };
+    let Some(last_val_idx) = events
         .iter()
         .rposition(|e| matches!(e.kind, EventKind::MilestoneValidating { .. }))
-        .map_or(0, |index| index + 1);
-    &events[start..]
+    else {
+        return if events.iter().any(is_work_after_validation) {
+            &[]
+        } else {
+            events
+        };
+    };
+    let tail = &events[last_val_idx + 1..];
+    if tail.iter().any(is_work_after_validation) {
+        &[]
+    } else {
+        tail
+    }
 }
 
 fn unexecuted_pty_assertions<'a>(
@@ -9960,20 +9967,45 @@ pub(crate) fn canonical_root(root: PathBuf) -> PathBuf {
 
 /// Write `.kranz/.gitignore` (module docs: keep engine churn out of the §4.4
 /// dirty-tree discipline; plan.json stays committable). Never overwrites a
-/// user-edited file.
+/// user-edited file and never follows a dangling symlink at `.kranz/.gitignore`.
 fn write_kranz_gitignore(paths: &MissionPaths) -> Result<()> {
-    let dir = paths.kranz_dir();
-    std::fs::create_dir_all(&dir)?;
-    let file = dir.join(".gitignore");
-    if !file.exists() {
-        let mut text = "# kranz engine bookkeeping — never part of mission commits\n".to_string();
-        for rule in crate::paths::KRANZ_GITIGNORE_RULES {
-            text.push_str(rule);
-            text.push('\n');
+    use cap_fs_ext::OpenOptionsFollowExt as _;
+    use cap_primitives::fs::FollowSymlinks;
+    use std::io::Write as _;
+    let repo_root = if paths.repo_root.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        paths.repo_root.as_path()
+    };
+    let repo_dir = cap_std::fs::Dir::open_ambient_dir(repo_root, cap_std::ambient_authority())?;
+    let kranz_dir = crate::paths::open_real_subdir(&repo_dir, ".kranz", &paths.kranz_dir(), true)?;
+    let mut opts = cap_std::fs::OpenOptions::new();
+    opts.write(true).create_new(true).follow(FollowSymlinks::No);
+    match kranz_dir.open_with(".gitignore", &opts) {
+        Ok(mut file) => {
+            let mut text =
+                "# kranz engine bookkeeping — never part of mission commits\n".to_string();
+            for rule in crate::paths::KRANZ_GITIGNORE_RULES {
+                text.push_str(rule);
+                text.push('\n');
+            }
+            file.write_all(text.as_bytes())?;
+            Ok(())
         }
-        std::fs::write(&file, text)?;
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            if kranz_dir
+                .symlink_metadata(".gitignore")
+                .is_ok_and(|m| m.file_type().is_symlink())
+            {
+                return Err(EngineError::InvalidState(format!(
+                    "refusing symlinked {}",
+                    paths.kranz_dir().join(".gitignore").display()
+                )));
+            }
+            Ok(())
+        }
+        Err(e) => Err(e.into()),
     }
-    Ok(())
 }
 
 /// Pre-flight a `config.changed` patch: the merged result must deserialize

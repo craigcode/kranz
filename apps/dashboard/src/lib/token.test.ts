@@ -83,4 +83,39 @@ describe('awaitToken on 401 rejection', () => {
     await Promise.all([first, second]);
     expect(tokenGateSnapshot()).toEqual({ needed: false, rejected: false });
   });
+
+  it('does not wipe a freshly pasted token when a stale concurrent 401 arrives late', async () => {
+    setToken('T1');
+
+    // Request A and B both sent T1. A gets 401 first and triggers the prompt.
+    const reqA = awaitToken(undefined, 'T1');
+    expect(tokenGateSnapshot()).toEqual({ needed: true, rejected: true });
+    expect(resolveToken()).toBeNull();
+
+    // User pastes fresh token T2; Request A unblocks.
+    provideToken('T2');
+    await reqA;
+    expect(resolveToken()).toBe('T2');
+    expect(tokenGateSnapshot()).toEqual({ needed: false, rejected: false });
+
+    // Request B's stale 401 (which had sent T1) arrives after T2 is active.
+    // It must resolve immediately for retry without clearing T2 or reopening the prompt.
+    await awaitToken(undefined, 'T1');
+    expect(resolveToken()).toBe('T2');
+    expect(sessionStorage.getItem(STORAGE_KEY)).toBe('T2');
+    expect(tokenGateSnapshot()).toEqual({ needed: false, rejected: false });
+
+    // Same when a concurrent request originally sent no token at all.
+    await awaitToken(undefined, null);
+    expect(resolveToken()).toBe('T2');
+    expect(tokenGateSnapshot()).toEqual({ needed: false, rejected: false });
+
+    // A genuine 401 for T2 itself still clears T2 and reopens the prompt.
+    const reqC = awaitToken(undefined, 'T2');
+    expect(resolveToken()).toBeNull();
+    expect(tokenGateSnapshot()).toEqual({ needed: true, rejected: true });
+    provideToken('T3');
+    await reqC;
+    expect(resolveToken()).toBe('T3');
+  });
 });

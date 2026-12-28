@@ -59,13 +59,16 @@ def stop_children(peer):
     deadline = time.monotonic() + CLEANUP_SECONDS
     while time.monotonic() < deadline:
         peer_was_reaped = peer.returncode is not None
+        # Only signal peer's process group while peer itself is unreaped so its
+        # PID/pgid cannot have been recycled by a sibling concurrent terminal.
+        if not peer_was_reaped:
+            try:
+                os.killpg(peer.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
         if reap(peer):
             return
         before = set(children())
-        try:
-            os.killpg(peer.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            pass
         for pid in before:
             try:
                 fd = os.pidfd_open(pid)

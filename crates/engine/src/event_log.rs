@@ -621,66 +621,58 @@ impl EventLog {
         // symlinked component or runtime file is refused before any create or
         // open — an append through a symlink would write another repo's tree.
         let mission_dir = paths.open_mission_dir_nofollow(true)?;
-        crate::paths::create_real_subdir(&mission_dir, "runs", &paths.runs_dir())?;
+        let runs_dir =
+            crate::paths::open_real_subdir(&mission_dir, "runs", &paths.runs_dir(), true)?;
         crate::command_output::ensure_contract_output_dir(&paths.runs_dir())?;
+        crate::paths::create_real_subdir(
+            &runs_dir,
+            "pty-transcripts",
+            &paths.runs_dir().join("pty-transcripts"),
+        )?;
         crate::paths::create_real_subdir(&mission_dir, "control", &paths.control_dir())?;
         ensure_absent_or_regular_at(&mission_dir, "events.jsonl.lock", &paths.lock_file())?;
         ensure_absent_or_regular_at(&mission_dir, "events.jsonl", &paths.events_file())?;
 
+        // Compute our identity token ONCE per acquire so the lock file and
+        // `self.lock_token` stay identical even across a cache TTL boundary.
+        let lock_token = process_identity_token(std::process::id() as i32);
         let lock_path = paths.lock_file();
-        let (mut lock_file, file_prev_gen, replaced_existing) =
+        let (lock_generation, replaced_existing) =
             match open_create_new_at(&mission_dir, "events.jsonl.lock") {
-                Ok(f) => (f, 0u64, false),
+                Ok(mut f) => {
+                    let generation = match write_new_lock_record(
+                        &paths.repo_root,
+                        mission_id,
+                        &mut f,
+                        0,
+                        lock_token.as_deref(),
+                    ) {
+                        Ok(gen) => gen,
+                        Err(err) => {
+                            let _ = remove_lock_if_same_file(&mission_dir, "events.jsonl.lock", &f);
+                            return Err(err);
+                        }
+                    };
+                    (generation, false)
+                }
                 Err(e) if e.kind() == ErrorKind::AlreadyExists => {
-                    let (f, prev_gen) =
-                        steal_lock(&mission_dir, "events.jsonl.lock", &lock_path, force)?;
-                    (f, prev_gen, true)
+                    let generation = steal_lock(
+                        &mission_dir,
+                        "events.jsonl.lock",
+                        &lock_path,
+                        &paths.repo_root,
+                        mission_id,
+                        lock_token.as_deref(),
+                        force,
+                    )?;
+                    (generation, true)
                 }
                 Err(e) => return Err(e.into()),
             };
 
         // From here on we hold the lock; release it if the rest of the
         // acquisition fails so a failed open doesn't strand the mission.
-        let mut open = || -> Result<EventLog> {
-            // The lock file's own generation line restarts at 0 every time
-            // the file is recreated, so a deleted-and-recreated lock can
-            // look current to a holder whose fence only reads that file (see
-            // module docs). A counter persisted beside the high-water mark,
-            // outside the repo, survives across lock files and never lowers,
-            // so it is what actually guarantees generations never repeat.
-            let lock_generation =
-                match crate::paths::lock_generation_path(&paths.repo_root, mission_id) {
-                    Some(_) => {
-                        let persisted =
-                            crate::paths::read_lock_generation(&paths.repo_root, mission_id)
-                                .unwrap_or(0);
-                        std::cmp::max(persisted, file_prev_gen).saturating_add(1)
-                    }
-                    None => {
-                        // No global kranz dir resolves, so the counter cannot
-                        // persist across lock-file recreations; anchor on
-                        // current time instead so a restart-at-0 still lands
-                        // ahead of every generation this process has ever seen.
-                        let now_nanos = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| d.as_nanos() as u64)
-                            .unwrap_or(0);
-                        std::cmp::max(file_prev_gen.saturating_add(1), now_nanos)
-                    }
-                };
-            crate::paths::record_lock_generation(&paths.repo_root, mission_id, lock_generation)?;
-
-            // Line 1: pid. Line 2: acquire time (diagnostics only — reuse
-            // detection is the token's job). Line 3: our own identity token,
-            // where this platform can produce one; a probe that finds it
-            // missing degrades to plain pid liveness, never to Dead.
-            // Line 4: generation — increments on every steal so a stolen-from
-            // process fails closed on its next append.
-            lock_file.write_all(
-                current_lock_holder_record_with_generation(lock_generation).as_bytes(),
-            )?;
-            lock_file.flush()?;
-
+        let open = |lock_token| -> Result<EventLog> {
             let events_path = paths.events_file();
             // Chain state carried forward from whatever is already on disk.
             let mut prev_hash = String::new();
@@ -784,7 +776,7 @@ impl EventLog {
                 lock_path: lock_path.clone(),
                 lock_generation,
                 replaced_existing,
-                lock_token: process_identity_token(std::process::id() as i32),
+                lock_token,
                 unlock_on_drop: true,
                 mission_dir: mission_dir.try_clone()?,
                 file,
@@ -797,13 +789,20 @@ impl EventLog {
             })
         };
 
-        match open() {
+        match open(lock_token.clone()) {
             Ok(log) => Ok(log),
             Err(e) => {
-                // Release only a lock that is still ours: a forced steal may
-                // have replaced it while this acquisition was failing.
-                let holder = read_lock_info_at(&mission_dir, "events.jsonl.lock").pid;
-                if holder.is_none() || holder == Some(std::process::id() as i32) {
+                // Release only a lock whose (pid, generation, token) still
+                // match ours: a forced steal may have replaced it while this
+                // acquisition was failing. Never unlink on unreadable/empty
+                // lock info.
+                let info = read_lock_info_at(&mission_dir, "events.jsonl.lock");
+                if lock_info_matches(
+                    &info,
+                    std::process::id() as i32,
+                    lock_generation,
+                    &lock_token,
+                ) {
                     let _ = mission_dir.remove_file("events.jsonl.lock");
                 }
                 Err(e)
@@ -920,31 +919,40 @@ impl EventLog {
         Ok((event, audits))
     }
 
+    fn owns_lock(&self) -> bool {
+        let info = read_lock_info_at(&self.mission_dir, "events.jsonl.lock");
+        lock_info_matches(
+            &info,
+            std::process::id() as i32,
+            self.lock_generation,
+            &self.lock_token,
+        )
+    }
+
+    /// Fail closed if another process stole or tampered with the lock out from
+    /// under us — checks `pid`, `generation`, and strict `token` equality so
+    /// neither a missing token line nor a same-generation steal can slip past.
+    fn verify_lock_ownership(&self) -> Result<()> {
+        let info = read_lock_info_at(&self.mission_dir, "events.jsonl.lock");
+        if !lock_info_matches(
+            &info,
+            std::process::id() as i32,
+            self.lock_generation,
+            &self.lock_token,
+        ) {
+            return Err(EngineError::LockHeld(format!(
+                "event log lock for '{}' was stolen (generation {} → {:?}); refusing write",
+                self.mission_id, self.lock_generation, info.generation
+            )));
+        }
+        Ok(())
+    }
+
     /// Append one event after scanning/redacting string payloads. Returns the
     /// sanitized event plus secret findings (fingerprints only, never values).
     #[inline(never)]
     pub fn append_redacting(&mut self, kind: EventKind) -> Result<(Event, Vec<SecretFinding>)> {
-        // Fail closed if another process stole the lock out from under us —
-        // otherwise two engines dual-write one log (seq gaps / corruption).
-        // Fail closed on a MISSING lock file too, not just a mismatched one:
-        // a missing file reads as generation `None` here, which must never
-        // equal `Some(self.lock_generation)` even when that generation is 0.
-        // The generation alone is not the whole fence: a forced steal that
-        // lands inside another engine's acquire can compute the same
-        // generation. The holder's identity token tells the two apart, as
-        // it does on drop.
-        let info = read_lock_info_at(&self.mission_dir, "events.jsonl.lock");
-        let current_gen = info.generation;
-        let token_matches = match (&self.lock_token, &info.token) {
-            (Some(ours), Some(theirs)) => ours == theirs,
-            _ => true,
-        };
-        if current_gen != Some(self.lock_generation) || !token_matches {
-            return Err(EngineError::LockHeld(format!(
-                "event log lock for '{}' was stolen (generation {} → {:?}); refusing append",
-                self.mission_id, self.lock_generation, current_gen
-            )));
-        }
+        self.verify_lock_ownership()?;
 
         let mut event = Event {
             seq: self.next_seq,
@@ -1022,6 +1030,10 @@ impl EventLog {
     }
 
     fn drain_buffer(&mut self) -> Result<()> {
+        if self.buffer.is_empty() {
+            return Ok(());
+        }
+        self.verify_lock_ownership()?;
         drain_lines(&mut self.file, &mut self.buffer)?;
         Ok(())
     }
@@ -1051,13 +1063,29 @@ impl EventLog {
     /// re-folds to the bundle's derived files. bytes-shipped == bytes-parsed.
     pub fn read_events_and_log_bytes(path: &Path) -> Result<(Vec<Event>, Vec<u8>)> {
         use std::io::Read;
+        // Read rollback witnesses BEFORE opening `events.jsonl` (matching
+        // `read_events_checked`), so a concurrent live engine advancing the
+        // witnesses after our log snapshot cannot trigger a false rollback.
+        let witness = log_identity(path).map(|(root, mission)| {
+            let paths = MissionPaths::new(root, mission);
+            let (witness_seq, witness_name) = read_witnesses(&paths);
+            (paths, witness_seq, witness_name)
+        });
         // Same no-follow refusal as `parse_log`: never read through a
         // symlink, `O_NOFOLLOW` on unix so there is no check-then-open window.
         let mut bytes = Vec::new();
         crate::paths::open_read_nofollow(path)?.read_to_end(&mut bytes)?;
         let parsed = Self::parse_log_bytes(&bytes, path)?;
-        if let Some((root, mission)) = log_identity(path) {
-            check_no_rollback(&MissionPaths::new(root, mission), &parsed.events)?;
+        if let Some((paths, witness_seq, witness_name)) = witness {
+            let log_last_seq = parsed.events.last().map(|e| e.seq).unwrap_or(0);
+            rollback_result(
+                &paths,
+                log_last_seq,
+                witness_seq,
+                witness_name,
+                "read",
+                "serving it would report the rolled-back state as current.",
+            )?;
         }
         bytes.truncate(parsed.valid_len as usize);
         Ok((parsed.events, bytes))
@@ -1368,6 +1396,19 @@ impl Drop for EventLog {
         if !self.unlock_on_drop {
             return; // flushed and handed off to remove_mission_dir
         }
+        // Verify lock ownership BEFORE flushing buffered deltas: if another
+        // process stole the lock while we held buffered stream deltas, flushing
+        // on teardown would dual-write stale events after the stealer's log.
+        if !self.owns_lock() {
+            if !self.buffer.is_empty() {
+                tracing::warn!(
+                    mission_id = %self.mission_id,
+                    dropped = self.buffer.len(),
+                    "event log lock was stolen before drop; discarding buffered deltas without writing"
+                );
+            }
+            return;
+        }
         if let Err(e) = self.flush() {
             tracing::warn!(
                 error = %e,
@@ -1375,20 +1416,9 @@ impl Drop for EventLog {
                 "failed to flush event buffer on drop; buffered deltas retained for a future drain"
             );
         }
-        // Only remove the lock if we still own it. After a --force-lock steal
-        // the stolen-from process's teardown would otherwise delete the
-        // stealer's lock file; the stealer would then see generation 0 and
-        // fail closed on its next append (MutationLock in queue.rs uses the
-        // same still-ours check).
-        let info = read_lock_info_at(&self.mission_dir, "events.jsonl.lock");
-        let generation_matches = info.generation == Some(self.lock_generation);
-        let token_matches = match (&self.lock_token, &info.token) {
-            (Some(ours), Some(theirs)) => ours == theirs,
-            // Platforms/legacy files without a token: generation alone is
-            // the ownership fence.
-            _ => true,
-        };
-        if generation_matches && token_matches {
+        // Re-check ownership immediately before removing the lock file so a
+        // racing steal during flush cannot have its lock deleted.
+        if self.owns_lock() {
             if let Err(e) = self.mission_dir.remove_file("events.jsonl.lock") {
                 if e.kind() != ErrorKind::NotFound {
                     tracing::warn!(
@@ -1402,11 +1432,84 @@ impl Drop for EventLog {
     }
 }
 
+fn lock_info_matches(
+    info: &LockInfo,
+    expected_pid: i32,
+    expected_generation: u64,
+    expected_identity: &Option<String>,
+) -> bool {
+    info.pid == Some(expected_pid)
+        && info.generation == Some(expected_generation)
+        && info.token == *expected_identity
+}
+
+fn write_new_lock_record(
+    repo_root: &Path,
+    mission_id: &str,
+    lock_file: &mut File,
+    file_prev_gen: u64,
+    lock_token: Option<&str>,
+) -> Result<u64> {
+    // The lock file's own generation line restarts at 0 every time the file is
+    // recreated, so a deleted-and-recreated lock can look current to a holder
+    // whose fence only reads that file (see module docs). A counter persisted
+    // beside the high-water mark, outside the repo, survives across lock files
+    // and never lowers, so it is what actually guarantees generations never
+    // repeat.
+    let lock_generation = match crate::paths::lock_generation_path(repo_root, mission_id) {
+        Some(_) => {
+            let persisted = crate::paths::read_lock_generation(repo_root, mission_id).unwrap_or(0);
+            std::cmp::max(persisted, file_prev_gen).saturating_add(1)
+        }
+        None => {
+            // No global kranz dir resolves, so the counter cannot persist
+            // across lock-file recreations; anchor on current time instead so
+            // a restart-at-0 still lands ahead of every generation this
+            // process has ever seen.
+            let now_nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0);
+            std::cmp::max(file_prev_gen.saturating_add(1), now_nanos)
+        }
+    };
+    crate::paths::record_lock_generation(repo_root, mission_id, lock_generation)?;
+
+    // Line 1: pid. Line 2: acquire time (diagnostics only — reuse detection is
+    // the token's job). Line 3: our own identity token, where this platform
+    // can produce one; a probe that finds it missing degrades to plain pid
+    // liveness, never to Dead. Line 4: generation — increments on every steal
+    // so a stolen-from process fails closed on its next write.
+    lock_file.write_all(current_lock_holder_record_with(lock_generation, lock_token).as_bytes())?;
+    lock_file.flush()?;
+    Ok(lock_generation)
+}
+
+fn remove_lock_if_same_file(dir: &Dir, lock_name: &str, file: &File) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use cap_fs_ext::MetadataExt as _;
+        let held = file.metadata()?;
+        let current = dir.symlink_metadata(lock_name)?;
+        if current.dev() != std::os::unix::fs::MetadataExt::dev(&held)
+            || current.ino() != std::os::unix::fs::MetadataExt::ino(&held)
+        {
+            return Ok(());
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = file;
+    }
+    dir.remove_file(lock_name)
+}
+
 /// Contended-path acquire: decide whether the existing lock at `lock_path`
 /// may be stolen under `force` and, if so, atomically replace it with a fresh
-/// lock file owned by this process.
+/// lock file owned by this process and write its holder record while still
+/// holding the steal guard (preventing any 0-byte window visible to rivals).
 ///
-/// unix: the whole probe→remove→create sequence is serialized under an
+/// unix: the whole probe→remove→create→write sequence is serialized under an
 /// exclusive `flock` on a sibling guard file (`<lock>.steal`). Unserialized,
 /// two concurrent acquires can both judge the same stale holder Dead; the
 /// slower one's `remove_file` then deletes the FASTER one's freshly created
@@ -1427,8 +1530,11 @@ fn steal_lock(
     mission_dir: &Dir,
     lock_name: &str,
     lock_path: &Path,
+    repo_root: &Path,
+    mission_id: &str,
+    lock_token: Option<&str>,
     force: LockForce,
-) -> Result<(File, u64)> {
+) -> Result<u64> {
     #[cfg(unix)]
     let _guard = StealGuard::acquire(mission_dir, lock_name)?;
     #[cfg(windows)]
@@ -1438,7 +1544,15 @@ fn steal_lock(
         // The lock may have been RELEASED while we waited for the guard:
         // retry the clean create before probing anything.
         match open_create_new_at(mission_dir, lock_name) {
-            Ok(f) => return Ok((f, 0)),
+            Ok(mut f) => {
+                return match write_new_lock_record(repo_root, mission_id, &mut f, 0, lock_token) {
+                    Ok(gen) => Ok(gen),
+                    Err(err) => {
+                        let _ = remove_lock_if_same_file(mission_dir, lock_name, &f);
+                        Err(err)
+                    }
+                };
+            }
             Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e.into()),
         }
@@ -1464,7 +1578,17 @@ fn steal_lock(
             Err(e) => return Err(e.into()),
         }
         match open_create_new_at(mission_dir, lock_name) {
-            Ok(f) => return Ok((f, prev_gen)),
+            Ok(mut f) => {
+                return match write_new_lock_record(
+                    repo_root, mission_id, &mut f, prev_gen, lock_token,
+                ) {
+                    Ok(gen) => Ok(gen),
+                    Err(err) => {
+                        let _ = remove_lock_if_same_file(mission_dir, lock_name, &f);
+                        Err(err)
+                    }
+                };
+            }
             Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e.into()),
         }
@@ -1674,13 +1798,18 @@ pub fn current_lock_holder_record() -> String {
 }
 
 fn current_lock_holder_record_with_generation(generation: u64) -> String {
+    let token = process_identity_token(std::process::id() as i32);
+    current_lock_holder_record_with(generation, token.as_deref())
+}
+
+fn current_lock_holder_record_with(generation: u64, token: Option<&str>) -> String {
     let acquired_secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let mut contents = format!("{}\n{}\n", std::process::id(), acquired_secs);
-    if let Some(token) = process_identity_token(std::process::id() as i32) {
-        contents.push_str(&token);
+    if let Some(token) = token {
+        contents.push_str(token);
         contents.push('\n');
     } else {
         contents.push('\n');
@@ -2863,5 +2992,68 @@ mod tests {
             log.append(EventKind::MissionPaused {}).unwrap()
         };
         assert_eq!(appended.seq, 1);
+    }
+
+    #[test]
+    fn stolen_lock_refuses_buffered_flush_and_drop_does_not_corrupt_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = MissionPaths::new(dir.path(), "m-fence");
+        let mut first =
+            EventLog::acquire(&paths, "m-fence", Duration::from_secs(60), LockForce::No).unwrap();
+        assert!(
+            paths.runs_dir().join("pty-transcripts").is_dir(),
+            "acquire must pre-create runs/pty-transcripts for container/bwrap masking"
+        );
+        first.append(EventKind::MissionPaused {}).unwrap();
+        // Buffer a stream delta in memory without flushing it yet.
+        first
+            .append(EventKind::WorkerMessage {
+                run_id: "r-1".into(),
+                tag: "assistant".into(),
+                content: "stale buffered delta".into(),
+            })
+            .unwrap();
+
+        // Steal the lock and append a valid lifecycle event on the new writer.
+        let mut second = EventLog::acquire(
+            &paths,
+            "m-fence",
+            Duration::from_secs(60),
+            LockForce::EvenIfLive,
+        )
+        .unwrap();
+        second.append(EventKind::MissionResumed {}).unwrap();
+
+        // Displaced writer must fail closed on explicit flush().
+        assert!(matches!(first.flush(), Err(EngineError::LockHeld(_))));
+        // Dropping the displaced writer must neither flush stale deltas nor
+        // delete the stealer's lock.
+        drop(first);
+        assert!(paths.lock_file().is_file(), "stealer's lock must remain");
+        drop(second);
+
+        let events = read_events_checked(&paths).unwrap();
+        assert_eq!(events.len(), 2, "stale buffered delta must never land");
+        assert!(matches!(events[0].kind, EventKind::MissionPaused {}));
+        assert!(matches!(events[1].kind, EventKind::MissionResumed {}));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn missing_lock_token_fails_closed_on_append() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = MissionPaths::new(dir.path(), "m-tok");
+        let mut log = EventLog::acquire(&paths, "m-tok", Duration::ZERO, LockForce::No).unwrap();
+        let gen = log.lock_generation();
+        // Overwrite lock with matching pid and generation, but blank token line.
+        std::fs::write(
+            paths.lock_file(),
+            format!("{}\n0\n\n{gen}\n", std::process::id()),
+        )
+        .unwrap();
+        assert!(matches!(
+            log.append(EventKind::MissionPaused {}),
+            Err(EngineError::LockHeld(_))
+        ));
     }
 }

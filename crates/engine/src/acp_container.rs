@@ -934,7 +934,9 @@ pub async fn recover_dead_owner_ledgers(
             report.unconfirmed.push(name_str.to_owned());
             continue;
         };
-        if !dir_meta.file_type().is_dir() {
+        if !dir_meta.file_type().is_dir()
+            || !crate::sandbox_container::mount_proof::owned_private(&dir_meta)
+        {
             report.unconfirmed.push(name_str.to_owned());
             continue;
         }
@@ -951,7 +953,10 @@ pub async fn recover_dead_owner_ledgers(
             report.unconfirmed.push(name_str.to_owned());
             continue;
         };
-        if !file_meta.is_file() || file_meta.len() > 64 * 1024 {
+        if !file_meta.is_file()
+            || file_meta.len() > 64 * 1024
+            || !crate::sandbox_container::mount_proof::owned_private(&file_meta)
+        {
             report.unconfirmed.push(name_str.to_owned());
             continue;
         }
@@ -993,9 +998,13 @@ pub async fn recover_dead_owner_ledgers(
             report.unconfirmed.push(name_str.to_owned());
             continue;
         };
-        if crate::event_log::process_identity_token(owner_pid as i32).as_deref()
-            == Some(owner_identity)
-        {
+        // Match mount_proof's CTR-3 discipline: fail closed when identity
+        // lookup cannot prove the owner is gone (an uncertain probe never
+        // reports Dead).
+        if !crate::sandbox_container::mount_proof::owner_pid_is_provably_dead(
+            owner_pid,
+            Some(owner_identity),
+        ) {
             report.skipped_live += 1;
             continue;
         }
@@ -1008,7 +1017,10 @@ pub async fn recover_dead_owner_ledgers(
         }
         let ledger_client = match record.get("endpoint") {
             None | Some(serde_json::Value::Null) => client.clone(),
-            Some(serde_json::Value::String(ep)) if !ep.trim().is_empty() => {
+            Some(serde_json::Value::String(ep))
+                if !ep.trim().is_empty()
+                    && crate::sandbox_container::mount_proof::owned_local_socket(ep) =>
+            {
                 let mut pinned = client.clone();
                 if pinned.pin_local_endpoint(ep).is_err() {
                     report.unconfirmed.push(owner.to_owned());
@@ -1033,7 +1045,8 @@ pub async fn recover_dead_owner_ledgers(
         if remove(&ledger_client, owner, true, creation_finished)
             .await
             .is_ok()
-            && crate::sandbox_container::remove_owned_tree_nofollow(&ledger_dir).is_ok()
+            && crate::sandbox_container::remove_own_directory_nofollow(&ledger_dir, &[], false)
+                .is_ok()
         {
             report.removed.push(owner.to_owned());
         } else {

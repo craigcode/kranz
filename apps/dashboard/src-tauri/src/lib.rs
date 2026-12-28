@@ -94,6 +94,52 @@ async fn embedded_serve(
     .await
 }
 
+/// Return true only for the bundled desktop app origins (and the Vite dev
+/// server origin in debug builds). Any external navigation in the main
+/// webview is refused so untrusted pages cannot load inside the shell.
+fn is_allowed_navigation_url(url: &tauri::Url, allow_dev_origins: bool) -> bool {
+    if !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    match (url.scheme(), url.host_str(), url.port_or_known_default()) {
+        ("tauri", Some("localhost"), None) => true,
+        ("http", Some("tauri.localhost"), Some(80)) => true,
+        ("https", Some("tauri.localhost"), Some(443)) => true,
+        ("http", Some("localhost" | "127.0.0.1"), Some(5173)) => allow_dev_origins,
+        _ => false,
+    }
+}
+
+/// Build the pre-load initialization script that exposes the embedded server
+/// URL and per-launch mutation token ONLY to the bundled app origins (and the
+/// local Vite dev origin in debug builds).
+fn build_init_script(url: &str, token: &str, allow_dev_origins: bool) -> String {
+    let mut allowed_origins = vec![
+        "tauri://localhost",
+        "http://tauri.localhost",
+        "https://tauri.localhost",
+    ];
+    if allow_dev_origins {
+        allowed_origins.push("http://localhost:5173");
+        allowed_origins.push("http://127.0.0.1:5173");
+    }
+    let origin_check = allowed_origins
+        .iter()
+        .map(|origin| {
+            format!(
+                "o === {}",
+                serde_json::to_string(origin).expect("a string always serializes")
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" || ");
+    format!(
+        "(function(){{var o=window.location.origin;if({origin_check}){{window.__KRANZ_SERVER__={};window.__KRANZ_TOKEN__={};}}}})();",
+        serde_json::to_string(url).expect("a string always serializes"),
+        serde_json::to_string(token).expect("a string always serializes"),
+    )
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -142,15 +188,12 @@ pub fn run() {
             // The port is only known at runtime, so the main window is built
             // here (not in tauri.conf.json) to attach an initialization
             // script that runs before any frontend code.
-            let init_script = format!(
-                "window.__KRANZ_SERVER__ = {}; window.__KRANZ_TOKEN__ = {};",
-                serde_json::to_string(&url).expect("a string always serializes"),
-                serde_json::to_string(&token).expect("a string always serializes")
-            );
+            let init_script = build_init_script(&url, &token, cfg!(debug_assertions));
             WebviewWindowBuilder::new(app, "main", WebviewUrl::default())
                 .title("Kranz Mission Control")
                 .inner_size(1280.0, 800.0)
                 .min_inner_size(1000.0, 640.0)
+                .on_navigation(|url| is_allowed_navigation_url(url, cfg!(debug_assertions)))
                 .initialization_script(&init_script)
                 .build()?;
 
@@ -158,4 +201,89 @@ pub fn run() {
         })
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(raw: &str) -> tauri::Url {
+        tauri::Url::parse(raw).expect("valid test url")
+    }
+
+    #[test]
+    fn navigation_allows_only_bundled_origins_in_release() {
+        for allowed in [
+            "tauri://localhost",
+            "tauri://localhost/index.html#/m/1",
+            "http://tauri.localhost",
+            "http://tauri.localhost/assets/app.js",
+            "https://tauri.localhost",
+            "https://tauri.localhost:443/",
+        ] {
+            assert!(
+                is_allowed_navigation_url(&parse(allowed), false),
+                "expected bundled origin {allowed} to be allowed"
+            );
+        }
+
+        for rejected in [
+            "http://localhost:5173/",
+            "http://127.0.0.1:5173/",
+            "https://example.com/",
+            "http://tauri.localhost.evil.com/",
+            "https://tauri.localhost:8443/",
+            "tauri://localhost:1234/",
+            "http://user@tauri.localhost/",
+            "file:///etc/passwd",
+            "data:text/html,<h1>hi</h1>",
+            "javascript:alert(1)",
+        ] {
+            assert!(
+                !is_allowed_navigation_url(&parse(rejected), false),
+                "expected {rejected} to be rejected in release mode"
+            );
+        }
+    }
+
+    #[test]
+    fn navigation_allows_vite_dev_origins_only_in_debug() {
+        assert!(is_allowed_navigation_url(
+            &parse("http://localhost:5173/index.html"),
+            true
+        ));
+        assert!(is_allowed_navigation_url(
+            &parse("http://127.0.0.1:5173/"),
+            true
+        ));
+        assert!(!is_allowed_navigation_url(
+            &parse("http://localhost:5174/"),
+            true
+        ));
+        assert!(!is_allowed_navigation_url(
+            &parse("https://localhost:5173/"),
+            true
+        ));
+        assert!(!is_allowed_navigation_url(
+            &parse("https://example.com/"),
+            true
+        ));
+    }
+
+    #[test]
+    fn init_script_guards_token_injection_by_origin() {
+        let release = build_init_script("http://127.0.0.1:4560", "tok-123", false);
+        assert!(release.contains("window.location.origin"));
+        assert!(release.contains("\"tauri://localhost\""));
+        assert!(release.contains("\"http://tauri.localhost\""));
+        assert!(release.contains("\"https://tauri.localhost\""));
+        assert!(!release.contains("localhost:5173"));
+        assert!(!release.contains("127.0.0.1:5173"));
+        assert!(release.contains("window.__KRANZ_SERVER__=\"http://127.0.0.1:4560\""));
+        assert!(release.contains("window.__KRANZ_TOKEN__=\"tok-123\""));
+
+        let debug = build_init_script("http://127.0.0.1:4560", "tok-123", true);
+        assert!(debug.contains("\"http://localhost:5173\""));
+        assert!(debug.contains("\"http://127.0.0.1:5173\""));
+    }
 }

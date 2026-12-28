@@ -115,9 +115,15 @@ pub(crate) async fn ws_handler(
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
-    let origin = headers
-        .get(header::ORIGIN)
-        .and_then(|value| value.to_str().ok());
+    let mut origins = headers.get_all(header::ORIGIN).iter();
+    let origin = match (origins.next(), origins.next()) {
+        (None, _) => None,
+        (Some(_), Some(_)) => return StatusCode::FORBIDDEN.into_response(),
+        (Some(value), None) => match value.to_str() {
+            Ok(s) => Some(s),
+            Err(_) => return StatusCode::FORBIDDEN.into_response(),
+        },
+    };
     if !crate::ws_origin_allowed(
         origin,
         server.bind_addr,

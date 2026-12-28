@@ -218,15 +218,12 @@ pub async fn drive_reserved_draft(
                     seed_reply,
                 )?),
                 _ => {
-                    Ticket::write_state(
+                    Ticket::park_draft_plan_as_prose(
                         repo,
                         slug,
-                        TicketState::NeedsContext,
-                        Some(
-                            "The orchestrator produced a plan but emitted it as prose instead \
-                             of through the plan channel — re-run `kranz draft` for this ticket."
-                                .to_string(),
-                        ),
+                        &mission_id,
+                        "The orchestrator produced a plan but emitted it as prose instead \
+                         of through the plan channel — re-run `kranz draft` for this ticket.",
                     )?;
                     Ok(DraftDrive {
                         outcome: DraftOutcome::PlanAsProse { mission_id },
@@ -240,7 +237,7 @@ pub async fn drive_reserved_draft(
 
     match draft_decision(&request, then_enqueue) {
         DraftDecision::NeedsContext { questions } => {
-            Ticket::append_needs_context(repo, slug, &questions)?;
+            Ticket::park_draft_needs_context(repo, slug, &mission_id, &questions)?;
             Ok(DraftDrive {
                 outcome: DraftOutcome::NeedsContext {
                     mission_id,
@@ -251,7 +248,7 @@ pub async fn drive_reserved_draft(
             })
         }
         DraftDecision::WrongPlan { reason } => {
-            Ticket::append_wrong_plan(repo, slug, &reason)?;
+            Ticket::park_draft_wrong_plan(repo, slug, &mission_id, &reason)?;
             Ok(DraftDrive {
                 outcome: DraftOutcome::WrongPlan { mission_id, reason },
                 seed_reply,

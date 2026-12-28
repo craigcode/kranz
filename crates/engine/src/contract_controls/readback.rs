@@ -828,6 +828,7 @@ pub fn evaluate(
             .find(|r| r.name == format!("negative-control:{}", assertion.id))
             .and_then(|r| {
                 let rel = r.outcome.artefact.reference.strip_prefix("file:")?;
+                crate::gate_evaluation::protocol::WirePath::try_from(rel.to_string()).ok()?;
                 // The reference comes from a gate report. Read it through the
                 // no-follow opener with the evidence size cap, never a plain
                 // read that follows links and has no bound.

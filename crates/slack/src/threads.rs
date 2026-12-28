@@ -209,52 +209,11 @@ impl AffinityMap {
     }
 }
 
-/// Atomic write via a sibling temp file + rename (mirrors the engine's helpers
-/// so behaviour matches on Windows, where rename-over-existing fails).
+/// Atomic write via an owner-only temp file (`O_CREAT|O_EXCL|O_NOFOLLOW`,
+/// synced) + rename. A path under a repository's `.kranz/` has its directory
+/// components pinned no-follow; the operator-home affinity file does not.
 pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
-    let dir = path.parent().unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(dir)?;
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("slack-threads.json");
-    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let tmp = dir.join(format!(
-        ".{file_name}.{}.{nanos:x}.{seq}.tmp",
-        std::process::id(),
-    ));
-    {
-        use std::io::Write as _;
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            opts.mode(0o600);
-        }
-        let mut file = opts.open(&tmp)?;
-        if let Err(e) = file.write_all(bytes).and_then(|()| file.sync_data()) {
-            drop(file);
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e.into());
-        }
-    }
-    match std::fs::rename(&tmp, path) {
-        Ok(()) => Ok(()),
-        Err(_) if cfg!(windows) => {
-            let _ = std::fs::remove_file(path);
-            std::fs::rename(&tmp, path).map_err(Into::into)
-        }
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
-            Err(e.into())
-        }
-    }
+    kranz_engine::paths::write_kranz_runtime_file(path, bytes).map_err(Into::into)
 }
 
 #[cfg(test)]

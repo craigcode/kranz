@@ -2,13 +2,17 @@
 title: The two readiness axes — AMM projection and contract/consent health
 owner: agent
 freshness: check-on-touch
-last_verified: 2026-12-26
+last_verified: 2026-12-28
 verified_against:
   - crates/cli/src/ready.rs
   - crates/cli/src/amm.rs
   - crates/engine/src/contract_health.rs
   - .kranz/tickets/amm-readiness-projection.md
 ---
+
+Rechecked 2026-12-28 (UTC) for 0.7.1. The 0.7.1 readiness check includes the serve address among runtime files. The scoring and readiness axes are unchanged.
+
+Rechecked 2026-12-27 (UTC) against `crates/cli/src/ready.rs` (added `.kranz/serve.addr` to the runtime gitignore hygiene sentinel list). The two readiness axes and scoring model in this note are unchanged.
 
 Rechecked 2026-12-26 (UTC) against the security audit fixes in this release: macOS gates lose Keychain, Mach registration, IOKit and default pseudo-terminal access (`gatePty` or a `pty-script` contract grants it), every profile denies the clipboard, `runs/pty-transcripts` is session-denied, planning prompts fence repository knowledge and lessons, `workspace.provider` is operator-only, the Slack bridge no longer falls back to a sole healthy repository, and event log appends check the lock holder's token. The statements in this note still hold.
 

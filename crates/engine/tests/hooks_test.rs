@@ -289,6 +289,9 @@ fn ghook_label_in_a_quote_or_code_fence_is_not_a_trigger() {
     for body in [
         "> kranz:fix-and-queue\n\nI would not do that.",
         "  > please kranz:fix this\nno",
+        "> earlier request\nkranz:fix-and-queue",
+        "an example `starts here\nkranz:fix-and-queue\nends here`",
+        "an example ``includes a `\nkranz:fix-and-queue\nends here``",
         "the label is:\n```\nkranz:fix-and-queue\n```\n",
     ] {
         let payload = issue_comment_payload(body, true);

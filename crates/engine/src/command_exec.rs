@@ -2285,14 +2285,29 @@ async fn run_command_bounded_core(
             read_stream_tail(stderr, long_max_bytes)
         );
         #[cfg(any(target_os = "macos", target_os = "linux"))]
-        if let Some(pid) = leader_pid {
-            control_leader_exited(pid)
+        let waited_status: Option<std::process::ExitStatus> = {
+            if let Some(pid) = leader_pid {
+                control_leader_exited(pid)
+                    .await
+                    .map_err(|e| format!("failed waiting for shell: {e}"))?;
+            }
+            None
+        };
+        // On platforms without an unreaped waitid probe (Windows), await the
+        // child INSIDE the timeout so a process that closes stdout/stderr early
+        // cannot bypass `timeout` and hang the command indefinitely.
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        let waited_status: Option<std::process::ExitStatus> = Some(
+            child
+                .0
+                .wait()
                 .await
-                .map_err(|e| format!("failed waiting for shell: {e}"))?;
-        }
+                .map_err(|e| format!("failed waiting for shell: {e}"))?,
+        );
         Ok::<_, String>((
             stdout.map_err(|e| format!("failed reading shell stdout: {e}"))?,
             stderr.map_err(|e| format!("failed reading shell stderr: {e}"))?,
+            waited_status,
         ))
     };
     match tokio::time::timeout(timeout, execution).await {
@@ -2327,12 +2342,22 @@ async fn run_command_bounded_core(
         Ok(Ok((
             (stdout, stdout_long_tail, out_capture),
             (stderr, stderr_long_tail, err_capture),
+            waited_status,
         ))) => {
             #[cfg(unix)]
             crate::backend_claude::kill_unreaped_group(&child.0);
-            let status = match child.0.wait().await {
-                Ok(status) => status,
-                Err(e) => return BoundedOutcome::Failed(format!("failed waiting for shell: {e}")),
+            #[cfg(windows)]
+            if let Some(job) = &job {
+                job.kill();
+            }
+            let status = match waited_status {
+                Some(status) => status,
+                None => match child.0.wait().await {
+                    Ok(status) => status,
+                    Err(e) => {
+                        return BoundedOutcome::Failed(format!("failed waiting for shell: {e}"));
+                    }
+                },
             };
             let mut combined = stdout.clone();
             if !stderr.trim().is_empty() {

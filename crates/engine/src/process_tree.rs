@@ -128,8 +128,10 @@ pub(crate) fn kill_tree(leader: i32) -> bool {
     debug_assert!(leader > 0, "kill_tree needs a positive leader pid");
     // Stop the leader first: a leader left running can fork between a
     // discovery pass and the kill, and a child that has already left the
-    // group would then be missed by both.
+    // group would then be missed by both. Wait briefly for the asynchronous
+    // SIGSTOP (or exit) to take effect on the unreaped child before snapshot.
     signal(leader, libc::SIGSTOP);
+    wait_briefly_for_stop_or_exit(leader);
     let mut found: Vec<i32> = Vec::new();
     for _ in 0..MAX_PASSES {
         let fresh: Vec<i32> = descendants(leader)
@@ -145,6 +147,9 @@ pub(crate) fn kill_tree(leader: i32) -> bool {
             signal(*pid, libc::SIGSTOP);
         }
         found.extend(fresh);
+        // Yield briefly so asynchronous SIGSTOP signals reach newly discovered
+        // descendants before the confirmation pass runs.
+        std::thread::sleep(std::time::Duration::from_millis(2));
     }
     // Descendants die before the leader does: the leader's death can
     // orphan a stopped group, which the kernel then continues, and a
@@ -160,6 +165,37 @@ pub(crate) fn kill_tree(leader: i32) -> bool {
         signal(leader, libc::SIGCONT);
     }
     delivered
+}
+
+#[cfg(unix)]
+fn wait_briefly_for_stop_or_exit(leader: i32) {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(20);
+        while std::time::Instant::now() < deadline {
+            // SAFETY: zeroed siginfo_t is valid for waitid; WNOWAIT never reaps.
+            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            let rc = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    leader as libc::id_t,
+                    &mut info,
+                    libc::WSTOPPED | libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                )
+            };
+            if rc < 0 {
+                // ECHILD (not our direct child or already reaped) or EINVAL: stop polling.
+                break;
+            }
+            // SAFETY: si_pid is valid when waitid returns 0 (0 means no state change yet).
+            if unsafe { info.si_pid() } != 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let _ = leader;
 }
 
 #[cfg(unix)]

@@ -121,6 +121,16 @@ pub(crate) fn read_existing_regular(dir: &Dir, name: &str) -> Result<Option<Stri
 }
 
 pub(crate) fn atomic_replace(dir: &Dir, name: &str, bytes: &[u8]) -> Result<()> {
+    atomic_replace_with(dir, name, bytes, false)
+}
+
+/// [`atomic_replace`] for runtime state that is not repository content: the
+/// file is created owner-only and its bytes reach the disk before the rename.
+pub(crate) fn atomic_replace_private(dir: &Dir, name: &str, bytes: &[u8]) -> Result<()> {
+    atomic_replace_with(dir, name, bytes, true)
+}
+
+fn atomic_replace_with(dir: &Dir, name: &str, bytes: &[u8], private: bool) -> Result<()> {
     let tmp = format!(
         ".{name}.{}.{}.tmp",
         std::process::id(),
@@ -132,8 +142,16 @@ pub(crate) fn atomic_replace(dir: &Dir, name: &str, bytes: &[u8]) -> Result<()> 
             .write(true)
             .create_new(true)
             .follow(FollowSymlinks::No);
+        #[cfg(unix)]
+        if private {
+            use cap_std::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
         let mut file = dir.open_with(&tmp, &options)?;
         file.write_all(bytes)?;
+        if private {
+            file.sync_data()?;
+        }
         drop(file);
         match dir.rename(&tmp, dir, name) {
             Ok(()) => Ok(()),

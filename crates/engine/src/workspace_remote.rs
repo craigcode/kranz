@@ -729,11 +729,13 @@ impl CoderHttpClient {
         let status = response.status();
         if !status.is_success() {
             let body = Self::body(response, op).await.unwrap_or_default();
-            let body = String::from_utf8_lossy(&body);
-            let tail = crate::command_exec::last_chars_local(&body, 500);
+            // Scrub the full bounded body BEFORE slicing the 500-char tail so
+            // a token straddling the slice boundary cannot leak its half.
+            let scrubbed = crate::scrub::scrub(&String::from_utf8_lossy(&body));
+            let tail = crate::command_exec::last_chars_local(&scrubbed, 500);
             return Err(EngineError::InvalidState(format!(
                 "coder substrate {op}: HTTP {status}: {}",
-                crate::scrub::scrub(tail.trim())
+                tail.trim()
             )));
         }
         Ok(response)

@@ -629,6 +629,8 @@ where
     W: futures_util::Sink<Message> + Unpin,
     E: std::fmt::Display,
 {
+    const MAX_CONCURRENT_SLOW_ACTIONS: usize = 8;
+    let slow_permits = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_SLOW_ACTIONS));
     loop {
         tokio::select! {
             _ = stop.notified() => {
@@ -705,22 +707,37 @@ where
                             }
                         };
                         // Slow (claude-spawning or engine-touching) actions run
-                        // on a spawned task so the read loop keeps answering
-                        // pings; fast local actions run inline.
+                        // on a bounded spawned task pool so the read loop keeps
+                        // answering pings without permitting unbounded concurrency.
                         if is_slow_action(&target.routed.action) {
-                            let client = client.clone();
-                            tokio::spawn(async move {
-                                dispatch_action(
-                                    &target.cfg,
-                                    &client,
-                                    &target.repo_root,
-                                    &target.threads,
-                                    target.host.as_ref(),
-                                    target.modal_scope.as_ref(),
-                                    &target.routed.action,
-                                )
-                                .await;
-                            });
+                            match slow_permits.clone().try_acquire_owned() {
+                                Ok(permit) => {
+                                    let client = client.clone();
+                                    tokio::spawn(async move {
+                                        let _permit = permit;
+                                        dispatch_action(
+                                            &target.cfg,
+                                            &client,
+                                            &target.repo_root,
+                                            &target.threads,
+                                            target.host.as_ref(),
+                                            target.modal_scope.as_ref(),
+                                            &target.routed.action,
+                                        )
+                                        .await;
+                                    });
+                                }
+                                Err(_) => {
+                                    tracing::warn!("slack slow action concurrency cap reached");
+                                    reply_routing_error(
+                                        cfg,
+                                        client,
+                                        &envelope,
+                                        "Too many Slack commands are currently in flight — try again shortly.",
+                                    )
+                                    .await;
+                                }
+                            }
                         } else {
                             dispatch_action(
                                 &target.cfg,
@@ -1089,8 +1106,9 @@ pub fn ask_answer_blocks(question: &str, outcome: &AskOutcome) -> Vec<Value> {
 pub(crate) fn no_host_blocks(mission_id: &str) -> Vec<Value> {
     error_blocks(&format!(
         "This bridge has no hosted planning engine (it was started without \
-         `kranz serve`). Use `kranz plan --mission {mission_id}` in a terminal, \
-         or the web UI via `kranz serve --open`."
+         `kranz serve`). Use `kranz plan --mission {}` in a terminal, \
+         or the web UI via `kranz serve --open`.",
+        esc(mission_id)
     ))
 }
 
@@ -1513,7 +1531,11 @@ fn open_ticket_target(dashboard_url: Option<&str>, slug: &str) -> crate::format:
 
 fn dashboard_backlog_deep_link(dashboard_url: &str, slug: &str) -> String {
     let base = dashboard_url.trim_end_matches('/');
-    format!("{base}/#/backlog/{slug}")
+    if base.contains("#/r/") {
+        format!("{base}/backlog/{slug}")
+    } else {
+        format!("{base}/#/backlog/{slug}")
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -2172,10 +2194,10 @@ pub(crate) async fn change_config(
     match config_change(repo_root, mission_id, role, backend, model, effort) {
         Ok(applied_to) => {
             let backend_note = backend
-                .map(|backend| format!(" backend `{backend}`,"))
+                .map(|backend| format!(" backend `{}`,", esc(backend)))
                 .unwrap_or_default();
             let effort_note = effort
-                .map(|effort| format!(", effort `{effort}`"))
+                .map(|effort| format!(", effort `{}`", esc(effort)))
                 .unwrap_or_default();
             user_reply(
                 cfg,
@@ -2184,7 +2206,10 @@ pub(crate) async fn change_config(
                 channel,
                 user_id,
                 &error_blocks(&format!(
-                    ":gear: Set `{role}`{backend_note} model `{model}`{effort_note} on `{applied_to}`."
+                    ":gear: Set `{}`{backend_note} model `{}`{effort_note} on `{}`.",
+                    esc(role),
+                    esc(model),
+                    esc(&applied_to),
                 )),
             )
             .await;
@@ -2231,7 +2256,8 @@ pub(crate) async fn steer(
                 client,
                 response_url,
                 &error_blocks(&format!(
-                    ":pause_button: {verb} `{applied_to}` (takes effect between worker runs)."
+                    ":pause_button: {verb} `{}` (takes effect between worker runs).",
+                    esc(&applied_to),
                 )),
             )
             .await
@@ -2372,7 +2398,7 @@ pub(crate) async fn permission_control(
 }
 
 /// The Slack user a one-call answer is attributed to: authorized and named.
-fn permission_actor<'a>(cfg: &SlackConfig, user_id: Option<&'a str>) -> Option<&'a str> {
+pub(crate) fn permission_actor<'a>(cfg: &SlackConfig, user_id: Option<&'a str>) -> Option<&'a str> {
     let user_id = user_id.map(str::trim).filter(|u| !u.is_empty())?;
     cfg.is_authorized(Some(user_id)).then_some(user_id)
 }

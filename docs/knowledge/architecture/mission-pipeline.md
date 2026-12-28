@@ -2,7 +2,7 @@
 title: Mission pipeline & event-sourced core
 owner: agent
 freshness: check-on-touch
-last_verified: 2026-12-26
+last_verified: 2026-12-28
 verified_against:
   - crates/engine/src/git_ops.rs
   - crates/engine/src/contract_standard_gates.rs
@@ -56,6 +56,10 @@ verified_against:
   - crates/engine/src/build_output.rs
   - crates/engine/src/config.rs
 ---
+
+Rechecked 2026-12-28 (UTC) for 0.7.1. The queue checks the filename and mission ID against a bounded record under a retained directory. Signal appends check the size of the sealed record before writing. The pipeline stages are unchanged.
+
+Rechecked 2026-12-27 (UTC) against the Beta 7 security audit remediation: `git_ops` enforces single-URL remote pinning and blocks `http.sslVerify`/`cookieFile`/`saveCookies`/`schannelCheckRevoke`, `EventLog` strictly fences buffered flushes and `Drop` on `(pid, generation, token)` and pre-creates `runs/pty-transcripts`, `SignalLedger` unconditionally sets the seal floor and enforces monotonic MACs, `standards_coverage` resets evidence across re-approvals and scopes waivers before later gate failures, `paths::open_read_nofollow`/`open_parent_nofollow` fail closed on unsafe `.kranz/` paths, `orchestrator` removes symlink-following `create_dir_all` ahead of `write_mission_record`, and all REST mutation POST routes use `parse_json_object`. The statements in this note still hold.
 
 Rechecked 2026-12-26 (UTC) against the security audit fixes in this release: macOS gates lose Keychain, Mach registration, IOKit and default pseudo-terminal access (`gatePty` or a `pty-script` contract grants it), every profile denies the clipboard, `runs/pty-transcripts` is session-denied, planning prompts fence repository knowledge and lessons, `workspace.provider` is operator-only, the Slack bridge no longer falls back to a sole healthy repository, and event log appends check the lock holder's token. The statements in this note still hold.
 

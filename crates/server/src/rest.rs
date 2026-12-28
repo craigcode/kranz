@@ -365,6 +365,15 @@ pub(crate) struct StandardsWaiverBody {
     expires_at: String,
 }
 
+fn parse_bounded_json<T: serde::de::DeserializeOwned>(
+    body: &[u8],
+    label: &str,
+) -> Result<T, ApiError> {
+    let obj = crate::request_json::parse_json_object(body)?;
+    serde_json::from_value(Value::Object(obj))
+        .map_err(|e| ApiError::unprocessable(format!("invalid {label} body: {e}")))
+}
+
 /// Authenticated REST twin of `kranz standards waive`. It intentionally
 /// refuses while the mission engine holds the append lock; the UI keeps the
 /// evidence visible and tells the operator to pause/stop before retrying.
@@ -372,38 +381,44 @@ pub(crate) async fn post_standards_waiver(
     Extension(writes): Extension<crate::read_work::WriteWork>,
     State(server): State<Arc<ServerState>>,
     UrlPath(id): UrlPath<String>,
-    Json(body): Json<StandardsWaiverBody>,
+    body: Bytes,
 ) -> Result<Json<Value>, ApiError> {
-    let expires_at = Timestamp::parse_from_rfc3339(&body.expires_at)
-        .map_err(|error| ApiError::bad_request(format!("expiresAt must be RFC 3339: {error}")))?;
-    let request = kranz_engine::standards_waiver::WaiverRequest {
-        rule_id: body.rule_id,
-        revision: body.revision,
-        finding_subject: body.finding_subject,
-        reason: body.reason,
-        expires_at,
-    };
-    let candidate_id = body.candidate_id.ok_or_else(|| {
-        ApiError::conflict("refresh and review the current waiver candidate before approval")
-    })?;
-    if request.reason.trim().is_empty() || request.expires_at <= Timestamp::now() {
-        return Err(ApiError::unprocessable(
-            "a waiver requires a reason and a future expiry",
-        ));
-    }
-    let outcome = writes.run(move || {
-        mission_paths(&server, &id)?;
-        kranz_engine::standards_waiver::approve_reviewed_standards_waiver(
-            &server.repo_root, &id, &request, &candidate_id,
-        )
-        .map_err(|error| match error {
-            kranz_engine::error::EngineError::LockHeld(_) => ApiError::conflict(format!(
-                "waiver refused: mission '{id}' is still running; pause or stop it before approving this exception"
-            )),
-            kranz_engine::error::EngineError::InvalidState(detail) => ApiError::conflict(detail),
-            other => ApiError::unprocessable(format!("waiver refused: {other}")),
+    let outcome = writes
+        .run(move || {
+            let body: StandardsWaiverBody = parse_bounded_json(&body, "standards waiver")?;
+            let expires_at = Timestamp::parse_from_rfc3339(&body.expires_at).map_err(|error| {
+                ApiError::bad_request(format!("expiresAt must be RFC 3339: {error}"))
+            })?;
+            let request = kranz_engine::standards_waiver::WaiverRequest {
+                rule_id: body.rule_id,
+                revision: body.revision,
+                finding_subject: body.finding_subject,
+                reason: body.reason,
+                expires_at,
+            };
+            let candidate_id = body.candidate_id.ok_or_else(|| {
+                ApiError::conflict(
+                    "refresh and review the current waiver candidate before approval",
+                )
+            })?;
+            if request.reason.trim().is_empty() || request.expires_at <= Timestamp::now() {
+                return Err(ApiError::unprocessable(
+                    "a waiver requires a reason and a future expiry",
+                ));
+            }
+            mission_paths(&server, &id)?;
+            kranz_engine::standards_waiver::approve_reviewed_standards_waiver(
+                &server.repo_root, &id, &request, &candidate_id,
+            )
+            .map_err(|error| match error {
+                kranz_engine::error::EngineError::LockHeld(_) => ApiError::conflict(format!(
+                    "waiver refused: mission '{id}' is still running; pause or stop it before approving this exception"
+                )),
+                kranz_engine::error::EngineError::InvalidState(detail) => ApiError::conflict(detail),
+                other => ApiError::unprocessable(format!("waiver refused: {other}")),
+            })
         })
-    }).await?;
+        .await?;
     Ok(Json(json!({
         "recorded": true,
         "seq": outcome.event.seq,
@@ -962,11 +977,13 @@ pub(crate) async fn mission_readiness(
 pub(crate) async fn post_hook_status(
     Extension(writes): Extension<crate::read_work::WriteWork>,
     State(server): State<Arc<ServerState>>,
-    Json(body): Json<kranz_engine::hook_status::SignalPost>,
+    body: Bytes,
 ) -> Result<impl IntoResponse, ApiError> {
     writes
         .hook_status
         .run(move || {
+            let body: kranz_engine::hook_status::SignalPost =
+                parse_bounded_json(&body, "hook status")?;
             use kranz_engine::hook_status::RecordRejection;
             match kranz_engine::hook_status::record_signal(
                 &server.repo_root,
@@ -1129,10 +1146,11 @@ pub(crate) async fn post_revise(
     Extension(writes): Extension<crate::read_work::WriteWork>,
     State(server): State<Arc<ServerState>>,
     UrlPath(id): UrlPath<String>,
-    Json(body): Json<ReviseBody>,
+    body: Bytes,
 ) -> Result<impl IntoResponse, ApiError> {
     writes
         .run(move || {
+            let body: ReviseBody = parse_bounded_json(&body, "revise")?;
             let instructions = body.instructions.trim();
             if instructions.is_empty() {
                 return Err(ApiError::bad_request(
@@ -1162,10 +1180,11 @@ pub(crate) async fn post_revision_approve(
     Extension(writes): Extension<crate::read_work::WriteWork>,
     State(server): State<Arc<ServerState>>,
     UrlPath(id): UrlPath<String>,
-    Json(body): Json<RevisionDecisionBody>,
+    body: Bytes,
 ) -> Result<impl IntoResponse, ApiError> {
     writes
         .run(move || {
+            let body: RevisionDecisionBody = parse_bounded_json(&body, "revision decision")?;
             let paths = require_pending_revision(&server, &id, body.revision)?;
             control::enqueue(
                 &paths,
@@ -1183,10 +1202,11 @@ pub(crate) async fn post_revision_reject(
     Extension(writes): Extension<crate::read_work::WriteWork>,
     State(server): State<Arc<ServerState>>,
     UrlPath(id): UrlPath<String>,
-    Json(body): Json<RevisionDecisionBody>,
+    body: Bytes,
 ) -> Result<impl IntoResponse, ApiError> {
     writes
         .run(move || {
+            let body: RevisionDecisionBody = parse_bounded_json(&body, "revision decision")?;
             let paths = require_pending_revision(&server, &id, body.revision)?;
             control::enqueue(
                 &paths,
@@ -1211,10 +1231,11 @@ pub(crate) async fn post_permission_answer(
     Extension(writes): Extension<crate::read_work::WriteWork>,
     State(server): State<Arc<ServerState>>,
     UrlPath(id): UrlPath<String>,
-    Json(body): Json<PermissionAnswerBody>,
+    body: Bytes,
 ) -> Result<impl IntoResponse, ApiError> {
     writes
         .run(move || {
+            let body: PermissionAnswerBody = parse_bounded_json(&body, "permission answer")?;
             let (paths, state) = require_revisable_mission(&server, &id)?;
             let record = state
                 .permissions
@@ -1271,10 +1292,11 @@ pub(crate) async fn post_grant_approve(
     Extension(writes): Extension<crate::read_work::WriteWork>,
     State(server): State<Arc<ServerState>>,
     UrlPath(id): UrlPath<String>,
-    Json(body): Json<GrantApproveBody>,
+    body: Bytes,
 ) -> Result<impl IntoResponse, ApiError> {
     writes
         .run(move || {
+            let body: GrantApproveBody = parse_bounded_json(&body, "grant approve")?;
             let paths =
                 require_pending_grant(&server, &id, &body.command, body.kind, body.request_seq)?;
             control::enqueue(
@@ -1295,10 +1317,11 @@ pub(crate) async fn post_grant_deny(
     Extension(writes): Extension<crate::read_work::WriteWork>,
     State(server): State<Arc<ServerState>>,
     UrlPath(id): UrlPath<String>,
-    Json(body): Json<GrantDenyBody>,
+    body: Bytes,
 ) -> Result<impl IntoResponse, ApiError> {
     writes
         .run(move || {
+            let body: GrantDenyBody = parse_bounded_json(&body, "grant deny")?;
             let paths =
                 require_pending_grant(&server, &id, &body.command, body.kind, body.request_seq)?;
             control::enqueue(
@@ -1337,10 +1360,11 @@ pub(crate) async fn post_question_answer(
     Extension(writes): Extension<crate::read_work::WriteWork>,
     State(server): State<Arc<ServerState>>,
     UrlPath(id): UrlPath<String>,
-    Json(body): Json<QuestionAnswerBody>,
+    body: Bytes,
 ) -> Result<impl IntoResponse, ApiError> {
     writes
         .run(move || {
+            let body: QuestionAnswerBody = parse_bounded_json(&body, "question answer")?;
             let paths = require_pending_question(
                 &server,
                 &id,

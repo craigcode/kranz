@@ -261,8 +261,12 @@ pub fn standards_coverage(mission_id: &str, events: &[Event]) -> Option<Standard
                 // Mirror the reducer's fold EXACTLY: the pin is replaced on
                 // every plan.approved, cleared included — a re-approval
                 // carrying no manifest means no standards govern from that
-                // point, and the resolution record resets with the pin.
+                // point, and the resolution record and prior-approval
+                // evidence reset with the pin so stale pre-reapproval
+                // GateResult/ValidationFinding events never satisfy a new pin.
                 resolution = None;
+                findings.clear();
+                gates.clear();
                 pin = plan
                     .standards_manifest
                     .as_deref()
@@ -319,6 +323,9 @@ pub fn standards_coverage(mission_id: &str, events: &[Event]) -> Option<Standard
         // pinned digest — so a citation against any other manifest snapshot
         // can never leak into this pin's row.
         for (seq, finding, run_id) in &findings {
+            if *seq <= approval_seq {
+                continue;
+            }
             if let Some(citation) = &finding.rule {
                 if citation.id == pinned.id
                     && citation.revision == pinned.revision
@@ -365,6 +372,9 @@ pub fn standards_coverage(mission_id: &str, events: &[Event]) -> Option<Standard
             }
         }
         for (seq, gate, verdict, artefact_ref, rule_ids) in &gates {
+            if *seq <= approval_seq {
+                continue;
+            }
             if rule_ids.iter().any(|id| id == &pinned.id) {
                 evidence.push(CoverageEvidence {
                     seq: *seq,
@@ -387,12 +397,11 @@ pub fn standards_coverage(mission_id: &str, events: &[Event]) -> Option<Standard
         let unwaived_finding_failure = evidence
             .iter()
             .any(|entry| entry.event == "validation.finding" && entry.bearing == "fail");
-        let gate_failure = evidence
+        let latest_waiver_seq = evidence
             .iter()
-            .any(|entry| entry.event == "gate.result" && entry.bearing == "fail");
-        let waived_finding = evidence
-            .iter()
-            .any(|entry| entry.event == "validation.finding" && entry.bearing == "waived");
+            .filter(|entry| entry.event == "validation.finding" && entry.bearing == "waived")
+            .filter_map(|entry| entry.waiver.as_ref().map(|w| w.seq))
+            .max();
         let latest_pass = evidence
             .iter()
             .filter(|entry| entry.bearing == "pass")
@@ -406,6 +415,16 @@ pub fn standards_coverage(mission_id: &str, events: &[Event]) -> Option<Standard
             .map(|entry| entry.seq)
             .max();
         let mode = crate::standards_enforcement::rule_mode(pinned);
+        // A standards gate event and its cited finding are two evidence views
+        // of ONE checker failure, so an exact D-I waiver suppresses only a
+        // companion gate failure recorded BEFORE the waiver was granted —
+        // never a strictly later `gate.result` failure from a subsequent round.
+        let unwaived_gate_failure = evidence.iter().any(|entry| {
+            entry.event == "gate.result"
+                && entry.bearing == "fail"
+                && !(mode == crate::standards_enforcement::RuleMode::Authoritative
+                    && latest_waiver_seq.is_some_and(|w_seq| entry.seq < w_seq))
+        });
         let disposition = if latest_pass
             .is_some_and(|pass| latest_failure.is_none_or(|failure| pass > failure))
         {
@@ -413,15 +432,7 @@ pub fn standards_coverage(mission_id: &str, events: &[Event]) -> Option<Standard
             // latest checker state. A repaired rule that later passes must
             // not remain failed forever or offer an obsolete waiver action.
             RuleDisposition::Passed
-        } else if unwaived_finding_failure
-            || (gate_failure
-                // A standards gate event and its cited finding are two
-                // evidence views of ONE checker failure. An exact D-I waiver
-                // binds the finding, so the companion gate event must not
-                // resurrect the same block in replay.
-                && !(mode == crate::standards_enforcement::RuleMode::Authoritative
-                    && waived_finding))
-        {
+        } else if unwaived_finding_failure || unwaived_gate_failure {
             if mode == crate::standards_enforcement::RuleMode::Authoritative {
                 RuleDisposition::Failed
             } else {
@@ -1750,6 +1761,66 @@ mod tests {
         assert!(
             !json.contains("\"waiver\""),
             "old logs fold byte-identically: {json}"
+        );
+    }
+
+    #[test]
+    fn reapproval_clears_prior_gate_passes_and_later_gate_failure_is_not_waived() {
+        // 1. Pre-reapproval GateResult(Pass) must never satisfy a new PlanApproved pin.
+        let mut events = full_matrix_events();
+        // full_matrix_events has PlanApproved at seq 1 and a GateResult(Pass)
+        // for ZZ-PASS-001 before a second PlanApproved at seq 20.
+        let rules = vec![
+            pinned_rule("ZZ-ADV-001", 3, "approved", "should"),
+            pinned_rule("ZZ-FAIL-001", 2, "enforced", "must"),
+            pinned_rule("ZZ-PASS-001", 1, "enforced", "must"),
+            pinned_rule("ZZ-QUIET-001", 1, "enforced", "must"),
+        ];
+        events.push(ev(
+            20,
+            EventKind::PlanApproved {
+                plan: plan_with_pin(rules),
+                base_sha: Some("deadbeef".to_string()),
+            },
+        ));
+        let coverage = standards_coverage("m-1", &events).expect("re-approved pin folds");
+        assert_eq!(coverage.approval_seq, 20);
+        for row in &coverage.rules {
+            assert_eq!(
+                row.disposition,
+                RuleDisposition::NotEvaluated,
+                "pre-reapproval evidence must not leak into rule {}",
+                row.id
+            );
+            assert!(row.evidence.is_empty());
+        }
+
+        // 2. An older waiver (seq 7) must NOT suppress a strictly later GateResult(Fail) (seq 9).
+        let mut waived = waiver_matrix_events();
+        waived.push(ev(
+            6,
+            gate_result(
+                "zz-gate",
+                GateVerdict::Fail,
+                "inline:round1",
+                vec!["ZZ-FAIL-001".to_string()],
+            ),
+        ));
+        waived.push(ev(7, valid_waiver(&waiver_fingerprint("a-1"))));
+        waived.push(ev(
+            9,
+            gate_result(
+                "zz-gate",
+                GateVerdict::Fail,
+                "inline:round2",
+                vec!["ZZ-FAIL-001".to_string()],
+            ),
+        ));
+        let cov_after = standards_coverage("m-1", &waived).expect("pin folds");
+        assert_eq!(
+            fail_row(&cov_after).disposition,
+            RuleDisposition::Failed,
+            "a GateResult(Fail) emitted after a waiver must re-fail the rule"
         );
     }
 }

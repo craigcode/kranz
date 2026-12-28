@@ -535,12 +535,14 @@ impl<T: TransparentPtrType> PtrSlice<T> {
             }
 
             // Need to re-allocate here for adding the NULL-terminator
-            let capacity = len + 1;
+            let capacity = len.checked_add(1).expect("capacity overflow");
             assert_ne!(capacity, 0);
-            let ptr = ffi::g_realloc(
-                ptr as *mut _,
-                mem::size_of::<T>().checked_mul(capacity).unwrap(),
-            ) as *mut <T as GlibPtrDefault>::GlibType;
+            let bytes = mem::size_of::<T>()
+                .checked_mul(capacity)
+                .filter(|&b| b <= isize::MAX as usize)
+                .expect("capacity overflow");
+            let ptr = ffi::g_realloc(ptr as *mut _, bytes)
+                as *mut <T as GlibPtrDefault>::GlibType;
 
             ptr::write(
                 ptr.add(len),
@@ -638,13 +640,10 @@ impl<T: TransparentPtrType> PtrSlice<T> {
     /// This is guaranteed to be `NULL`-terminated.
     #[inline]
     pub fn as_mut_ptr(&mut self) -> *mut <T as GlibPtrDefault>::GlibType {
-        if self.len == 0 {
-            static EMPTY: [usize; 1] = [0];
-
-            EMPTY.as_ptr() as *mut _
-        } else {
-            self.ptr.as_ptr()
+        if self.capacity == 0 {
+            self.reserve(0);
         }
+        self.ptr.as_ptr()
     }
 
     // rustdoc-stripper-ignore-next
@@ -720,6 +719,10 @@ impl<T: TransparentPtrType> PtrSlice<T> {
         .expect("capacity overflow");
         assert_ne!(new_capacity, 0);
         assert!(new_capacity > self.capacity);
+        let new_bytes = mem::size_of::<T>()
+            .checked_mul(new_capacity)
+            .filter(|&b| b <= isize::MAX as usize)
+            .expect("capacity overflow");
 
         unsafe {
             let ptr = if self.capacity == 0 {
@@ -727,9 +730,14 @@ impl<T: TransparentPtrType> PtrSlice<T> {
             } else {
                 self.ptr.as_ptr() as *mut _
             };
-            let new_ptr =
-                ffi::g_realloc(ptr, mem::size_of::<T>().checked_mul(new_capacity).unwrap())
-                    as *mut <T as GlibPtrDefault>::GlibType;
+            let new_ptr = ffi::g_realloc(ptr, new_bytes)
+                as *mut <T as GlibPtrDefault>::GlibType;
+            if self.capacity == 0 {
+                ptr::write(
+                    new_ptr,
+                    Ptr::from(ptr::null_mut::<<T as GlibPtrDefault>::GlibType>()),
+                );
+            }
             self.ptr = ptr::NonNull::new_unchecked(new_ptr);
             self.capacity = new_capacity;
         }
