@@ -8,12 +8,14 @@ checkpoints. The existing repository HMAC stays in place. **0.8.0 ships
 the design and an unsigned Statement.** Neither a signature requirement
 nor a signing key is deployed by this decision.
 
-**Proposed implementation policy, pending confirmation.** Enrol a personal
-key in each repository that opts in. Require an operator signature for
-every act in the table and hold remote requests until countersigned
-locally. Each repository pins its minimum assurance. A software operator
-key has a distinct, weaker label. A repository requiring hardware never
-falls back to software.
+**Approved signing policy for future implementation.** Each repository
+opts in to strict signing separately. Each operator enrols their own key.
+A human decision requires a local operator signature. Remote requests
+stay pending until an enrolled operator countersigns locally.
+
+Under this design each repository pins its minimum assurance. A software
+operator key has a distinct, weaker label. A repository requiring hardware
+never falls back to software.
 
 [Delegated consent](delegated-plan-consent.md) records where the request
 came from. A valid signature would additionally establish which enrolled

@@ -314,8 +314,10 @@ without changing who can authorize a plan or merge.
   [source of each approval](../.kranz/tickets/approval-source-provenance.md)
   without adding automatic consent.
 - [x] [Operator keys D-X3](scoping/operator-key-two-class-design.md)
-  separates human authorization from tool signatures in the design.
-  The two interoperability checks used disposable software keys.
+  separates human authorization from tool signatures. Repositories will
+  opt in individually. Each operator will enrol a personal key and
+  countersign remote approvals locally. The two interoperability checks
+  used disposable software keys.
 
 Not in this release:
 
@@ -335,9 +337,9 @@ follow-up is merged with the full gate suite green.
 
 The Statement is unsigned, so standard verifiers that require a signature
 will not accept it on its own. This release fixes the format and the
-content; the proposed signing design assigns its signature to the tool key. The open hygiene tickets
-are picked up alongside by their own priority and are not release
-prerequisites. Ticket frontmatter owns ordering and dependencies.
+content. The approved design assigns future Statement signatures to the
+tool key. The open hygiene tickets follow their own priorities and do
+not block this release. Ticket frontmatter owns ordering and dependencies.
 
 ## M6 — Cloud missions ◑ (scoped push, Dockerfile, deploy docs, exec --push shipped; Railway live deploy operator-gated)
 

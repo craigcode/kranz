@@ -9,8 +9,9 @@ schedule: once
 ## Decision
 
 The operator chose [D-X3, separate operator and tool keys](../../docs/scoping/operator-key-two-class-design.md)
-on 2026-12-29 (UTC). The design records the proposed enrolment scope,
-act inventory and local countersignature policy for implementation review.
+on 2026-12-29 (UTC). The operator confirmed repository opt-in, personal
+key enrolment, local signatures for human decisions and local
+countersignatures for remote requests. Implementation remains deferred.
 Both software-key interoperability checks are recorded there. No physical
 security key was exercised. Signing remains outside v0.8.0.
 
