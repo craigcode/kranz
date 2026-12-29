@@ -2,7 +2,7 @@
 title: Kranz knowledge vault — index
 owner: mixed
 freshness: live
-last_verified: 2026-12-28
+last_verified: 2026-12-29
 verified_against:
   - docs/scoping/repo-knowledge-store.md
   - crates/engine/src/knowledge.rs
@@ -10,6 +10,9 @@ verified_against:
   - docs/knowledge/decisions/skill-capture-boundary.md
   - .kranz/tickets/repo-knowledge-refresh-drift.md
 ---
+
+Rechecked 2026-12-29 (UTC) after the Beta 8 recheck of the skill capture
+boundary. The knowledge map and freshness policy are unchanged.
 
 Rechecked 2026-12-28 (UTC) for 0.7.1. The 0.7.1 audit updates and proposed Beta 8 roadmap leave the knowledge map and freshness policy unchanged.
 
