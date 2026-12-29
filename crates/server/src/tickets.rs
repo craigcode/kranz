@@ -967,6 +967,7 @@ Ship the thing.
         })
         .unwrap();
         log.append(EventKind::PlanApproved {
+            approval: None,
             plan: sample_plan(),
             base_sha: Some(base_sha.to_string()),
         })

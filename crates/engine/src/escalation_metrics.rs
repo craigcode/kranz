@@ -861,6 +861,7 @@ mod tests {
                 "m-2",
                 1_000,
                 EventKind::PlanApproved {
+                    approval: None,
                     plan: sample_plan(),
                     base_sha: None,
                 },
@@ -913,6 +914,7 @@ mod tests {
                 "m-3",
                 1_000,
                 EventKind::PlanApproved {
+                    approval: None,
                     plan: sample_plan(),
                     base_sha: None,
                 },
@@ -1080,6 +1082,7 @@ mod tests {
                 "m-1",
                 1_000,
                 EventKind::PlanApproved {
+                    approval: None,
                     plan: sample_plan(),
                     base_sha: None,
                 },
@@ -1383,6 +1386,7 @@ mod tests {
                 "m-1",
                 1_000,
                 EventKind::PlanApproved {
+                    approval: None,
                     plan: sample_plan(),
                     base_sha: None,
                 },
@@ -1586,6 +1590,7 @@ mod tests {
                 "m-2",
                 1_000,
                 EventKind::PlanApproved {
+                    approval: None,
                     plan: sample_plan(),
                     base_sha: None,
                 },

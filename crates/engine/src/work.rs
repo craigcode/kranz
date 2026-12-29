@@ -697,6 +697,7 @@ mod tests {
             vec![
                 created(),
                 EventKind::PlanApproved {
+                    approval: None,
                     plan: plan_with_one_milestone(),
                     base_sha: None,
                 },
@@ -1493,6 +1494,7 @@ mod tests {
                             vec![
                                 created(),
                                 EventKind::PlanApproved {
+                                    approval: None,
                                     plan: plan_with_one_milestone(),
                                     base_sha: None,
                                 },

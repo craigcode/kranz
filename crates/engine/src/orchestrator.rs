@@ -1582,14 +1582,35 @@ impl MissionEngine {
     /// can never select or impersonate this principal.
     pub fn approve_plan_as(
         &mut self,
-        mut plan: Plan,
+        plan: Plan,
         actor: crate::live_permission::Actor,
     ) -> Result<()> {
-        if actor == crate::live_permission::Actor::Policy {
-            return Err(EngineError::InvalidState(
-                "policy is not plan consent".into(),
-            ));
-        }
+        self.commit_approved_plan(plan, crate::approval::PlanApproval::from_actor(actor)?)
+    }
+
+    /// The CLI's explicit approval prompt (including piped input).
+    pub fn approve_interactive_plan(&mut self, plan: Plan) -> Result<()> {
+        self.approve_repository_plan(plan, crate::approval::ApprovalSource::Interactive)
+    }
+
+    /// The existing headless exec path commits without an interactive review.
+    pub fn approve_exec_plan(&mut self, plan: Plan) -> Result<()> {
+        self.approve_repository_plan(plan, crate::approval::ApprovalSource::Exec)
+    }
+
+    pub(crate) fn approve_repository_plan(
+        &mut self,
+        plan: Plan,
+        source: crate::approval::ApprovalSource,
+    ) -> Result<()> {
+        self.commit_approved_plan(plan, crate::approval::PlanApproval::repository(source))
+    }
+
+    fn commit_approved_plan(
+        &mut self,
+        mut plan: Plan,
+        approval: crate::approval::PlanApproval,
+    ) -> Result<()> {
         if self.state.mission.status != MissionStatus::Planning {
             return Err(EngineError::InvalidState(format!(
                 "approve_plan requires Planning status, mission is {:?}",
@@ -1914,7 +1935,7 @@ impl MissionEngine {
             &self.state.config.standard_gates,
         ));
         gate_reports.extend(control_reports);
-        self.external_plan_checks(&plan, &base_sha, &gate_reports, actor)?;
+        self.external_plan_checks(&plan, &base_sha, &gate_reports, approval.actor.clone())?;
 
         // External checks have durable attempts, but plan.approved still
         // follows the Git commit. Retrying always evaluates fresh inputs.
@@ -2049,6 +2070,7 @@ impl MissionEngine {
         })?;
 
         let approved_event = self.emit_event(EventKind::PlanApproved {
+            approval: Some(approval),
             plan,
             base_sha: Some(base_sha),
         })?;

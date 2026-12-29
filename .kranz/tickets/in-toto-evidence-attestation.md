@@ -4,6 +4,14 @@ priority: 2
 schedule: once
 ---
 
+## D-X3 decision, 2026-12-29 (UTC)
+
+The operator chose the [two-class design](../../docs/scoping/operator-key-two-class-design.md).
+Keep this Statement unsigned in 0.8.0. The deferred
+[tool-key ticket](tool-key-evidence-signing.md) covers DSSE signing of
+mechanical output. Operator acknowledgements remain separate. The software
+interoperability checks and their limits are recorded in the design.
+
 ## Goal
 
 Add a deterministic, unsigned in-toto Statement to the evidence bundle so that

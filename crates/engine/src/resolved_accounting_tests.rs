@@ -22,6 +22,7 @@ fn mission(config: MissionConfig) -> Vec<Event> {
         },
     );
     append(&mut events, EventKind::PlanApproved {
+        approval: None,
         plan: serde_json::from_value(serde_json::json!({
             "goal": "accounting regression", "validationContract": [],
             "milestones": [{"title": "delivery", "features": [{"title": "work", "spec": "deliver", "validationCriteria": []}]}]

@@ -1819,6 +1819,7 @@ mod tests {
             vec![
                 created("governed change"),
                 EventKind::PlanApproved {
+                    approval: None,
                     plan,
                     base_sha: Some(base_sha),
                 },
@@ -2200,6 +2201,7 @@ mod tests {
             vec![
                 created("seeded"),
                 EventKind::PlanApproved {
+                    approval: None,
                     plan,
                     base_sha: None,
                 },

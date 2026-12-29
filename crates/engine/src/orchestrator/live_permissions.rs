@@ -331,6 +331,7 @@ mod tests {
         })).unwrap();
         engine
             .emit(EventKind::PlanApproved {
+                approval: None,
                 plan,
                 base_sha: None,
             })

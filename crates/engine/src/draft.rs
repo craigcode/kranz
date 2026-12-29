@@ -181,6 +181,42 @@ pub async fn drive_reserved_draft(
     draft: ReservedDraft,
     then_enqueue: bool,
 ) -> Result<DraftDrive> {
+    drive_draft_from(engine, draft, DraftOrigin::Request { then_enqueue }).await
+}
+
+/// Chosen by the trusted entry point. Ticket contents cannot claim that
+/// a GitHub label supplied consent, even on a subsequent manual retry.
+#[derive(Debug, Clone, Copy)]
+pub enum DraftOrigin {
+    Request { then_enqueue: bool },
+    Github(crate::hooks::Consent),
+}
+
+impl DraftOrigin {
+    fn source(self) -> crate::approval::ApprovalSource {
+        use crate::approval::ApprovalSource;
+        match self {
+            Self::Github(crate::hooks::Consent::PreConsentedQueue) => {
+                ApprovalSource::GithubAutoQueue
+            }
+            Self::Request { then_enqueue: true } => ApprovalSource::DraftEnqueue,
+            _ => ApprovalSource::Draft,
+        }
+    }
+
+    fn enqueue(self) -> bool {
+        match self {
+            Self::Request { then_enqueue } => then_enqueue,
+            Self::Github(consent) => consent.then_enqueue(),
+        }
+    }
+}
+
+pub async fn drive_draft_from(
+    engine: &mut MissionEngine,
+    draft: ReservedDraft,
+    origin: DraftOrigin,
+) -> Result<DraftDrive> {
     let repo = draft.repo.as_path();
     let ticket = &draft.ticket;
     let slug = ticket.slug.as_str();
@@ -214,7 +250,7 @@ pub async fn drive_reserved_draft(
                     &mission_id,
                     ticket,
                     plan,
-                    then_enqueue,
+                    origin,
                     seed_reply,
                 )?),
                 _ => {
@@ -235,7 +271,7 @@ pub async fn drive_reserved_draft(
         }
     }
 
-    match draft_decision(&request, then_enqueue) {
+    match draft_decision(&request, origin.enqueue()) {
         DraftDecision::NeedsContext { questions } => {
             Ticket::park_draft_needs_context(repo, slug, &mission_id, &questions)?;
             Ok(DraftDrive {
@@ -255,10 +291,7 @@ pub async fn drive_reserved_draft(
                 plan: None,
             })
         }
-        DraftDecision::Approve {
-            then_enqueue,
-            next_state: _,
-        } => {
+        DraftDecision::Approve { .. } => {
             let PlanRequest::Ready(plan) = request else {
                 unreachable!("Approve decision implies a Ready plan");
             };
@@ -269,7 +302,7 @@ pub async fn drive_reserved_draft(
                 &mission_id,
                 ticket,
                 plan,
-                then_enqueue,
+                origin,
                 seed_reply,
             )
         }
@@ -287,15 +320,15 @@ fn approve(
     mission_id: &str,
     ticket: &Ticket,
     plan: Plan,
-    then_enqueue: bool,
+    origin: DraftOrigin,
     seed_reply: Option<String>,
 ) -> Result<DraftDrive> {
     let approved_plan = plan.clone();
     ticket.record_signal_origin(repo, engine)?;
-    engine.approve_plan(plan)?;
+    engine.approve_repository_plan(plan, origin.source())?;
     let mission_branch = engine.state().mission.mission_branch.clone();
 
-    if then_enqueue {
+    if origin.enqueue() {
         let _guard = Ticket::lock_status(repo, slug)?;
         if Ticket::read_state(repo, slug) != TicketState::Drafting
             || Ticket::mission_for(repo, slug).as_deref() != Some(mission_id)

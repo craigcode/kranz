@@ -84,6 +84,7 @@ fn completed_state() -> kranz_engine::types::MissionState {
         ev(
             2,
             EventKind::PlanApproved {
+                approval: None,
                 plan: p,
                 base_sha: None,
             },
@@ -473,6 +474,7 @@ fn pinned_events() -> (Vec<kranz_engine::events::Event>, Plan) {
         ev(
             2,
             EventKind::PlanApproved {
+                approval: None,
                 plan: p.clone(),
                 base_sha: Some("deadbeef".into()),
             },
@@ -652,6 +654,7 @@ fn report_interventions_line_two_steers_one_grant_shows_three() {
         ev(
             2,
             EventKind::PlanApproved {
+                approval: None,
                 plan: plan(),
                 base_sha: None,
             },

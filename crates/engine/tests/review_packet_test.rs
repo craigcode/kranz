@@ -89,6 +89,7 @@ impl Fixture {
         .unwrap();
         let plan: Plan = serde_json::from_value(json!({"goal":"check the endpoint", "touchSet":["source.rs"], "validationContract":[{"id":"behavior", "statement":"returns 200", "check":"command", "command":"cargo test endpoint"}], "milestones":[{"title":"endpoint", "features":[{"title":"health", "spec":"health endpoint", "validationCriteria":["returns 200"]}]}]})).unwrap();
         log.append(EventKind::PlanApproved {
+            approval: None,
             plan,
             base_sha: Some(base.clone()),
         })
@@ -578,4 +579,46 @@ fn review_packet_never_emits_terminal_controls_or_invisible_unicode() {
     let markdown = review_packet::render_markdown(&packet);
     assert!(!markdown.chars().any(kranz_engine::presentation::ambiguous));
     assert!(markdown.contains("u001b") && markdown.contains("u202e"));
+}
+
+#[test]
+fn plan_approval_source_is_bound_to_original_event_after_revision() {
+    use kranz_engine::{
+        approval::{ApprovalSource, PlanApproval},
+        live_permission::Actor,
+    };
+    let f = Fixture::new();
+    let mut events = EventLog::read_events(&f.paths.events_file()).unwrap();
+    let old = f.packet();
+    assert!(old.initial_approval.unwrap().source.is_none());
+    let EventKind::PlanApproved { approval, plan, .. } = &mut events[1].kind else {
+        panic!()
+    };
+    *approval = Some(PlanApproval {
+        source: ApprovalSource::Slack,
+        actor: Actor::SlackUser("Ufixture".into()),
+    });
+    let mut plan = plan.clone();
+    plan.goal = "revised".to_owned();
+    let mut revision = events[1].clone();
+    revision.seq = 5;
+    revision.kind = EventKind::PlanRevised { revision: 1, plan };
+    events.push(revision);
+    let state = reducer::fold(&events).unwrap();
+    let packet = review_packet::project(
+        &f.paths.mission_dir(),
+        &state,
+        &events,
+        None,
+        Timestamp::now(),
+    )
+    .unwrap();
+    assert_eq!(packet.approval_seq, Some(5));
+    let original = packet.initial_approval.as_ref().unwrap();
+    assert_eq!(original.seq, 2);
+    assert_eq!(original.source, Some(ApprovalSource::Slack));
+    let markdown = review_packet::render_markdown(&packet);
+    assert!(markdown.contains("Initial plan approval at event #2"));
+    assert!(markdown.contains(r"slack\-user"));
+    assert!(!serde_json::to_string(&packet).unwrap().contains("Ufixture"));
 }

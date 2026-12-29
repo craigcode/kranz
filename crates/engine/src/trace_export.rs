@@ -333,6 +333,7 @@ mod tests {
             ev(
                 2,
                 crate::events::EventKind::PlanApproved {
+                    approval: None,
                     plan: plan(),
                     base_sha: None,
                 },
@@ -429,6 +430,7 @@ mod tests {
             ev(
                 2,
                 crate::events::EventKind::PlanApproved {
+                    approval: None,
                     plan: plan(),
                     base_sha: None,
                 },

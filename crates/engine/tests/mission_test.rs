@@ -16870,3 +16870,38 @@ async fn build_output_cleanup_no_configured_dirs_removes_nothing_and_blocks_on_t
         "the outside file must be untouched when nothing is reclaimed"
     );
 }
+
+#[tokio::test]
+async fn plan_approval_source_separates_prompt_from_repository_and_rejects_policy() {
+    use kranz_engine::{approval::ApprovalSource, live_permission::Actor};
+    assert!(setup(), "plan approval requires git");
+    for source in [ApprovalSource::Interactive, ApprovalSource::Repository] {
+        let (_dir, root) = init_repo();
+        let mut engine = make_engine(&Arc::new(MockBackend::new()), &root, test_cfg());
+        let plan = simple_plan(1, vec![assertion("a-1", "updated docs", None)]);
+        assert!(engine.approve_plan_as(plan.clone(), Actor::Policy).is_err());
+        assert!(!engine.paths().plan_file().exists());
+        if source == ApprovalSource::Interactive {
+            engine.approve_interactive_plan(plan).unwrap();
+        } else {
+            engine.approve_plan(plan).unwrap();
+        }
+        let events = kranz_engine::event_log::read_events_checked(engine.paths()).unwrap();
+        let approvals: Vec<_> = events
+            .iter()
+            .filter_map(|ev| match &ev.kind {
+                EventKind::PlanApproved {
+                    approval: Some(a), ..
+                } => Some(a),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(approvals.len(), 1);
+        assert_eq!(approvals[0].source, source);
+        assert_eq!(approvals[0].actor, Actor::LocalRepositoryAuthority);
+        let report = kranz_engine::outcomes::compute_outcomes(&root).unwrap();
+        assert_eq!(report.plan_approval_sources.get(source.as_str()), Some(&1));
+        assert_eq!(report.grant_latency.total_decided, 0);
+        assert_eq!(report.rubber_stamp.approved_decisions, 0);
+    }
+}

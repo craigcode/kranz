@@ -758,6 +758,7 @@ mod tests {
         let mut log =
             EventLog::acquire(&paths, mission_id, Duration::from_millis(0), LockForce::No).unwrap();
         log.append(EventKind::PlanApproved {
+            approval: None,
             plan: sample_plan(goal),
             base_sha: None,
         })

@@ -288,6 +288,7 @@ fn baseline_pair_actual_revisions_overlay_and_tamper_evidence() {
         })
         .unwrap();
         log.append(EventKind::PlanApproved {
+            approval: None,
             plan: serde_json::from_value(serde_json::json!({
                 "goal": "pair evidence", "validationContract": assertions, "milestones": []
             }))

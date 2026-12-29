@@ -390,6 +390,7 @@ struct BufferedLine {
 #[derive(Debug)]
 struct ParsedLog {
     events: Vec<Event>,
+    chained_from: Option<u64>,
     /// Byte length of the valid prefix: the end of the last successfully
     /// parsed line, including its trailing newline when present.
     valid_len: u64,
@@ -406,6 +407,16 @@ struct ParsedLog {
     saw_mac: bool,
     /// First sequence requiring a MAC actually verified in this read.
     authenticated_from: Option<u64>,
+}
+
+/// Export only what this specific parse verified, alongside the exact bytes
+/// it covered. A MAC in an imported log does not establish local authority.
+pub(crate) struct BundleLog {
+    pub events: Vec<Event>,
+    pub bytes: Vec<u8>,
+    pub last_hash: Option<String>,
+    pub chained_from: Option<u64>,
+    pub authenticated_from: Option<u64>,
 }
 
 /// Single-writer, append-only handle on a mission's `events.jsonl`.
@@ -1062,6 +1073,11 @@ impl EventLog {
     /// shipped prefix is exactly what parsed, so the bundle's log always
     /// re-folds to the bundle's derived files. bytes-shipped == bytes-parsed.
     pub fn read_events_and_log_bytes(path: &Path) -> Result<(Vec<Event>, Vec<u8>)> {
+        let log = Self::read_bundle_log(path)?;
+        Ok((log.events, log.bytes))
+    }
+
+    pub(crate) fn read_bundle_log(path: &Path) -> Result<BundleLog> {
         use std::io::Read;
         // Read rollback witnesses BEFORE opening `events.jsonl` (matching
         // `read_events_checked`), so a concurrent live engine advancing the
@@ -1088,7 +1104,15 @@ impl EventLog {
             )?;
         }
         bytes.truncate(parsed.valid_len as usize);
-        Ok((parsed.events, bytes))
+        Ok(BundleLog {
+            authenticated_from: parsed
+                .authenticated_from
+                .filter(|seq| *seq <= parsed.events.len() as u64),
+            chained_from: parsed.chained_from,
+            last_hash: parsed.last_hash,
+            events: parsed.events,
+            bytes,
+        })
     }
 
     /// Parse and validate the log at `path`, tracking how many leading bytes
@@ -1151,6 +1175,7 @@ impl EventLog {
         let mut line_no: usize = 0;
         let mut prev_hash = String::new();
         let mut last_hash: Option<String> = None;
+        let mut chained_from = None;
         let mut saw_mac = false;
         while offset < bytes.len() {
             line_no += 1;
@@ -1286,6 +1311,7 @@ impl EventLog {
                         (_, None) => {}
                     }
                     saw_mac |= presented_mac.is_some();
+                    chained_from.get_or_insert(event.seq);
                     prev_hash = hash.clone();
                     last_hash = Some(hash.clone());
                 }
@@ -1321,6 +1347,7 @@ impl EventLog {
         }
         Ok(ParsedLog {
             events,
+            chained_from,
             valid_len: valid_len as u64,
             terminated,
             last_hash,

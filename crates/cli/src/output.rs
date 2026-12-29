@@ -371,6 +371,13 @@ pub fn render_outcomes(outcomes: &Outcomes) -> String {
         );
     }
 
+    if !outcomes.plan_approval_sources.is_empty() {
+        out.push_str("\nPlan approvals by source\n");
+        for (source, count) in &outcomes.plan_approval_sources {
+            out.push_str(&format!("  {source}: {count}\n"));
+        }
+    }
+
     let has_history = ratio.closed_missions > 0
         || !outcomes.escalations.is_empty()
         || outcomes.grant_latency.total_decided > 0
@@ -841,7 +848,7 @@ fn artefact_annotation(status: ArtefactStatus) -> &'static str {
 }
 
 /// Render `kranz provenance`'s default text view: the mission identity, the
-/// gate ladder in log order, the sessions, the human decisions, and the
+/// gate ladder in log order, the sessions, the decisions, and the
 /// terminal outcome. Empty sections say so plainly — a pre-gate.result log
 /// or an in-flight mission must read as "nothing recorded", never as an
 /// error.
@@ -996,9 +1003,9 @@ pub fn render_provenance(chain: &ProvenanceChain) -> String {
     }
 
     out.push('\n');
-    out.push_str("Human decisions\n");
+    out.push_str("Decisions\n");
     if chain.decisions.is_empty() {
-        out.push_str("  (no human decisions recorded)\n");
+        out.push_str("  (no decisions recorded)\n");
     }
     for decision in &chain.decisions {
         out.push_str(&format!(
@@ -1745,6 +1752,7 @@ mod tests {
                 vec![
                     created("goal"),
                     EventKind::PlanApproved {
+                        approval: None,
                         plan: sample_plan(),
                         base_sha: None,
                     },
@@ -1799,6 +1807,7 @@ mod tests {
                 vec![
                     created("goal"),
                     EventKind::PlanApproved {
+                        approval: None,
                         plan: sample_plan(),
                         base_sha: None,
                     },
@@ -2227,6 +2236,7 @@ mod tests {
                 vec![
                     created(),
                     EventKind::PlanApproved {
+                        approval: None,
                         plan: kranz_engine::types::Plan {
                             goal: "ship it".into(),
                             validation_contract: vec![],
@@ -2290,6 +2300,7 @@ mod tests {
                 vec![
                     created(),
                     EventKind::PlanApproved {
+                        approval: None,
                         plan: kranz_engine::types::Plan {
                             goal: "ship it".into(),
                             validation_contract: vec![],
@@ -2462,6 +2473,7 @@ mod tests {
                     config,
                 },
                 EventKind::PlanApproved {
+                    approval: None,
                     plan: sample_plan(),
                     base_sha: Some("deadbeef".to_string()),
                 },
@@ -2729,6 +2741,7 @@ mod tests {
                     config: MissionConfig::default(),
                 },
                 EventKind::PlanApproved {
+                    approval: None,
                     plan,
                     base_sha: Some("deadbeef".to_string()),
                 },
@@ -2851,6 +2864,7 @@ mod tests {
                 ts,
                 mission_id: "m-1".to_string(),
                 kind: EventKind::PlanApproved {
+                    approval: None,
                     plan,
                     base_sha: None,
                 },

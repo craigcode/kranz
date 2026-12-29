@@ -805,6 +805,7 @@ mod tests {
             ev(
                 1,
                 EventKind::PlanApproved {
+                    approval: None,
                     plan: plan_with_pin(rules),
                     base_sha: Some("deadbeef".to_string()),
                 },
@@ -946,6 +947,7 @@ mod tests {
             ev(
                 1,
                 EventKind::PlanApproved {
+                    approval: None,
                     plan: plan_with_pin(vec![rule]),
                     base_sha: Some("deadbeef".to_string()),
                 },
@@ -971,6 +973,7 @@ mod tests {
             ev(
                 1,
                 EventKind::PlanApproved {
+                    approval: None,
                     plan: plan_with_pin(vec![rule]),
                     base_sha: Some("deadbeef".to_string()),
                 },
@@ -1264,6 +1267,7 @@ mod tests {
             ev(
                 2,
                 EventKind::PlanApproved {
+                    approval: None,
                     plan: Plan {
                         goal: "g".to_string(),
                         validation_contract: Vec::new(),
@@ -1349,6 +1353,7 @@ mod tests {
             ev(
                 1,
                 EventKind::PlanApproved {
+                    approval: None,
                     plan: plan_with_pin(vec![
                         fail,
                         pinned_rule("ZZ-OTHER-001", 1, "enforced", "must"),
@@ -1779,6 +1784,7 @@ mod tests {
         events.push(ev(
             20,
             EventKind::PlanApproved {
+                approval: None,
                 plan: plan_with_pin(rules),
                 base_sha: Some("deadbeef".to_string()),
             },

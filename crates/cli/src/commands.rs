@@ -226,11 +226,12 @@ pub async fn run_cli(cli: Cli) -> Result<i32> {
             let outcome =
                 kranz_engine::evidence_bundle::export_evidence_bundle(&repo, &mission, &out)?;
             println!(
-                "evidence bundle for mission {mission} written to {} ({} files; {} resolved artefacts, {} unresolved)",
+                "evidence bundle for mission {mission} written to {} ({} files; {} resolved artefacts, {} unresolved). {}",
                 outcome.out_dir.display(),
                 outcome.files_written,
                 outcome.resolved_artefacts,
                 outcome.unresolved_artefacts,
+                outcome.statement_status,
             );
             Ok(0)
         }
@@ -1294,7 +1295,7 @@ async fn cmd_plan(
                 let _ = std::io::stdout().flush();
                 let answer = stdin_lines.next().await.unwrap_or_default();
                 if matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
-                    match engine.approve_plan(plan) {
+                    match engine.approve_interactive_plan(plan) {
                         Ok(()) => {
                             let branch = engine.state().mission.mission_branch.clone();
                             approved = true;

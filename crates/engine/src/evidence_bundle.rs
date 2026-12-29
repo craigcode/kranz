@@ -8,7 +8,8 @@
 //!
 //! ```text
 //! <out>/
-//!   manifest.json     — machine index: every entry with its sha256 + source
+//!   manifest.json     — index of evidence entries with their sha256 + source
+//!   statement.json    — optional unsigned in-toto Statement binding the index
 //!   summary.md        — the human-readable audit summary
 //!   chain.json        — the provenance chain (provenance-replay's machine form)
 //!   escalations.json  — the mission's escalation-ledger rows
@@ -24,7 +25,7 @@
 //! any tool with no extraction step, and there is no archive metadata
 //! (mtimes, uid/gid, ordering) whose normalization would be a second
 //! determinism surface. Determinism is therefore ENTRY identity: the same
-//! log yields the same (relative-path → bytes) set, byte for byte. Nothing in
+//! log, verification state, Git subjects and artefacts yield the same bytes. Nothing in
 //! assembly consults a clock, a hash map, or a host path — the log's own
 //! event timestamps travel as DATA (escalation rows), which is exactly what
 //! "same log → same bundle" requires.
@@ -60,6 +61,8 @@
 //! not a mission (the CLI's `require_mission` rule), so a missing/unreadable
 //! log fails the export outright.
 
+mod statement;
+
 use crate::error::EngineError;
 use crate::gate_results::{file_artefact_ref, resolve_artefact, ArtefactResolution};
 use crate::outcomes::MissionOutcomes;
@@ -75,7 +78,11 @@ use std::path::{Component, Path, PathBuf};
 
 /// `manifest.json`'s `version` field: the bundle format version. Bump on any
 /// layout/schema change so a reader can tell what it is holding.
-pub const BUNDLE_FORMAT_VERSION: u32 = 1;
+pub const BUNDLE_FORMAT_VERSION: u32 = 2;
+
+pub const STATEMENT_FILE: &str = "statement.json";
+const WITH_STATEMENT: &str = "statement.json (unsigned in-toto Statement)";
+const NO_COMMIT: &str = "statement.json omitted (no-resolvable-mission-commit)";
 
 pub const MANIFEST_FILE: &str = "manifest.json";
 pub const SUMMARY_FILE: &str = "summary.md";
@@ -142,11 +149,12 @@ pub struct ManifestEntry {
     pub status: Option<ArtefactStatus>,
 }
 
-/// The machine index (`manifest.json`): every bundle entry with its sha256
+/// The machine index (`manifest.json`): each evidence entry with its sha256
 /// and source reference, in bundle order — generated files first (fixed
 /// order), then artefacts in first-appearance order across the chain (gates,
 /// then sessions, then the well-known documents), each unique reference
-/// appearing exactly once.
+/// appearing exactly once. The optional Statement digests this file and so
+/// cannot be included in it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EvidenceManifest {
@@ -208,6 +216,7 @@ pub struct ExportOutcome {
     pub files_written: usize,
     pub resolved_artefacts: usize,
     pub unresolved_artefacts: usize,
+    pub statement_status: &'static str,
 }
 
 /// Lowercase hex SHA-256 of `bytes` — the manifest's integrity digest. Full
@@ -334,6 +343,7 @@ fn render_summary(
     cost: &MissionCostSummary,
     escalations: &[crate::outcomes::EscalationRow],
     artefact_entries: &[ManifestEntry],
+    statement_status: &str,
 ) -> String {
     let mut out = String::new();
     out.push_str(&format!(
@@ -351,6 +361,7 @@ fn render_summary(
          silently omitted.\n\n",
     );
 
+    out.push_str(&format!("## in-toto Statement\n\n{statement_status}\n\n"));
     out.push_str("## Mission\n\n");
     match &chain.goal {
         Some(goal) => out.push_str(&format!("- Goal: {}\n", one_line(goal))),
@@ -523,9 +534,9 @@ fn render_summary(
         out.push('\n');
     }
 
-    out.push_str("## Human decisions\n\n");
+    out.push_str("## Decisions\n\n");
     if chain.decisions.is_empty() {
-        out.push_str("(no human decisions recorded)\n\n");
+        out.push_str("(no decisions recorded)\n\n");
     } else {
         for decision in &chain.decisions {
             out.push_str(&format!(
@@ -580,16 +591,16 @@ fn render_summary(
     }
     out.push('\n');
     out.push_str(&format!(
-        "Regenerate with `kranz evidence-bundle {}`; the same event log always yields\n\
-         the same bundle bytes.\n",
+        "Regenerate with `kranz evidence-bundle {}`. Byte identity requires unchanged\n\
+         events, local verification state, Git subjects and retained artefacts.\n",
         chain.mission_id
     ));
     out
 }
 
 /// Assemble one mission's evidence bundle in memory. Read-only against the
-/// mission dir (no lock — §4.3 read-only observers), no clock, no network,
-/// no git: the same log and artefact bytes always assemble the same bundle.
+/// mission dir (no lock — §4.3 read-only observers), no clock or network.
+/// Only subject resolution reads local Git objects.
 ///
 /// Fallible where honesty demands it: a mission whose log is missing or
 /// corrupt fails (the log is the primary record — there is no bundle without
@@ -611,13 +622,19 @@ pub fn assemble_evidence_bundle(
     // parser dropped) desync the shipped `events.jsonl` from the
     // chain/cost/escalations folded from it; the auditor's re-fold of the
     // shipped bytes must reproduce the bundle exactly. The torn-tail rule
-    // (`read_events_and_log_bytes`): a torn final line is excluded from
+    // (`read_bundle_log`): a torn final line is excluded from
     // BOTH the events and the shipped bytes — bytes-shipped == bytes-parsed.
-    let (events, log_bytes) =
-        crate::event_log::EventLog::read_events_and_log_bytes(&paths.events_file())?;
+    let log = crate::event_log::EventLog::read_bundle_log(&paths.events_file())?;
+    let events = &log.events;
+    if events.first().is_some_and(|e| e.mission_id != mission_id) {
+        return Err(EngineError::LogCorruption(
+            "evidence log belongs to a different mission".into(),
+        )
+        .into());
+    }
 
-    let chain = crate::provenance::provenance_chain(&mission_dir, mission_id, &events)?;
-    let outcomes: MissionOutcomes = crate::outcomes::mission_outcomes(mission_id, &events);
+    let chain = crate::provenance::provenance_chain(&mission_dir, mission_id, events)?;
+    let outcomes: MissionOutcomes = crate::outcomes::mission_outcomes(mission_id, events);
     let cost = MissionCostSummary {
         outcome_reasons: Some(outcomes.outcome_reasons.clone()),
         total_cost_usd: outcomes.cost_usd,
@@ -766,7 +783,19 @@ pub fn assemble_evidence_bundle(
 
     // The human summary reads the artefact entries, so it is rendered after
     // them — but it still SORTS first in the bundle (fixed generated order).
-    let summary = render_summary(&chain, &cost, &outcomes.escalations, &artefact_entries);
+    let subjects = statement::resolve_subjects(repo_root, &chain, events);
+    let status = if subjects.is_some() {
+        WITH_STATEMENT
+    } else {
+        NO_COMMIT
+    };
+    let summary = render_summary(
+        &chain,
+        &cost,
+        &outcomes.escalations,
+        &artefact_entries,
+        status,
+    );
 
     let mut files: Vec<BundleFile> = Vec::new();
     let mut entries: Vec<ManifestEntry> = Vec::new();
@@ -807,18 +836,35 @@ pub fn assemble_evidence_bundle(
         EntryKind::Cost,
         to_json_bytes(&cost)?,
     );
-    push_generated(LOG_FILE, "file:events.jsonl", EntryKind::Log, log_bytes);
-    files.extend(artefact_files);
+    entries.push(ManifestEntry {
+        path: Some(LOG_FILE.to_string()),
+        sha256: Some(sha256_hex(&log.bytes)),
+        source: "file:events.jsonl".to_string(),
+        kind: EntryKind::Log,
+        status: None,
+    });
     entries.extend(artefact_entries);
 
-    Ok(EvidenceBundle {
-        manifest: EvidenceManifest {
-            version: BUNDLE_FORMAT_VERSION,
-            mission_id: mission_id.to_string(),
-            entries,
-        },
-        files,
-    })
+    let manifest = EvidenceManifest {
+        version: BUNDLE_FORMAT_VERSION,
+        mission_id: mission_id.to_string(),
+        entries,
+    };
+    let statement = subjects
+        .map(|git| statement::serialize(&git, &manifest, &chain, &log))
+        .transpose()?;
+    files.push(BundleFile {
+        path: LOG_FILE.to_string(),
+        bytes: log.bytes,
+    });
+    files.extend(artefact_files);
+    if let Some(bytes) = statement {
+        files.push(BundleFile {
+            path: STATEMENT_FILE.to_string(),
+            bytes,
+        });
+    }
+    Ok(EvidenceBundle { manifest, files })
 }
 
 /// Absolutize `path` and fold `.`/`..` LEXICALLY, without touching the
@@ -1114,11 +1160,17 @@ pub fn export_evidence_bundle(
         files_written,
         resolved_artefacts,
         unresolved_artefacts,
+        statement_status: if bundle.files.iter().any(|file| file.path == STATEMENT_FILE) {
+            WITH_STATEMENT
+        } else {
+            NO_COMMIT
+        },
     })
 }
 
 #[cfg(test)]
 mod tests {
+    mod statement;
     use super::*;
     use crate::event_log::{EventLog, LockForce};
     use crate::events::EventKind;
@@ -1215,6 +1267,7 @@ mod tests {
             vec![
                 created(),
                 EventKind::PlanApproved {
+                    approval: None,
                     plan: sample_plan(),
                     base_sha: Some("deadbeef".to_string()),
                 },
@@ -1816,6 +1869,7 @@ mod tests {
             vec![
                 created(),
                 EventKind::PlanApproved {
+                    approval: None,
                     plan: pinned_plan(),
                     base_sha: Some("deadbeef".to_string()),
                 },

@@ -818,3 +818,68 @@ async fn parked_draft_reshape_abandon_then_redraft_parks_a_new_mission() {
         Some(second_mission_id.as_str())
     );
 }
+
+#[tokio::test]
+async fn plan_approval_source_tracks_draft_consent_through_retry() {
+    use kranz_engine::{
+        approval::ApprovalSource,
+        draft::{drive_draft_from, DraftOrigin},
+        event_log::read_events_checked,
+        events::EventKind,
+        hooks::Consent,
+    };
+    assert!(setup(), "draft provenance requires git");
+    for (origin, source, queued) in [
+        (
+            DraftOrigin::Request {
+                then_enqueue: false,
+            },
+            ApprovalSource::Draft,
+            false,
+        ),
+        (
+            DraftOrigin::Request { then_enqueue: true },
+            ApprovalSource::DraftEnqueue,
+            true,
+        ),
+        (
+            DraftOrigin::Github(Consent::QueueNotEnabled),
+            ApprovalSource::Draft,
+            false,
+        ),
+        (
+            DraftOrigin::Github(Consent::PreConsentedQueue),
+            ApprovalSource::GithubAutoQueue,
+            true,
+        ),
+    ] {
+        let (_dir, root) = init_repo();
+        let ticket = write_ticket(&root, "attribution", TICKET_BODY);
+        let goal = ticket.mission_goal();
+        let backend = Arc::new(MockBackend::with_scripts(vec![orch_script(vec![
+            "seeded".into(),
+            plan_prose(&goal),
+            plan_prose(&goal),
+            plan_json(&goal),
+        ])]));
+        let mut engine = MissionEngine::create(backend, root.clone(), &goal, test_cfg()).unwrap();
+        let draft = ticket.reserve_draft(&root, engine.mission_id()).unwrap();
+        let drive = drive_draft_from(&mut engine, draft, origin).await.unwrap();
+        assert_eq!(
+            matches!(drive.outcome, DraftOutcome::Enqueued { .. }),
+            queued
+        );
+        assert_eq!(queue::contains(&root, engine.mission_id()), queued);
+        let events = read_events_checked(engine.paths()).unwrap();
+        let sources: Vec<_> = events
+            .iter()
+            .filter_map(|e| match &e.kind {
+                EventKind::PlanApproved {
+                    approval: Some(a), ..
+                } => Some(a.source),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sources, [source]);
+    }
+}

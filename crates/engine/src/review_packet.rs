@@ -32,6 +32,9 @@ pub struct ReviewPacket {
     pub through_seq: u64,
     pub approved_plan: Option<Plan>,
     pub approval_seq: Option<u64>,
+    /// A later revision can supply approved_plan, but never inherits the
+    /// attribution of the original approval.
+    pub initial_approval: Option<crate::approval::ApprovalRecord>,
     pub candidate: Option<Candidate>,
     pub committed_change: Option<CommittedChange>,
     pub decisions: Vec<Entry>,
@@ -218,6 +221,15 @@ pub fn project(
         through_seq: state.last_seq,
         approved_plan: approved.map(|(_, p)| p.clone()),
         approval_seq: approved.map(|(s, _)| s),
+        initial_approval: events.iter().find_map(|event| match &event.kind {
+            EventKind::PlanApproved { approval, .. } if event.mission_id == state.mission.id => {
+                Some(crate::approval::ApprovalRecord::new(
+                    event.seq,
+                    approval.as_ref(),
+                ))
+            }
+            _ => None,
+        }),
         candidate: None,
         committed_change: None,
         decisions: vec![],
@@ -827,6 +839,14 @@ pub fn render_markdown(packet: &ReviewPacket) -> String {
         }
     }
     let mut out = format!("\n## Human review packet\n\nMission {} · observed {} · through event #{}. Refresh with `kranz review-packet` before acting.\n", literal(&packet.mission_id), packet.observed_at, packet.through_seq);
+    if let Some(record) = &packet.initial_approval {
+        let _ = writeln!(
+            out,
+            "\nInitial plan approval at event #{} via {}.",
+            record.seq,
+            literal(&record.description())
+        );
+    }
     if let Some(plan) = &packet.approved_plan {
         let _ = writeln!(
             out,

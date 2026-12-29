@@ -40,10 +40,12 @@ pub(crate) async fn approve_flow(
     start: bool,
     button: bool,
 ) {
-    if !cfg.is_authorized(user_id) {
+    let Some(approver) = crate::bridge::permission_actor(cfg, user_id)
+        .filter(|id| id.len() <= 256 && !id.contains(char::is_control))
+    else {
         reply_ephemeral(cfg, client, response_url, &not_authorized_blocks_for(cfg)).await;
         return;
-    }
+    };
 
     // Consume the host-parked plan. `None` = no host, or nothing parked, so
     // fall through to the state-aware routing below. On a transient failure
@@ -61,7 +63,10 @@ pub(crate) async fn approve_flow(
     // reviews no card, claims no plan, and keeps the unbound approve.
     let approved = match (button, host) {
         (_, None) => None,
-        (true, Some(host)) => match host.approve_pending_if(mission_id, plan_identity).await {
+        (true, Some(host)) => match host
+            .approve_pending_if_as(mission_id, plan_identity, approver)
+            .await
+        {
             Ok(ApprovePendingOutcome::Approved(branch)) => Some((branch, host)),
             Ok(ApprovePendingOutcome::StalePlan { parked }) => {
                 let blocks = stale_plan_refusal(mission_id, plan_identity, Some(&parked))
@@ -121,7 +126,7 @@ pub(crate) async fn approve_flow(
                 return;
             }
         },
-        (false, Some(host)) => match host.approve_pending(mission_id).await {
+        (false, Some(host)) => match host.approve_pending_as(mission_id, approver).await {
             Ok(branch) => branch.map(|branch| (branch, host)),
             Err(e) => {
                 reply_ephemeral(

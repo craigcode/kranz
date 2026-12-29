@@ -723,6 +723,7 @@ fn status_renders_tree_icons_totals_messages_and_decisions() {
         vec![
             created_kind("ship it", "m-test"),
             EventKind::PlanApproved {
+                approval: None,
                 plan: sample_plan(),
                 base_sha: None,
             },
@@ -829,6 +830,7 @@ fn export_traces_is_regenerable_and_filters_to_validated_passes() {
         vec![
             created_kind("ship it", "m-export"),
             EventKind::PlanApproved {
+                approval: None,
                 plan: sample_plan(),
                 base_sha: None,
             },
@@ -1006,6 +1008,7 @@ fn export_traces_all_aggregates_and_skips_unreadable_missions() {
         vec![
             created_kind("ship a", "m-a"),
             EventKind::PlanApproved {
+                approval: None,
                 plan: sample_plan(),
                 base_sha: None,
             },
@@ -1091,6 +1094,7 @@ fn write_corpus_mission(repo: &Path, mission_id: &str) {
         vec![
             created_kind("ship it", mission_id),
             EventKind::PlanApproved {
+                approval: None,
                 plan: sample_plan(),
                 base_sha: None,
             },
@@ -1303,6 +1307,7 @@ fn status_icons_cover_terminal_states() {
         vec![
             created_kind("icon check", "m-icons"),
             EventKind::PlanApproved {
+                approval: None,
                 plan: sample_plan(),
                 base_sha: None,
             },
@@ -1533,6 +1538,7 @@ fn revision_commands_enqueue_for_a_revisable_mission() {
         vec![
             created_kind("goal", "m-1"),
             EventKind::PlanApproved {
+                approval: None,
                 plan: sample_plan(),
                 base_sha: None,
             },
@@ -1567,6 +1573,7 @@ fn revision_commands_enqueue_for_a_revisable_mission() {
             vec![
                 created_kind("goal", mission),
                 EventKind::PlanApproved {
+                    approval: None,
                     plan: sample_plan(),
                     base_sha: None,
                 },
@@ -1605,6 +1612,7 @@ fn revision_commands_reject_bad_state() {
         vec![
             created_kind("goal", "m-1"),
             EventKind::PlanApproved {
+                approval: None,
                 plan: sample_plan(),
                 base_sha: None,
             },
@@ -1630,6 +1638,7 @@ fn revision_commands_reject_bad_state() {
         vec![
             created_kind("goal", "m-2"),
             EventKind::PlanApproved {
+                approval: None,
                 plan: sample_plan(),
                 base_sha: None,
             },
@@ -1656,6 +1665,7 @@ fn seed_pending_grant(repo: &Path, mission: &str, command: &str) {
         vec![
             created_kind("goal", mission),
             EventKind::PlanApproved {
+                approval: None,
                 plan: sample_plan(),
                 base_sha: None,
             },
@@ -1761,6 +1771,7 @@ fn grant_commands_reject_bad_state() {
         vec![
             created_kind("goal", "m-1"),
             EventKind::PlanApproved {
+                approval: None,
                 plan: sample_plan(),
                 base_sha: None,
             },
@@ -1795,6 +1806,7 @@ fn seed_open_question(repo: &Path, mission: &str) {
         vec![
             created_kind("goal", mission),
             EventKind::PlanApproved {
+                approval: None,
                 plan: sample_plan(),
                 base_sha: None,
             },
@@ -1899,6 +1911,7 @@ fn question_events_commands_reject_stale_answers() {
         vec![
             created_kind("goal", "m-1"),
             EventKind::PlanApproved {
+                approval: None,
                 plan: sample_plan(),
                 base_sha: None,
             },
@@ -2060,6 +2073,7 @@ fn missions_lists_ids_status_and_goal() {
         vec![
             created_kind("goal b", "m-b"),
             EventKind::PlanApproved {
+                approval: None,
                 plan: sample_plan(),
                 base_sha: None,
             },
@@ -2381,6 +2395,7 @@ fn select_planning_mission_prefers_newest_planning_only() {
         vec![
             created_kind("running goal", "m-run"),
             EventKind::PlanApproved {
+                approval: None,
                 plan: sample_plan(),
                 base_sha: None,
             },
@@ -2413,6 +2428,7 @@ fn select_planning_mission_prefers_newest_planning_only() {
         vec![
             created_kind("g", "m-run"),
             EventKind::PlanApproved {
+                approval: None,
                 plan: sample_plan(),
                 base_sha: None,
             },

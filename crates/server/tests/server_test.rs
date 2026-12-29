@@ -101,6 +101,7 @@ fn seed_mission(repo_root: &Path) -> MissionPaths {
     })
     .unwrap();
     log.append(EventKind::PlanApproved {
+        approval: None,
         plan: sample_plan(),
         base_sha: None,
     })
@@ -167,6 +168,7 @@ fn seed_approved_mission(repo_root: &Path, id: &str) -> MissionPaths {
     })
     .unwrap();
     log.append(EventKind::PlanApproved {
+        approval: None,
         plan: sample_plan(),
         base_sha: None,
     })
@@ -310,6 +312,7 @@ fn seed_diffable_mission(
     })
     .unwrap();
     log.append(EventKind::PlanApproved {
+        approval: None,
         plan: sample_plan(),
         base_sha: Some(base_sha.to_string()),
     })

@@ -1484,6 +1484,7 @@ mod tests {
             ts: Timestamp::now(),
             mission_id: "m-a".to_string(),
             kind: EventKind::PlanApproved {
+                approval: None,
                 plan: Plan {
                     goal: "approved mission".into(),
                     validation_contract: vec![],

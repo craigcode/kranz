@@ -415,6 +415,7 @@ fn mission_a_events() -> Vec<EventKind> {
     vec![
         created("m-a"),
         EventKind::PlanApproved {
+            approval: None,
             plan: plan_with(&[2]),
             base_sha: None,
         },
@@ -510,6 +511,7 @@ fn mission_b_events() -> Vec<EventKind> {
     vec![
         created("m-b"),
         EventKind::PlanApproved {
+            approval: None,
             plan: plan_with(&[1]),
             base_sha: None,
         },
@@ -559,6 +561,7 @@ fn calibrate_averages_actuals_across_completed_missions() {
         vec![
             created("m-running"),
             EventKind::PlanApproved {
+                approval: None,
                 plan: plan_with(&[1]),
                 base_sha: None,
             },
@@ -615,6 +618,7 @@ fn calibrate_clamps_zero_costs_to_floor() {
         vec![
             created("m-zero"),
             EventKind::PlanApproved {
+                approval: None,
                 plan: plan_with(&[1]),
                 base_sha: None,
             },
@@ -657,6 +661,7 @@ fn completed_mission_with_worker_cost(id: &str, worker_cost: f64) -> Vec<EventKi
     vec![
         created(id),
         EventKind::PlanApproved {
+            approval: None,
             plan: plan_with(&[1]),
             base_sha: None,
         },

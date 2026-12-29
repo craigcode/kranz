@@ -192,7 +192,11 @@ fn draft_github(
             // here: a queued mission still waits for `kranz work`.
             let then_enqueue = trigger.consent.then_enqueue();
             let claim = host.claim_draft(&slug)?;
-            let (mission_id, _task) = host.reserve_and_spawn_draft(&slug, then_enqueue, claim)?;
+            let (mission_id, _task) = host.reserve_and_spawn_draft(
+                &slug,
+                kranz_engine::draft::DraftOrigin::Github(trigger.consent),
+                claim,
+            )?;
             decision_trigger(
                 &trigger,
                 "accepted",

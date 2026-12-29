@@ -1210,6 +1210,7 @@ mod tests {
                 2,
                 5,
                 EventKind::PlanApproved {
+                    approval: None,
                     plan,
                     base_sha: None,
                 },

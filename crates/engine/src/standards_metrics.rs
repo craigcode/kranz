@@ -483,6 +483,7 @@ mod tests {
                 index as i64 * 100 + 1,
                 id,
                 EventKind::PlanApproved {
+                    approval: None,
                     plan,
                     base_sha: Some("deadbeef".to_string()),
                 },

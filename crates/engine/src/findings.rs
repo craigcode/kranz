@@ -714,6 +714,7 @@ mod tests {
             event(
                 2,
                 EventKind::PlanApproved {
+                    approval: None,
                     plan,
                     base_sha: Some("base".to_string()),
                 },

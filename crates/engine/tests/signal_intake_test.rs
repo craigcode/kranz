@@ -98,6 +98,7 @@ fn create_completed_mission_touching(repo_root: &std::path::Path, mission_id: &s
     })
     .unwrap();
     log.append(EventKind::PlanApproved {
+        approval: None,
         plan: Plan {
             goal: "Touch auth".into(),
             validation_contract: vec![],

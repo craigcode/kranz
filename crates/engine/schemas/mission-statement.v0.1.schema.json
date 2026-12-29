@@ -1,0 +1,192 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:kranz:mission-statement:0.1",
+  "title": "Unsigned Kranz mission evidence Statement v0.1",
+  "type": "object",
+  "required": ["_type", "subject", "predicateType", "predicate"],
+  "properties": {
+    "_type": {"const": "https://in-toto.io/Statement/v1"},
+    "predicateType": {"const": "https://github.com/craigcode/kranz/attestation/mission/v0.1"},
+    "subject": {
+      "type": "array",
+      "minItems": 3,
+      "maxItems": 4,
+      "items": {
+        "type": "object",
+        "required": ["name", "digest"],
+        "properties": {
+          "name": {"enum": ["mission-head", "mission-tree", "merge", "manifest.json"]},
+          "digest": {"type": "object"}
+        },
+        "oneOf": [
+          {
+            "properties": {
+              "name": {"enum": ["mission-head", "merge"]},
+              "digest": {"required": ["gitCommit"], "properties": {"gitCommit": {"$ref": "#/$defs/oid"}}}
+            }
+          },
+          {
+            "properties": {
+              "name": {"const": "mission-tree"},
+              "digest": {"required": ["gitTree"], "properties": {"gitTree": {"$ref": "#/$defs/oid"}}}
+            }
+          },
+          {
+            "properties": {
+              "name": {"const": "manifest.json"},
+              "digest": {"required": ["sha256"], "properties": {"sha256": {"$ref": "#/$defs/sha"}}}
+            }
+          }
+        ]
+      },
+      "allOf": [
+        {"contains": {"properties": {"name": {"const": "mission-head"}}}, "maxContains": 1},
+        {"contains": {"properties": {"name": {"const": "mission-tree"}}}, "maxContains": 1},
+        {"contains": {"properties": {"name": {"const": "manifest.json"}}}, "maxContains": 1}
+      ]
+    },
+    "predicate": {"$ref": "#/$defs/predicate"}
+  },
+  "$defs": {
+    "seq": {"type": "integer", "minimum": 1},
+    "sha": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "oid": {"type": "string", "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$"},
+    "maybeOid": {"oneOf": [{"$ref": "#/$defs/oid"}, {"type": "null"}]},
+    "maybeSha": {"oneOf": [{"$ref": "#/$defs/sha"}, {"type": "null"}]},
+    "maybeSeq": {"oneOf": [{"$ref": "#/$defs/seq"}, {"type": "null"}]},
+    "maybeText": {"type": ["string", "null"]},
+    "role": {"enum": ["worker", "orchestrator", "validator-scrutiny", "validator-functional"]},
+    "producer": {"enum": ["engine", "validator", "worker"]},
+    "log": {
+      "type": "object",
+      "required": ["h", "eventCount", "verification", "chainedFrom", "authenticatedFrom"],
+      "properties": {
+        "h": {"$ref": "#/$defs/maybeSha"},
+        "eventCount": {"$ref": "#/$defs/seq"},
+        "verification": {"enum": ["sealed", "chain-only", "legacy"]},
+        "chainedFrom": {"$ref": "#/$defs/maybeSeq"},
+        "authenticatedFrom": {"$ref": "#/$defs/maybeSeq"}
+      },
+      "allOf": [
+        {
+          "if": {"properties": {"verification": {"enum": ["sealed", "chain-only"]}}},
+          "then": {"properties": {"h": {"$ref": "#/$defs/sha"}, "chainedFrom": {"const": 1}}}
+        },
+        {
+          "if": {"properties": {"verification": {"const": "sealed"}}},
+          "then": {"properties": {"authenticatedFrom": {"const": 1}}}
+        }
+      ]
+    },
+    "decision": {
+      "type": "object",
+      "required": ["seq", "type", "actorClass", "source"],
+      "properties": {
+        "seq": {"$ref": "#/$defs/seq"},
+        "type": {"type": "string"},
+        "actorClass": {"$ref": "#/$defs/maybeText"},
+        "source": {"$ref": "#/$defs/maybeText"},
+        "planSha256": {"$ref": "#/$defs/sha"},
+        "approvalSeq": {"$ref": "#/$defs/seq"},
+        "allow": {"type": ["boolean", "null"]},
+        "revision": {"type": "integer", "minimum": 0}
+      }
+    },
+    "session": {
+      "type": "object",
+      "required": ["seq", "runId", "role", "model", "backend", "milestoneId", "sessionId"],
+      "properties": {
+        "seq": {"$ref": "#/$defs/seq"},
+        "runId": {"type": "string"},
+        "role": {"$ref": "#/$defs/role"},
+        "model": {"$ref": "#/$defs/maybeText"},
+        "backend": {"$ref": "#/$defs/maybeText"},
+        "milestoneId": {"$ref": "#/$defs/maybeText"},
+        "sessionId": {"$ref": "#/$defs/maybeText"}
+      }
+    },
+    "result": {
+      "type": "object",
+      "required": ["seq", "type", "producer", "verdict"],
+      "properties": {
+        "seq": {"$ref": "#/$defs/seq"},
+        "type": {"type": "string"},
+        "producer": {"$ref": "#/$defs/producer"},
+        "milestoneId": {"$ref": "#/$defs/maybeText"},
+        "runId": {"type": "string"},
+        "role": {"oneOf": [{"$ref": "#/$defs/role"}, {"type": "null"}]},
+        "verdict": {"enum": ["pass", "fail", "partial", "finding", null]},
+        "runResult": {"enum": ["pass", "fail", "partial"]},
+        "exitCode": {"type": ["integer", "null"]},
+        "signal": {"type": ["integer", "null"]},
+        "timedOut": {"type": ["boolean", "null"]},
+        "couldNotStart": {"type": ["boolean", "null"]}
+      },
+      "allOf": [
+        {
+          "if": {"properties": {"type": {"const": "contract.command.result"}}},
+          "then": {
+            "required": ["stage", "milestoneId", "assertionId", "exitCode", "signal", "timedOut", "couldNotStart"],
+            "properties": {"producer": {"const": "engine"}, "verdict": {"enum": ["pass", "fail", null]}}
+          }
+        },
+        {
+          "if": {"properties": {"type": {"const": "worker.completed"}}},
+          "then": {
+            "required": ["role", "runResult", "runId"],
+            "properties": {"producer": {"enum": ["worker", "validator"]}}
+          }
+        }
+      ]
+    },
+    "mergeGate": {
+      "type": "object",
+      "required": ["seq", "gateId", "attemptId", "producer", "candidateCommit", "liveBaseCommit", "integrationTree", "verdict", "status", "consumed", "disposition"],
+      "properties": {
+        "seq": {"$ref": "#/$defs/seq"},
+        "producer": {"const": "validator"},
+        "gateId": {"type": "string"},
+        "attemptId": {"type": "string"},
+        "candidateCommit": {"$ref": "#/$defs/oid"},
+        "liveBaseCommit": {"$ref": "#/$defs/oid"},
+        "integrationTree": {"$ref": "#/$defs/oid"},
+        "verdict": {"enum": ["pass", "fail", null]},
+        "status": {"enum": ["judged", "escalate", null]},
+        "consumed": {"type": "boolean"},
+        "disposition": {"enum": ["proceed", "block", "require-human", null]}
+      }
+    },
+    "entry": {
+      "type": "object",
+      "required": ["index", "path", "sha256", "status"],
+      "properties": {
+        "index": {"type": "integer", "minimum": 0},
+        "status": {"enum": ["resolved", "unresolved", null]}
+      },
+      "if": {"properties": {"status": {"const": "unresolved"}}},
+      "then": {"properties": {"path": {"type": "null"}, "sha256": {"type": "null"}}},
+      "else": {"properties": {"path": {"type": "string"}, "sha256": {"$ref": "#/$defs/sha"}}}
+    },
+    "predicate": {
+      "type": "object",
+      "required": [
+        "missionId", "baseSha", "planSha256", "headSource", "mergeCommit", "log",
+        "decisions", "sessions", "results", "mergeGates", "entries", "redactionFingerprints"
+      ],
+      "properties": {
+        "missionId": {"type": "string", "minLength": 1},
+        "baseSha": {"$ref": "#/$defs/maybeOid"},
+        "planSha256": {"$ref": "#/$defs/maybeSha"},
+        "headSource": {"enum": ["validated-tip", "local-branch"]},
+        "mergeCommit": {"$ref": "#/$defs/maybeOid"},
+        "log": {"$ref": "#/$defs/log"},
+        "decisions": {"type": "array", "items": {"$ref": "#/$defs/decision"}},
+        "sessions": {"type": "array", "items": {"$ref": "#/$defs/session"}},
+        "results": {"type": "array", "items": {"$ref": "#/$defs/result"}},
+        "mergeGates": {"type": ["array", "null"], "minItems": 1, "items": {"$ref": "#/$defs/mergeGate"}},
+        "entries": {"type": "array", "minItems": 5, "items": {"$ref": "#/$defs/entry"}},
+        "redactionFingerprints": {"type": "array", "items": {"type": "string"}}
+      }
+    }
+  }
+}

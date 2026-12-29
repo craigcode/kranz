@@ -168,6 +168,7 @@ fn duplicate_fixfeature_with_identical_payload_is_idempotent() {
     let kinds = vec![
         created(),
         EventKind::PlanApproved {
+            approval: None,
             plan: plan(),
             base_sha: None,
         },
@@ -225,6 +226,7 @@ fn duplicate_fixfeature_with_different_payload_is_invalid() {
     let mut state = fold_kinds(vec![
         created(),
         EventKind::PlanApproved {
+            approval: None,
             plan: plan(),
             base_sha: None,
         },
@@ -262,6 +264,7 @@ fn duplicate_fixfeature_with_different_payload_supersedes_an_unstarted_feature()
     let kinds = vec![
         created(),
         EventKind::PlanApproved {
+            approval: None,
             plan: plan(),
             base_sha: None,
         },
@@ -307,6 +310,7 @@ fn duplicate_fixfeature_supersedes_a_failed_commitless_feature() {
         ev(
             2,
             EventKind::PlanApproved {
+                approval: None,
                 plan: plan(),
                 base_sha: None,
             },
@@ -370,6 +374,7 @@ fn duplicate_fixfeature_rejects_a_failed_feature_with_commits() {
         ev(
             2,
             EventKind::PlanApproved {
+                approval: None,
                 plan: plan(),
                 base_sha: None,
             },
@@ -443,6 +448,7 @@ fn feature_progress_pins_baseline_and_retains_receipts_on_failure() {
         ev(
             2,
             EventKind::PlanApproved {
+                approval: None,
                 plan: plan(),
                 base_sha: None,
             },
@@ -550,6 +556,7 @@ fn feature_progress_baseline_clears_only_on_commitless_supersession() {
         ev(
             2,
             EventKind::PlanApproved {
+                approval: None,
                 plan: plan(),
                 base_sha: None,
             },
@@ -624,6 +631,7 @@ fn legacy_fold_omits_feature_baselines_and_keeps_existing_receipts() {
         ev(
             2,
             EventKind::PlanApproved {
+                approval: None,
                 plan: plan(),
                 base_sha: None,
             },
@@ -672,6 +680,7 @@ fn golden_happy_path() {
         &ev(
             2,
             EventKind::PlanApproved {
+                approval: None,
                 plan: plan(),
                 base_sha: None,
             },
@@ -951,6 +960,7 @@ fn unknown_ids_are_invalid_state() {
         ev(
             2,
             EventKind::PlanApproved {
+                approval: None,
                 plan: plan(),
                 base_sha: None,
             },
@@ -1007,6 +1017,7 @@ fn respawns_count_second_and_later_runs() {
         ev(
             2,
             EventKind::PlanApproved {
+                approval: None,
                 plan: plan(),
                 base_sha: None,
             },
@@ -1040,6 +1051,7 @@ fn fix_cycles_increment_once_per_validation_round() {
         ev(
             2,
             EventKind::PlanApproved {
+                approval: None,
                 plan: plan(),
                 base_sha: None,
             },
@@ -1156,6 +1168,7 @@ fn blocked_and_unblocked_transition_milestone_and_mission() {
         ev(
             2,
             EventKind::PlanApproved {
+                approval: None,
                 plan: plan(),
                 base_sha: None,
             },
@@ -1208,6 +1221,7 @@ fn unblock_guidance_folds_replaces_and_clears_on_completion() {
         ev(
             2,
             EventKind::PlanApproved {
+                approval: None,
                 plan: plan(),
                 base_sha: None,
             },
@@ -1303,6 +1317,7 @@ fn every_status_value_is_reachable() {
     let kinds = vec![
         created(), // Planning
         EventKind::PlanApproved {
+            approval: None,
             plan: plan(),
             base_sha: None,
         }, // Approved; ms/f Pending
@@ -1441,6 +1456,7 @@ fn approved_status_folds_on_plan_approved() {
     let state = fold_kinds(vec![
         created(),
         EventKind::PlanApproved {
+            approval: None,
             plan: plan(),
             base_sha: None,
         },
@@ -1455,6 +1471,7 @@ fn plan_approved_copies_command_grants_into_mission() {
     let state = fold_kinds(vec![
         created(),
         EventKind::PlanApproved {
+            approval: None,
             plan: granted_plan,
             base_sha: None,
         },
@@ -1469,6 +1486,7 @@ fn mission_touch_set_round_trips_through_serde() {
     let state = fold_kinds(vec![
         created(),
         EventKind::PlanApproved {
+            approval: None,
             plan: touchy_plan,
             base_sha: None,
         },
@@ -1486,6 +1504,7 @@ fn plan_approved_copies_touch_set_into_mission() {
     let state = fold_kinds(vec![
         created(),
         EventKind::PlanApproved {
+            approval: None,
             plan: touchy_plan,
             base_sha: None,
         },
@@ -1498,6 +1517,7 @@ fn approved_status_transitions_to_running_on_milestone_started() {
     let state = fold_kinds(vec![
         created(),
         EventKind::PlanApproved {
+            approval: None,
             plan: plan(),
             base_sha: None,
         },
@@ -1514,6 +1534,7 @@ fn approved_status_transitions_to_running_on_worker_spawned() {
     let state = fold_kinds(vec![
         created(),
         EventKind::PlanApproved {
+            approval: None,
             plan: plan(),
             base_sha: None,
         },
@@ -1527,6 +1548,7 @@ fn approved_status_full_lifecycle_still_folds_to_complete() {
     let state = fold_kinds(vec![
         created(),
         EventKind::PlanApproved {
+            approval: None,
             plan: plan(),
             base_sha: None,
         },
@@ -1592,6 +1614,7 @@ fn plan_revision_approval_merges_remaining_work() {
     let mut state = fold_kinds(vec![
         created(),
         EventKind::PlanApproved {
+            approval: None,
             plan: plan(),
             base_sha: Some("base-1".into()),
         },
@@ -1644,6 +1667,7 @@ fn plan_revision_reject_clears_pending_without_changing_plan() {
     let mut state = fold_kinds(vec![
         created(),
         EventKind::PlanApproved {
+            approval: None,
             plan: plan(),
             base_sha: None,
         },
@@ -1681,6 +1705,7 @@ fn plan_revision_cannot_change_completed_milestones() {
     let events: Vec<Event> = vec![
         created(),
         EventKind::PlanApproved {
+            approval: None,
             plan: plan(),
             base_sha: None,
         },
@@ -1731,6 +1756,7 @@ fn plan_revision_tolerates_completed_milestone_whitespace() {
     let events: Vec<Event> = vec![
         created(),
         EventKind::PlanApproved {
+            approval: None,
             plan: plan(),
             base_sha: None,
         },
@@ -1771,6 +1797,7 @@ fn plan_revision_proposed_revision_zero_is_rejected() {
     let events: Vec<Event> = vec![
         created(),
         EventKind::PlanApproved {
+            approval: None,
             plan: plan(),
             base_sha: None,
         },
@@ -1794,6 +1821,7 @@ fn plan_revised_mismatched_revision_is_rejected() {
     let mut state = fold_kinds(vec![
         created(),
         EventKind::PlanApproved {
+            approval: None,
             plan: plan(),
             base_sha: None,
         },
@@ -1826,6 +1854,7 @@ fn plan_revision_rejected_mismatched_revision_is_rejected() {
     let mut state = fold_kinds(vec![
         created(),
         EventKind::PlanApproved {
+            approval: None,
             plan: plan(),
             base_sha: None,
         },
@@ -1860,6 +1889,7 @@ fn contract_timeout_schema_dry_run_revised_plan_refuses_timeout_secs_change() {
     let state = fold_kinds(vec![
         created(),
         EventKind::PlanApproved {
+            approval: None,
             plan: approved.clone(),
             base_sha: None,
         },
@@ -1886,6 +1916,7 @@ fn dry_run_revised_plan_refuses_completed_milestone_rewrite() {
     let state = fold_kinds(vec![
         created(),
         EventKind::PlanApproved {
+            approval: None,
             plan: plan(),
             base_sha: None,
         },
@@ -2230,6 +2261,7 @@ fn snapshot_round_trips_atomically() {
     let state = fold_kinds(vec![
         created(),
         EventKind::PlanApproved {
+            approval: None,
             plan: plan(),
             base_sha: None,
         },
@@ -2464,6 +2496,7 @@ fn interpret(actions: &[Action]) -> Vec<Event> {
         ev(
             2,
             EventKind::PlanApproved {
+                approval: None,
                 plan: prop_plan(),
                 base_sha: None,
             },
@@ -2654,6 +2687,7 @@ fn validation_finding_accepts_reserved_engine_run_id() {
         ev(
             2,
             EventKind::PlanApproved {
+                approval: None,
                 plan: plan(),
                 base_sha: None,
             },
@@ -2667,6 +2701,7 @@ fn validation_finding_accepts_reserved_engine_run_id() {
         ev(
             2,
             EventKind::PlanApproved {
+                approval: None,
                 plan: plan(),
                 base_sha: None,
             },
@@ -2685,6 +2720,7 @@ fn fixfeature_created_rejects_a_duplicate_feature_id() {
         ev(
             2,
             EventKind::PlanApproved {
+                approval: None,
                 plan: plan(),
                 base_sha: None,
             },
@@ -2753,6 +2789,7 @@ fn state_at_active_milestone() -> MissionState {
     fold_kinds(vec![
         created(),
         EventKind::PlanApproved {
+            approval: None,
             plan: plan(),
             base_sha: None,
         },
@@ -3031,6 +3068,7 @@ fn state_with_worker_run() -> MissionState {
     fold_kinds(vec![
         created(),
         EventKind::PlanApproved {
+            approval: None,
             plan: plan(),
             base_sha: None,
         },
@@ -3299,6 +3337,7 @@ fn question_events_fold_from_log_replays_answer_after_restart() {
     let state = fold_kinds(vec![
         created(),
         EventKind::PlanApproved {
+            approval: None,
             plan: plan(),
             base_sha: None,
         },
@@ -3334,6 +3373,7 @@ fn question_events_state_fields_backcompat_with_pre_field_snapshots() {
     let state = fold_kinds(vec![
         created(),
         EventKind::PlanApproved {
+            approval: None,
             plan: plan(),
             base_sha: None,
         },
@@ -3720,6 +3760,7 @@ fn weight_hash_round_trips_through_serde_and_reducer_fold() {
         ev(
             2,
             EventKind::PlanApproved {
+                approval: None,
                 plan: plan(),
                 base_sha: None,
             },
@@ -3782,6 +3823,7 @@ fn local_fixture_weight_hash_pins_stubbed_gguf_content_onto_run() {
         ev(
             2,
             EventKind::PlanApproved {
+                approval: None,
                 plan: plan(),
                 base_sha: None,
             },
@@ -3819,6 +3861,7 @@ fn tier_escalation_flips_tier_resets_worker_and_reactivates_milestone() {
         ev(
             2,
             EventKind::PlanApproved {
+                approval: None,
                 plan: plan(),
                 base_sha: None,
             },
@@ -3894,6 +3937,7 @@ fn tier_escalation_defaults_on_old_logs_without_the_event() {
         ev(
             2,
             EventKind::PlanApproved {
+                approval: None,
                 plan: plan(),
                 base_sha: None,
             },
@@ -3971,6 +4015,7 @@ fn escalation_rate_counts_local_starts_and_one_escalation() {
         ev(
             2,
             EventKind::PlanApproved {
+                approval: None,
                 plan: plan_three_milestones(),
                 base_sha: None,
             },
@@ -4024,6 +4069,7 @@ fn escalation_rate_is_zero_when_mission_never_routes_local() {
         ev(
             2,
             EventKind::PlanApproved {
+                approval: None,
                 plan: plan(),
                 base_sha: None,
             },
@@ -4056,6 +4102,7 @@ fn workspace_provider_events_fold_into_state() {
     let state = fold_kinds(vec![
         created(),
         EventKind::PlanApproved {
+            approval: None,
             plan: plan(),
             base_sha: None,
         },
@@ -4104,6 +4151,7 @@ fn workspace_provider_state_field_backcompat_with_pre_seam_snapshots() {
     let state = fold_kinds(vec![
         created(),
         EventKind::PlanApproved {
+            approval: None,
             plan: plan(),
             base_sha: None,
         },
@@ -4134,6 +4182,7 @@ fn workspace_teardown_state_folds_lifecycle_with_event_ts() {
     let state = fold_kinds(vec![
         created(),
         EventKind::PlanApproved {
+            approval: None,
             plan: plan(),
             base_sha: None,
         },
@@ -4163,6 +4212,7 @@ fn workspace_teardown_state_folds_lifecycle_with_event_ts() {
         ev(
             2,
             EventKind::PlanApproved {
+                approval: None,
                 plan: plan(),
                 base_sha: None,
             },
@@ -4238,6 +4288,7 @@ fn workspace_provider_pin_folds_into_state() {
             version: "1".to_string(),
         },
         EventKind::PlanApproved {
+            approval: None,
             plan: plan(),
             base_sha: None,
         },
@@ -4268,6 +4319,7 @@ fn workspace_provider_pin_folds_into_state() {
             version: "1".to_string(),
         },
         EventKind::PlanApproved {
+            approval: None,
             plan: plan(),
             base_sha: None,
         },
@@ -4288,6 +4340,7 @@ fn workspace_provider_pin_backcompat_with_pre_pin_logs_and_snapshots() {
     let state = fold_kinds(vec![
         created(),
         EventKind::PlanApproved {
+            approval: None,
             plan: plan(),
             base_sha: None,
         },
@@ -4518,6 +4571,7 @@ fn gate_result_event_is_record_only_in_the_fold() {
         ev(
             2,
             EventKind::PlanApproved {
+                approval: None,
                 plan: plan(),
                 base_sha: None,
             },
@@ -4529,6 +4583,7 @@ fn gate_result_event_is_record_only_in_the_fold() {
         ev(
             2,
             EventKind::PlanApproved {
+                approval: None,
                 plan: plan(),
                 base_sha: None,
             },
@@ -4578,6 +4633,7 @@ fn dispatch_pool_candidate_links_fold_without_respawn_charge() {
         ev(
             2,
             EventKind::PlanApproved {
+                approval: None,
                 plan: plan(),
                 base_sha: None,
             },
@@ -4673,6 +4729,7 @@ fn divergence_event_old_logs_fold_cleanly() {
         ev(
             2,
             EventKind::PlanApproved {
+                approval: None,
                 plan: plan(),
                 base_sha: None,
             },
@@ -4782,6 +4839,7 @@ fn divergence_event_records_fold_and_resolution_is_idempotent() {
         ev(
             2,
             EventKind::PlanApproved {
+                approval: None,
                 plan: plan(),
                 base_sha: None,
             },
@@ -4801,6 +4859,7 @@ fn divergence_event_records_fold_and_resolution_is_idempotent() {
         ev(
             2,
             EventKind::PlanApproved {
+                approval: None,
                 plan: plan(),
                 base_sha: None,
             },
@@ -4833,6 +4892,7 @@ fn divergence_event_records_fold_and_resolution_is_idempotent() {
         ev(
             2,
             EventKind::PlanApproved {
+                approval: None,
                 plan: plan(),
                 base_sha: None,
             },
@@ -4981,6 +5041,7 @@ fn routing_rules_config_mission_created_fold_derives_executor_route() {
         ev(
             2,
             EventKind::PlanApproved {
+                approval: None,
                 plan: plan(),
                 base_sha: Some("deadbeef".to_string()),
             },
@@ -5048,6 +5109,7 @@ fn flight_rules_pin_revision_never_folds_a_carried_manifest() {
     let state = fold_kinds(vec![
         created(),
         EventKind::PlanApproved {
+            approval: None,
             plan: approved_plan,
             base_sha: Some("deadbeef".to_string()),
         },
@@ -5099,6 +5161,7 @@ fn a_forged_late_plan_approved_is_ignored() {
         &ev(
             next,
             EventKind::PlanApproved {
+                approval: None,
                 plan: forged,
                 base_sha: Some("attacker-sha".to_string()),
             },
@@ -5177,6 +5240,7 @@ fn milestone_tag_fields_pre_field_event_defaults_to_none_and_folds_complete() {
         ev(
             2,
             EventKind::PlanApproved {
+                approval: None,
                 plan: plan(),
                 base_sha: None,
             },
@@ -5266,6 +5330,7 @@ fn command_result_minimal_event_folds_without_state_change() {
     let base_kinds = vec![
         created(),
         EventKind::PlanApproved {
+            approval: None,
             plan: plan(),
             base_sha: None,
         },

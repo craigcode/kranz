@@ -108,6 +108,9 @@ pub enum EventKind {
         /// contract diffs against this, not the moving base branch).
         #[serde(rename = "baseSha", default, skip_serializing_if = "Option::is_none")]
         base_sha: Option<String>,
+        /// CCR-plan-approval-source. Absent in pre-0.8 logs.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        approval: Option<crate::approval::PlanApproval>,
     },
 
     #[serde(rename = "plan.revision.proposed")]
@@ -1799,6 +1802,7 @@ mod tests {
     fn plan_approved_base_sha_backcompat() {
         // Some(sha) round-trips through serialization.
         let with_sha = EventKind::PlanApproved {
+            approval: None,
             plan: sample_plan(),
             base_sha: Some("deadbeef".to_string()),
         };
@@ -1815,6 +1819,7 @@ mod tests {
         // None is omitted from the wire (byte-identical to pre-baseSha logs)
         // and round-trips back to None.
         let without_sha = EventKind::PlanApproved {
+            approval: None,
             plan: sample_plan(),
             base_sha: None,
         };
