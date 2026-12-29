@@ -4,6 +4,7 @@ owner: agent
 freshness: check-on-touch
 last_verified: 2026-12-29
 verified_against:
+  - crates/engine/src/approval.rs
   - crates/engine/src/build_output.rs
   - crates/engine/src/config.rs
   - crates/engine/src/disk_footprint.rs
@@ -49,6 +50,11 @@ verified_against:
   - crates/engine/src/reducer.rs
   - crates/engine/src/events.rs
 ---
+
+Rechecked 2026-12-29 (UTC) against `events.rs` and `approval.rs`.
+The optional approval record is omitted when absent, preserving historical
+event bytes. The engine records the authenticated route. That record grants
+no permission to queue, start or merge a mission.
 
 Rechecked 2026-12-29 (UTC) against `crates/engine/src/types.rs`,
 `crates/engine/src/config.rs` and `crates/engine/src/orchestrator.rs`.

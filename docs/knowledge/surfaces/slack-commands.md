@@ -2,8 +2,9 @@
 title: Slack /kranz command surface
 owner: agent
 freshness: check-on-touch
-last_verified: 2026-12-28
+last_verified: 2026-12-29
 verified_against:
+  - crates/engine/src/approval.rs
   - crates/slack/src/catalog.rs
   - crates/slack/src/inbound.rs
   - crates/slack/src/bridge.rs
@@ -20,6 +21,12 @@ verified_against:
   - crates/engine/src/event_log.rs
   - 'command: cargo test -p kranz-slack'
 ---
+
+Rechecked 2026-12-29 (UTC) against the Slack bridge, dispatch, approval
+flow and both hosts. The slash command and plan card pass the authenticated
+Slack user to the plan commit. The card still checks the pending plan's
+identity. The sealed log retains the user ID. Derived plan approval reports
+show the `slack` route and `slack-user` actor class.
 
 Rechecked 2026-12-28 (UTC) for 0.7.1. The Slack bridge checks workspace identity before consent and the event log still checks the writer identity. The command vocabulary is unchanged.
 

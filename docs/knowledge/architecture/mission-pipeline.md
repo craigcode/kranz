@@ -4,6 +4,9 @@ owner: agent
 freshness: check-on-touch
 last_verified: 2026-12-29
 verified_against:
+  - crates/engine/src/evidence_bundle/statement.rs
+  - crates/engine/src/evidence_bundle.rs
+  - crates/engine/src/approval.rs
   - crates/engine/src/git_ops.rs
   - crates/engine/src/contract_standard_gates.rs
   - crates/engine/src/command_output.rs
@@ -56,6 +59,13 @@ verified_against:
   - crates/engine/src/build_output.rs
   - crates/engine/src/config.rs
 ---
+
+Rechecked 2026-12-29 (UTC) for 0.8.0. The caller that commits the plan
+records its approval route and actor. Revisions leave that original
+attribution intact. [Evidence bundle format 2](../../attestation.md)
+writes an unsigned Statement alongside the manifest when the mission head
+and tree resolve. A missing pinned object cannot fall back to a moving
+branch. Inspect the raw log for sensitive content before sharing a bundle.
 
 Rechecked 2026-12-29 (UTC) against `crates/engine/src/types.rs`,
 `crates/engine/src/config.rs` and `crates/engine/src/orchestrator.rs`. A role
