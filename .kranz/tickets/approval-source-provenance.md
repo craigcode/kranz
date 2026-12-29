@@ -1,4 +1,6 @@
 ---
+state: done
+state-note: Recorded the initial approval route and actor in 0.8.0. Seven focused tests and all four workspace gates passed. Authorization is unchanged.
 title: Record the source and actor of each plan approval
 priority: 2
 schedule: once

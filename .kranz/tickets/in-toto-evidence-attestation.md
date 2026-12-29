@@ -1,4 +1,6 @@
 ---
+state: done
+state-note: Implemented unsigned Statements in bundle format 2 for 0.8.0. Five focused tests, all four workspace gates and repeatable SHA-1 and SHA-256 Git exports passed.
 title: In-toto attestation export for the mission evidence bundle
 priority: 2
 schedule: once
