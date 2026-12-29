@@ -4,6 +4,14 @@ priority: 3
 schedule: once
 ---
 
+## Status after 0.7.1
+
+The terminal supervisor guards reaped peers and drops dumpability before
+reading requests. The terminal budget now accounts for successful output
+reads. Keep the ticket open for ambiguous create recovery, startup recovery
+and coverage of unresolved gate networks. Verify these against a daemon
+before closing. A timeout alone cannot establish that a create failed.
+
 ## Goal
 
 Close the remaining cleanup and limit gaps in the container and ACP worker paths.

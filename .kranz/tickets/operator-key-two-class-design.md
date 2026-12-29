@@ -1,8 +1,23 @@
 ---
+state: done
+state-note: Operator selected D-X3 for design on 2026-12-29 UTC. Signing implementation remains deferred.
 title: "Operator key: scope a two-class signing design and record the decision"
 priority: 2
 schedule: once
 ---
+
+## Decision
+
+The operator chose [D-X3, separate operator and tool keys](../../docs/scoping/operator-key-two-class-design.md)
+on 2026-12-29 (UTC). The design records the proposed enrolment scope,
+act inventory and local countersignature policy for implementation review.
+Both software-key interoperability checks are recorded there. No physical
+security key was exercised. Signing remains outside v0.8.0.
+
+Follow-up work covers [enrolment](operator-key-enrolment.md),
+[signed decisions](operator-key-signed-acts.md),
+[tool signatures](tool-key-evidence-signing.md) and
+[offline verification](offline-evidence-verification.md).
 
 ## Goal
 

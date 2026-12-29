@@ -1,8 +1,20 @@
 ---
+state: done
+state-note: Operator selected D-X1 on 2026-12-29 UTC. See docs/scoping/delegated-plan-consent.md and approval-source-provenance for the implementation.
 title: "Delegated plan consent: scope it and record the operator decision"
 priority: 2
 schedule: once
 ---
+
+## Decision
+
+The operator chose [D-X1, provenance only](../../docs/scoping/delegated-plan-consent.md)
+on 2026-12-29 (UTC). The [implementation ticket](approval-source-provenance.md)
+owns `CCR-plan-approval-source`. The separate
+[operator-key D-X3 design](../../docs/scoping/operator-key-two-class-design.md)
+reserves authorship of any future standing consent for the operator.
+This decision enables no standing approval or signing. The original scope
+below describes the pre-change baseline.
 
 ## Goal
 

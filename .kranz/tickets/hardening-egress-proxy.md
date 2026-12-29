@@ -4,6 +4,13 @@ priority: 3
 schedule: once
 ---
 
+## Status after 0.7.1
+
+The session records at most 256 denials and counts omissions. The Seatbelt
+probe in `sandbox.rs` checks the other loopback port. Keep the ticket open
+for the local proxy caller check. The Seatbelt listener in `egress_proxy.rs`
+still starts without the Docker path's authentication requirement.
+
 ## Goal
 
 Finish hardening the `fs+net` egress proxy.
