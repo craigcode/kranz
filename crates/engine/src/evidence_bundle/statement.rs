@@ -86,9 +86,16 @@ pub(super) fn resolve_subjects(
     })
 }
 
+/// Consult the same verified bytes for fields whose replay defaults
+/// would otherwise look like recorded observations on older missions.
+fn raw_payload(line: &[u8]) -> anyhow::Result<Value> {
+    let mut raw: Value = serde_json::from_str(&String::from_utf8_lossy(line))?;
+    Ok(raw["payload"].take())
+}
+
 /// Only copy a recorded actor *class*. An authenticated Slack principal,
 /// a reason or an arbitrary command can contain private identifying text.
-fn decision(event: &Event) -> anyhow::Result<Option<Value>> {
+fn decision(event: &Event, line: &[u8]) -> anyhow::Result<Option<Value>> {
     use EventKind::*;
     let mut row = match &event.kind {
         PlanApproved { approval, plan, .. } => {
@@ -104,7 +111,23 @@ fn decision(event: &Event) -> anyhow::Result<Option<Value>> {
             "planSha256": sha256_hex(&serde_json::to_vec(plan)?),
         }),
         PlanRevisionRejected { revision, .. } => json!({"revision": revision}),
-        GrantApproved { kind, .. } | GrantDenied { kind, .. } => json!({"grantKind": kind}),
+        OrchestratorDecision { summary, .. } => {
+            // Only the engine's waiver marker carries this meaning. The
+            // rest of the summary and the reasons are free-form prose.
+            let count = summary
+                .strip_prefix("waived ")
+                .and_then(|rest| rest.split_once(" finding(s): "))
+                .and_then(|(n, _)| n.parse::<u64>().ok())
+                .filter(|n| *n > 0);
+            let Some(count) = count else { return Ok(None) };
+            json!({"source": "orchestrator", "waivedFindings": count})
+        }
+        GrantApproved { kind, .. } | GrantDenied { kind, .. } => {
+            // A missing historical kind replays as Command, but the producer
+            // never supplied that information.
+            let payload = raw_payload(line)?;
+            json!({"grantKind": payload.get("kind").map(|_| kind)})
+        }
         PermissionResolved { resolution } => json!({
             "actorClass": serde_json::to_value(&resolution.actor)?["kind"],
             "allow": resolution.allow, "requestId": resolution.request_id,
@@ -225,7 +248,7 @@ fn predicate(log: &BundleLog, chain: &ProvenanceChain) -> anyhow::Result<Value> 
     for (event, line) in log.events.iter().zip(log.bytes.split(|b| *b == b'\n')) {
         let seq = event.seq;
         let kind = event.kind.type_name();
-        if let Some(row) = decision(event)? {
+        if let Some(row) = decision(event, line)? {
             if let Some(digest) = row.get("planSha256") {
                 plan = digest.clone();
             }
@@ -305,10 +328,14 @@ fn predicate(log: &BundleLog, chain: &ProvenanceChain) -> anyhow::Result<Value> 
                 disagreements,
                 ..
             } => {
+                // A judgment-only confirmation has no assertion IDs. Older
+                // events omitted this field, so don't manufacture a false.
+                let raw = raw_payload(line)?;
                 results.push(json!({
                     "seq":seq, "type":kind, "producer":"validator", "milestoneId":milestone_id,
                     "localRunId":local_run_id, "confirmRunId":confirm_run_id,
                     "confirmed":confirmed, "disagreements":disagreements.len(), "verdict":null,
+                    "judgmentOpportunity":raw["judgmentOpportunity"].as_bool(),
                 }));
             }
             ContractCommandResult {
@@ -317,8 +344,8 @@ fn predicate(log: &BundleLog, chain: &ProvenanceChain) -> anyhow::Result<Value> 
             } => {
                 // Serde defaults missing booleans to false. Preserve absence
                 // from old log lines instead of turning it into a verdict.
-                let raw: Value = serde_json::from_str(&String::from_utf8_lossy(line))?;
-                let raw = &raw["payload"]["result"];
+                let raw = raw_payload(line)?;
+                let raw = &raw["result"];
                 let verdict = raw["passed"]
                     .as_bool()
                     .map(|pass| if pass { "pass" } else { "fail" });

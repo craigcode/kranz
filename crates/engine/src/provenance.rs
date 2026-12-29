@@ -352,6 +352,16 @@ pub fn provenance_chain(
             .gate_evaluations
             .into_values()
             .collect();
+        // Compare principals on the original records in the reducer above.
+        // Export the capability class without repeating an account identifier
+        // through the nested consent attached to an external evaluator.
+        for record in &mut chain.gate_evaluations {
+            if let Some(consent) = record.resolution.as_mut().and_then(|r| r.consent.as_mut()) {
+                if let crate::live_permission::Actor::SlackUser(id) = &mut consent.actor {
+                    id.clear();
+                }
+            }
+        }
         chain
             .gate_evaluations
             .sort_by_key(|record| record.requested_seq);

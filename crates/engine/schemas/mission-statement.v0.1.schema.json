@@ -87,6 +87,8 @@
         "actorClass": {"$ref": "#/$defs/maybeText"},
         "source": {"$ref": "#/$defs/maybeText"},
         "planSha256": {"$ref": "#/$defs/sha"},
+        "grantKind": {"$ref": "#/$defs/maybeText"},
+        "waivedFindings": {"type": "integer", "minimum": 1},
         "approvalSeq": {"$ref": "#/$defs/seq"},
         "allow": {"type": ["boolean", "null"]},
         "revision": {"type": "integer", "minimum": 0}
@@ -119,6 +121,7 @@
         "runResult": {"enum": ["pass", "fail", "partial"]},
         "exitCode": {"type": ["integer", "null"]},
         "signal": {"type": ["integer", "null"]},
+        "judgmentOpportunity": {"type": ["boolean", "null"]},
         "timedOut": {"type": ["boolean", "null"]},
         "couldNotStart": {"type": ["boolean", "null"]}
       },

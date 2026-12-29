@@ -335,7 +335,7 @@ follow-up is merged with the full gate suite green.
 
 The Statement is unsigned, so standard verifiers that require a signature
 will not accept it on its own. This release fixes the format and the
-content; the signature comes with the operator key. The open hygiene tickets
+content; the proposed signing design assigns its signature to the tool key. The open hygiene tickets
 are picked up alongside by their own priority and are not release
 prerequisites. Ticket frontmatter owns ordering and dependencies.
 

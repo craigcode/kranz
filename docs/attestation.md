@@ -97,7 +97,9 @@ the projection and the bundled `events.jsonl`.
   sequence number. Source and actor class are explicit where recorded.
   For example, `exec` identifies a headless approval. A repository
   capability does not identify a person. The Statement omits Slack account
-  IDs and decision prose.
+  IDs and decision prose. An orchestrator finding waiver reports only
+  the recorded count (`waivedFindings`) and leaves the actor unknown.
+  It does not establish a human waiver.
 - `sessions` records each role, run, session ID, milestone, model and
   backend from `worker.spawned`. The exporter never substitutes today's
   configuration for missing history.
@@ -106,6 +108,8 @@ the projection and the bundled `events.jsonl`.
   reviews separately. A worker verdict is its own report. A successful
   validator `runResult` means its report parsed, even if it found defects.
   Kranz records findings and local confirmation evidence separately.
+  `judgmentOpportunity` records whether a confirmation covered judgment
+  alone, including when there are no command assertions to list.
   A missing explicit review verdict stays null, even with zero findings.
   Contract command results carry the stated pass or fail, stage and
   available exit details. Command output remains in the source events.
@@ -122,7 +126,8 @@ the projection and the bundled `events.jsonl`.
   null status and a recorded path and digest.
 - `redactionFingerprints` contains fingerprints from `secret.redacted`
   events. Review the full bundle for sensitive operational details before
-  sharing it. Its verbatim log and retained artefacts contain more context
+  sharing it. In the derived chain, a nested Slack consent retains the
+  actor class but has an empty account ID. Its verbatim log and retained artefacts contain more context
   than the Statement.
 
 ## Checking an export

@@ -144,6 +144,19 @@ fn in_toto_statement_binds_git_manifest_log_and_producers() {
             }))
             .unwrap(),
         },
+        EventKind::ValidationConfirm {
+            milestone_id: "ms".into(),
+            local_run_id: "local".into(),
+            confirm_run_id: "f".into(),
+            confirmed: vec![],
+            disagreements: vec![],
+            judgment_opportunity: true,
+        },
+        EventKind::OrchestratorDecision {
+            summary: "waived 1 finding(s): private subject".into(),
+            detail: Some("private reason".into()),
+            consumed_user_messages: Some(0),
+        },
         EventKind::UserMessage {
             text: format!("example {redaction_sample}"),
             interrupt: false,
@@ -169,6 +182,8 @@ fn in_toto_statement_binds_git_manifest_log_and_producers() {
         "private-principal",
         "private command",
         "private narrative",
+        "private reason",
+        "private subject",
         root.to_str().unwrap(),
     ] {
         assert!(!String::from_utf8_lossy(&bytes).contains(private));
@@ -220,6 +235,10 @@ fn in_toto_statement_binds_git_manifest_log_and_producers() {
     assert_eq!(pred["decisions"][1]["type"], "grant.approved");
     assert_eq!(pred["decisions"][2]["type"], "worker.escalated");
     assert_eq!(pred["decisions"][2]["seq"], 4);
+    assert_eq!(pred["decisions"].as_array().unwrap().len(), 4);
+    assert_eq!(pred["decisions"][3]["waivedFindings"], 1);
+    assert_eq!(pred["decisions"][3]["source"], "orchestrator");
+    assert_eq!(pred["decisions"][3]["actorClass"], Value::Null);
     assert_eq!(pred["sessions"][0]["backend"], Value::Null);
     assert_eq!(pred["sessions"][1]["backend"], "claude");
     assert_eq!(pred["sessions"][1]["sessionId"], "sess-s");
@@ -236,6 +255,8 @@ fn in_toto_statement_binds_git_manifest_log_and_producers() {
     assert_eq!(rows[3]["verdict"], Value::Null);
     assert_eq!(rows[4]["producer"], "validator");
     assert_eq!(rows[4]["verdict"], "finding");
+    assert_eq!(rows[5]["judgmentOpportunity"], true);
+    assert_eq!(rows[5]["verdict"], Value::Null);
     assert_eq!(pred["mergeGates"], Value::Null);
     let manifest = read_json(&a.join(MANIFEST_FILE));
     let entries = pred["entries"].as_array().unwrap();
@@ -279,6 +300,23 @@ fn in_toto_statement_legacy_chain_only_partial_and_missing_fields() {
             result: serde_json::from_value(json!({"assertionId":"a","stage":"validation"}))
                 .unwrap(),
         },
+        EventKind::GrantApproved {
+            kind: GrantKind::Command,
+            command: "command".into(),
+        },
+        EventKind::GrantDenied {
+            kind: GrantKind::Command,
+            command: "other".into(),
+            reason: "declined".into(),
+        },
+        EventKind::ValidationConfirm {
+            milestone_id: "m".into(),
+            local_run_id: "l".into(),
+            confirm_run_id: "c".into(),
+            confirmed: vec![],
+            disagreements: vec![],
+            judgment_opportunity: false,
+        },
     ]
     .into_iter()
     .enumerate()
@@ -293,7 +331,17 @@ fn in_toto_statement_legacy_chain_only_partial_and_missing_fields() {
         .iter()
         .map(|e| serde_json::to_string(e).unwrap())
         .collect();
-    let unchained = legacy.join("\n").replace("\"passed\":false,", "");
+    let mut old_lines = legacy.clone();
+    for (index, key) in [(4, "kind"), (6, "judgmentOpportunity")] {
+        let mut event: Value = serde_json::from_str(&old_lines[index]).unwrap();
+        event["payload"]
+            .as_object_mut()
+            .unwrap()
+            .remove(key)
+            .unwrap();
+        old_lines[index] = event.to_string();
+    }
+    let unchained = old_lines.join("\n").replace("\"passed\":false,", "");
     let export = |name: &str, log: &str| {
         fs::write(paths.events_file(), log).unwrap();
         let out = root.join(name);
@@ -311,6 +359,9 @@ fn in_toto_statement_legacy_chain_only_partial_and_missing_fields() {
     assert_eq!(old["decisions"][0]["source"], Value::Null);
     assert_eq!(old["sessions"][0]["backend"], Value::Null);
     assert_eq!(old["results"][0]["verdict"], Value::Null);
+    assert_eq!(old["results"][1]["judgmentOpportunity"], Value::Null);
+    assert_eq!(old["decisions"][1]["grantKind"], Value::Null);
+    assert_eq!(old["decisions"][2]["grantKind"], json!(GrantKind::Command));
     let partial = format!(
         "{}\n{}",
         legacy[0],
@@ -405,6 +456,19 @@ fn in_toto_statement_merge_checks_keep_verdict_and_disposition_distinct() {
     ))
     .unwrap();
     response.result.binding = request.params.binding.clone();
+    use crate::gate_evaluation::lifecycle::{Consent, Disposition, Resolution};
+    let resolution = Resolution {
+        id: crate::gate_evaluation::protocol::Id::try_from("decision".to_string()).unwrap(),
+        attempt_id: request.params.attempt_id.clone(),
+        binding: request.params.binding.clone(),
+        disposition: Disposition::Block,
+        rationale: "failed review".into(),
+        consent: Some(Consent {
+            actor: Actor::SlackUser("Uprivate-fixture".into()),
+            allow: true,
+            reference: "merge approval".into(),
+        }),
+    };
     let kinds = vec![
         created(),
         pin(&head),
@@ -454,6 +518,35 @@ fn in_toto_statement_merge_checks_keep_verdict_and_disposition_distinct() {
     assert_eq!(pred["mergeGates"][0]["verdict"], "fail");
     assert_eq!(pred["mergeGates"][0]["disposition"], Value::Null);
     assert_eq!(pred["mergeGates"][0]["consumed"], false);
+
+    // A nested external gate consent must not reintroduce a Slack account
+    // into the derived files. The source event remains intact.
+    let mut events = events;
+    events.push(Event {
+        mission_id: "m-fixture".into(),
+        seq: events.len() as u64 + 1,
+        kind: EventKind::GateResolutionRecorded { resolution },
+        ts: "2026-12-27T10:00:01Z".parse().unwrap(),
+    });
+    fs::write(paths.events_file(), seal_events(&events, None).unwrap()).unwrap();
+    let out = root.join("resolved");
+    export_evidence_bundle(root, "m-fixture", &out).unwrap();
+    let chain =
+        crate::provenance::provenance_chain(&paths.mission_dir(), "m-fixture", &events).unwrap();
+    let chain_json = serde_json::to_value(&chain).unwrap();
+    assert_eq!(chain_json, read_json(&out.join(CHAIN_FILE)));
+    assert_eq!(
+        chain_json["gateEvaluations"][0]["resolution"]["consent"]["actor"]["kind"],
+        "slack-user"
+    );
+    for file in [CHAIN_FILE, STATEMENT_FILE, SUMMARY_FILE] {
+        assert!(!fs::read_to_string(out.join(file))
+            .unwrap()
+            .contains("Uprivate-fixture"));
+    }
+    assert!(fs::read_to_string(out.join("events.jsonl"))
+        .unwrap()
+        .contains("Uprivate-fixture"));
 }
 
 #[test]
