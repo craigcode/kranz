@@ -703,11 +703,13 @@ pub enum Command {
 
     /// Export a mission's portable audit bundle (KRZ-326): a self-contained
     /// directory an auditor can open without repo access — manifest.json
-    /// (every entry with its sha256 + source ref), a human summary.md, the
+    /// (evidence entries with sha256 and source), a human summary.md, the
     /// provenance chain.json, the escalation ledger and cost fold, the raw
     /// scrubbed event log, and every resolvable artefact's bytes under
     /// artefacts/. Missing artefact bytes are listed as unresolved manifest
-    /// entries, never omitted. The same log always yields the same bundle.
+    /// entries. When the mission commit resolves locally, statement.json
+    /// binds the manifest to the commit and tree as an unsigned in-toto
+    /// Statement. Otherwise the summary gives the reason for omission.
     EvidenceBundle {
         /// The mission id (defaults to the global --mission / auto-selection)
         mission_id: Option<String>,

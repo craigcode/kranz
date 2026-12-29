@@ -165,6 +165,7 @@ fn completed_mission_events(
             mission_id,
             terminal_ms - 1_000,
             EventKind::PlanApproved {
+                approval: None,
                 plan: kranz_engine::types::Plan {
                     goal: "g".into(),
                     validation_contract: vec![],

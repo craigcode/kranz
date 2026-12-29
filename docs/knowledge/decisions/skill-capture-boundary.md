@@ -2,7 +2,7 @@
 title: Skill capture stays outside the harness
 owner: operator
 freshness: check-on-touch
-last_verified: 2026-12-28
+last_verified: 2026-12-29
 verified_against:
   - docs/knowledge/decisions/positioning-governance-evidence-layer.md
   - docs/roadmap.md
@@ -12,6 +12,10 @@ verified_against:
   - .kranz/tickets/m5-skill-capture-positioning-decision.md
   - .kranz/tickets/training-corpus-export.md
 ---
+
+Rechecked 2026-12-29 (UTC) against the Beta 8 roadmap and the positioning
+note's dated recheck. Approval attribution and the evidence export add no
+skill capture or promotion. The decision in this note is unchanged.
 
 Rechecked 2026-12-28 (UTC) for 0.7.1. The proposed Beta 8 roadmap and the positioning note’s recheck add no skill capture or promotion. The skill capture boundary is unchanged.
 

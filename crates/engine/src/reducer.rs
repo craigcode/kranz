@@ -58,7 +58,7 @@ pub fn apply(state: &mut MissionState, event: &Event) -> Result<()> {
             )));
         }
 
-        EventKind::PlanApproved { plan, base_sha } => {
+        EventKind::PlanApproved { plan, base_sha, .. } => {
             // Status guard, the sibling of `expect_pending_grant` below
             // (audit 2026-09-01 H6). `approve_plan` only ever emits this from
             // `Planning`, so a `plan.approved` folded on top of a running,
@@ -1427,6 +1427,7 @@ mod negative_control_tests {
             event(
                 2,
                 EventKind::PlanApproved {
+                    approval: None,
                     plan: plan.clone(),
                     base_sha: Some("base".into()),
                 },

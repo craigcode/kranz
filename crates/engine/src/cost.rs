@@ -1150,6 +1150,7 @@ mod tests {
     fn approved_and_completed() -> Vec<EventKind> {
         vec![
             EventKind::PlanApproved {
+                approval: None,
                 plan: crate::types::Plan {
                     goal: "g".into(),
                     validation_contract: vec![],

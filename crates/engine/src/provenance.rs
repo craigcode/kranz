@@ -1,7 +1,7 @@
 //! Provenance replay (ticket `.kranz/tickets/provenance-replay.md`, KRZ-325 —
 //! the governance evidence layer's audit story): reconstruct WHY a mission's
 //! unit passed from its event log ALONE — which gates in which order, which
-//! artefacts, which model/backend, which prompt identity, which human
+//! artefacts, which model/backend, which prompt identity, which recorded
 //! decisions, and the terminal outcome — as one typed, ordered
 //! [`ProvenanceChain`] that the CLI renders as a text summary or `--json`.
 //!
@@ -56,7 +56,7 @@
 //! before = drafting conversation that shaped the approved plan — both are
 //! human acts a chain must name). Two additions the metrics fold can take
 //! for granted but a chain cannot: `plan.approved` itself (the foundational
-//! approval the whole mission rests on) and `mission.abandoned` (the
+//! commit, including its source even for a machine approval) and `mission.abandoned` (the
 //! operator's terminal decision).
 
 use crate::error::{EngineError, Result};
@@ -164,7 +164,7 @@ pub struct SessionLink {
     pub transcript: ArtefactStatus,
 }
 
-/// What kind of human act one chain entry records (module docs for the set).
+/// What kind of action one chain entry records (module docs for the set).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum DecisionKind {
@@ -200,12 +200,14 @@ impl DecisionKind {
     }
 }
 
-/// One human decision, in log order, pinned to its event `seq`.
+/// One decision, in log order, pinned to its event `seq`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DecisionLink {
     pub seq: u64,
     pub kind: DecisionKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval: Option<crate::approval::ApprovalRecord>,
     /// One line stating what was decided ("approved command: cargo test",
     /// the steer's text, "unblocked ms-1: user skipped findings").
     pub summary: String,
@@ -271,7 +273,7 @@ pub struct TerminalLink {
 }
 
 /// The replayed chain: mission identity, the gate ladder, the sessions, the
-/// human decisions, and the terminal outcome — every vec in log (seq) order.
+/// decisions, and the terminal outcome — every vec in log (seq) order.
 /// `None` identity fields mean the log lacked the event that records them
 /// (a hand-cut log); the chain still reconstructs around the gap.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -350,6 +352,16 @@ pub fn provenance_chain(
             .gate_evaluations
             .into_values()
             .collect();
+        // Compare principals on the original records in the reducer above.
+        // Export the capability class without repeating an account identifier
+        // through the nested consent attached to an external evaluator.
+        for record in &mut chain.gate_evaluations {
+            if let Some(consent) = record.resolution.as_mut().and_then(|r| r.consent.as_mut()) {
+                if let crate::live_permission::Actor::SlackUser(id) = &mut consent.actor {
+                    id.clear();
+                }
+            }
+        }
         chain
             .gate_evaluations
             .sort_by_key(|record| record.requested_seq);
@@ -372,28 +384,35 @@ pub fn provenance_chain(
                 chain.mission_branch = Some(mission_branch.clone());
                 config = Some(created.clone());
             }
-            EventKind::PlanApproved { base_sha, .. } => {
+            EventKind::PlanApproved {
+                base_sha, approval, ..
+            } => {
+                let record = crate::approval::ApprovalRecord::new(event.seq, approval.as_ref());
                 chain.base_sha = base_sha.clone();
                 plan_approved_seq = Some(event.seq);
                 chain.decisions.push(DecisionLink {
                     seq: event.seq,
                     kind: DecisionKind::PlanApproval,
-                    summary: "plan approved".to_string(),
+                    summary: format!("plan approved via {}", record.description()),
+                    approval: Some(record),
                 });
             }
             EventKind::PlanRevised { revision, .. } => chain.decisions.push(DecisionLink {
+                approval: None,
                 seq: event.seq,
                 kind: DecisionKind::PlanRevision,
                 summary: format!("plan revision {revision} approved"),
             }),
             EventKind::PlanRevisionRejected { revision, reason } => {
                 chain.decisions.push(DecisionLink {
+                    approval: None,
                     seq: event.seq,
                     kind: DecisionKind::PlanRevisionRejection,
                     summary: format!("plan revision {revision} rejected: {reason}"),
                 });
             }
             EventKind::GrantApproved { kind, command } => chain.decisions.push(DecisionLink {
+                approval: None,
                 seq: event.seq,
                 kind: DecisionKind::GrantApproval,
                 summary: format!(
@@ -406,6 +425,7 @@ pub fn provenance_chain(
                 command,
                 reason,
             } => chain.decisions.push(DecisionLink {
+                approval: None,
                 seq: event.seq,
                 kind: DecisionKind::GrantDenial,
                 summary: format!(
@@ -420,6 +440,7 @@ pub fn provenance_chain(
                 ..
             } if !crate::escalation_metrics::is_engine_lift(reason, block_context.as_ref()) => {
                 chain.decisions.push(DecisionLink {
+                    approval: None,
                     seq: event.seq,
                     kind: DecisionKind::MilestoneUnblock,
                     summary: format!("unblocked {milestone_id}: {reason}"),
@@ -433,6 +454,7 @@ pub fn provenance_chain(
                     _ => DecisionKind::OperatorMessage,
                 };
                 chain.decisions.push(DecisionLink {
+                    approval: None,
                     seq: event.seq,
                     kind,
                     summary: text.clone(),
@@ -440,6 +462,7 @@ pub fn provenance_chain(
             }
             EventKind::MissionAbandoned { reason } => {
                 chain.decisions.push(DecisionLink {
+                    approval: None,
                     seq: event.seq,
                     kind: DecisionKind::MissionAbandoned,
                     summary: format!("abandoned: {reason}"),
@@ -711,6 +734,7 @@ mod tests {
             vec![
                 created(),
                 EventKind::PlanApproved {
+                    approval: None,
                     plan: sample_plan(),
                     base_sha: Some("deadbeef".to_string()),
                 },
@@ -925,7 +949,11 @@ mod tests {
         assert_eq!(
             decisions,
             vec![
-                (2, DecisionKind::PlanApproval, "plan approved"),
+                (
+                    2,
+                    DecisionKind::PlanApproval,
+                    "plan approved via unavailable (actor unavailable)"
+                ),
                 (
                     8,
                     DecisionKind::GrantApproval,
@@ -1018,6 +1046,7 @@ mod tests {
                     config: MissionConfig::default(),
                 },
                 EventKind::PlanApproved {
+                    approval: None,
                     plan: sample_plan(),
                     base_sha: None,
                 },
@@ -1053,6 +1082,7 @@ mod tests {
                     interrupt: false,
                 },
                 EventKind::PlanApproved {
+                    approval: None,
                     plan: sample_plan(),
                     base_sha: None,
                 },
@@ -1230,6 +1260,7 @@ mod tests {
             vec![
                 created(),
                 EventKind::PlanApproved {
+                    approval: None,
                     plan: pinned_plan(),
                     base_sha: Some("deadbeef".to_string()),
                 },

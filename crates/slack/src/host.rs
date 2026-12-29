@@ -146,6 +146,25 @@ pub trait PlanningHost: Send + Sync + 'static {
         })
     }
 
+    /// Forward the authenticated Slack actor to the engine. Older adapters
+    /// retain their existing behavior until they implement attribution.
+    fn approve_pending_as<'a>(
+        &'a self,
+        id: &'a str,
+        _user: &'a str,
+    ) -> BoxFuture<'a, anyhow::Result<Option<String>>> {
+        self.approve_pending(id)
+    }
+
+    fn approve_pending_if_as<'a>(
+        &'a self,
+        id: &'a str,
+        expected_identity: Option<&'a str>,
+        _user: &'a str,
+    ) -> BoxFuture<'a, anyhow::Result<ApprovePendingOutcome>> {
+        self.approve_pending_if(id, expected_identity)
+    }
+
     /// Start execution: the host consumes the engine into a background run.
     fn start<'a>(&'a self, id: &'a str) -> BoxFuture<'a, anyhow::Result<()>>;
 

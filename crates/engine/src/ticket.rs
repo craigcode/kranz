@@ -2442,6 +2442,7 @@ mod tests {
         let mut approved = planning_log(repo, &ticket, "m-approved");
         approved
             .append(crate::events::EventKind::PlanApproved {
+                approval: None,
                 plan: serde_json::from_value(serde_json::json!({
                     "goal": ticket.mission_goal(), "validationContract": [], "milestones": []
                 }))

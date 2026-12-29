@@ -347,7 +347,7 @@ async fn cmd_exec_with_backend(
 
     // Auto-approve: commits plan.json/plan.md on the mission branch.
     engine
-        .approve_plan(plan)
+        .approve_exec_plan(plan)
         .with_context(|| format!("approving the plan for mission {mission_id}"))?;
     let branch = engine.state().mission.mission_branch.clone();
     if options.enqueue {
@@ -1258,6 +1258,11 @@ mod tests {
         assert!(queued[0].ticket_slug.is_none());
         let source = queue::read_enqueue_source(&repo, &queued[0].mission_id).unwrap();
         assert_eq!(source.producer, "gascity");
+        let paths = kranz_engine::paths::MissionPaths::new(&repo, &queued[0].mission_id);
+        let events = kranz_engine::event_log::read_events_checked(&paths).unwrap();
+        assert!(events.iter().any(|event| matches!(&event.kind,
+            kranz_engine::events::EventKind::PlanApproved { approval: Some(a), .. }
+                if a.source == kranz_engine::approval::ApprovalSource::Exec)));
         assert_eq!(source.external_ref, "rig-1");
 
         let state_path = repo

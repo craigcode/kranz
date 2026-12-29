@@ -1038,6 +1038,7 @@ mod tests {
         })
         .unwrap();
         log.append(EventKind::PlanApproved {
+            approval: None,
             plan: crate::types::Plan {
                 goal: "g".to_string(),
                 validation_contract: Vec::new(),

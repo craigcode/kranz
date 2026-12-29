@@ -1243,7 +1243,7 @@ impl TuiRun {
             ApprovalKey::Approve => {
                 self.phase = match std::mem::replace(&mut self.phase, Phase::Transitioning) {
                     Phase::Approval { mut engine, plan } => {
-                        match engine.approve_plan(plan.clone()) {
+                        match engine.approve_interactive_plan(plan.clone()) {
                             Ok(()) => {
                                 let branch = engine.state().mission.mission_branch.clone();
                                 self.app.push(TranscriptEntry::Notice(format!(

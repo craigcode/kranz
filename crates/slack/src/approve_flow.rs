@@ -40,10 +40,12 @@ pub(crate) async fn approve_flow(
     start: bool,
     button: bool,
 ) {
-    if !cfg.is_authorized(user_id) {
+    let Some(approver) = crate::bridge::permission_actor(cfg, user_id)
+        .filter(|id| id.len() <= 256 && !id.contains(char::is_control))
+    else {
         reply_ephemeral(cfg, client, response_url, &not_authorized_blocks_for(cfg)).await;
         return;
-    }
+    };
 
     // Consume the host-parked plan. `None` = no host, or nothing parked, so
     // fall through to the state-aware routing below. On a transient failure
@@ -61,7 +63,10 @@ pub(crate) async fn approve_flow(
     // reviews no card, claims no plan, and keeps the unbound approve.
     let approved = match (button, host) {
         (_, None) => None,
-        (true, Some(host)) => match host.approve_pending_if(mission_id, plan_identity).await {
+        (true, Some(host)) => match host
+            .approve_pending_if_as(mission_id, plan_identity, approver)
+            .await
+        {
             Ok(ApprovePendingOutcome::Approved(branch)) => Some((branch, host)),
             Ok(ApprovePendingOutcome::StalePlan { parked }) => {
                 let blocks = stale_plan_refusal(mission_id, plan_identity, Some(&parked))
@@ -121,7 +126,7 @@ pub(crate) async fn approve_flow(
                 return;
             }
         },
-        (false, Some(host)) => match host.approve_pending(mission_id).await {
+        (false, Some(host)) => match host.approve_pending_as(mission_id, approver).await {
             Ok(branch) => branch.map(|branch| (branch, host)),
             Err(e) => {
                 reply_ephemeral(
@@ -519,6 +524,7 @@ mod tests {
         struct Fake {
             parked: Option<String>,
             approves: AtomicUsize,
+            attributed: std::sync::Mutex<Vec<(String, Option<String>)>>,
         }
 
         impl Fake {
@@ -526,6 +532,7 @@ mod tests {
                 Fake {
                     parked: parked.map(str::to_string),
                     approves: AtomicUsize::new(0),
+                    attributed: Default::default(),
                 }
             }
         }
@@ -554,6 +561,27 @@ mod tests {
                 self.approves.fetch_add(1, Ordering::SeqCst);
                 let parked = self.parked.clone();
                 Box::pin(async move { Ok(parked.map(|_| "kranz/mission-m-42".to_string())) })
+            }
+            fn approve_pending_as<'a>(
+                &'a self,
+                id: &'a str,
+                user: &'a str,
+            ) -> BoxFuture<'a, anyhow::Result<Option<String>>> {
+                assert_eq!(id, "m-42");
+                self.attributed.lock().unwrap().push((user.into(), None));
+                Box::pin(async { anyhow::bail!("fixture stops before starting the mission") })
+            }
+            fn approve_pending_if_as<'a>(
+                &'a self,
+                id: &'a str,
+                expected: Option<&'a str>,
+                user: &'a str,
+            ) -> BoxFuture<'a, anyhow::Result<ApprovePendingOutcome>> {
+                self.attributed
+                    .lock()
+                    .unwrap()
+                    .push((user.into(), expected.map(str::to_owned)));
+                self.approve_pending_if(id, expected)
             }
             fn pending_plan_identity<'a>(
                 &'a self,
@@ -590,6 +618,54 @@ mod tests {
             ) -> BoxFuture<'a, anyhow::Result<crate::host::AskOutcome>> {
                 Box::pin(async { unreachable!() })
             }
+        }
+
+        #[tokio::test]
+        async fn plan_approval_source_slash_and_card_forward_only_the_authenticated_actor() {
+            use crate::{
+                bridge::SharedThreads, client::SlackClient, config::SlackConfig, host::SharedHost,
+            };
+            let root = tempfile::tempdir().unwrap();
+            let threads = SharedThreads::load(root.path()).unwrap();
+            let cfg = SlackConfig {
+                bot_token: "fixture".into(),
+                app_token: "fixture".into(),
+                channel: "C1".into(),
+                notify: Default::default(),
+                allow_users: vec!["U1".into(), "U2".into()],
+                allow_all_users: false,
+                dashboard_url: None,
+                instance_name: None,
+            };
+            let client = SlackClient::new(&cfg).unwrap();
+            let fake = std::sync::Arc::new(Fake::with(Some("new-plan")));
+            let host: SharedHost = fake.clone();
+            for (user, button) in [
+                (Some("U1"), false),
+                (Some("U2"), true),
+                (Some("U3"), true),
+                (None, false),
+            ] {
+                super::super::approve_flow(
+                    &cfg,
+                    &client,
+                    root.path(),
+                    &threads,
+                    Some(&host),
+                    "m-42",
+                    button.then_some("old-plan"),
+                    user,
+                    None,
+                    false,
+                    button,
+                )
+                .await;
+            }
+            assert_eq!(
+                *fake.attributed.lock().unwrap(),
+                vec![("U1".into(), None), ("U2".into(), Some("old-plan".into())),]
+            );
+            assert_eq!(fake.approves.load(Ordering::SeqCst), 0);
         }
 
         #[tokio::test]

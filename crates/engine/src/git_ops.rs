@@ -1048,6 +1048,79 @@ impl GitRepo {
             .to_string())
     }
 
+    /// Offline reads for the evidence exporter. Branches come from the log,
+    /// so use literal full refs and never interpret them as revisions.
+    fn evidence_read(&self, args: &[&str]) -> Option<String> {
+        self.exec_disable_flags.as_ref()?;
+        let args: Vec<_> = args.iter().map(OsString::from).collect();
+        let output = self
+            .spawn_git(&args, UserConfig::Ignored, ExecFlags::Evidence)
+            .ok()?;
+        output
+            .status
+            .success()
+            .then(|| String::from_utf8(output.stdout).ok())?
+    }
+
+    pub(crate) fn evidence_branch(&self, branch: &str) -> Option<String> {
+        let name = format!("refs/heads/{branch}");
+        self.evidence_read(&["check-ref-format", &name])?;
+        self.evidence_read(&["show-ref", "--verify", "--hash", "--", &name])
+            .map(|s| s.trim().to_owned())
+    }
+
+    /// Refuse a tag in place of a commit, a missing tree, or a branch
+    /// unrelated to its pinned base. Only full object IDs enter revisions.
+    pub(crate) fn evidence_tree(&self, head: &str, base: Option<&str>) -> Option<String> {
+        let oid = |s: &str| matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit());
+        if !oid(head) || self.evidence_read(&["cat-file", "-t", head])?.trim() != "commit" {
+            return None;
+        }
+        if let Some(base) = base {
+            if !oid(base) || base.len() != head.len() || base.eq_ignore_ascii_case(head) {
+                return None;
+            }
+            self.evidence_read(&["merge-base", "--is-ancestor", base, head])?;
+        }
+        let tree = self.evidence_read(&[
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            &format!("{head}^{{tree}}"),
+        ])?;
+        let tree = tree.trim();
+        (oid(tree) && tree.len() == head.len()).then(|| tree.to_owned())
+    }
+
+    /// An observed, unambiguous two-parent merge into the recorded base.
+    /// A squash, fast-forward, or coincidentally containing branch is not
+    /// evidence of a specific integration commit.
+    pub(crate) fn evidence_merge(&self, head: &str, branch: &str) -> Option<String> {
+        let base = self.evidence_branch(branch)?;
+        if ![head, &base]
+            .iter()
+            .all(|s| matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            return None;
+        }
+        let rows = self.evidence_read(&[
+            "rev-list",
+            "--first-parent",
+            "--merges",
+            "--parents",
+            &format!("{head}..{base}"),
+            "--",
+        ])?;
+        let mut matches = rows.lines().filter_map(|row| {
+            let mut fields = row.split_whitespace();
+            let sha = fields.next()?;
+            fields.next()?;
+            (fields.next()? == head && fields.next().is_none()).then_some(sha)
+        });
+        let sha = matches.next()?;
+        matches.next().is_none().then(|| sha.to_owned())
+    }
+
     /// Reject intervening commits and second parents during report sealing.
     pub(crate) fn has_only_parent(&self, tip: &str, parent: &str) -> Result<bool> {
         let row = self.run(&["rev-list", "--parents", "-1", tip, "--"])?;
@@ -3172,6 +3245,14 @@ impl GitRepo {
             // executable config surface this handle promises to cover (see
             // with_hooks_disabled / build_exec_disable_flags).
             cmd.args(exec_flags.select(flags));
+            if exec_flags == ExecFlags::Evidence {
+                // Missing objects stay missing, including on older Git that
+                // does not recognize GIT_NO_LAZY_FETCH. Ignore parent grafts.
+                cmd.env("GIT_NO_LAZY_FETCH", "1")
+                    .env("GIT_ALLOW_PROTOCOL", "")
+                    .env("GIT_GRAFT_FILE", empty_global_config_path()?)
+                    .args(["-c", "core.commitGraph=false"]);
+            }
             // `-c` overrides only the keys it names. `GIT_CONFIG_PARAMETERS`
             // and a `GIT_CONFIG_COUNT` triple inherited from the engine's own
             // environment would inject further config UNDER those overrides,
@@ -3215,6 +3296,8 @@ impl GitRepo {
 enum ExecFlags {
     /// The whole segment. Every local operation.
     All,
+    /// The full segment with offline object lookup and no grafts.
+    Evidence,
     /// The segment minus the entries that break a REAL remote: an empty
     /// `core.sshCommand` makes git exec the empty string instead of falling
     /// back to `ssh` (probed 2026-09-02), and an empty `credential.helper`
@@ -3242,7 +3325,7 @@ impl ExecFlags {
     /// always a flat `["-c", kv, "-c", kv, ...]`).
     fn select(self, flags: &[String]) -> Vec<String> {
         let drop = |kv: &str| match self {
-            ExecFlags::All => false,
+            ExecFlags::All | ExecFlags::Evidence => false,
             ExecFlags::NetworkSafe => kv == CREDENTIAL_HELPER_RESET || kv == SSH_COMMAND_OVERRIDE,
             ExecFlags::SeeingFsmonitor => kv == "core.fsmonitor=",
             ExecFlags::None => true,

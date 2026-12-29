@@ -649,6 +649,7 @@ mod tests {
             ev(
                 2,
                 EventKind::PlanApproved {
+                    approval: None,
                     plan: plan(),
                     base_sha: Some("deadbeef".to_string()),
                 },

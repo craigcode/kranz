@@ -400,6 +400,13 @@ async fn pending_plan_parks_on_ready_and_approve_pending_commits() {
         "plan.json committed"
     );
 
+    let events =
+        kranz_engine::event_log::read_events_checked(&MissionPaths::new(&root, &id)).unwrap();
+    assert!(events.iter().any(|event| matches!(&event.kind,
+        kranz_engine::events::EventKind::PlanApproved { approval: Some(a), .. }
+            if a.source == kranz_engine::approval::ApprovalSource::Api
+                && a.actor == kranz_engine::live_permission::Actor::LocalMutationCapability)));
+
     // …consumes the parked plan, and a second approve is a clean 409.
     let (status, body) = get_json(&app, &format!("/api/missions/{id}/pending-plan")).await;
     assert_eq!(status, StatusCode::OK);
@@ -625,6 +632,7 @@ async fn delete_guards_live_and_complete_missions() {
         let mut log = EventLog::acquire(&paths, "m-live", Duration::ZERO, LockForce::No).unwrap();
         let plan: kranz_engine::types::Plan = serde_json::from_value(plan_json()).unwrap();
         log.append(EventKind::PlanApproved {
+            approval: None,
             plan,
             base_sha: None,
         })
@@ -641,6 +649,7 @@ async fn delete_guards_live_and_complete_missions() {
         let mut log = EventLog::acquire(&paths, "m-done", Duration::ZERO, LockForce::No).unwrap();
         let plan: kranz_engine::types::Plan = serde_json::from_value(plan_json()).unwrap();
         log.append(EventKind::PlanApproved {
+            approval: None,
             plan,
             base_sha: None,
         })
@@ -885,6 +894,7 @@ fn seed_pending_revision_log(repo_root: &Path, id: &str) {
     })
     .unwrap();
     log.append(EventKind::PlanApproved {
+        approval: None,
         plan,
         base_sha: Some("base-1".into()),
     })
@@ -1322,6 +1332,7 @@ fn seed_pending_grant_log(repo_root: &Path, id: &str, command: &str) {
     })
     .unwrap();
     log.append(EventKind::PlanApproved {
+        approval: None,
         plan,
         base_sha: Some("base-1".into()),
     })
@@ -2041,6 +2052,7 @@ async fn planning_endpoints_attach_non_hosted_missions_and_404_unknown() {
         let mut log = EventLog::acquire(&paths, "m-done", Duration::ZERO, LockForce::No).unwrap();
         let plan: kranz_engine::types::Plan = serde_json::from_value(plan_json()).unwrap();
         log.append(EventKind::PlanApproved {
+            approval: None,
             plan,
             base_sha: None,
         })
@@ -2237,6 +2249,7 @@ fn seed_complete_mission(repo_root: &Path, id: &str, base_sha: &str) {
     .unwrap();
     let plan: Plan = serde_json::from_value(plan_json()).unwrap();
     log.append(EventKind::PlanApproved {
+        approval: None,
         plan,
         base_sha: Some(base_sha.to_string()),
     })

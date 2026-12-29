@@ -395,6 +395,7 @@ mod tests {
         };
         let out = classify(
             &ev(EventKind::PlanApproved {
+                approval: None,
                 plan,
                 base_sha: None,
             }),

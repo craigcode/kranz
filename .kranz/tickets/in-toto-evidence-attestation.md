@@ -1,8 +1,18 @@
 ---
+state: done
+state-note: Implemented unsigned Statements in bundle format 2 for 0.8.0. Five focused tests, all four workspace gates and repeatable SHA-1 and SHA-256 Git exports passed.
 title: In-toto attestation export for the mission evidence bundle
 priority: 2
 schedule: once
 ---
+
+## D-X3 decision, 2026-12-29 (UTC)
+
+The operator chose the [two-class design](../../docs/scoping/operator-key-two-class-design.md).
+Keep this Statement unsigned in 0.8.0. The deferred
+[tool-key ticket](tool-key-evidence-signing.md) covers DSSE signing of
+mechanical output. Operator acknowledgements remain separate. The software
+interoperability checks and their limits are recorded in the design.
 
 ## Goal
 

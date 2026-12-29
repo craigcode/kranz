@@ -29,6 +29,7 @@ fn created() -> EventKind {
 }
 fn approved() -> EventKind {
     EventKind::PlanApproved {
+        approval: None,
         plan: serde_json::from_value(serde_json::json!({"goal":"fixture", "validationContract":[], "milestones":[{"title":"unit", "features":[]}]})).unwrap(), base_sha: None,
     }
 }

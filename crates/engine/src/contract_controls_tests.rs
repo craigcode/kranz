@@ -918,6 +918,7 @@ fn contract_readback_control_disposition_stales_on_changed_inputs_and_exports_wi
     })
     .unwrap();
     log.append(crate::events::EventKind::PlanApproved {
+        approval: None,
         plan: serde_json::from_value(serde_json::json!({
             "goal": "Ensure invalid credentials cannot mutate state",
             "validationContract": [a],

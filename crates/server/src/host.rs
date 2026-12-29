@@ -39,11 +39,12 @@ use kranz_engine::backend_claude::ClaudeBackend;
 use kranz_engine::config;
 use kranz_engine::cost::{self, CostEstimate};
 use kranz_engine::deps;
-use kranz_engine::draft::{drive_reserved_draft, DraftOutcome};
+use kranz_engine::draft::{drive_draft_from, DraftOrigin, DraftOutcome};
 use kranz_engine::error::EngineError;
 use kranz_engine::event_log::{read_events_checked, EventLog, LockForce};
 use kranz_engine::git_ops::GitRepo;
 use kranz_engine::git_ops::KranzCommitMetadata;
+use kranz_engine::live_permission::Actor;
 use kranz_engine::merge::{
     merge_mission_with_external_evidence, MergeReport, StandardsMergeEvidence,
 };
@@ -439,7 +440,7 @@ impl MissionHost {
     /// create its planning mission through this host — so the create path
     /// registers it in `missions` and its lifecycle events stream over
     /// `GET /api/missions/:id/ws` exactly like `POST /api/missions` — then run
-    /// [`drive_reserved_draft`] (roadmap f-1-1) to completion against that hosted
+    /// [`drive_draft_from`] (roadmap f-1-1) to completion against that hosted
     /// engine. The engine is dropped and the registry entry removed once the
     /// draft turn ends (mirroring [`run_to_end`]'s drop-then-remove ordering)
     /// so the mission stays observable/resumable afterward; no operator
@@ -459,7 +460,7 @@ impl MissionHost {
     /// planning conversation with the orchestrator), so this creates the
     /// planning mission SYNCHRONOUSLY (registering it exactly like `create`,
     /// so its lifecycle streams over `GET /api/missions/:id/ws` immediately),
-    /// then spawns [`drive_reserved_draft`] as a background task and returns the
+    /// then spawns [`drive_draft_from`] as a background task and returns the
     /// mission id right away. The final outcome (Review vs NeedsContext) is
     /// read back later via `GET /api/tickets/:slug`.
     pub async fn draft_async(&self, slug: &str, then_enqueue: bool) -> Result<String, ApiError> {
@@ -510,7 +511,7 @@ impl MissionHost {
             // Admit optional signal consent and launch as one unit. A
             // disconnect must not let a second draft race a ledger write.
             prepare(&host.repo_root, &slug)?;
-            host.reserve_and_spawn_draft(&slug, then_enqueue, claim)
+            host.reserve_and_spawn_draft(&slug, DraftOrigin::Request { then_enqueue }, claim)
         })
         .await
     }
@@ -520,7 +521,7 @@ impl MissionHost {
     pub(crate) fn reserve_and_spawn_draft(
         &self,
         slug: &str,
-        then_enqueue: bool,
+        origin: DraftOrigin,
         claim: DraftClaim,
     ) -> Result<
         (
@@ -561,7 +562,7 @@ impl MissionHost {
         let mission_id = id.clone();
         let task = tokio::spawn(async move {
             let mut engine = cell.lock_owned().await;
-            let result = AssertUnwindSafe(drive_reserved_draft(&mut engine, draft, then_enqueue))
+            let result = AssertUnwindSafe(drive_draft_from(&mut engine, draft, origin))
                 .catch_unwind()
                 .await;
             finish_hosted(engine, mission_id.clone(), missions).await?;
@@ -661,7 +662,7 @@ impl MissionHost {
         let id = id.to_owned();
         self.blocking(move |host| {
             let mut engine = try_lock(&cell)?;
-            let branch = host.commit_plan(&mut engine, plan)?;
+            let branch = host.commit_plan(&mut engine, plan, Actor::LocalMutationCapability)?;
             host.set_pending_plan(&id, None);
             Ok(branch)
         })
@@ -1421,9 +1422,19 @@ impl MissionHost {
     /// Approve the currently parked plan for an explicit untargeted command
     /// (`/kranz approve`). Preview-based clients must use the matching variant.
     pub async fn try_approve_pending(&self, id: &str) -> Result<Option<String>, ApiError> {
+        self.try_approve_pending_as(id, Actor::LocalMutationCapability)
+            .await
+    }
+
+    /// Called by authenticated host adapters, never deserialized from a request.
+    pub async fn try_approve_pending_as(
+        &self,
+        id: &str,
+        actor: Actor,
+    ) -> Result<Option<String>, ApiError> {
         let id = id.to_owned();
         match self
-            .blocking(move |host| host.approve_parked(&id, |_| true))
+            .blocking(move |host| host.approve_parked(&id, actor, |_| true))
             .await?
         {
             PendingApproval::Approved(branch) => Ok(Some(branch)),
@@ -1441,10 +1452,20 @@ impl MissionHost {
         id: &str,
         expected_identity: Option<&str>,
     ) -> Result<PendingApproval, ApiError> {
+        self.try_approve_pending_matching_as(id, expected_identity, Actor::LocalMutationCapability)
+            .await
+    }
+
+    pub async fn try_approve_pending_matching_as(
+        &self,
+        id: &str,
+        expected_identity: Option<&str>,
+        actor: Actor,
+    ) -> Result<PendingApproval, ApiError> {
         let id = id.to_owned();
         let expected_identity = expected_identity.map(str::to_owned);
         self.blocking(move |host| {
-            host.approve_parked(&id, |plan| {
+            host.approve_parked(&id, actor, |plan| {
                 expected_identity.as_deref() == Some(plan_identity(plan).as_str())
             })
         })
@@ -1454,6 +1475,7 @@ impl MissionHost {
     fn approve_parked(
         &self,
         id: &str,
+        actor: Actor,
         matches: impl FnOnce(&Plan) -> bool,
     ) -> Result<PendingApproval, ApiError> {
         let (cell, pending) = {
@@ -1481,7 +1503,7 @@ impl MissionHost {
                 parked: plan_identity(plan),
             });
         }
-        let branch = self.commit_plan(&mut engine, plan.clone())?;
+        let branch = self.commit_plan(&mut engine, plan.clone(), actor)?;
         parked.take();
         Ok(PendingApproval::Approved(branch))
     }
@@ -1489,7 +1511,12 @@ impl MissionHost {
     // Checkout-mode approval switches branches and commits in the primary
     // tree. Serialize it with other checkout writers across all surfaces.
     // Worktree approval keeps its independent per-mission writer.
-    fn commit_plan(&self, engine: &mut MissionEngine, plan: Plan) -> Result<String, ApiError> {
+    fn commit_plan(
+        &self,
+        engine: &mut MissionEngine,
+        plan: Plan,
+        actor: Actor,
+    ) -> Result<String, ApiError> {
         let _busy = if engine.state().config.isolation() == WorkerIsolation::Checkout {
             Some(
                 queue::acquire_repo_busy(&self.repo_root, engine.mission_id())
@@ -1498,10 +1525,7 @@ impl MissionHost {
         } else {
             None
         };
-        engine.approve_plan_as(
-            plan,
-            kranz_engine::live_permission::Actor::LocalMutationCapability,
-        )?;
+        engine.approve_plan_as(plan, actor)?;
         Ok(engine.state().mission.mission_branch.clone())
     }
 
@@ -3180,11 +3204,26 @@ mod tests {
         assert!(host.pending_plan(&id).is_some());
 
         assert_eq!(
-            host.try_approve_pending_matching(&id, Some(&identity))
-                .await
-                .unwrap(),
+            host.try_approve_pending_matching_as(
+                &id,
+                Some(&identity),
+                Actor::SlackUser("Ufixture".into())
+            )
+            .await
+            .unwrap(),
             PendingApproval::Approved(format!("kranz/mission-{id}"))
         );
+        let paths = kranz_engine::paths::MissionPaths::new(&root, &id);
+        let events = kranz_engine::event_log::read_events_checked(&paths).unwrap();
+        assert!(events.iter().any(|event| matches!(&event.kind,
+            kranz_engine::events::EventKind::PlanApproved { approval: Some(a), .. }
+                if a.source == kranz_engine::approval::ApprovalSource::Slack
+                    && a.actor == Actor::SlackUser("Ufixture".into()))));
+        let chain =
+            kranz_engine::provenance::provenance_chain(&paths.mission_dir(), &id, &events).unwrap();
+        let json = serde_json::to_string(&chain).unwrap();
+        assert!(json.contains("slack-user"));
+        assert!(!json.contains("Ufixture"));
         assert!(
             host.pending_plan(&id).is_none(),
             "an approve consumes the parked plan"

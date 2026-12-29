@@ -26,6 +26,7 @@ pub mod acp_worker;
 pub mod agent_env;
 #[cfg(windows)]
 pub(crate) mod appcontainer_windows;
+pub mod approval;
 pub mod auth_verify;
 pub mod backend_readiness;
 pub mod build_output;

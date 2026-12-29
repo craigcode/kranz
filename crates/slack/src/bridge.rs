@@ -3151,6 +3151,7 @@ mod tests {
             ts: Timestamp::now(),
             mission_id: "m-a".to_string(),
             kind: EventKind::PlanApproved {
+                approval: None,
                 plan: Plan {
                     goal: "approved".into(),
                     validation_contract: vec![],
@@ -3393,6 +3394,7 @@ mod tests {
         append(
             2,
             EventKind::PlanApproved {
+                approval: None,
                 plan: sample_plan("ask me"),
                 base_sha: None,
             },
@@ -3490,6 +3492,7 @@ mod tests {
         let mut log =
             EventLog::acquire(&paths, mission_id, Duration::from_millis(0), LockForce::No).unwrap();
         log.append(EventKind::PlanApproved {
+            approval: None,
             plan: sample_plan(goal),
             base_sha: None,
         })
@@ -3560,6 +3563,7 @@ mod tests {
             ts: Timestamp::now(),
             mission_id: mission_id.to_string(),
             kind: EventKind::PlanApproved {
+                approval: None,
                 plan: basic_plan(goal),
                 base_sha: None,
             },
@@ -4597,6 +4601,7 @@ mod tests {
             ts: Timestamp::now(),
             mission_id: "m-ok".into(),
             kind: kranz_engine::events::EventKind::PlanApproved {
+                approval: None,
                 plan: sample_plan("goal"),
                 base_sha: None,
             },
@@ -5501,6 +5506,7 @@ mod tests {
                 ts: Timestamp::now(),
                 mission_id: mission_id.to_string(),
                 kind: EventKind::PlanApproved {
+                    approval: None,
                     plan,
                     base_sha: None,
                 },

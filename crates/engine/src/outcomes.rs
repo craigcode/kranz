@@ -133,6 +133,9 @@ pub struct Outcomes {
     /// the ratio's numerator or denominator, just rides along for visibility.
     #[serde(default)]
     pub abandoned: crate::escalation_metrics::AbandonedMissions,
+    /// Plan commits counted separately from timed grant decisions.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub plan_approval_sources: std::collections::BTreeMap<String, u64>,
     pub grant_latency: GrantLatency,
     /// Signal receipt-to-consent latency (ticket `signal-intake-8-linkage`,
     /// D-F), folded from `.kranz/signals/ledger.jsonl` (`Received` →
@@ -316,6 +319,7 @@ pub struct MissionOutcomes {
     /// failed; false when it is abandoned (or when there is none yet).
     /// Unlike [`Self::is_closed`], abandoned missions are excluded.
     pub autonomy_closed: bool,
+    pub plan_approval_sources: Vec<&'static str>,
     pub latencies_ms: Vec<u64>,
     pub escalations: Vec<EscalationRow>,
     /// Σ worker.completed costUsd, with token-priced fallback for runs that
@@ -872,7 +876,19 @@ pub fn mission_outcomes(mission_id: &str, events: &[Event]) -> MissionOutcomes {
         comparison.folded.as_ref().map(|s| s.status),
         task_class.as_deref(),
     );
+    let plan_approval_sources = mission_events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::PlanApproved { approval, .. } => Some(
+                approval
+                    .as_ref()
+                    .map_or("unavailable", |a| a.source.as_str()),
+            ),
+            _ => None,
+        })
+        .collect();
     MissionOutcomes {
+        plan_approval_sources,
         outcome_reasons,
         interventions,
         is_closed,
@@ -1004,6 +1020,7 @@ pub fn compute_outcomes_with_options(
     let mut closed_missions: u64 = 0;
     let mut total_interventions: u64 = 0;
     let mut zero_intervention_missions: u64 = 0;
+    let mut plan_approval_sources = std::collections::BTreeMap::new();
     let mut all_latencies_ms = Vec::new();
     let mut escalations = Vec::new();
     let mut total_cost_usd = 0.0;
@@ -1067,6 +1084,9 @@ pub fn compute_outcomes_with_options(
             if out.interventions == 0 {
                 zero_intervention_missions += 1;
             }
+        }
+        for source in out.plan_approval_sources {
+            *plan_approval_sources.entry(source.to_owned()).or_default() += 1;
         }
         all_latencies_ms.extend(out.latencies_ms);
         total_cost_usd += out.cost_usd;
@@ -1251,6 +1271,7 @@ pub fn compute_outcomes_with_options(
             zero_intervention_share,
         },
         abandoned: crate::escalation_metrics::summarize_abandoned(abandoned_rows),
+        plan_approval_sources,
         grant_latency: bucketize(&all_latencies_ms),
         signal_consent_latency: compute_signal_consent_latency(repo_root),
         escalations,
@@ -1533,6 +1554,47 @@ mod tests {
     }
 
     #[test]
+    fn plan_approval_source_exec_is_separate_from_grant_review_time() {
+        use crate::approval::{ApprovalSource, PlanApproval};
+        let mut events = vec![ev_ms(
+            1,
+            "m-1",
+            0,
+            EventKind::PlanApproved {
+                plan: sample_plan(),
+                approval: Some(PlanApproval::repository(ApprovalSource::Exec)),
+                base_sha: None,
+            },
+        )];
+        let out = mission_outcomes("m-1", &events);
+        assert_eq!(out.plan_approval_sources, ["exec"]);
+        assert!(out.latencies_ms.is_empty());
+        assert_eq!(out.interventions, 0);
+        events.push(ev_ms(
+            2,
+            "m-1",
+            1_000,
+            EventKind::GrantRequested {
+                milestone_id: "ms-1".into(),
+                kind: GrantKind::Command,
+                command: "cargo test".into(),
+            },
+        ));
+        events.push(ev_ms(
+            3,
+            "m-1",
+            13_000,
+            EventKind::GrantApproved {
+                kind: GrantKind::Command,
+                command: "cargo test".into(),
+            },
+        ));
+        let out = mission_outcomes("m-1", &events);
+        assert_eq!(out.latencies_ms, [12_000]);
+        assert_eq!(out.interventions, 1);
+    }
+
+    #[test]
     fn outcomes_latency_bucket_boundaries() {
         let latencies = vec![9_999, 10_000, 59_999, 60_000, 599_999, 600_000];
         let result = bucketize(&latencies);
@@ -1573,6 +1635,7 @@ mod tests {
                 "m-1",
                 200,
                 EventKind::PlanApproved {
+                    approval: None,
                     plan: sample_plan(),
                     base_sha: None,
                 },
@@ -1599,6 +1662,7 @@ mod tests {
                 "m-1",
                 100,
                 EventKind::PlanApproved {
+                    approval: None,
                     plan: sample_plan(),
                     base_sha: None,
                 },
@@ -1680,6 +1744,7 @@ mod tests {
             "m-1",
             100,
             EventKind::PlanApproved {
+                approval: None,
                 plan: sample_plan(),
                 base_sha: None,
             },
@@ -1748,6 +1813,7 @@ mod tests {
                 "m-1",
                 100,
                 EventKind::PlanApproved {
+                    approval: None,
                     plan: sample_plan(),
                     base_sha: None,
                 },
@@ -2123,6 +2189,7 @@ mod tests {
                         2,
                         10,
                         EventKind::PlanApproved {
+                            approval: None,
                             plan: sample_plan(),
                             base_sha: None,
                         },
@@ -2278,6 +2345,7 @@ mod tests {
                 vec![
                     created("g"),
                     EventKind::PlanApproved {
+                        approval: None,
                         plan: sample_plan(),
                         base_sha: None,
                     },
@@ -2345,6 +2413,7 @@ mod tests {
                 vec![
                     created("g"),
                     EventKind::PlanApproved {
+                        approval: None,
                         plan: sample_plan(),
                         base_sha: None,
                     },
@@ -2407,6 +2476,7 @@ mod tests {
                 vec![
                     created("closed one"),
                     EventKind::PlanApproved {
+                        approval: None,
                         plan: sample_plan(),
                         base_sha: None,
                     },
@@ -2431,6 +2501,7 @@ mod tests {
                 vec![
                     created("still running"),
                     EventKind::PlanApproved {
+                        approval: None,
                         plan: sample_plan(),
                         base_sha: None,
                     },
@@ -2461,6 +2532,7 @@ mod tests {
                 vec![
                     created("clean"),
                     EventKind::PlanApproved {
+                        approval: None,
                         plan: sample_plan(),
                         base_sha: None,
                     },
@@ -2473,6 +2545,7 @@ mod tests {
                 vec![
                     created("dirty"),
                     EventKind::PlanApproved {
+                        approval: None,
                         plan: sample_plan(),
                         base_sha: None,
                     },
@@ -2512,6 +2585,7 @@ mod tests {
                 vec![
                     created("abandoned one"),
                     EventKind::PlanApproved {
+                        approval: None,
                         plan: sample_plan(),
                         base_sha: None,
                     },
@@ -2567,6 +2641,7 @@ mod tests {
                 vec![
                     created("abandoned one"),
                     EventKind::PlanApproved {
+                        approval: None,
                         plan: sample_plan(),
                         base_sha: None,
                     },
@@ -2702,6 +2777,7 @@ mod tests {
                 vec![
                     created("good"),
                     EventKind::PlanApproved {
+                        approval: None,
                         plan: sample_plan(),
                         base_sha: None,
                     },
@@ -2810,6 +2886,7 @@ mod tests {
                         "m-steer",
                         200,
                         EventKind::PlanApproved {
+                            approval: None,
                             plan: sample_plan(),
                             base_sha: None,
                         },
@@ -2840,6 +2917,7 @@ mod tests {
                         "m-unblock",
                         10,
                         EventKind::PlanApproved {
+                            approval: None,
                             plan: sample_plan(),
                             base_sha: None,
                         },
@@ -2889,6 +2967,7 @@ mod tests {
                         "m-clean",
                         10,
                         EventKind::PlanApproved {
+                            approval: None,
                             plan: sample_plan(),
                             base_sha: None,
                         },
@@ -2907,6 +2986,7 @@ mod tests {
                         "m-abandoned",
                         10,
                         EventKind::PlanApproved {
+                            approval: None,
                             plan: sample_plan(),
                             base_sha: None,
                         },
@@ -3326,6 +3406,7 @@ mod tests {
                         "m-1",
                         1_000,
                         EventKind::PlanApproved {
+                            approval: None,
                             plan: sample_plan(),
                             base_sha: None,
                         },
@@ -3410,6 +3491,7 @@ mod tests {
                         "m-1",
                         1_000,
                         EventKind::PlanApproved {
+                            approval: None,
                             plan: sample_plan(),
                             base_sha: None,
                         },
@@ -3444,6 +3526,7 @@ mod tests {
                         "m-1",
                         1_000,
                         EventKind::PlanApproved {
+                            approval: None,
                             plan: sample_plan(),
                             base_sha: None,
                         },
@@ -3566,6 +3649,7 @@ mod tests {
                     "m-1",
                     1_000,
                     EventKind::PlanApproved {
+                        approval: None,
                         plan: sample_plan(),
                         base_sha: None,
                     },

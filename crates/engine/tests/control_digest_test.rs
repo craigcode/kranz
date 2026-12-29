@@ -558,6 +558,7 @@ fn digest_events() -> Vec<Event> {
         ev(
             2,
             EventKind::PlanApproved {
+                approval: None,
                 plan: plan(),
                 base_sha: None,
             },
@@ -703,6 +704,7 @@ fn digest_truncates_long_titles_and_decisions() {
         ev(
             2,
             EventKind::PlanApproved {
+                approval: None,
                 plan,
                 base_sha: None,
             },

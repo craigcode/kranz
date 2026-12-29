@@ -4,6 +4,13 @@ priority: 3
 schedule: once
 ---
 
+## Status after 0.7.1
+
+Response URLs have a host check and earlier successful proposal posts are
+remembered. Keep the ticket open for Socket Mode URL validation, repository
+binding on buttons, embedded line breaks in reports, quiet thread handling
+and recovery after an ambiguous post result.
+
 ## Goal
 
 Tidy the remaining places where the Slack bridge routes, renders or posts on weaker evidence than the rest of the bridge uses.

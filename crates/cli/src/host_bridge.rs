@@ -5,6 +5,7 @@
 //! `kranz_server` stays Slack-free.
 
 use kranz_engine::draft::DraftOutcome;
+use kranz_engine::live_permission::Actor;
 use kranz_engine::types::{Plan, TokenUsage};
 use kranz_server::{ApiError, MissionHost, PendingApproval};
 use kranz_slack::host::{ApprovePendingOutcome, AskOutcome, BoxFuture, PlanOutcome, PlanningHost};
@@ -13,6 +14,14 @@ use std::sync::Arc;
 
 /// Adapter handed to [`kranz_slack::serve_slack`] by the serve command.
 pub struct HostedPlanning(pub Arc<MissionHost>);
+
+fn pending_outcome(outcome: PendingApproval) -> ApprovePendingOutcome {
+    match outcome {
+        PendingApproval::Approved(branch) => ApprovePendingOutcome::Approved(branch),
+        PendingApproval::NothingParked => ApprovePendingOutcome::NothingParked,
+        PendingApproval::Mismatch { parked } => ApprovePendingOutcome::StalePlan { parked },
+    }
+}
 
 impl PlanningHost for HostedPlanning {
     fn create<'a>(&'a self, goal: &'a str) -> BoxFuture<'a, anyhow::Result<String>> {
@@ -53,6 +62,39 @@ impl PlanningHost for HostedPlanning {
         Box::pin(async move { self.0.try_approve_pending(id).await.map_err(plain) })
     }
 
+    fn approve_pending_as<'a>(
+        &'a self,
+        id: &'a str,
+        user: &'a str,
+    ) -> BoxFuture<'a, anyhow::Result<Option<String>>> {
+        Box::pin(async move {
+            self.0
+                .try_approve_pending_as(id, Actor::SlackUser(user.into()))
+                .await
+                .map_err(plain)
+        })
+    }
+
+    fn approve_pending_if_as<'a>(
+        &'a self,
+        id: &'a str,
+        expected_identity: Option<&'a str>,
+        user: &'a str,
+    ) -> BoxFuture<'a, anyhow::Result<ApprovePendingOutcome>> {
+        Box::pin(async move {
+            let outcome = self
+                .0
+                .try_approve_pending_matching_as(
+                    id,
+                    expected_identity,
+                    Actor::SlackUser(user.into()),
+                )
+                .await
+                .map_err(plain)?;
+            Ok(pending_outcome(outcome))
+        })
+    }
+
     /// The shared identity-checked approval holds the engine and pending-plan
     /// locks through commit, so a concurrent re-plan cannot replace the plan
     /// or be overwritten by a failed approval. Overrides the trait's default.
@@ -67,11 +109,7 @@ impl PlanningHost for HostedPlanning {
                 .try_approve_pending_matching(id, expected_identity)
                 .await
                 .map_err(plain)?;
-            Ok(match outcome {
-                PendingApproval::Approved(branch) => ApprovePendingOutcome::Approved(branch),
-                PendingApproval::NothingParked => ApprovePendingOutcome::NothingParked,
-                PendingApproval::Mismatch { parked } => ApprovePendingOutcome::StalePlan { parked },
-            })
+            Ok(pending_outcome(outcome))
         })
     }
 

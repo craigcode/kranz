@@ -5,9 +5,36 @@ Notable user-visible changes are documented here. This project follows
 
 ## Unreleased
 
-- Added the optional `localModel` role key. A worker routed to the local
-  tier is sent that id and returns to `model` after escalation, so one
-  config can name both tiers. See [routing rules](docs/routing-rules.md).
+## 0.8.0 - 2026-12-29
+
+### Mission evidence
+
+- `kranz evidence-bundle` exports an [unsigned in-toto Statement](docs/attestation.md)
+  when the mission commit and tree are available. It ties the Git objects to
+  the exact manifest bytes and identifies the producer of each result.
+  Use an independent trusted record to establish origin.
+- The log, provenance chain and review packet distinguish the initial plan
+  approval from later revisions. `kranz outcomes` counts approval sources
+  separately from timed grants. Older logs have no recorded source.
+  [Approval policy](docs/scoping/delegated-plan-consent.md) is unchanged.
+
+### Local models
+
+- Set `worker.localModel` for a [routed local worker](docs/routing-rules.md).
+  `worker.model` names the Claude fallback after escalation. The dashboard
+  shows the active local ID and identifies the editable fallback.
+- Routed endpoints must pass the same host, sandbox and budget checks as
+  explicitly configured local workers. Check local settings if a previously
+  accepted route now fails validation.
+
+### Upgrade notes
+
+- Bundle readers should accept format 2. Its optional `statement.json` sits
+  outside the manifest because it contains the manifest digest.
+- Rust clients constructing `EventKind::PlanApproved` or `RoleConfig`
+  literals must supply `approval` or `local_model` respectively. Old logs
+  and config files still load. Derived report types gained fields as well.
+- Signing, standing plan consent and automatic merge remain deferred.
 
 ## 0.7.1 - 2026-12-28
 
