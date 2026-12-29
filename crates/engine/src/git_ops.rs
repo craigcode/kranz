@@ -299,6 +299,9 @@ fn create_empty_global_config() -> std::result::Result<PathBuf, String> {
 enum UserConfig {
     Ignored,
     Visible,
+    // A local config read in the same scopes as the transport, without
+    // granting the probe the transport's ambient credentials.
+    NetworkProbe,
     KeptForNetwork,
 }
 
@@ -328,7 +331,9 @@ fn hardened_config_env(user_config: UserConfig) -> Result<Vec<(&'static str, OsS
         // GIT_CONFIG_GLOBAL is deliberately NOT set: the operator's
         // ~/.gitconfig has to stay in force for the credential helper, the
         // insteadOf rewrites and the proxy that make a push work at all.
-        UserConfig::KeptForNetwork => vec![("GIT_CONFIG_NOSYSTEM", OsString::from("1"))],
+        UserConfig::NetworkProbe | UserConfig::KeptForNetwork => {
+            vec![("GIT_CONFIG_NOSYSTEM", OsString::from("1"))]
+        }
         UserConfig::Visible => Vec::new(),
     })
 }
@@ -336,7 +341,7 @@ fn hardened_config_env(user_config: UserConfig) -> Result<Vec<(&'static str, OsS
 /// Local Git has no reason to receive the host's API keys or transport
 /// credentials. Keep process bootstrap, explicit commit identity, and Git's
 /// repository/index selectors, which callers may use for isolated operations.
-/// Identity-only config reads additionally retain the operator's config paths.
+/// Identity and network config reads additionally retain the operator's config paths.
 fn clear_local_git_env(cmd: &mut Command, user_config: UserConfig) {
     const KEEP: &[&str] = &[
         "PATH",
@@ -371,7 +376,7 @@ fn clear_local_git_env(cmd: &mut Command, user_config: UserConfig) {
     // `refs/replace/*` is worker-writable like every other ref; never let a
     // replacement object stand in for a commit the engine resolved.
     cmd.env("GIT_NO_REPLACE_OBJECTS", "1");
-    if user_config == UserConfig::Visible {
+    if matches!(user_config, UserConfig::Visible | UserConfig::NetworkProbe) {
         for key in ["GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "XDG_CONFIG_HOME"] {
             if let Some(value) = std::env::var_os(key) {
                 cmd.env(key, value);
@@ -617,6 +622,9 @@ impl GitRepo {
             "sequence.editor=",
             "uploadpack.packObjectsHook=",
             "protocol.ext.allow=never",
+            // A repo-local `submodule.recurse=true` would make diff, status
+            // and checkout read a submodule's own, unhardened config.
+            "submodule.recurse=false",
         ];
         let mut flags = Vec::with_capacity(BASE.len() * 2 + 16);
         for kv in BASE {
@@ -807,7 +815,7 @@ impl GitRepo {
              |core\\.askpass$\
              |core\\.gitproxy$\
              |protocol\\.\
-             |http\\.(.*\\.)?(proxy|proxyauthmethod|sslcainfo|sslcapath|sslcert|sslkey|sslbackend|extraheader|pinnedpubkey|followredirects)$\
+             |http\\.(.*\\.)?(proxy|proxyauthmethod|sslcainfo|sslcapath|sslcert|sslkey|sslbackend|sslverify|cookiefile|savecookies|schannelcheckrevoke|extraheader|pinnedpubkey|followredirects)$\
              |url\\..*\\.(insteadof|pushinsteadof)$\
              |remote\\..*\\.(vcs|proxy|proxyauthmethod|uploadpack|receivepack|pushurl|mirror)$\
              |push\\.(followtags|pushoption|recursesubmodules|gpgsign)$\
@@ -2634,21 +2642,74 @@ impl GitRepo {
 
     /// URL of remote `name` (`git remote get-url`), or `Ok(None)` when absent.
     pub fn remote_url(&self, name: &str) -> Result<Option<String>> {
-        if name.starts_with('-') || name.chars().any(char::is_whitespace) {
-            return Err(EngineError::Git(
-                "refusing remote_url of malformed remote".into(),
-            ));
+        Ok(self.remote_fetch_urls(name)?.into_iter().next())
+    }
+
+    /// Every configured fetch URL for `name`, empty when the remote is absent.
+    pub fn remote_fetch_urls(&self, name: &str) -> Result<Vec<String>> {
+        self.remote_urls(name, false)
+    }
+
+    /// Unlike the first fetch URL, this includes every destination to which
+    /// `git push <remote>` would deliver.
+    pub fn remote_push_urls(&self, name: &str) -> Result<Vec<String>> {
+        self.remote_urls(name, true)
+    }
+
+    fn remote_urls(&self, name: &str, push: bool) -> Result<Vec<String>> {
+        if name.is_empty()
+            || name.starts_with('-')
+            || name.chars().any(|c| c.is_control() || c.is_whitespace())
+        {
+            return Err(EngineError::Git("refusing malformed remote name".into()));
         }
-        let out = self.probe(&["remote", "get-url", name])?;
-        if !out.status.success() {
-            return Ok(None);
-        }
-        let url = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if url.is_empty() {
-            Ok(None)
+        let out = if push {
+            self.probe(&["remote", "get-url", "--push", "--all", name])?
         } else {
-            Ok(Some(url))
+            self.probe(&["remote", "get-url", "--all", name])?
+        };
+        if !out.status.success() {
+            return Ok(Vec::new());
         }
+        parse_remote_urls(&out.stdout)
+    }
+
+    /// Even a literal URL can be a Git remote name. Inspect names in the
+    /// transport's config scopes, including config.worktree and the operator's
+    /// global config. Never put the target in a query, pattern or diagnostic.
+    fn refuse_network_target_alias(&self, target: &str) -> Result<()> {
+        let out = self.spawn_git(
+            &[
+                "config",
+                "--name-only",
+                "--get-regexp",
+                "-z",
+                r"^remotes?\.",
+            ]
+            .map(OsString::from),
+            UserConfig::NetworkProbe,
+            ExecFlags::None,
+        )?;
+        if out.status.code() == Some(1) {
+            return Ok(()); // No matching keys.
+        }
+        let unreadable = || EngineError::Git("cannot verify Git remote and group names".into());
+        if !out.status.success() {
+            return Err(unreadable());
+        }
+        let keys = std::str::from_utf8(&out.stdout).map_err(|_| unreadable())?;
+        for key in keys.split_terminator('\0') {
+            let remote = key.strip_prefix("remote.").and_then(|s| s.rsplit_once('.'));
+            let group = key.strip_prefix("remotes.");
+            if remote.is_some_and(|(name, _)| name == target)
+                || group.is_some_and(|name| name.eq_ignore_ascii_case(target))
+            {
+                return Err(EngineError::Git(
+                    "refusing network operation: target URL is also a configured remote or group name".into(),
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Whether `remote` advertises branch `branch` (`git ls-remote --heads`).
@@ -2667,22 +2728,33 @@ impl GitRepo {
             }
         }
         self.refuse_network_on_armed_local_config()?;
-        if self
-            .remote_url(remote)?
-            .is_some_and(|url| url.contains("::"))
-        {
+        let fetch_urls = self.remote_fetch_urls(remote)?;
+        if fetch_urls.len() > 1 {
             return Err(EngineError::Git(format!(
-                "refusing remote_has_branch on remote {:?}: remote helper URLs containing '::' are not permitted",
+                "refusing remote_has_branch on remote {:?}: multiple URLs configured",
                 diagnostic_remote(remote)
             )));
         }
+        for url in &fetch_urls {
+            if url.starts_with('-') || url.contains("::") || url.chars().any(char::is_control) {
+                return Err(EngineError::Git(format!(
+                    "refusing remote_has_branch on remote {:?}: remote helper URLs containing '::' or malformed URLs are not permitted",
+                    diagnostic_remote(remote)
+                )));
+            }
+        }
+        let target = fetch_urls.first().ok_or_else(|| {
+            EngineError::Git("refusing remote_has_branch without a configured URL".into())
+        })?;
         // Network mode: the operator's ~/.gitconfig stays in force (an
         // ls-remote against an https host needs the same credential helper a
         // push does) and this repo's own config is pre-flighted first.
         let stdout = self.run_network(
             "ls-remote",
             remote,
-            &["ls-remote", "--heads", remote, branch],
+            &["ls-remote", "--heads"],
+            target,
+            branch,
         )?;
         let needle = format!("refs/heads/{branch}");
         Ok(stdout
@@ -2701,16 +2773,9 @@ impl GitRepo {
         Ok(self.remote_url(name)?.is_some())
     }
 
-    /// Validate that `remote` is a safe push target: a plain configured
-    /// remote name (no flags, colons, or whitespace), no armed local
-    /// transport config (see [`Self::refuse_network_on_armed_local_config`]),
-    /// an already-configured remote, and no `::` remote-helper URL.
-    ///
-    /// This is every check [`Self::push_mission_branch`] runs against the
-    /// remote itself, extracted so [`Self::preflight_push_remote`] can run
-    /// them before a mission exists. It does **not** prove write access —
-    /// only the push itself (`push_mission_branch`) proves that.
-    pub fn validate_push_remote(&self, remote: &str) -> Result<()> {
+    /// Validate that `remote` resolves to exactly one safe push/fetch URL,
+    /// returning that sole validated URL.
+    fn validated_push_remote_url(&self, remote: &str) -> Result<String> {
         if remote.is_empty()
             || remote.starts_with('-')
             || remote.contains(':')
@@ -2721,19 +2786,63 @@ impl GitRepo {
             ));
         }
         self.refuse_network_on_armed_local_config()?;
-        let Some(remote_url) = self.remote_url(remote)? else {
+        let push_urls = self.remote_push_urls(remote)?;
+        if push_urls.is_empty() {
             return Err(EngineError::Git(format!(
                 "refusing to push to unconfigured remote {:?}: add and review the remote before cloud handoff",
                 diagnostic_remote(remote)
             )));
-        };
-        if remote_url.contains("::") {
+        }
+        if push_urls.len() != 1 {
             return Err(EngineError::Git(format!(
-                "refusing to push to remote {:?}: remote helper URLs containing '::' are not permitted",
+                "refusing to push to remote {:?}: {} push URLs are configured; configure exactly one reviewed URL before cloud handoff",
+                diagnostic_remote(remote),
+                push_urls.len()
+            )));
+        }
+        let fetch_urls = self.remote_fetch_urls(remote)?;
+        if fetch_urls.len() != 1 || fetch_urls[0] != push_urls[0] {
+            return Err(EngineError::Git(format!(
+                "refusing to push to remote {:?}: configured fetch and push URLs are ambiguous or multi-valued",
                 diagnostic_remote(remote)
             )));
         }
-        Ok(())
+        // Require exactly one raw value, byte-for-byte. Git can normalize
+        // duplicate or empty entries when reporting effective URLs.
+        let remote_url = &push_urls[0];
+        let raw_local =
+            self.probe(&["config", "--get-all", "-z", &format!("remote.{remote}.url")])?;
+        if !raw_local.status.success()
+            || raw_local.stdout.strip_suffix(&[0]) != Some(remote_url.as_bytes())
+        {
+            return Err(EngineError::Git(
+                "refusing to push: expected one unambiguous repository URL".into(),
+            ));
+        }
+        if remote_url.starts_with('-')
+            || remote_url.contains("::")
+            || remote_url.chars().any(char::is_control)
+        {
+            return Err(EngineError::Git(format!(
+                "refusing to push to remote {:?}: remote helper URLs containing '::' or flag/control-shaped URLs are not permitted",
+                diagnostic_remote(remote)
+            )));
+        }
+        Ok(remote_url.clone())
+    }
+
+    /// Validate that `remote` is a safe push target: a plain configured
+    /// remote name (no flags, colons, or whitespace), no armed local
+    /// transport config (see [`Self::refuse_network_on_armed_local_config`]),
+    /// an already-configured single-URL remote, and no `::` remote-helper URL.
+    ///
+    /// This is every check [`Self::push_mission_branch`] runs against the
+    /// remote itself, extracted so [`Self::preflight_push_remote`] can run
+    /// them before a mission exists. It does **not** prove write access —
+    /// only the push itself (`push_mission_branch`) proves that.
+    pub fn validate_push_remote(&self, remote: &str) -> Result<()> {
+        let url = self.validated_push_remote_url(remote)?;
+        self.refuse_network_target_alias(&url)
     }
 
     /// Pre-mission check that `remote` is a safe and reachable `--push`
@@ -2742,19 +2851,25 @@ impl GitRepo {
     /// has already run.
     ///
     /// Combines [`Self::validate_push_remote`] with a read-only
-    /// `git ls-remote --heads <remote> refs/heads/kranz/preflight` probe (an
+    /// `git ls-remote --heads <url> refs/heads/kranz/preflight` probe (an
     /// empty, successful reply means the remote is reachable; `kranz/preflight`
     /// need not exist). Reachability is as far as this goes: write
     /// permission is proven only by the push itself, in
     /// [`Self::push_mission_branch`].
-    pub fn preflight_push_remote(&self, remote: &str) -> Result<()> {
-        self.validate_push_remote(remote)?;
+    ///
+    /// Returns the remote's URL as resolved here, before any worker has run.
+    /// Hand it to [`Self::push_mission_branch_pinned`] so a URL rewritten
+    /// during the mission is refused.
+    pub fn preflight_push_remote(&self, remote: &str) -> Result<String> {
+        let url = self.validated_push_remote_url(remote)?;
         self.run_network(
             "ls-remote",
             remote,
-            &["ls-remote", "--heads", remote, "refs/heads/kranz/preflight"],
+            &["ls-remote", "--heads"],
+            &url,
+            "refs/heads/kranz/preflight",
         )?;
-        Ok(())
+        Ok(url)
     }
 
     /// Push a single `kranz/*` mission ref to `remote` — **the one and only
@@ -2786,12 +2901,27 @@ impl GitRepo {
     /// `kranz/*` refs (see docs/deploy.md); this guard is defence in depth, not
     /// the only line of defence.
     pub fn push_mission_branch(&self, remote: &str, branch: &str) -> Result<()> {
-        self.push_mission_branch_inner(remote, branch, None)
+        self.push_mission_branch_inner(remote, branch, None, None)
     }
 
     /// The exact object verified by the caller is the only push source.
     pub fn push_mission_branch_at(&self, remote: &str, branch: &str, tip: &str) -> Result<()> {
-        self.push_mission_branch_inner(remote, branch, Some(tip))
+        self.push_mission_branch_inner(remote, branch, Some(tip), None)
+    }
+
+    /// [`Self::push_mission_branch_at`], refused unless `remote` still
+    /// resolves to `pinned_url`, the URL [`Self::preflight_push_remote`]
+    /// returned before the mission ran. An uncontained worker can write this
+    /// repository's config; without the pin it could point the remote at a
+    /// local repository with its own hooks, or add a second `remote.<n>.url`.
+    pub fn push_mission_branch_pinned(
+        &self,
+        remote: &str,
+        branch: &str,
+        tip: &str,
+        pinned_url: &str,
+    ) -> Result<()> {
+        self.push_mission_branch_inner(remote, branch, Some(tip), Some(pinned_url))
     }
 
     fn push_mission_branch_inner(
@@ -2799,6 +2929,7 @@ impl GitRepo {
         remote: &str,
         branch: &str,
         expected: Option<&str>,
+        pinned_url: Option<&str>,
     ) -> Result<()> {
         // `remote` occupies an option-parsed argv slot before `branch`; a
         // flag-shaped value could otherwise turn this method's supposedly
@@ -2838,7 +2969,20 @@ impl GitRepo {
         }
         // Report every armed network key before the remote lookup's narrower
         // local-execution guard runs. run_network rechecks before transport.
-        self.validate_push_remote(remote)?;
+        let resolved_url = self.validated_push_remote_url(remote)?;
+        if let Some(pin) = pinned_url {
+            if pin.is_empty()
+                || pin.starts_with('-')
+                || pin.contains("::")
+                || pin.chars().any(char::is_control)
+                || resolved_url != pin
+            {
+                return Err(EngineError::Git(format!(
+                    "refusing to push to remote {:?}: its URL changed after the pre-mission check",
+                    diagnostic_remote(remote)
+                )));
+            }
+        }
         self.run(&["check-ref-format", &format!("refs/heads/{branch}")])?;
         let tip = self.branch_tip(branch)?;
         if expected.is_some_and(|sha| sha != tip) {
@@ -2847,8 +2991,11 @@ impl GitRepo {
             ));
         }
         let destination = format!("{tip}:refs/heads/{branch}");
-        // Use a single engine-built refspec. Never use a mutable source,
-        // force, or accept a caller-supplied refspec.
+        let target = pinned_url.unwrap_or(&resolved_url);
+        // Use a single engine-built refspec against the validated literal URL
+        // (never re-resolving `remote` from `.git/config` at push time, which
+        // would reopen a TOCTOU / multi-URL window). Never use a mutable
+        // source, force, or accept a caller-supplied refspec.
         //
         // The explicit `--no-*` flags pin the push to that one ref even when
         // the operator's OWN `~/.gitconfig` (kept in force for the network
@@ -2873,9 +3020,9 @@ impl GitRepo {
                 "--no-follow-tags",
                 "--no-recurse-submodules",
                 "--no-signed",
-                remote,
-                &destination,
             ],
+            target,
+            &destination,
         )?;
         Ok(())
     }
@@ -2969,9 +3116,22 @@ impl GitRepo {
     /// scope a worker can write — is pre-flighted first and the operation
     /// refused if it carries anything that names a program, a credential, or
     /// a URL rewrite.
-    fn run_network(&self, operation: &'static str, remote: &str, args: &[&str]) -> Result<String> {
+    fn run_network(
+        &self,
+        operation: &'static str,
+        remote: &str,
+        args: &[&str],
+        target: &str,
+        reference: &str,
+    ) -> Result<String> {
         self.refuse_network_on_armed_local_config()?;
-        let os: Vec<OsString> = args.iter().map(OsString::from).collect();
+        self.refuse_network_target_alias(target)?;
+        let os: Vec<OsString> = args
+            .iter()
+            .copied()
+            .chain([target, reference])
+            .map(OsString::from)
+            .collect();
         // Never render argv or Git output on this path. Both streams can
         // quote an expanded URL or arbitrary data from the remote.
         let remote = diagnostic_remote(remote);
@@ -3100,6 +3260,23 @@ impl ExecFlags {
         }
         kept
     }
+}
+
+/// Remove only Git's record terminator. Lossy decoding, trimming, or
+/// discarding blank entries could turn a different destination into the pin.
+fn parse_remote_urls(bytes: &[u8]) -> Result<Vec<String>> {
+    let malformed = || EngineError::Git("refusing malformed Git remote URL".into());
+    let urls = std::str::from_utf8(bytes).map_err(|_| malformed())?;
+    urls.strip_suffix('\n')
+        .ok_or_else(malformed)?
+        .split('\n')
+        .map(|url| {
+            if url.is_empty() || url.trim() != url || url.chars().any(char::is_control) {
+                return Err(malformed());
+            }
+            Ok(url.to_owned())
+        })
+        .collect()
 }
 
 /// A transport slot can also contain a path or URL. Keep only conventional
@@ -3888,6 +4065,7 @@ mod tests {
             "sequence.editor=",
             "uploadpack.packObjectsHook=",
             "protocol.ext.allow=never",
+            "submodule.recurse=false",
         ] {
             assert!(
                 flags.iter().any(|f| f == expected),
@@ -3989,5 +4167,167 @@ mod tests {
         assert_eq!(email, "test@kranz.local");
         let local = test_git(dir.path(), &["config", "--local", "--get", "user.name"]);
         assert_eq!(String::from_utf8_lossy(&local.stdout).trim(), "kranz-test");
+    }
+
+    #[test]
+    fn remote_urls_preserve_exact_bytes_or_refuse_without_echoing() {
+        assert_eq!(
+            parse_remote_urls(b"dir with spaces/repo.git\nsecond\n").unwrap(),
+            ["dir with spaces/repo.git", "second"]
+        );
+        for bytes in [
+            &b" fixture\n"[..],
+            b"fixture \n",
+            b"fixture\r\n",
+            b"fixture\n\n",
+            b"fixture\t.git\n",
+            b"fixture\xff\n",
+            b"fixture",
+        ] {
+            let err = parse_remote_urls(bytes).unwrap_err();
+            assert!(!err.to_string().contains("fixture"));
+        }
+    }
+
+    #[test]
+    fn remote_url_cannot_double_as_a_remote_or_group_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_test_repo(root);
+        let repo = GitRepo::open(root).unwrap();
+        let branch = "kranz/fixture";
+        std::fs::write(root.join("file"), "seed").unwrap();
+        commit_test_repo_at(root, "seed", "2026-01-01T00:00:00Z");
+        repo.create_branch(branch, Some("HEAD")).unwrap();
+        let tip = repo.branch_tip(branch).unwrap();
+        // Both destinations are local paths. No external host is involved
+        // even if a regression lets the transport run.
+        for (target, key) in [
+            ("fixture/path.git", "remote.fixture/path.git.url"),
+            ("fixtureGroup", "remotes.fixtureGroup"),
+        ] {
+            assert!(test_git(root, &["config", "remote.origin.url", target])
+                .status
+                .success());
+            repo.validate_push_remote("origin").unwrap();
+            assert!(test_git(root, &["config", key, "elsewhere"])
+                .status
+                .success());
+            for err in [
+                repo.validate_push_remote("origin").unwrap_err(),
+                repo.preflight_push_remote("origin").unwrap_err(),
+                repo.remote_has_branch("origin", branch).unwrap_err(),
+                repo.push_mission_branch_pinned("origin", branch, &tip, target)
+                    .unwrap_err(),
+            ] {
+                let message = err.to_string();
+                assert!(
+                    message.contains("configured remote or group name"),
+                    "{message}"
+                );
+                assert!(!message.contains(target));
+                assert!(!message.contains("elsewhere"));
+            }
+            assert!(test_git(root, &["config", "--unset", key]).status.success());
+        }
+    }
+
+    #[test]
+    fn push_mission_branch_pinned_refuses_second_remote_url_and_ssl_verify_false() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo_dir = dir.path().join("repo");
+        let bare_a = dir.path().join("bare-a.git");
+        let bare_b = dir.path().join("bare-b.git");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        init_test_repo(&repo_dir);
+        std::fs::write(repo_dir.join("README.md"), "seed\n").unwrap();
+        assert!(test_git(&repo_dir, &["add", "README.md"]).status.success());
+        assert!(test_git(&repo_dir, &["commit", "-m", "init"])
+            .status
+            .success());
+        assert!(Command::new("git")
+            .args(["init", "--bare", bare_a.to_str().unwrap()])
+            .output()
+            .unwrap()
+            .status
+            .success());
+        assert!(Command::new("git")
+            .args(["init", "--bare", bare_b.to_str().unwrap()])
+            .output()
+            .unwrap()
+            .status
+            .success());
+        assert!(test_git(
+            &repo_dir,
+            &["remote", "add", "origin", bare_a.to_str().unwrap()]
+        )
+        .status
+        .success());
+        let repo = GitRepo::open(&repo_dir).unwrap();
+        repo.create_branch("kranz/mission-m-multi", Some("HEAD"))
+            .unwrap();
+        let tip = repo.branch_tip("kranz/mission-m-multi").unwrap();
+        let pinned = repo.preflight_push_remote("origin").unwrap();
+        assert_eq!(pinned, bare_a.to_str().unwrap());
+
+        // Appending a second `remote.origin.url` leaves `git remote get-url`
+        // returning `bare_a`, so only multi-URL inspection catches the attack.
+        assert!(test_git(
+            &repo_dir,
+            &[
+                "config",
+                "--add",
+                "remote.origin.url",
+                bare_b.to_str().unwrap()
+            ]
+        )
+        .status
+        .success());
+        let err = repo
+            .push_mission_branch_pinned("origin", "kranz/mission-m-multi", &tip, &pinned)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("push URLs"),
+            "second remote URL must be refused: {err}"
+        );
+        // Second bare repo must not have received the branch.
+        let b_heads = Command::new("git")
+            .args(["--git-dir", bare_b.to_str().unwrap(), "for-each-ref"])
+            .output()
+            .unwrap();
+        assert!(b_heads.stdout.is_empty());
+
+        // Restore single URL and verify http.sslVerify=false is refused.
+        assert!(
+            test_git(&repo_dir, &["config", "--unset-all", "remote.origin.url"])
+                .status
+                .success()
+        );
+        assert!(test_git(
+            &repo_dir,
+            &["config", "remote.origin.url", bare_a.to_str().unwrap()]
+        )
+        .status
+        .success());
+        for (key, val) in [
+            ("http.sslVerify", "false"),
+            ("http.cookieFile", "/tmp/cookies"),
+            ("http.saveCookies", "true"),
+            ("http.schannelCheckRevoke", "false"),
+        ] {
+            assert!(test_git(&repo_dir, &["config", key, val]).status.success());
+            let err = repo.refuse_network_on_armed_local_config().unwrap_err();
+            assert!(
+                err.to_string().contains("refusing a network git operation"),
+                "{key} must be refused: {err}"
+            );
+            assert!(test_git(&repo_dir, &["config", "--unset", key])
+                .status
+                .success());
+        }
+
+        // With single clean URL restored, pinned push succeeds to bare_a.
+        repo.push_mission_branch_pinned("origin", "kranz/mission-m-multi", &tip, &pinned)
+            .unwrap();
     }
 }

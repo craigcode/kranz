@@ -225,7 +225,7 @@ describe('401 token gate', () => {
     await api.reportMd('m-1', scope);
     await expect(api.createTicket({ slug: 'iterate', title: 'Follow up' }, scope))
       .rejects.toMatchObject({ name: 'AbortError' });
-    expect(awaitToken).toHaveBeenCalledWith(scope.signal);
+    expect(awaitToken).toHaveBeenCalledWith(scope.signal, 'stale-token');
     expect(vi.mocked(fetch).mock.calls.map(([url]) => url)).toEqual([
       '/api/repos/alpha/missions/m-1/report.md',
       '/api/repos/alpha/tickets',
@@ -270,6 +270,79 @@ describe('401 token gate', () => {
     expect(awaitToken).not.toHaveBeenCalled();
     expect(fetch).toHaveBeenCalledTimes(1);
     expect(isTokenRequired(rejection)).toBe(true);
+  });
+
+  it('api.hookStatus forwards its opts to getJson: tokenGate:false fails fast on 401', async () => {
+    vi.mocked(fetch).mockResolvedValueOnce(unauthorizedResponse());
+
+    await expect(api.hookStatus('m-1', { tokenGate: false })).rejects.toMatchObject({
+      status: 401,
+    });
+    expect(awaitToken).not.toHaveBeenCalled();
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('api.drainQueue forwards repoId and signal scope to postJson', async () => {
+    const controller = new AbortController();
+    window.location.hash = '#/r/beta';
+    vi.mocked(fetch).mockResolvedValueOnce(jsonResponse({ live: true, currentMissionId: 'm-1', ran: [] }));
+
+    await api.drainQueue({ repoId: 'alpha', signal: controller.signal });
+
+    expect(vi.mocked(fetch).mock.calls[0][0]).toBe('/api/repos/alpha/queue/drain');
+    expect(vi.mocked(fetch).mock.calls[0][1]?.signal).toBe(controller.signal);
+  });
+
+  it('handles concurrent 401s without wiping a freshly pasted token or reopening the prompt', async () => {
+    const realToken = await vi.importActual<typeof import('./token')>('./token');
+    realToken.clearToken();
+    realToken.cancelTokenPrompt();
+    realToken.setToken('T1');
+    vi.mocked(resolveToken).mockImplementation(() => realToken.resolveToken());
+    vi.mocked(awaitToken).mockImplementation((signal, attempted) =>
+      realToken.awaitToken(signal, attempted),
+    );
+
+    let resolveReqA!: (res: Response) => void;
+    let resolveReqB!: (res: Response) => void;
+    let call = 0;
+    vi.mocked(fetch).mockImplementation((_url, init) => {
+      call += 1;
+      const sent = (init?.headers as Record<string, string> | undefined)?.['x-kranz-token'];
+      if (call === 1) return new Promise((resolve) => { resolveReqA = resolve; });
+      if (call === 2) return new Promise((resolve) => { resolveReqB = resolve; });
+      expect(sent).toBe('T2');
+      return Promise.resolve(jsonResponse({ ok: true, call }));
+    });
+
+    const reqA = getJson<{ ok: boolean }>('/api/missions');
+    const reqB = postJson<{ ok: boolean }>('/api/queue/drain', {});
+
+    // Both A and B have already sent T1.
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(sentToken(0)).toBe('T1');
+    expect(sentToken(1)).toBe('T1');
+
+    // A's 401 arrives first -> opens the token prompt.
+    resolveReqA(unauthorizedResponse());
+    await vi.waitFor(() => expect(realToken.tokenGateSnapshot()).toEqual({ needed: true, rejected: true }));
+
+    // Operator pastes T2 -> A retries with T2 and succeeds.
+    realToken.provideToken('T2');
+    await expect(reqA).resolves.toMatchObject({ ok: true });
+    expect(realToken.tokenGateSnapshot()).toEqual({ needed: false, rejected: false });
+
+    // B's stale 401 (from T1) arrives after T2 is installed -> B retries immediately with T2
+    // without clearing T2 or reopening the prompt.
+    resolveReqB(unauthorizedResponse());
+    await expect(reqB).resolves.toMatchObject({ ok: true });
+    expect(realToken.resolveToken()).toBe('T2');
+    expect(realToken.tokenGateSnapshot()).toEqual({ needed: false, rejected: false });
+    expect(awaitToken).toHaveBeenNthCalledWith(1, undefined, 'T1');
+    expect(awaitToken).toHaveBeenNthCalledWith(2, undefined, 'T1');
+
+    realToken.clearToken();
+    realToken.cancelTokenPrompt();
   });
 });
 

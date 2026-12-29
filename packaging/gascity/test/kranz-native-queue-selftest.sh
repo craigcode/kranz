@@ -20,7 +20,11 @@ WORK_COUNT="$SANDBOX/work.count"
 WORK_LOG="$SANDBOX/work.log"
 EXEC_COUNT="$SANDBOX/exec.count"
 FAIL_CLOSE_ONCE="$SANDBOX/fail-close-once"
-mkdir -p "$CITY/.gc" "$RIG_DIR/.git" "$STUB_BIN"
+HOSTILE_IDS="$SANDBOX/hostile-ids"
+HOSTILE_JSON="$SANDBOX/hostile-json"
+SHOW_COMMENTS_JSON="$SANDBOX/show-comments.json"
+mkdir -p "$CITY/.gc" "$RIG_DIR" "$STUB_BIN"
+git -C "$RIG_DIR" init -q
 printf '%s\n' open > "$STATUS_FILE"
 : > "$GC_LOG"
 : > "$WORK_COUNT"
@@ -45,6 +49,25 @@ write_status() {
     printf '%s\n' "$1" > "$STATUS_FILE.tmp.$$"
     mv -f "$STATUS_FILE.tmp.$$" "$STATUS_FILE"
 }
+
+# Hostile-id mode: both id listings return the raw lines of $HOSTILE_IDS, or
+# raw JSON array from $HOSTILE_JSON (to test embedded newlines inside .id).
+if [ -e "$HOSTILE_JSON" ]; then
+    case "${1:-} ${2:-}" in
+        "bd list" | "bd ready")
+            cat "$HOSTILE_JSON"
+            exit 0
+            ;;
+    esac
+fi
+if [ -e "$HOSTILE_IDS" ]; then
+    case "${1:-} ${2:-}" in
+        "bd list" | "bd ready")
+            jq -R -s 'split("\n") | map(select(length > 0)) | map({id:., labels:["kranz"], status:"in_progress", updated_at:"2020-01-01T00:00:00Z"})' < "$HOSTILE_IDS"
+            exit 0
+            ;;
+    esac
+fi
 
 case "${1:-} ${2:-}" in
     "bd list")
@@ -72,7 +95,11 @@ case "${1:-} ${2:-}" in
             printf '%s\n' '{"status":"in_progress"}'
         elif [ "$SHOW_ID" = "rig-1" ]; then
             STATUS=$(cat "$STATUS_FILE")
-            jq -n --arg status "$STATUS" '{id:"rig-1",title:"Gas City bead: victim",description:"exercise native dispatch",acceptance_criteria:"mission completes",labels:["kranz"],status:$status,external_ref:"",updated_at:"2020-01-01T00:00:00Z",comments:[]}'
+            COMMENTS='[]'
+            if [ -e "$SHOW_COMMENTS_JSON" ]; then
+                COMMENTS=$(cat "$SHOW_COMMENTS_JSON")
+            fi
+            jq -n --arg status "$STATUS" --argjson comments "$COMMENTS" '{id:"rig-1",title:"Gas City bead: victim",description:"exercise native dispatch",acceptance_criteria:"mission completes",labels:["kranz"],status:$status,external_ref:"",updated_at:"2020-01-01T00:00:00Z",comments:$comments}'
         else
             jq -n --arg id "$SHOW_ID" '{id:$id,title:"foreign",labels:[],status:"open",updated_at:"2020-01-01T00:00:00Z",comments:[]}'
         fi
@@ -201,7 +228,7 @@ esac
 KRANZ_STUB
 chmod +x "$STUB_BIN/kranz"
 
-export GC_LOG STATUS_FILE WORK_COUNT WORK_LOG EXEC_COUNT FAIL_CLOSE_ONCE RIG_DIR
+export GC_LOG STATUS_FILE WORK_COUNT WORK_LOG EXEC_COUNT FAIL_CLOSE_ONCE HOSTILE_IDS HOSTILE_JSON SHOW_COMMENTS_JSON RIG_DIR
 export PATH="$STUB_BIN:$PATH"
 
 DISPATCH_OUT=$(GC_CITY="$CITY" KRANZ_RIG_DIR="$RIG_DIR" KRANZ_NATIVE_QUEUE=1 \
@@ -227,6 +254,23 @@ GC_CITY="$CITY" KRANZ_RIG_DIR="$RIG_DIR" KRANZ_NATIVE_QUEUE=1 KRANZ_CLAIM_TTL=1 
 [ -f "$RIG_DIR/.kranz/queue/002-00000000000000000000-m-abc123.json" ] ||
     fail queued-ttl "queue entry preserved" "queue entry removed"
 echo "NATIVE-RECLAIM: PASS (durable queue ownership survives City TTL)"
+
+# A bead id is City data. One that is not a plain id (a glob, embedded
+# whitespace that would split into options, a leading dash) must be skipped
+# by both the reclaim sweep and the ready drain before any gc call names it.
+printf '%s\n' '*' 'rig-1 --status open' '-rf' > "$HOSTILE_IDS"
+LOG_MARK=$(($(wc -l < "$GC_LOG") + 1))
+HOSTILE_OUT=$(cd "$RIG_DIR" && GC_CITY="$CITY" KRANZ_RIG_DIR="$RIG_DIR" KRANZ_NATIVE_QUEUE=1 \
+    KRANZ_CLAIM_TTL=1 "$BIN_DIR/kranz-dispatch" 2>&1) || true
+rm -f "$HOSTILE_IDS"
+HOSTILE_CALLS=$(tail -n "+$LOG_MARK" "$GC_LOG" | grep -vE '^bd (list|ready) ' || true)
+[ -z "$HOSTILE_CALLS" ] ||
+    fail hostile-ids "no gc call naming an invalid id" "$HOSTILE_CALLS"
+[ "$(printf '%s\n' "$HOSTILE_OUT" | grep -c 'skipped invalid bead id')" -eq 6 ] ||
+    fail hostile-ids "three skips in each of the sweep and the drain" "$HOSTILE_OUT"
+[ "$(cat "$STATUS_FILE")" = "in_progress" ] ||
+    fail hostile-ids "the real bead untouched" "$(cat "$STATUS_FILE")"
+echo "NATIVE-HOSTILE-IDS: PASS (invalid bead ids skipped whole, never split or globbed)"
 
 # A transient City outage must tell the supervisor to back off.
 : > "$STATUS_FILE"
@@ -378,9 +422,125 @@ if command -v git >/dev/null 2>&1; then
     [ "$(cat "$STATUS_FILE")" = "closed" ] ||
         fail untracked-receipt "bead closed by a runtime receipt" "$(cat "$STATUS_FILE")"
     echo "NATIVE-TRACKED: PASS (a committed receipt closes nothing; a runtime one does)"
+
+    # Case-variant tracked STATE.JSON must also be rejected (macOS icase bypass).
+    HOSTILE_CASE="$SANDBOX/hostile-case"
+    mkdir -p "$HOSTILE_CASE/.kranz/missions/m-bad002"
+    git -C "$HOSTILE_CASE" init -q
+    printf '%s\n' '{"schemaVersion":1,"missionId":"m-bad002","producer":"gascity","externalRef":"rig-1","createdUnixSecs":1}' \
+        > "$HOSTILE_CASE/.kranz/missions/m-bad002/enqueue-source.json"
+    printf '%s\n' '{"mission":{"id":"m-bad002","status":"complete"}}' \
+        > "$HOSTILE_CASE/.kranz/missions/m-bad002/STATE.JSON"
+    git -C "$HOSTILE_CASE" add -f .kranz/missions/m-bad002/STATE.JSON
+    if [ ! -e "$HOSTILE_CASE/.kranz/missions/m-bad002/state.json" ]; then
+        printf '%s\n' '{"mission":{"id":"m-bad002","status":"complete"}}' \
+            > "$HOSTILE_CASE/.kranz/missions/m-bad002/state.json"
+    fi
+    printf '%s\n' open > "$STATUS_FILE"
+    set +e
+    GC_CITY="$CITY" KRANZ_RIG_DIR="$HOSTILE_CASE" KRANZ_NATIVE_QUEUE=1 \
+        "$BIN_DIR/kranz-city-worker" --once >/dev/null 2>&1
+    set -e
+    [ "$(cat "$STATUS_FILE")" = "open" ] ||
+        fail tracked-icase "bead left open when STATE.JSON is tracked" "$(cat "$STATUS_FILE")"
+    git -C "$HOSTILE_CASE" rm -q --cached .kranz/missions/m-bad002/STATE.JSON
+    set +e
+    GC_CITY="$CITY" KRANZ_RIG_DIR="$HOSTILE_CASE" KRANZ_NATIVE_QUEUE=1 \
+        "$BIN_DIR/kranz-city-worker" --once >/dev/null 2>&1
+    set -e
+    [ "$(cat "$STATUS_FILE")" = "closed" ] ||
+        fail untracked-icase "bead closed once STATE.JSON is untracked" "$(cat "$STATUS_FILE")"
+    echo "NATIVE-TRACKED-ICASE: PASS (case-variant tracked STATE.JSON is refused)"
+
+    # A tracked queue entry must not spoof durable queue ownership during reclaim.
+    HOSTILE_QUEUE="$SANDBOX/hostile-queue"
+    mkdir -p "$HOSTILE_QUEUE/.kranz/missions/m-bad003" "$HOSTILE_QUEUE/.kranz/queue"
+    git -C "$HOSTILE_QUEUE" init -q
+    printf '%s\n' '{"schemaVersion":1,"missionId":"m-bad003","producer":"gascity","externalRef":"rig-1","createdUnixSecs":1}' \
+        > "$HOSTILE_QUEUE/.kranz/missions/m-bad003/enqueue-source.json"
+    printf '%s\n' '{"mission":{"id":"m-bad003","status":"approved"}}' \
+        > "$HOSTILE_QUEUE/.kranz/missions/m-bad003/state.json"
+    printf '%s\n' '{"missionId":"m-bad003","priority":2,"seq":0}' \
+        > "$HOSTILE_QUEUE/.kranz/queue/002-00000000000000000000-m-bad003.json"
+    git -C "$HOSTILE_QUEUE" add -f .kranz/queue/002-00000000000000000000-m-bad003.json
+    printf '%s\n' in_progress > "$STATUS_FILE"
+    GC_CITY="$CITY" KRANZ_RIG_DIR="$HOSTILE_QUEUE" KRANZ_NATIVE_QUEUE=1 KRANZ_CLAIM_TTL=1 \
+        "$BIN_DIR/kranz-dispatch" --reclaim >/dev/null 2>&1
+    [ "$(cat "$STATUS_FILE")" = "open" ] ||
+        fail tracked-queue "expired binding reclaimed despite tracked queue file" "$(cat "$STATUS_FILE")"
+    echo "NATIVE-TRACKED-QUEUE: PASS (tracked queue file does not spoof durable ownership)"
+
+    # Fatal git errors (broken .git dir or corrupt index) must fail closed.
+    BROKEN_GIT="$SANDBOX/broken-git"
+    mkdir -p "$BROKEN_GIT/.git" "$BROKEN_GIT/.kranz/missions/m-bad004"
+    printf '%s\n' '{"schemaVersion":1,"missionId":"m-bad004","producer":"gascity","externalRef":"rig-1","createdUnixSecs":1}' \
+        > "$BROKEN_GIT/.kranz/missions/m-bad004/enqueue-source.json"
+    printf '%s\n' '{"mission":{"id":"m-bad004","status":"complete"}}' \
+        > "$BROKEN_GIT/.kranz/missions/m-bad004/state.json"
+    printf '%s\n' open > "$STATUS_FILE"
+    set +e
+    GC_CITY="$CITY" KRANZ_RIG_DIR="$BROKEN_GIT" KRANZ_NATIVE_QUEUE=1 \
+        "$BIN_DIR/kranz-city-worker" --once >/dev/null 2>&1
+    set -e
+    [ "$(cat "$STATUS_FILE")" = "open" ] ||
+        fail git-error-fail-closed "bead left open on fatal git error" "$(cat "$STATUS_FILE")"
+    [ -f "$BROKEN_GIT/.kranz/missions/m-bad004/enqueue-source.json" ] ||
+        fail git-error-fail-closed "receipt untouched on fatal git error" "receipt was retired"
+    echo "NATIVE-GIT-FAIL-CLOSED: PASS (fatal git error fails closed)"
 else
     echo "NATIVE-TRACKED: SKIP (git not available)"
 fi
+
+# Multiline bead ids in bd JSON must be filtered inside jq so a hostile id
+# with an embedded newline cannot inject another bead id line into dispatch.
+printf '%s\n' '[{"id":"evil\nrig-1","labels":["kranz"],"status":"in_progress","updated_at":"2020-01-01T00:00:00Z"}]' > "$HOSTILE_JSON"
+printf '%s\n' in_progress > "$STATUS_FILE"
+LOG_MARK=$(($(wc -l < "$GC_LOG") + 1))
+GC_CITY="$CITY" KRANZ_RIG_DIR="$RIG_DIR" KRANZ_NATIVE_QUEUE=1 KRANZ_CLAIM_TTL=1 \
+    "$BIN_DIR/kranz-dispatch" >/dev/null 2>&1 || true
+rm -f "$HOSTILE_JSON"
+ML_CALLS=$(tail -n "+$LOG_MARK" "$GC_LOG" | grep -vE '^bd (list|ready) ' || true)
+[ -z "$ML_CALLS" ] ||
+    fail multiline-json-id "no gc call for newline-injected bead id" "$ML_CALLS"
+[ "$(cat "$STATUS_FILE")" = "in_progress" ] ||
+    fail multiline-json-id "real bead untouched" "$(cat "$STATUS_FILE")"
+
+# Multiline bead/mission ids and jq metacharacters in ids must be rejected by
+# kranz-run-bead (single-line POSIX case checks, never line-by-line grep).
+NL_BEAD=$(printf 'rig-1\nevil')
+NL_MID=$(printf 'm-abc123\nevil')
+JQ_MID='m-abc123") | error("pwn")'
+for BAD_CASE in "bead:$NL_BEAD:m-abc123" "mid:rig-1:$NL_MID" "jqmid:rig-1:$JQ_MID"; do
+    TAG=${BAD_CASE%%:*}
+    REST=${BAD_CASE#*:}
+    B_ID=${REST%%:*}
+    M_ID=${REST#*:}
+    LOG_MARK=$(($(wc -l < "$GC_LOG") + 1))
+    BAD_CODE=0
+    "$BIN_DIR/kranz-run-bead" --return-only "$CITY" "$B_ID" "$RIG_DIR" "$M_ID" >/dev/null 2>&1 || BAD_CODE=$?
+    [ "$BAD_CODE" -eq 75 ] || fail "run-bead-$TAG" "exit 75 refusal" "$BAD_CODE"
+    BAD_CALLS=$(tail -n "+$LOG_MARK" "$GC_LOG" || true)
+    [ -z "$BAD_CALLS" ] || fail "run-bead-$TAG" "no gc calls after id refusal" "$BAD_CALLS"
+done
+
+# Return comment dedupe must safely handle jq metacharacters and null comment
+# text via jq --arg without interpolating $MISSION_ID into jq syntax.
+mkdir -p "$RIG_DIR/.kranz/missions/m-777777"
+printf '%s\n' '{"schemaVersion":1,"missionId":"m-777777","producer":"gascity","externalRef":"rig-1","createdUnixSecs":1}' \
+    > "$RIG_DIR/.kranz/missions/m-777777/enqueue-source.json"
+printf '%s\n' '{"mission":{"id":"m-777777","status":"complete"}}' \
+    > "$RIG_DIR/.kranz/missions/m-777777/state.json"
+printf '%s\n' '[{"text":null},{"text":"tricky \"quote\" \\ $(id)"},{"text":"already posted m-777777"}]' > "$SHOW_COMMENTS_JSON"
+printf '%s\n' in_progress > "$STATUS_FILE"
+LOG_MARK=$(($(wc -l < "$GC_LOG") + 1))
+"$BIN_DIR/kranz-run-bead" --return-only "$CITY" "rig-1" "$RIG_DIR" "m-777777" >/dev/null 2>&1
+rm -f "$SHOW_COMMENTS_JSON"
+[ "$(cat "$STATUS_FILE")" = "closed" ] ||
+    fail jq-dedupe "bead closed" "$(cat "$STATUS_FILE")"
+DUP_COMMENTS=$(tail -n "+$LOG_MARK" "$GC_LOG" | grep -c '^bd comment ' || true)
+[ "$DUP_COMMENTS" -eq 0 ] ||
+    fail jq-dedupe "zero duplicate comments posted" "$DUP_COMMENTS"
+echo "NATIVE-ID-AND-JQ: PASS (multiline ids and jq metacharacters safely handled)"
 
 # The rollback worker renames the receipt as well as the brief. Reconcile
 # that actual receipt only after a confirmed terminal City transition.
@@ -398,6 +558,41 @@ GC_CITY="$CITY" KRANZ_NATIVE_QUEUE=0 KRANZ_SPOOL="$SPOOL" \
 [ ! -e "$SPOOL/entry.deferred" ] && [ ! -e "$SPOOL/entry.json.deferred" ] ||
     fail deferred "swept terminal entry" "receipt remains"
 echo "WORKER-DEFERRED: PASS (terminal receipt reconciled)"
+
+# Sweeping a terminal entry must not take a dotted child bead's entry that
+# was spooled in the same second: 100-rig-1.* also matches 100-rig-1.2.json.
+# The child record has no rigDir, so the drain leaves it in place.
+printf '%s\n' '{"id":"rig-1"}' > "$SPOOL/100-rig-1.json.deferred"
+: > "$SPOOL/100-rig-1.md.deferred"
+: > "$SPOOL/100-rig-1.events.log.deferred"
+: > "$SPOOL/100-rig-1.deferred"
+printf '%s\n' '{"id":"rig-1.2"}' > "$SPOOL/100-rig-1.2.json"
+: > "$SPOOL/100-rig-1.2.md"
+GC_CITY="$CITY" KRANZ_NATIVE_QUEUE=0 KRANZ_SPOOL="$SPOOL" \
+    "$BIN_DIR/kranz-city-worker" --once >/dev/null 2>&1
+[ ! -e "$SPOOL/100-rig-1.deferred" ] && [ ! -e "$SPOOL/100-rig-1.json.deferred" ] &&
+    [ ! -e "$SPOOL/100-rig-1.md.deferred" ] && [ ! -e "$SPOOL/100-rig-1.events.log.deferred" ] ||
+    fail dotted-child "the parent entry swept whole" "$(ls "$SPOOL")"
+[ -f "$SPOOL/100-rig-1.2.json" ] && [ -f "$SPOOL/100-rig-1.2.md" ] ||
+    fail dotted-child "the child bead's entry kept" "$(ls "$SPOOL")"
+rm -f "$SPOOL/100-rig-1.2.json" "$SPOOL/100-rig-1.2.md"
+echo "WORKER-DOTTED-CHILD: PASS (a sweep removes only its own entry's files)"
+
+# Legacy spool recovery and drain must refuse invalid or multiline bead ids
+# before calling bd show or kranz-run-bead.
+printf '%s\n' '{"id":"rig-1\nevil","rigDir":"test"}' > "$SPOOL/bad-ml.json"
+printf '%s\n' '{"id":"-rf","rigDir":"test"}' > "$SPOOL/bad-dash.json"
+: > "$SPOOL/bad-dash.inflight"
+LOG_MARK=$(($(wc -l < "$GC_LOG") + 1))
+GC_CITY="$CITY" KRANZ_NATIVE_QUEUE=0 KRANZ_SPOOL="$SPOOL" \
+    "$BIN_DIR/kranz-city-worker" --once >/dev/null 2>&1 || true
+BAD_SPOOL_CALLS=$(tail -n "+$LOG_MARK" "$GC_LOG" || true)
+[ -z "$BAD_SPOOL_CALLS" ] ||
+    fail legacy-spool-bad-id "no gc calls for invalid legacy spool ids" "$BAD_SPOOL_CALLS"
+[ -f "$SPOOL/bad-ml.json" ] && [ -f "$SPOOL/bad-dash.json" ] && [ -f "$SPOOL/bad-dash.inflight" ] ||
+    fail legacy-spool-bad-id "invalid legacy spool entries left in place" "$(ls "$SPOOL")"
+rm -f "$SPOOL/bad-ml.json" "$SPOOL/bad-dash.json" "$SPOOL/bad-dash.inflight"
+echo "WORKER-LEGACY-BAD-ID: PASS (invalid and multiline legacy spool ids refused)"
 
 # An unknown recovery lookup must leave its receipt quarantined even if
 # the next lookup would succeed. A healthy neighbor can still be drained.

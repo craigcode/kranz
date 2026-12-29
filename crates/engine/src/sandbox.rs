@@ -763,12 +763,30 @@ fn escape_sbpl_string(s: &str) -> String {
 /// regex metacharacter is backslash-escaped so the path matches literally
 /// (temp-dir names carry no metacharacters in practice, but a repo root
 /// might — `.` in a directory name must not become an any-char match).
-pub(crate) fn escape_sbpl_regex(path: &Path) -> String {
+///
+/// Seatbelt's raw `#"..."` regex form has no escape for `"` (TinyScheme
+/// terminates the literal at `"` even after `\`) and line breaks break
+/// profile line structure, so both are refused here with a clear error.
+pub(crate) fn escape_sbpl_regex(path: &Path) -> crate::error::Result<String> {
+    let text = path.to_string_lossy();
+    if text.contains('"') {
+        return Err(crate::error::EngineError::Config(
+            "a path the sandbox profile must match contains a double quote, which Seatbelt \
+             cannot express; rename that directory"
+                .to_string(),
+        ));
+    }
+    if text.contains(['\n', '\r']) {
+        return Err(crate::error::EngineError::Config(
+            "a path the sandbox profile must match contains a line break, which Seatbelt \
+             cannot express; rename that directory"
+                .to_string(),
+        ));
+    }
     let mut out = String::new();
-    for ch in path.to_string_lossy().chars() {
+    for ch in text.chars() {
         match ch {
             '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
             c if "^.+$*?()[]{}|".contains(c) => {
                 out.push('\\');
                 out.push(c);
@@ -776,7 +794,7 @@ pub(crate) fn escape_sbpl_regex(path: &Path) -> String {
             c => out.push(c),
         }
     }
-    out
+    Ok(out)
 }
 
 /// The session's writable roots: its working directory (worktree or, in
@@ -977,13 +995,7 @@ pub(crate) fn authority_read_deny_paths(inputs: &SandboxInputs) -> Vec<PathBuf> 
             }
         }
     }
-    for name in [
-        "serve.token",
-        "serve.read.token",
-        "serve.grant.key",
-        "config.json",
-        "domain-terms.local",
-    ] {
+    for name in KRANZ_AUTHORITY_FILES {
         paths.push(absolutize(&inputs.session_cwd).join(".kranz").join(name));
     }
     if let Some(global) = crate::paths::global_config() {
@@ -1048,10 +1060,13 @@ pub(crate) fn authority_read_deny_dirs(inputs: &SandboxInputs) -> Vec<PathBuf> {
         }
     }
     for mission_dir in &mission_dirs {
+        dirs.push(mission_dir.join("control"));
         dirs.push(mission_dir.join("runs").join("contract-output"));
+        // Terminal transcripts of pty-script assertions are evidence the
+        // engine wrote; a session must not read or replace them.
+        dirs.push(mission_dir.join("runs").join("pty-transcripts"));
     }
     for mission_dir in [inputs.mission_dir.clone(), absolutize(&inputs.mission_dir)] {
-        dirs.push(mission_dir.join("control"));
         if let Some(kranz_dir) = mission_dir
             .parent()
             .filter(|path| path.ends_with("missions"))
@@ -1084,12 +1099,12 @@ pub(crate) struct AuthorityDirectoryMask {
     pub visible_entries: Vec<PathBuf>,
 }
 
-/// True for `.../runs/contract-output`, current or sibling mission. The one
-/// denied directory whose parent (`runs/`) is too populated with ordinary
+/// True for `.../runs/contract-output` and `.../runs/pty-transcripts`,
+/// current or sibling mission. The denied directories whose parent (`runs/`) is too populated with ordinary
 /// transcript files to mask through; see [`authority_directory_masks`].
 fn is_contract_output_dir(path: &Path) -> bool {
     path.file_name()
-        .is_some_and(|name| name == "contract-output")
+        .is_some_and(|name| name == "contract-output" || name == "pty-transcripts")
         && path
             .parent()
             .and_then(Path::file_name)
@@ -1241,6 +1256,7 @@ const KRANZ_AUTHORITY_FILES: &[&str] = &[
     "serve.token",
     "serve.read.token",
     "serve.grant.key",
+    "serve.addr",
     "config.json",
     "domain-terms.local",
 ];
@@ -1935,6 +1951,9 @@ pub(crate) fn validator_read_deny_entries(
         // The roots are the active and primary checkouts. Neither is
         // optional, even if one disappears between resolution and spawn.
         let read_dir = std::fs::read_dir(root).map_err(|e| refusal(root, e))?;
+        // Resolve the trusted root once. Entries below it are worker-written,
+        // so they are classified without following links.
+        let canonical_root = std::fs::canonicalize(root).map_err(|e| refusal(root, e))?;
         let kranz_carved_out = session_cwd.starts_with(absolutize(&root.join(".kranz")));
         for entry in read_dir {
             let entry = entry.map_err(|e| refusal(root, e))?;
@@ -1943,9 +1962,18 @@ pub(crate) fn validator_read_deny_entries(
                 continue;
             }
             let path = entry.path();
-            let metadata = std::fs::metadata(&path).map_err(|e| refusal(&path, e))?;
-            let is_dir = metadata.is_dir();
-            let canonical = std::fs::canonicalize(&path).map_err(|e| refusal(&path, e))?;
+            let file_type = entry.file_type().map_err(|e| refusal(&path, e))?;
+            // A link holds no checkout content of its own, and its target is
+            // worker-chosen: following it would put a host path outside the
+            // checkout into the profile (on Windows, into an ACL change), and
+            // a dangling or looping link would refuse every validator. A
+            // target inside the checkout is denied through its own top-level
+            // entry. A target outside it was never in this set.
+            if file_type.is_symlink() {
+                continue;
+            }
+            let is_dir = file_type.is_dir();
+            let canonical = canonical_root.join(&name);
             if path.to_str().is_none() || canonical.to_str().is_none() {
                 return Err(crate::error::EngineError::Backend(
                     "cannot represent a mandatory validator read restriction as UTF-8".into(),
@@ -2093,6 +2121,12 @@ fn build_profile(
     profile.push_str("(allow signal (target self))\n");
     profile.push_str("(allow sysctl-read (require-not (sysctl-name-prefix \"kern.procargs\")))\n");
     profile.push_str("(allow mach-lookup)\n");
+    // No session, validator or gate has a use for the operator's clipboard.
+    // Probed 2026-12-26: without this `pbpaste` reads it under the profile.
+    profile.push_str(
+        "(deny mach-lookup (global-name \"com.apple.pasteboard.1\") \
+         (global-name \"com.apple.pbs.fetch_services\"))\n",
+    );
     profile.push_str("(allow mach-register)\n");
     profile.push_str("(allow iokit-open)\n");
     profile.push('\n');
@@ -2115,13 +2149,33 @@ fn build_profile(
     for dir in authority_read_deny_dirs(inputs) {
         deny_subpaths.insert(escape_sbpl_literal(&dir));
     }
-    if !deny_literals.is_empty() || !deny_subpaths.is_empty() {
+    let mut future_sibling_read_regexes = std::collections::BTreeSet::new();
+    if let Some(missions) = inputs
+        .mission_dir
+        .parent()
+        .filter(|path| path.ends_with("missions"))
+    {
+        for root in [missions.to_path_buf(), absolutize(missions)] {
+            let root = escape_sbpl_regex(&root)?;
+            future_sibling_read_regexes.insert(format!("^{root}/[^/]+/control(/|$)"));
+            future_sibling_read_regexes.insert(format!(
+                "^{root}/[^/]+/runs/(contract-output|pty-transcripts)(/|$)"
+            ));
+        }
+    }
+    if !deny_literals.is_empty()
+        || !deny_subpaths.is_empty()
+        || !future_sibling_read_regexes.is_empty()
+    {
         profile.push_str("(deny file-read*\n");
         for lit in &deny_subpaths {
             profile.push_str(&format!("  (subpath \"{lit}\")\n"));
         }
         for lit in &deny_literals {
             profile.push_str(&format!("  (literal \"{lit}\")\n"));
+        }
+        for pat in &future_sibling_read_regexes {
+            profile.push_str(&format!("  (regex #\"{pat}\")\n"));
         }
         profile.push_str(")\n");
         profile.push('\n');
@@ -2253,7 +2307,7 @@ fn build_profile(
     // worktree) writable.
     let mut deny_regexes = std::collections::BTreeSet::new();
     for p in &write_denies.runs_dirs {
-        deny_regexes.insert(escape_sbpl_regex(p));
+        deny_regexes.insert(escape_sbpl_regex(p)?);
     }
     for lit in &deny_regexes {
         profile.push_str(&format!("  (regex #\"^{lit}/[^/]*\\.jsonl$\")\n"));
@@ -2292,7 +2346,7 @@ fn build_profile(
     // `<mission>/runs/<scratch>` stays writable.
     let mut sealed_regexes = std::collections::BTreeSet::new();
     for root in sealed_kranz_dir_roots(inputs) {
-        sealed_regexes.insert(escape_sbpl_regex(&root));
+        sealed_regexes.insert(escape_sbpl_regex(&root)?);
     }
     if !authority_write_literals.is_empty()
         || !authority_write_subpaths.is_empty()
@@ -2339,13 +2393,21 @@ fn build_profile(
         profile.push('\n');
     }
 
-    // Operator terminal deny (2026-09-01 adversarial audit, H7 — see
-    // operator_tty_paths): the engine's own controlling terminal is denied
-    // read, write, AND ioctl. Every child the engine spawns has piped or
-    // null stdio, so nothing inside the sandbox needs this device, and the
-    // deny is what stops escape-sequence writes and TIOCSTI-class input
-    // injection into the operator's shell. Nothing is emitted when the
-    // engine has no terminal (a daemon, CI, `kranz serve`).
+    // Operator terminal deny (2026-09-01 adversarial audit, H7; 2026-12-27
+    // session terminal-read hardening): deny the entire pseudo-terminal device
+    // class and `/dev/tty` for read, write, AND ioctl in the base profile, in
+    // addition to the engine's own controlling terminal(s). Every child the
+    // engine spawns has piped or null stdio, so no session needs any tty
+    // device; under `(allow file-read*)`, denying only `operator_tty_paths()`
+    // left other Terminal/tmux/SSH PTYs (and every terminal under `kranz
+    // serve`) readable to sessions. Consented gates override this cleanly by
+    // appending `GATE_PTY_ALLOWS` + pre-existing terminal denies (last match
+    // wins in Seatbelt).
+    profile.push_str(
+        "(deny file-read* file-write* file-ioctl \
+         (regex #\"^/dev/tty[p-t][0-9a-f]+$\") \
+         (literal \"/dev/tty\"))\n",
+    );
     let tty_block = tty_deny_block(&operator_tty_paths());
     if !tty_block.is_empty() {
         profile.push_str(&tty_block);
@@ -2361,7 +2423,7 @@ fn build_profile(
         .filter(|path| path.ends_with("missions"))
     {
         for root in [missions.to_path_buf(), absolutize(missions)] {
-            let root = escape_sbpl_regex(&root);
+            let root = escape_sbpl_regex(&root)?;
             profile.push_str(&format!(
                 "  (regex #\"^{root}/[^/]+/(events\\.jsonl(\\.lock)?|state\\.json(\\.tmp)?|estimate\\.json)$\")\n"
             ));
@@ -2380,10 +2442,14 @@ fn build_profile(
     // which would move authority outside path-based read/write rules.
     // Pin ancestor names without denying ordinary writes to their children.
     let mut pinned_dirs = std::collections::BTreeSet::new();
+    // Operator credential stores are pinned too: with an `extraWrite` that
+    // covers the home directory, renaming `~/.docker` or `~/.config` would
+    // otherwise carry a denied file out from under its path rule.
     for path in authority_read_deny_paths(inputs)
         .into_iter()
         .chain(authority_read_deny_dirs(inputs))
         .chain(mission_write_denies(inputs).control_dirs)
+        .chain(operator_credential_paths())
     {
         for parent in path.ancestors().skip(1) {
             pinned_dirs.insert(escape_sbpl_literal(parent));
@@ -2401,7 +2467,7 @@ fn build_profile(
         for path in [missions.to_path_buf(), absolutize(missions)] {
             profile.push_str(&format!(
                 "  (regex #\"^{}/[^/]+(/(control|runs))?$\")\n",
-                escape_sbpl_regex(&path)
+                escape_sbpl_regex(&path)?
             ));
         }
     }
@@ -2464,7 +2530,6 @@ fn build_profile(
         }
     }
     profile.push_str(")\n");
-
     Ok(profile)
 }
 
@@ -2737,18 +2802,29 @@ pub(crate) fn bubblewrap_command_args(
         out.extend(["--ro-bind-try".to_string(), path.clone(), path]);
     }
     // Before the write binds, so a path the operator made writable under a
-    // masked directory is bound back over the mask.
-    out.extend(control_socket_masks(
+    // masked directory is bound back over the mask. Seal the masked tmpfs
+    // directories read-only immediately after the write binds land, because
+    // the trailing `--remount-ro /` is non-recursive on Linux.
+    let socket_masks = control_socket_masks(
         crate::agent_env::operator_home().as_deref(),
         current_uid(),
         &writable,
         &probe_host_path,
-    ));
+    );
+    let socket_tmpfs_dirs: Vec<String> = socket_masks
+        .windows(2)
+        .filter(|pair| pair[0] == "--tmpfs")
+        .map(|pair| pair[1].clone())
+        .collect();
+    out.extend(socket_masks);
     for path in &writable {
         let path = path.display().to_string();
         out.push("--bind".to_string());
         out.push(path.clone());
         out.push(path);
+    }
+    for dir in socket_tmpfs_dirs {
+        out.extend(["--remount-ro".to_string(), dir]);
     }
     // Keep the mission namespace read-only, including siblings created
     // after spawn. A validator snapshot or private scratch nested here
@@ -3022,6 +3098,8 @@ pub(crate) fn bubblewrap_command_args(
         let display = entry.path.display().to_string();
         if entry.is_dir {
             out.push("--tmpfs".to_string());
+            out.push(display.clone());
+            out.push("--remount-ro".to_string());
             out.push(display);
         } else {
             out.push("--ro-bind".to_string());
@@ -4566,7 +4644,7 @@ mod tests {
             );
             let runs = format!(
                 "(regex #\"^{}/[^/]*\\.jsonl$\")",
-                escape_sbpl_regex(&base.join("runs"))
+                escape_sbpl_regex(&base.join("runs")).unwrap()
             );
             assert!(
                 profile.contains(&runs),
@@ -5275,7 +5353,7 @@ mod tests {
         // The sealing regexes: no NEW store under `.kranz`, no NEW sibling
         // mission dir, after the profile was built.
         for root in [absolutize(&kranz), absolutize(&kranz.join("missions"))] {
-            let expected = format!("(regex #\"^{}/[^/]*$\")", escape_sbpl_regex(&root));
+            let expected = format!("(regex #\"^{}/[^/]*$\")", escape_sbpl_regex(&root).unwrap());
             assert!(
                 profile.contains(&expected),
                 "profile missing the sealing regex for {}:\n{profile}",
@@ -5569,6 +5647,7 @@ mod tests {
             image: None,
             extra_write: vec![],
             egress: vec![],
+            gate_pty: false,
         };
         let session = tempfile::tempdir().unwrap();
         let mission = tempfile::tempdir().unwrap();
@@ -5586,6 +5665,7 @@ mod tests {
             image: None,
             extra_write: vec![],
             egress: vec![],
+            gate_pty: false,
         };
         let session = tempfile::tempdir().unwrap();
         let mission = tempfile::tempdir().unwrap();
@@ -5631,6 +5711,7 @@ mod tests {
             image: None,
             extra_write: vec![],
             egress,
+            gate_pty: false,
         }
     }
 
@@ -5788,6 +5869,7 @@ mod tests {
                 image: None,
                 extra_write: vec![],
                 egress: vec![],
+                gate_pty: false,
             };
             let (resolved, warning) = resolve_for_session_target(
                 &process,
@@ -5951,6 +6033,7 @@ mod tests {
             image: None,
             extra_write: vec![],
             egress: vec![],
+            gate_pty: false,
         };
         let session = tempfile::tempdir().unwrap();
         let mission = tempfile::tempdir().unwrap();
@@ -5990,6 +6073,7 @@ mod tests {
             image: None,
             extra_write: vec![],
             egress: vec![],
+            gate_pty: false,
         };
 
         // Resolution performs the bounded host-side prewarm before the
@@ -6027,6 +6111,7 @@ mod tests {
             image: None,
             extra_write: vec!["~/.cargo".to_string()],
             egress: vec![],
+            gate_pty: false,
         };
         let session = tempfile::tempdir().unwrap();
         let mission = tempfile::tempdir().unwrap();
@@ -6049,6 +6134,7 @@ mod tests {
             image: None,
             extra_write: vec![],
             egress: vec![],
+            gate_pty: false,
         };
         let session = tempfile::tempdir().unwrap();
         let mission = tempfile::tempdir().unwrap();
@@ -7202,12 +7288,90 @@ mod tests {
         inputs.validator_read_deny_roots.push(root.join("missing"));
         assert_refused(&inputs);
         inputs.validator_read_deny_roots.pop();
-        #[cfg(unix)]
-        {
-            // A symlink loop makes metadata fail after listing succeeds.
-            std::os::unix::fs::symlink("loop", root.join("loop")).unwrap();
-            assert_refused(&inputs);
+    }
+
+    /// Pty transcripts are denied like contract output, and the operator's
+    /// credential stores cannot be renamed out from under their path rules.
+    #[test]
+    fn profile_denies_pty_transcripts_and_pins_credential_store_parents() {
+        let (_dir, root, snapshot, mission) = validator_containment_fixture();
+        let scratch = tempfile::tempdir().unwrap();
+        let inputs = validator_containment_inputs(&root, &snapshot, &mission, scratch.path());
+        let transcripts = mission.join("runs").join("pty-transcripts");
+        assert!(authority_read_deny_dirs(&inputs).contains(&transcripts));
+        let profile = try_generate_profile(&inputs, None).unwrap();
+        let pins = profile.split("(deny file-write-unlink\n").nth(1).unwrap();
+        let pins = pins.split("\n)\n").next().unwrap();
+        for store in operator_credential_paths() {
+            let parent = store.parent().unwrap();
+            assert!(
+                pins.contains(&format!("(literal \"{}\")", escape_sbpl_literal(parent))),
+                "{} is not pinned:\n{pins}",
+                parent.display()
+            );
         }
+    }
+
+    /// A double quote cannot be written in a Seatbelt regex. The profile is
+    /// refused with an error that says so, never emitted uncompilable.
+    #[cfg(unix)]
+    #[test]
+    fn profile_refuses_a_regex_path_holding_a_double_quote() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("re\"po");
+        let mission = root.join(".kranz").join("missions").join("m-x");
+        let snapshot = mission.join("runs").join("validator-snapshot-scrutiny");
+        std::fs::create_dir_all(&snapshot).unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        let inputs = validator_containment_inputs(&root, &snapshot, &mission, scratch.path());
+        let error = try_generate_profile(&inputs, None).unwrap_err().to_string();
+        assert!(error.contains("double quote"), "{error}");
+    }
+
+    /// Every profile denies the pasteboard services after the broad Mach
+    /// lookup allow, so the later rule wins.
+    #[test]
+    fn profile_denies_the_operator_clipboard() {
+        let (_dir, root, snapshot, mission) = validator_containment_fixture();
+        let scratch = tempfile::tempdir().unwrap();
+        let inputs = validator_containment_inputs(&root, &snapshot, &mission, scratch.path());
+        let profile = try_generate_profile(&inputs, None).unwrap();
+        let allow = profile.find("(allow mach-lookup)").unwrap();
+        let deny = profile
+            .find("(deny mach-lookup (global-name \"com.apple.pasteboard.1\")")
+            .unwrap();
+        assert!(deny > allow, "{profile}");
+    }
+
+    /// A worker can plant a top-level link. Its target never enters the deny
+    /// set, and a dangling or looping link does not refuse the validator.
+    #[cfg(unix)]
+    #[test]
+    fn validator_read_deny_entries_never_follow_top_level_links() {
+        let (dir, root, snapshot, mission) = validator_containment_fixture();
+        let scratch = tempfile::tempdir().unwrap();
+        let inputs = validator_containment_inputs(&root, &snapshot, &mission, scratch.path());
+        let before = validator_read_deny_entries(&inputs).unwrap();
+
+        let outside = dir.path().join("outside-the-checkout");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("escape")).unwrap();
+        std::os::unix::fs::symlink(root.join("missing"), root.join("dangling")).unwrap();
+        std::os::unix::fs::symlink("loop", root.join("loop")).unwrap();
+        // A link to checkout content stays covered by the target's own entry.
+        std::os::unix::fs::symlink("src", root.join("alias")).unwrap();
+
+        assert_eq!(validator_read_deny_entries(&inputs).unwrap(), before);
+        assert!(before
+            .iter()
+            .any(|e| e.path == root.join("src") && e.is_dir));
+        let profile = try_generate_profile(&inputs, None).unwrap();
+        assert!(!profile.contains("outside-the-checkout"), "{profile}");
+        let argv = bubblewrap_args(&inputs, Path::new("/bin/sh"), &[]).unwrap();
+        assert!(
+            argv.iter().all(|a| !a.contains("outside-the-checkout")),
+            "{argv:?}"
+        );
     }
 
     /// The read-deny set covers the whole source tree — dirs classified as
@@ -8362,6 +8526,94 @@ mod tests {
         assert!(
             !outside_entries.iter().any(|e| e.path == root.join(".git")),
             ".git must remain carved out for git object/ref resolution"
+        );
+    }
+
+    #[test]
+    fn seatbelt_session_profile_denies_pty_class_dev_tty_serve_addr_and_future_sibling_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = absolutize(dir.path()).join("repo");
+        let mission = root.join(".kranz/missions/m-1");
+        let sibling = root.join(".kranz/missions/m-2");
+        std::fs::create_dir_all(mission.join("runs")).unwrap();
+        std::fs::create_dir_all(sibling.join("control")).unwrap();
+        let inputs = SandboxInputs {
+            enforce: crate::types::SandboxEnforce::Fs,
+            session_cwd: root.clone(),
+            mission_dir: mission.clone(),
+            tmpdir: absolutize(dir.path()).join("scratch"),
+            extra_write: Vec::new(),
+            egress: Vec::new(),
+            validator_read_deny_roots: Vec::new(),
+        };
+        let profile = try_generate_profile(&inputs, None).unwrap();
+        assert!(
+            profile.contains(
+                "(deny file-read* file-write* file-ioctl \
+                 (regex #\"^/dev/tty[p-t][0-9a-f]+$\") (literal \"/dev/tty\"))"
+            ),
+            "base profile must deny the tty device class and /dev/tty: {profile}"
+        );
+        assert!(
+            profile.contains("serve.addr"),
+            "serve.addr must be covered by authority denies: {profile}"
+        );
+        let read_dirs = authority_read_deny_dirs(&inputs);
+        assert!(
+            read_dirs.iter().any(|p| p == &sibling.join("control")),
+            "sibling control/ must be read-denied: {read_dirs:?}"
+        );
+        assert!(
+            profile.contains("runs/(contract-output|pty-transcripts)(/|$)"),
+            "future sibling runs evidence dirs must be read-denied: {profile}"
+        );
+    }
+
+    #[test]
+    fn escape_sbpl_regex_refuses_double_quote_and_newline_before_quote() {
+        assert!(escape_sbpl_regex(Path::new("/tmp/a\"b")).is_err());
+        assert!(escape_sbpl_regex(Path::new("/tmp/a\n\"b")).is_err());
+        assert!(escape_sbpl_regex(Path::new("/tmp/a\rb")).is_err());
+        let dir = tempfile::tempdir().unwrap();
+        let newline_quoted = dir
+            .path()
+            .join("line1\n\"quoted")
+            .join(".kranz/missions/m-1");
+        let inputs = SandboxInputs {
+            enforce: crate::types::SandboxEnforce::Fs,
+            session_cwd: dir.path().to_path_buf(),
+            mission_dir: newline_quoted,
+            tmpdir: dir.path().to_path_buf(),
+            extra_write: Vec::new(),
+            egress: Vec::new(),
+            validator_read_deny_roots: Vec::new(),
+        };
+        assert!(try_generate_profile(&inputs, None).is_err());
+    }
+
+    #[test]
+    fn bubblewrap_validator_tmpfs_masks_are_remounted_read_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = absolutize(dir.path()).join("repo");
+        let snap = root.join(".kranz/missions/m-1/runs/snap");
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(&snap).unwrap();
+        let inputs = SandboxInputs {
+            enforce: crate::types::SandboxEnforce::Fs,
+            session_cwd: snap,
+            mission_dir: root.join(".kranz/missions/m-1"),
+            tmpdir: absolutize(dir.path()).join("scratch"),
+            extra_write: vec![root.clone()],
+            egress: Vec::new(),
+            validator_read_deny_roots: vec![root.clone()],
+        };
+        let args = bubblewrap_args(&inputs, Path::new("/bin/true"), &[]).unwrap();
+        let src = root.join("src").display().to_string();
+        assert!(
+            args.windows(4)
+                .any(|w| w[0] == "--tmpfs" && w[1] == src && w[2] == "--remount-ro" && w[3] == src),
+            "validator directory tmpfs must be sealed read-only: {args:?}"
         );
     }
 }

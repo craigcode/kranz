@@ -122,6 +122,27 @@ pub const RESERVED_GATE_NAMES: &[&str] = &[
     "merge-gate-suite",
 ];
 
+/// Name prefixes the engine uses for its own per-subject evidence
+/// (`baseline-candidate:<id>`, `standards-manual:<rule>` and so on). Readers
+/// pick the latest `gate.result` by name, so a pack gate under one of these
+/// would displace the engine's own record.
+pub const RESERVED_GATE_NAME_PREFIXES: &[&str] = &[
+    "baseline-candidate:",
+    "contract-readback:",
+    "negative-control:",
+    "standards-binding:",
+    "standards-manual:",
+    "standards-agent:",
+];
+
+/// Whether `name` is an engine gate name or sits under an engine prefix.
+pub fn gate_name_is_reserved(name: &str) -> bool {
+    RESERVED_GATE_NAMES.contains(&name)
+        || RESERVED_GATE_NAME_PREFIXES
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+}
+
 /// A validated pack: the manifest's declarations, load-resolved (prompt
 /// `textFile`s already read) and ready for the consuming surfaces.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -503,10 +524,30 @@ pub fn load_for_config_at_ref(
         .ls_tree_recursive(&oid, ls_tree_pathspec)
         .map_err(|e| format!("cannot list packDir `{configured}` at `{base_ref}`: {e}"))?;
 
+    const MAX_MATERIALIZED_FILES: usize = 2_000;
+    const MAX_MATERIALIZED_BYTES: usize = 64 * 1024 * 1024;
     let tmp = tempfile::tempdir()
         .map_err(|e| format!("cannot create a temp dir to materialize the base pack: {e}"))?;
+    let mut materialized_files = 0usize;
+    let mut materialized_bytes = 0usize;
     for entry in &entries {
         let display = format!("{base_ref}:{}", entry.path);
+        // Reject git C-quoted paths (`"..."`), backslashes, and non-normal
+        // components (`..`, absolute roots) before joining into `tmp`. With
+        // `packDir: "."` the listing is the whole repository, where an
+        // oddly named file outside the pack is not a pack-authoring concern.
+        if !prefix.is_empty()
+            && (entry.path.starts_with('"')
+                || entry.path.ends_with('"')
+                || entry.path.contains('\\')
+                || Path::new(&entry.path)
+                    .components()
+                    .any(|c| !matches!(c, std::path::Component::Normal(_))))
+        {
+            return Err(format!(
+                "refusing unsafe or C-quoted path {display} while materializing packDir `{configured}`"
+            ));
+        }
         let rel = if prefix.is_empty() {
             // The whole repo is the materialized tree here, not just the
             // pack — a tracked symlink/gitlink anywhere else in the repo is
@@ -536,10 +577,22 @@ pub fn load_for_config_at_ref(
             }
             rel
         };
+        materialized_files += 1;
+        if !prefix.is_empty() && materialized_files > MAX_MATERIALIZED_FILES {
+            return Err(format!(
+                "packDir `{configured}` at `{base_ref}` exceeds file materialization cap ({MAX_MATERIALIZED_FILES} files)"
+            ));
+        }
         let bytes = repo
             .show_file(&oid, &entry.path)
             .map_err(|e| format!("{display} cannot be read: {e}"))?
             .ok_or_else(|| format!("{display} vanished between listing and read"))?;
+        materialized_bytes = materialized_bytes.saturating_add(bytes.len());
+        if !prefix.is_empty() && materialized_bytes > MAX_MATERIALIZED_BYTES {
+            return Err(format!(
+                "packDir `{configured}` at `{base_ref}` exceeds byte materialization cap ({MAX_MATERIALIZED_BYTES} bytes)"
+            ));
+        }
         let out_path = tmp.path().join(rel);
         if let Some(parent) = out_path.parent() {
             std::fs::create_dir_all(parent)
@@ -913,7 +966,7 @@ fn load_gate(table: &toml::Table, index: usize) -> Result<PackGateDecl, String> 
             ));
         }
     }
-    if RESERVED_GATE_NAMES.contains(&name.as_str()) {
+    if gate_name_is_reserved(&name) {
         return Err(format!(
             "{section} field `name` is `{name}`: reserved for an engine floor gate — \
              a pack can add gates after the floor, never impersonate it"
@@ -1298,6 +1351,22 @@ kind = "local-dir"
             let err = Pack::load(&dir).expect_err("must fail");
             assert!(err.contains("reserved for an engine floor gate"), "{err}");
         }
+    }
+
+    /// Engine evidence is keyed by name and the latest record wins, so a
+    /// pack gate under an engine prefix would displace the engine's own.
+    #[test]
+    fn pack_contract_engine_gate_name_prefixes_are_reserved() {
+        for prefix in RESERVED_GATE_NAME_PREFIXES {
+            let manifest = format!(
+                "[pack]\nname = \"x\"\nschema = 3\n\n[[gate]]\nname = \"{prefix}a-1\"\ncommand = \"true\"\n"
+            );
+            let (_tmp, dir) = pack_dir_with(&manifest, &[]);
+            let err = Pack::load(&dir).expect_err("must fail");
+            assert!(err.contains("reserved for an engine floor gate"), "{err}");
+        }
+        assert!(!gate_name_is_reserved("baseline-candidate"));
+        assert!(!gate_name_is_reserved("my-negative-control:x"));
     }
 
     #[test]

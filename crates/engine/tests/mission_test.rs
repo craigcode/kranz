@@ -83,8 +83,10 @@ fn write_line_contract(text: &str, path: &str) -> String {
     format!("echo {text} > {path}")
 }
 
-/// Generous bound proving the engine loop cannot hang in tests.
-const TEST_TIMEOUT: Duration = Duration::from_secs(60);
+/// Generous bound proving the engine loop cannot hang in tests. Windows CI
+/// runs this binary several times slower than the other hosts, and missions
+/// that finish there have taken longer than a minute.
+const TEST_TIMEOUT: Duration = Duration::from_secs(if cfg!(windows) { 180 } else { 60 });
 
 // ---------------------------------------------------------------------------
 // Git fixtures (same isolation discipline as git_ops_test.rs)
@@ -2330,7 +2332,9 @@ async fn remote_workspace_ready_mission_completes_and_records_substrate_urls() {
             no_lesson(),
         ]),
     ]));
-    let cfg = remote_workspace_cfg(&substrate.base_url, "KRANZ_TEST_REMOTE_TOKEN_READY");
+    // A contract secret crosses only when the operator also lists its name.
+    let mut cfg = remote_workspace_cfg(&substrate.base_url, "KRANZ_TEST_REMOTE_TOKEN_READY");
+    cfg.contract_env_passthrough = vec!["DATABASE_URL".to_string()];
     let mut engine = make_engine(&backend, &root, cfg);
     engine.approve_plan(simple_plan(1, vec![])).unwrap();
 
@@ -9247,6 +9251,37 @@ fn commit_routing_rules(root: &Path, rules_json: &str) {
     std::fs::write(root.join(".kranz").join("routing-rules.json"), rules_json).unwrap();
     raw_git(root, &["add", ".kranz/routing-rules.json"]);
     raw_git(root, &["commit", "-m", "routing rules"]);
+}
+
+#[test]
+fn local_model_key_validates_the_routed_endpoint_before_writing_mission_records() {
+    use kranz_engine::types::SandboxEnforce;
+    assert!(setup(), "routing requires git");
+    for (host, sandbox, expected) in [
+        (
+            "not-allowed.invalid",
+            SandboxEnforce::Off,
+            "localBackendAllowedHosts",
+        ),
+        ("127.0.0.1", SandboxEnforce::Fs, "sandbox.enforce"),
+    ] {
+        let (_dir, root) = init_repo();
+        let mut cfg = test_cfg();
+        cfg.worker.base_url = Some(format!("http://{host}:8080"));
+        cfg.worker.context_budget = Some(16384);
+        cfg.worker.local_model = Some("my-local-model".into());
+        cfg.worker.sandbox.enforce = sandbox;
+        let err = MissionEngine::create(
+            Arc::new(MockBackend::new()),
+            &root,
+            &execution_class_goal(),
+            cfg,
+        )
+        .err()
+        .expect("refuse the effective local configuration");
+        assert!(err.to_string().contains(expected), "{err}");
+        assert!(!root.join(".kranz/missions").exists());
+    }
 }
 
 fn execution_class_goal() -> String {

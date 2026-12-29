@@ -828,8 +828,14 @@ pub fn evaluate(
             .find(|r| r.name == format!("negative-control:{}", assertion.id))
             .and_then(|r| {
                 let rel = r.outcome.artefact.reference.strip_prefix("file:")?;
-                let bytes = std::fs::read(paths.mission_dir().join(rel)).ok()?;
-                let parsed: ControlEvidence = serde_json::from_slice(&bytes).ok()?;
+                crate::gate_evaluation::protocol::WirePath::try_from(rel.to_string()).ok()?;
+                // The reference comes from a gate report. Read it through the
+                // no-follow opener with the evidence size cap, never a plain
+                // read that follows links and has no bound.
+                let file = crate::paths::open_read_nofollow(&paths.mission_dir().join(rel)).ok()?;
+                let text =
+                    crate::paths::read_regular_file_bounded(file, MAX_EVIDENCE_BYTES).ok()?;
+                let parsed: ControlEvidence = serde_json::from_str(&text).ok()?;
                 Some(ControlOutcomeSummary::from_evidence(
                     &parsed,
                     Some(r.outcome.artefact.reference.clone()),

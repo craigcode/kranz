@@ -250,7 +250,18 @@ pub fn role_effective_model(
 /// supported model for the selected backend.
 pub fn model_tier(kind: BackendKind, model: &str) -> Option<ModelTier> {
     let m = model.trim().to_ascii_lowercase();
-    if m.is_empty() {
+    // The model is handed to the backend CLI as an argument (including via
+    // `.cmd` wrappers on Windows): a leading dash reads as a flag, and shell
+    // metacharacters (`%`, `!`, `&`, `|`, `^`, `<`, `>`, `;`, `$`, quotes,
+    // backslashes) or `..` must never appear in a model id.
+    if m.is_empty()
+        || model.starts_with('-')
+        || model.contains("..")
+        || !model.chars().all(|c| {
+            c.is_ascii_alphanumeric()
+                || matches!(c, '.' | '_' | '-' | ':' | '/' | '@' | '+' | '[' | ']')
+        })
+    {
         return None;
     }
     match kind {
@@ -550,6 +561,16 @@ const CONFIG_TRUST_RULES: &[ConfigTrustRule] = &[
         PatchClass::Never,
         "it names a remote workspace URL and the env var holding its token",
     ),
+    ConfigTrustRule::operator_only(
+        "workspace.provider",
+        PatchClass::Never,
+        "it chooses where workspace commands run, which the operator's sandbox settings assume",
+    ),
+    ConfigTrustRule::operator_only(
+        "workspace.teardownMode",
+        PatchClass::Never,
+        "it decides whether a finished workspace is kept, hibernated or destroyed",
+    ),
     // `signals.sentry.secret` is deliberately ABSENT from this list. It is the
     // per-repository HMAC key
     // Sentry's inbound webhook signature is checked against, not an
@@ -593,6 +614,11 @@ const CONFIG_TRUST_RULES: &[ConfigTrustRule] = &[
         "<role>.sandbox.extraWrite",
         PatchClass::Never,
         "it widens the sandbox write allowlist",
+    ),
+    ConfigTrustRule::operator_only(
+        "<role>.sandbox.gatePty",
+        PatchClass::Never,
+        "it gives engine-run gates the pseudo-terminal device class",
     ),
     ConfigTrustRule::operator_only(
         "<role>.sandbox.egress",
@@ -1571,12 +1597,27 @@ pub fn validate(cfg: &MissionConfig) -> Result<()> {
         }
         // Checked on every backend, not only `local`: a task-class-routed
         // Worker carries no `backend` at validation time, so this is the
-        // only point a blank id is caught before it reaches the endpoint.
+        // last opportunity to validate the override before routing.
         if let Some(local_model) = role_cfg.local_model.as_deref() {
-            if local_model.trim().is_empty() {
+            if model_tier(BackendKind::Local, local_model).is_none() {
                 return Err(EngineError::Config(format!(
-                    "{name}.localModel must not be empty: omit it to send {name}.model to the \
+                    "{name}.localModel must be a valid model id: omit it to send {name}.model to the \
                      local endpoint"
+                )));
+            }
+        }
+        // Escalation resets a local worker to Claude. An override must never
+        // mask an invalid fallback. Preserve legacy single-id configurations.
+        if kind == BackendKind::Local && role_cfg.local_model.is_some() {
+            let fallback = if role == Role::Worker {
+                BackendKind::Claude
+            } else {
+                kind
+            };
+            if model_tier(fallback, &role_cfg.model).is_none() {
+                return Err(EngineError::Config(format!(
+                    "{name}.model must be a valid {} fallback when localModel is set",
+                    fallback.as_str()
                 )));
             }
         }
@@ -1798,6 +1839,14 @@ pub fn validate_build_output_dirs(dirs: &[String]) -> Result<()> {
                 )));
             }
         }
+        // These directories are deleted between runs. Git metadata and the
+        // mission record are never build output.
+        let first = dir.split('/').next().unwrap_or("");
+        if first.eq_ignore_ascii_case(".git") || first.eq_ignore_ascii_case(".kranz") {
+            return Err(EngineError::Config(format!(
+                "buildOutputDirs entry {dir:?} must not name .git or .kranz"
+            )));
+        }
     }
     Ok(())
 }
@@ -1805,6 +1854,29 @@ pub fn validate_build_output_dirs(dirs: &[String]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A model is passed to the backend CLI as an argument, so a flag-shaped
+    /// or whitespace-bearing name is not a model on any backend.
+    #[test]
+    fn model_tier_refuses_flag_shaped_and_spaced_names() {
+        for kind in [
+            BackendKind::Claude,
+            BackendKind::Codex,
+            BackendKind::Droid,
+            BackendKind::Cursor,
+        ] {
+            for model in [
+                "--dangerously-skip",
+                "-m",
+                "sonnet --flag",
+                "son\tnet",
+                " sonnet",
+            ] {
+                assert!(model_tier(kind, model).is_none(), "{kind:?} {model:?}");
+            }
+        }
+        assert!(model_tier(BackendKind::Claude, "sonnet").is_some());
+    }
 
     #[test]
     fn ticket_budget_cannot_be_ignored_even_when_equal_to_the_default() {
@@ -2395,6 +2467,20 @@ mod tests {
     }
 
     #[test]
+    fn sandbox_config_gate_pty_defaults_off_and_is_absent_until_set() {
+        let mut cfg = MissionConfig::default();
+        assert!(!cfg.worker.sandbox.gate_pty);
+        let value = serde_json::to_value(&cfg).unwrap();
+        assert!(value["worker"]["sandbox"].get("gatePty").is_none());
+
+        cfg.worker.sandbox.gate_pty = true;
+        let value = serde_json::to_value(&cfg).unwrap();
+        assert_eq!(value["worker"]["sandbox"]["gatePty"], true);
+        let roundtripped: MissionConfig = serde_json::from_value(value).unwrap();
+        assert_eq!(roundtripped, cfg);
+    }
+
+    #[test]
     fn sandbox_config_extra_write_roundtrips() {
         let mut cfg = MissionConfig::default();
         cfg.worker.sandbox.enforce = crate::types::SandboxEnforce::FsNet;
@@ -2892,18 +2978,30 @@ mod tests {
     }
 
     #[test]
-    fn local_model_key_rejects_a_blank_id_on_any_backend() {
+    fn local_model_key_rejects_invalid_ids_before_and_after_routing() {
         for backend in [None, Some("local")] {
             let mut cfg = local_worker_cfg();
             cfg.worker.max_turns = None;
             cfg.worker.max_budget_usd = None;
             cfg.worker.backend = backend.map(str::to_string);
-            if backend.is_none() {
-                cfg.worker.model = "sonnet".into();
+            cfg.worker.model = "sonnet".into();
+            for invalid in ["", "  ", "-flag", "bad..id", "bad id", "a&b", "x%y"] {
+                cfg.worker.local_model = Some(invalid.into());
+                let err = validate(&cfg).unwrap_err().to_string();
+                assert!(err.contains("worker.localModel"), "{err}");
             }
-            cfg.worker.local_model = Some("  ".into());
-            let err = validate(&cfg).unwrap_err().to_string();
-            assert!(err.contains("worker.localModel must not be empty"), "{err}");
+            cfg.worker.local_model = Some("org/model:7b-q4".into());
+            validate(&cfg).expect("a valid local id is accepted on either route");
+            cfg.worker.model = "gpt-5".into();
+            assert!(
+                validate(&cfg).is_err(),
+                "escalation requires a Claude fallback"
+            );
+            cfg.worker.model = "-unsafe".into();
+            assert!(
+                validate(&cfg).is_err(),
+                "an override must not mask a bad fallback"
+            );
         }
     }
 
@@ -3676,7 +3774,19 @@ mod tests {
 
     #[test]
     fn build_output_config_rejects_unsafe_entries() {
-        for bad in ["", "/abs", "../x", "a/../b", ".", "a//b"] {
+        for bad in [
+            "",
+            "/abs",
+            "../x",
+            "a/../b",
+            ".",
+            "a//b",
+            ".git",
+            ".git/hooks",
+            ".GIT",
+            ".kranz",
+            ".kranz/missions",
+        ] {
             let err = validate_build_output_dirs(&[bad.to_string()])
                 .expect_err(&format!("{bad:?} must be refused"));
             let msg = err.to_string();

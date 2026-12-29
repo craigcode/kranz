@@ -203,19 +203,16 @@ fn remote_branch_decision(
 /// the route's `require_no_follow()` pins the mission DIRECTORY chain only.
 /// A refused read yields no body, which the caller already renders honestly.
 fn read_mission_doc(path: &Path) -> Option<String> {
-    use std::io::Read;
-    let mut text = String::new();
-    crate::paths::open_read_nofollow(path)
-        .and_then(|mut file| {
-            file.read_to_string(&mut text)?;
-            Ok(())
-        })
-        .ok()?;
-    Some(text)
+    crate::paths::read_mission_record(path).ok().flatten()
 }
 
 /// Convenience: assess from on-disk mission state + report/plan files.
 pub fn assess_mission(repo_root: &Path, mission_id: &str) -> Result<PrHandoff> {
+    if !crate::paths::MissionPaths::is_safe_id(mission_id) {
+        return Err(EngineError::Config(format!(
+            "unknown mission '{mission_id}'"
+        )));
+    }
     let paths = crate::paths::MissionPaths::new(repo_root, mission_id);
     if !paths.events_file().is_file() {
         return Err(EngineError::Config(format!(

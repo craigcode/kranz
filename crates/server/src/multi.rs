@@ -361,6 +361,12 @@ impl MultiRepoHost {
                 ));
             }
             repo.root = canonical_or_lexical(&repo.root);
+            // Trim like the global `slack.allowUsers`, so a padded id still
+            // names its user. A blank entry stays: it matches nobody, and
+            // dropping it could empty the list into inheriting the global one.
+            for user in &mut repo.slack.allow_users {
+                *user = user.trim().to_string();
+            }
             if !roots.insert(repo.root.clone()) {
                 return Err(anyhow!(
                     "duplicate host repository root: {}",
@@ -986,5 +992,26 @@ mod tests {
         assert!(host_b.drain_is_live());
         assert_eq!(catalog.auto_work_cursor(), 0);
         wait_for_idle_drain(&host_b).await;
+    }
+
+    /// Per-repo `allowUsers` ids are trimmed like the global list, so a
+    /// padded id in the file still names its Slack user.
+    #[test]
+    fn per_repo_slack_allow_users_are_trimmed() {
+        let temp = tempfile::tempdir().unwrap();
+        init_git(temp.path());
+        let mut repo = repo_config("one", std::fs::canonicalize(temp.path()).unwrap());
+        repo.slack.allow_users = vec![" U123 ".into(), "U456\n".into(), "  ".into()];
+
+        let catalog = MultiRepoHost::from_config(HostConfig {
+            repos: vec![repo],
+            ..HostConfig::default()
+        })
+        .unwrap();
+
+        assert_eq!(
+            catalog.resolve("one").unwrap().config().slack.allow_users,
+            vec!["U123".to_string(), "U456".to_string(), String::new()]
+        );
     }
 }

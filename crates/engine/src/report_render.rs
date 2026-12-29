@@ -202,6 +202,20 @@ pub fn render_plan_markdown(
                     a.id.trim(),
                     a.statement.trim()
                 );
+                // Every keystroke and expectation is part of what the
+                // operator approves, so list them under the command.
+                for step in a.pty_script.iter().flat_map(|s| &s.steps) {
+                    let _ = match step {
+                        crate::types::PtyStep::Send { text } => {
+                            writeln!(md, "  - send `{text:?}`")
+                        }
+                        crate::types::PtyStep::Expect { pattern, regex, .. } => writeln!(
+                            md,
+                            "  - expect {}`{pattern:?}`",
+                            if *regex { "pattern " } else { "" }
+                        ),
+                    };
+                }
             }
             _ => {
                 let _ = writeln!(

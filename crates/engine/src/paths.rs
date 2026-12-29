@@ -20,7 +20,7 @@ use crate::error::{EngineError, Result};
 use cap_fs_ext::DirExt as _;
 use cap_std::ambient_authority;
 use cap_std::fs::Dir;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
@@ -49,6 +49,7 @@ pub const KRANZ_GITIGNORE_RULES: &[&str] = &[
     "serve.token",
     "serve.read.token",
     "serve.grant.key",
+    "serve.addr",
 ];
 
 /// Name of the shared high-water-mark directory under `seals/<fp>/`.
@@ -66,6 +67,11 @@ pub const LOCKGEN_DIR: &str = "lockgen";
 /// `MissionPaths::is_safe_id` refuses them. Any new subdirectory added under
 /// `seals/<fp>/` MUST be added to this list.
 pub const SEAL_RESERVED_NAMES: &[&str] = &[HWM_DIR, CTL_DIR, LOCKGEN_DIR];
+
+/// The seal id the signal ledger records its own floor and high-water mark
+/// under. It shares the `seals/<fp>/` namespace with mission ids, so no
+/// mission may use it: `MissionPaths::is_safe_id` refuses it.
+pub const SIGNAL_LEDGER_SEAL_ID: &str = "__signal_ledger__";
 
 #[derive(Debug, Clone)]
 pub struct MissionPaths {
@@ -93,6 +99,15 @@ impl MissionPaths {
     /// strips trailing dots from path components and macOS/Windows
     /// filesystems are case-insensitive by default.
     pub fn is_safe_id(id: &str) -> bool {
+        Self::is_safe_seal_id(id)
+            && !id
+                .trim_end_matches('.')
+                .eq_ignore_ascii_case(SIGNAL_LEDGER_SEAL_ID)
+    }
+
+    /// [`Self::is_safe_id`] without the signal ledger reservation, for the
+    /// seal paths the ledger itself uses.
+    fn is_safe_seal_id(id: &str) -> bool {
         !id.is_empty()
             && !id.starts_with('.')
             && !id.contains(['/', '\\', ':'])
@@ -328,6 +343,126 @@ fn open_file_nofollow_under<P: AsRef<Path>>(
     Ok(file)
 }
 
+/// Largest mission record the engine reads back from a checkout.
+const MISSION_RECORD_READ_MAX: u64 = 16 * 1024 * 1024;
+
+/// Pin the directory holding a mission record. `path` must be
+/// `<root>/.kranz/missions/<file>` or `<root>/.kranz/missions/<id>/<file>`.
+/// Every component below `<root>` must be a real directory: a worker can
+/// write the checkout, and the engine runs outside its sandbox.
+fn open_mission_record_parent(path: &Path, create: bool) -> Result<(Dir, &str)> {
+    let refuse = || unsafe_mission_dir_path(path);
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(refuse)?;
+    let parent = path.parent().ok_or_else(refuse)?;
+    let (missions, id) = if parent.file_name() == Some(OsStr::new("missions")) {
+        (parent, None)
+    } else {
+        let id = parent
+            .file_name()
+            .and_then(|id| id.to_str())
+            .filter(|id| MissionPaths::is_safe_id(id))
+            .ok_or_else(refuse)?;
+        (parent.parent().ok_or_else(refuse)?, Some(id))
+    };
+    let kranz = missions.parent().ok_or_else(refuse)?;
+    if missions.file_name() != Some(OsStr::new("missions"))
+        || kranz.file_name() != Some(OsStr::new(".kranz"))
+    {
+        return Err(refuse());
+    }
+    let root = kranz.parent().ok_or_else(refuse)?;
+    let root = if root.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        root
+    };
+    let mut dir = Dir::open_ambient_dir(root, ambient_authority())?;
+    let mut walked = root.to_path_buf();
+    for segment in [Some(".kranz"), Some("missions"), id].into_iter().flatten() {
+        walked.push(segment);
+        dir = open_child_dir_nofollow(&dir, segment, &walked, create)?;
+    }
+    Ok((dir, name))
+}
+
+/// Write a mission record (`plan.json`, `report.md`, the missions index and
+/// their siblings) without following a link at any component below the
+/// checkout root. The new bytes land by rename, so a link planted at the
+/// file name is replaced, never written through.
+pub(crate) fn write_mission_record(path: impl AsRef<Path>, bytes: impl AsRef<[u8]>) -> Result<()> {
+    let (dir, name) = open_mission_record_parent(path.as_ref(), true)?;
+    crate::lessons::atomic_replace(&dir, name, bytes.as_ref())
+}
+
+/// Atomically write a runtime file under `<repo>/.kranz/...` (e.g.
+/// `.kranz/slack-threads.json`, `.kranz/slack/notify-cursors.json`) through
+/// an owner-only, synced temp file (`O_CREAT|O_EXCL|O_NOFOLLOW`, named by pid
+/// and a process-wide counter) and no-follow directory walking from `.kranz`
+/// downward. A path outside that layout (the operator-home affinity file,
+/// test scratch) gets the same replacement under its parent directory, which
+/// is opened as given.
+pub fn write_kranz_runtime_file(path: &Path, bytes: &[u8]) -> Result<()> {
+    let refuse = || unsafe_mission_dir_path(path);
+    let name = path
+        .file_name()
+        .and_then(OsStr::to_str)
+        .ok_or_else(refuse)?;
+    let components: Vec<_> = path.components().collect();
+    match mission_layout_anchor(&components) {
+        LayoutMatch::UnsafeLayout => return Err(refuse()),
+        LayoutMatch::Anchored(idx) => {
+            let anchor: PathBuf = components[..idx].iter().collect();
+            let anchor = if anchor.as_os_str().is_empty() {
+                PathBuf::from(".")
+            } else {
+                anchor
+            };
+            let mut dir = Dir::open_ambient_dir(&anchor, ambient_authority())?;
+            let parent_end = components.len().saturating_sub(1);
+            let mut walked = anchor;
+            for component in &components[idx..parent_end] {
+                let std::path::Component::Normal(segment) = component else {
+                    return Err(refuse());
+                };
+                let Some(segment) = segment.to_str() else {
+                    return Err(refuse());
+                };
+                walked.push(segment);
+                dir = open_child_dir_nofollow(&dir, segment, &walked, true)?;
+            }
+            return crate::lessons::atomic_replace_private(&dir, name, bytes);
+        }
+        LayoutMatch::Outside => {}
+    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let dir = Dir::open_ambient_dir(parent, ambient_authority())?;
+    crate::lessons::atomic_replace_private(&dir, name, bytes)
+}
+
+/// Read a mission record without following links. A missing file or
+/// directory is `None`; a link, FIFO or oversized file is refused.
+pub(crate) fn read_mission_record(path: impl AsRef<Path>) -> Result<Option<String>> {
+    let not_found = |error: EngineError| match error {
+        EngineError::Io(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        error => Err(error),
+    };
+    let (dir, name) = match open_mission_record_parent(path.as_ref(), false) {
+        Ok(opened) => opened,
+        Err(error) => return not_found(error),
+    };
+    match read_regular_file_under(&dir, Path::new(name), MISSION_RECORD_READ_MAX) {
+        Ok(text) => Ok(Some(text)),
+        Err(error) => not_found(error),
+    }
+}
+
 /// Read one regular file beneath an already-pinned directory. The name must
 /// be a single component; nested callers must pin each directory separately.
 pub fn read_regular_file_under(dir: &Dir, name: &Path, max_bytes: u64) -> Result<String> {
@@ -498,6 +633,19 @@ pub(crate) fn acquire_runtime_lock(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LayoutMatch {
+    /// Trusted repository prefix ends at `idx`; every component from `.kranz`
+    /// downward must be walked no-follow.
+    Anchored(usize),
+    /// Path targets a `.kranz` runtime subtree with an unsafe mission id or
+    /// disallowed traversal component; fail closed rather than falling back to
+    /// symlink-following `canonicalize()`.
+    UnsafeLayout,
+    /// Path does not target a repository `.kranz` runtime layout.
+    Outside,
+}
+
 /// Locate the FIRST (outermost) `.kranz` component whose suffix has a
 /// recognized runtime layout. The outermost match is never less strict than
 /// an inner one: everything below the chosen `.kranz`, including any nested
@@ -510,24 +658,72 @@ pub(crate) fn acquire_runtime_lock(
 /// whose next components do not themselves match a known layout (e.g. a
 /// `.kranz` used to namespace unrelated repos) is skipped, so a repository
 /// nested below it still resolves at its own `.kranz`.
-fn mission_layout_anchor(components: &[std::path::Component<'_>]) -> Option<usize> {
-    components.iter().enumerate().find_map(|(idx, component)| {
+///
+/// Unlike an `Option`, this returns [`LayoutMatch::UnsafeLayout`] when a
+/// `.kranz` runtime subtree uses an unsafe mission id (`hwm`, `..`, `.hidden`)
+/// or traversal components so callers fail closed instead of silently
+/// downgrading to symlink-following `canonicalize()`.
+fn mission_layout_anchor(components: &[std::path::Component<'_>]) -> LayoutMatch {
+    for (idx, component) in components.iter().enumerate() {
         if !matches!(component, std::path::Component::Normal(os) if *os == ".kranz") {
-            return None;
+            continue;
         }
         let after = &components[idx + 1..];
+        let has_unsafe_component = after
+            .iter()
+            .any(|c| !matches!(c, std::path::Component::Normal(_)));
         match after.first() {
             Some(std::path::Component::Normal(os)) if *os == "missions" => {
-                if let Some(std::path::Component::Normal(id)) = after.get(1) {
-                    MissionPaths::is_safe_id(&id.to_string_lossy()).then_some(idx)
-                } else {
-                    None
+                if has_unsafe_component {
+                    return LayoutMatch::UnsafeLayout;
                 }
+                return match after.get(1) {
+                    None => LayoutMatch::Anchored(idx),
+                    Some(std::path::Component::Normal(id)) => {
+                        let id_str = id.to_string_lossy();
+                        if MissionPaths::is_safe_id(&id_str)
+                            || (after.len() == 2 && id_str == "index.json")
+                        {
+                            LayoutMatch::Anchored(idx)
+                        } else {
+                            LayoutMatch::UnsafeLayout
+                        }
+                    }
+                    Some(_) => LayoutMatch::UnsafeLayout,
+                };
             }
-            Some(std::path::Component::Normal(os)) if *os == "tickets" => Some(idx),
-            _ => None,
+            Some(std::path::Component::Normal(os))
+                if matches!(
+                    os.to_str(),
+                    Some(
+                        "tickets"
+                            | "queue"
+                            | "signals"
+                            | "lessons"
+                            | "hook-status"
+                            | "slack"
+                            | "slack-threads.json"
+                            | "config.json"
+                            | "serve.token"
+                            | "serve.read.token"
+                            | "serve.grant.key"
+                            | "serve.addr"
+                            | "auth.token"
+                            | ".gitignore"
+                    )
+                ) =>
+            {
+                return if has_unsafe_component {
+                    LayoutMatch::UnsafeLayout
+                } else {
+                    LayoutMatch::Anchored(idx)
+                };
+            }
+            Some(std::path::Component::ParentDir) => return LayoutMatch::UnsafeLayout,
+            _ => continue,
         }
-    })
+    }
+    LayoutMatch::Outside
 }
 
 /// Pin the parent of `path` and return its leaf name. Mission-layout paths
@@ -545,48 +741,55 @@ pub(crate) fn open_parent_nofollow(path: &Path) -> Result<(Dir, OsString)> {
         EngineError::InvalidState(format!("path {} has no file name", path.display()))
     })?;
     let components: Vec<_> = path.components().collect();
-    let anchor_info = mission_layout_anchor(&components);
-
-    if let Some(idx) = anchor_info {
-        let anchor: PathBuf = components[..idx].iter().collect();
-        let anchor = if anchor.as_os_str().is_empty() {
-            PathBuf::from(".")
-        } else {
-            anchor
-        };
-        let mut dir = Dir::open_ambient_dir(&anchor, ambient_authority())?;
-        let parent_end = components.len().saturating_sub(1);
-        let mut walked = anchor;
-        for component in &components[idx..parent_end] {
-            let std::path::Component::Normal(component) = component else {
-                return Err(unsafe_mission_dir_path(path));
+    match mission_layout_anchor(&components) {
+        LayoutMatch::UnsafeLayout => return Err(unsafe_mission_dir_path(path)),
+        LayoutMatch::Anchored(idx) => {
+            let anchor: PathBuf = components[..idx].iter().collect();
+            let anchor = if anchor.as_os_str().is_empty() {
+                PathBuf::from(".")
+            } else {
+                anchor
             };
-            let Some(component) = component.to_str() else {
-                return Err(unsafe_mission_dir_path(path));
-            };
-            walked.push(component);
-            dir = open_child_dir_nofollow(&dir, component, &walked, false)?;
+            let mut dir = Dir::open_ambient_dir(&anchor, ambient_authority())?;
+            let parent_end = components.len().saturating_sub(1);
+            let mut walked = anchor;
+            for component in &components[idx..parent_end] {
+                let std::path::Component::Normal(component) = component else {
+                    return Err(unsafe_mission_dir_path(path));
+                };
+                let Some(component) = component.to_str() else {
+                    return Err(unsafe_mission_dir_path(path));
+                };
+                walked.push(component);
+                dir = open_child_dir_nofollow(&dir, component, &walked, false)?;
+            }
+            return Ok((dir, name));
         }
-        return Ok((dir, name));
+        LayoutMatch::Outside => {}
     }
 
     let parent = path.parent().ok_or_else(|| {
         EngineError::InvalidState(format!("path {} has no parent", path.display()))
     })?;
+    let parent = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
     let parent = parent.canonicalize()?;
     Ok((Dir::open_ambient_dir(parent, ambient_authority())?, name))
 }
 
 /// Open `path` for reading with the mission-tree chain pinned
-/// (7th-pass review): when the path carries the mission layout
-/// (`<root>/.kranz/missions/<id>/...` or `<root>/.kranz/tickets/...`), the
+/// (7th-pass review): when the path carries a `.kranz` runtime layout
+/// (`<root>/.kranz/missions/<id>/...`, `<root>/.kranz/tickets/...`,
+/// `queue/`, `signals/`, `lessons/`, `config.json`, `serve.*`, etc.), the
 /// prefix BEFORE `.kranz` is taken as the trusted anchor (ambient
 /// authority — the same trust basis [`MissionPaths`] uses for its repo
 /// root), and every component from `.kranz` down is opened per-component
-/// no-follow, the final file with `FollowSymlinks::No`. No
-/// canonicalization of the untrusted region anywhere: the earlier
-/// canonicalize-then-walk shape resolved a hostile parent symlink BEFORE
-/// the no-follow discipline began.
+/// no-follow, the final file with `FollowSymlinks::No`. Unsafe mission ids
+/// or traversal segments under `.kranz` fail closed rather than falling back
+/// to `canonicalize()`.
 ///
 /// Paths OUTSIDE the mission layout (test scratch dirs under macOS
 /// `/var`, which is itself a system symlink) keep the weaker
@@ -599,37 +802,37 @@ pub fn open_read_nofollow(path: &Path) -> Result<std::fs::File> {
         use cap_fs_ext::DirExt as _;
 
         let components: Vec<_> = path.components().collect();
-        // The mission layout yields a trusted prefix + an untrusted suffix
-        // to pin; anything else takes the weaker tier.
-        let anchor_info = mission_layout_anchor(&components);
-
-        if let Some(idx) = anchor_info {
-            // Trusted anchor: everything before `.kranz` ("/" when relative).
-            let anchor: PathBuf = components[..idx].iter().collect();
-            let anchor = if anchor.as_os_str().is_empty() {
-                PathBuf::from(".")
-            } else {
-                anchor
-            };
-            let mut dir = Dir::open_ambient_dir(&anchor, ambient_authority())?;
-            let mut components_iter = components[idx..].iter().peekable();
-            while let Some(component) = components_iter.next() {
-                let std::path::Component::Normal(name) = component else {
-                    return Err(unsafe_mission_dir_path(path));
-                };
-                if components_iter.peek().is_some() {
-                    dir = dir.open_dir_nofollow(name).map_err(|error| {
-                        if error.kind() == ErrorKind::NotFound {
-                            EngineError::Io(error)
-                        } else {
-                            unsafe_mission_dir_path(path)
-                        }
-                    })?;
+        match mission_layout_anchor(&components) {
+            LayoutMatch::UnsafeLayout => return Err(unsafe_mission_dir_path(path)),
+            LayoutMatch::Anchored(idx) => {
+                // Trusted anchor: everything before `.kranz` ("." when relative).
+                let anchor: PathBuf = components[..idx].iter().collect();
+                let anchor = if anchor.as_os_str().is_empty() {
+                    PathBuf::from(".")
                 } else {
-                    return open_file_nofollow_under(&dir, name, path);
+                    anchor
+                };
+                let mut dir = Dir::open_ambient_dir(&anchor, ambient_authority())?;
+                let mut components_iter = components[idx..].iter().peekable();
+                while let Some(component) = components_iter.next() {
+                    let std::path::Component::Normal(name) = component else {
+                        return Err(unsafe_mission_dir_path(path));
+                    };
+                    if components_iter.peek().is_some() {
+                        dir = dir.open_dir_nofollow(name).map_err(|error| {
+                            if error.kind() == ErrorKind::NotFound {
+                                EngineError::Io(error)
+                            } else {
+                                unsafe_mission_dir_path(path)
+                            }
+                        })?;
+                    } else {
+                        return open_file_nofollow_under(&dir, name, path);
+                    }
                 }
+                return Err(unsafe_mission_dir_path(path));
             }
-            return Err(unsafe_mission_dir_path(path));
+            LayoutMatch::Outside => {}
         }
 
         // Weaker tier (out-of-model paths): canonicalize the parent, pin
@@ -806,7 +1009,7 @@ pub fn authority_key_path(repo_root: &Path) -> Option<PathBuf> {
 /// attacker cannot write says "from seq N on, unsealed is forged", and it
 /// grandfathers the lines below N that legitimately predate the key.
 pub fn seal_floor_path(repo_root: &Path, mission_id: &str) -> Option<PathBuf> {
-    if !MissionPaths::is_safe_id(mission_id) {
+    if !MissionPaths::is_safe_seal_id(mission_id) {
         return None;
     }
     global_kranz_dir().map(|dir| {
@@ -1374,6 +1577,24 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn signal_ledger_seal_id_is_not_a_mission_id() {
+        let repo = tempfile::TempDir::new().unwrap();
+        for id in [
+            "__signal_ledger__",
+            "__SIGNAL_LEDGER__",
+            "__signal_ledger__.",
+        ] {
+            assert!(!MissionPaths::is_safe_id(id), "{id:?} should be unsafe");
+            assert!(MissionPaths::new(repo.path(), id)
+                .open_mission_dir_nofollow(true)
+                .is_err());
+        }
+        // The ledger still resolves its own seal paths.
+        assert!(seal_floor_path(repo.path(), SIGNAL_LEDGER_SEAL_ID).is_some());
+        assert!(MissionPaths::is_safe_id("__signal_ledger__2"));
     }
 
     #[test]

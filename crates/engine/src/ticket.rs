@@ -1071,26 +1071,30 @@ impl Ticket {
     fn frontmatter_lifecycle(repo_root: &Path, slug: &str) -> Option<TicketLifecycle> {
         let text = read_nofollow_to_string(&Self::md_path(repo_root, slug)).ok()?;
         let (front, _) = split_frontmatter(slug, &text).ok()?;
+        // The last non-empty key wins, as in `Ticket::parse`, so duplicate
+        // `state:` keys in frontmatter can never diverge between listing and
+        // state resolution.
+        let mut last_value: Option<String> = None;
         for (key, value) in front {
-            if key != "state" {
-                continue;
+            let value = value.scalar().trim().to_string();
+            if key == "state" && !value.is_empty() {
+                last_value = Some(value);
             }
-            let v = value.scalar().trim().to_string();
-            if v.is_empty() {
-                return None;
-            }
-            return match TicketLifecycle::parse(slug, &v) {
-                Ok(lifecycle) => Some(lifecycle),
-                // [`Ticket::parse`] hard-errors on the same value, so the
-                // ticket is already dropped (loudly) from every listing; the
-                // read path stays total and lets the sidecar govern.
-                Err(e) => {
-                    tracing::warn!(slug, error = %e, "invalid frontmatter state; sidecar governs");
-                    None
-                }
-            };
         }
-        None
+        let v = last_value?;
+        if v.is_empty() {
+            return None;
+        }
+        match TicketLifecycle::parse(slug, &v) {
+            Ok(lifecycle) => Some(lifecycle),
+            // [`Ticket::parse`] hard-errors on the same value, so the
+            // ticket is already dropped (loudly) from every listing; the
+            // read path stays total and lets the sidecar govern.
+            Err(e) => {
+                tracing::warn!(slug, error = %e, "invalid frontmatter state; sidecar governs");
+                None
+            }
+        }
     }
 
     /// The sidecar's pipeline state, or `None` when no readable `.status`
@@ -1330,6 +1334,30 @@ impl Ticket {
         }
     }
 
+    /// Park a finished draft for review. Refused unless the ticket is still
+    /// `Drafting` under `mission_id`: another actor may have moved or
+    /// re-drafted it while the planner ran.
+    pub(crate) fn park_draft_for_review(repo: &Path, slug: &str, mission_id: &str) -> Result<()> {
+        let _guard = Self::lock_status(repo, slug)?;
+        let current = Self::read_status_file(repo, slug);
+        if current.as_ref().map(|sf| sf.state) != Some(TicketState::Drafting)
+            || current.and_then(|sf| sf.mission_id).as_deref() != Some(mission_id)
+        {
+            return Err(EngineError::InvalidState(format!(
+                "ticket '{slug}' no longer belongs to draft {mission_id}"
+            )));
+        }
+        Self::write_status_file(
+            repo,
+            slug,
+            &StatusFile {
+                state: TicketState::Review,
+                note: None,
+                mission_id: Some(mission_id.to_string()),
+            },
+        )
+    }
+
     /// Write the pipeline state (plus an optional note) as JSON. Nothing
     /// time-based is recorded, so the file is a pure function of its inputs.
     pub fn write_state(
@@ -1339,6 +1367,15 @@ impl Ticket {
         note: Option<String>,
     ) -> Result<()> {
         let _guard = Self::lock_status(repo_root, slug)?;
+        Self::write_state_locked(repo_root, slug, state, note)
+    }
+
+    fn write_state_locked(
+        repo_root: &Path,
+        slug: &str,
+        state: TicketState,
+        note: Option<String>,
+    ) -> Result<()> {
         // Preserve an existing mission link: state flips (Review→Queued→Done)
         // must never erase which mission the draft created.
         let mission_id = Self::read_status_file(repo_root, slug).and_then(|sf| sf.mission_id);
@@ -1495,6 +1532,15 @@ impl Ticket {
     /// `.md` under a `## Needs context (from orchestrator)` heading, and set
     /// the state to [`TicketState::NeedsContext`].
     pub fn append_needs_context(repo_root: &Path, slug: &str, questions: &[String]) -> Result<()> {
+        let _guard = Self::lock_status(repo_root, slug)?;
+        Self::append_needs_context_locked(repo_root, slug, questions)
+    }
+
+    fn append_needs_context_locked(
+        repo_root: &Path,
+        slug: &str,
+        questions: &[String],
+    ) -> Result<()> {
         Self::ensure_valid_slug(slug)?;
         let md = Self::md_path(repo_root, slug);
         let mut text = read_nofollow_to_string(&md)?;
@@ -1508,7 +1554,7 @@ impl Ticket {
             text.push('\n');
         }
         atomic_write(&md, text.as_bytes())?;
-        Self::write_state(repo_root, slug, TicketState::NeedsContext, None)?;
+        Self::write_state_locked(repo_root, slug, TicketState::NeedsContext, None)?;
         Ok(())
     }
 
@@ -1518,6 +1564,11 @@ impl Ticket {
     /// reason prefixed `WRONG-PLAN: `. Mirrors [`Self::append_needs_context`]'s
     /// shape (bounded, scrubbed, atomic).
     pub fn append_wrong_plan(repo_root: &Path, slug: &str, reason: &str) -> Result<()> {
+        let _guard = Self::lock_status(repo_root, slug)?;
+        Self::append_wrong_plan_locked(repo_root, slug, reason)
+    }
+
+    fn append_wrong_plan_locked(repo_root: &Path, slug: &str, reason: &str) -> Result<()> {
         Self::ensure_valid_slug(slug)?;
         let reason = bound_reason(reason);
         let md = Self::md_path(repo_root, slug);
@@ -1529,13 +1580,68 @@ impl Ticket {
         text.push_str(&crate::scrub::scrub(&reason));
         text.push('\n');
         atomic_write(&md, text.as_bytes())?;
-        Self::write_state(
+        Self::write_state_locked(
             repo_root,
             slug,
             TicketState::WrongPlan,
             Some(format!("WRONG-PLAN: {reason}")),
         )?;
         Ok(())
+    }
+
+    fn verify_draft_ownership(repo_root: &Path, slug: &str, mission_id: &str) -> Result<()> {
+        if Self::read_state(repo_root, slug) != TicketState::Drafting
+            || Self::mission_for(repo_root, slug).as_deref() != Some(mission_id)
+        {
+            return Err(EngineError::InvalidState(format!(
+                "ticket '{slug}' no longer belongs to draft {mission_id}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Park a ticket in `NeedsContext` after a plan-as-prose retry failure,
+    /// only while `mission_id` still owns the `Drafting` slot under lock.
+    pub(crate) fn park_draft_plan_as_prose(
+        repo_root: &Path,
+        slug: &str,
+        mission_id: &str,
+        note: &str,
+    ) -> Result<()> {
+        let _guard = Self::lock_status(repo_root, slug)?;
+        Self::verify_draft_ownership(repo_root, slug, mission_id)?;
+        Self::write_state_locked(
+            repo_root,
+            slug,
+            TicketState::NeedsContext,
+            Some(note.to_string()),
+        )
+    }
+
+    /// Append clarifying questions and park `NeedsContext` only while
+    /// `mission_id` still owns the `Drafting` slot under lock.
+    pub(crate) fn park_draft_needs_context(
+        repo_root: &Path,
+        slug: &str,
+        mission_id: &str,
+        questions: &[String],
+    ) -> Result<()> {
+        let _guard = Self::lock_status(repo_root, slug)?;
+        Self::verify_draft_ownership(repo_root, slug, mission_id)?;
+        Self::append_needs_context_locked(repo_root, slug, questions)
+    }
+
+    /// Append a wrong-plan note and park `WrongPlan` only while `mission_id`
+    /// still owns the `Drafting` slot under lock.
+    pub(crate) fn park_draft_wrong_plan(
+        repo_root: &Path,
+        slug: &str,
+        mission_id: &str,
+        reason: &str,
+    ) -> Result<()> {
+        let _guard = Self::lock_status(repo_root, slug)?;
+        Self::verify_draft_ownership(repo_root, slug, mission_id)?;
+        Self::append_wrong_plan_locked(repo_root, slug, reason)
     }
 
     /// Seed or update the ticket's `traced-from-mission` frontmatter link
@@ -1585,20 +1691,21 @@ impl Ticket {
             return Ok(true);
         }
 
-        // Scan the frontmatter block for its closing fence and an existing
-        // link line (key spelling-tolerant, like the parser).
+        // Scan the frontmatter block for its closing fence and ALL existing
+        // link lines (deduplicating repeated keys so a trailing duplicate
+        // cannot shadow the updated value under last-key-wins parsing).
         let mut closing: Option<usize> = None;
-        let mut existing: Option<(usize, String)> = None;
+        let mut existing: Vec<(usize, String)> = Vec::new();
         for (i, line) in lines.iter().enumerate().skip(1) {
             if line.trim_end() == "---" {
                 closing = Some(i);
                 break;
             }
-            if existing.is_none() && !line.trim_start().starts_with('#') {
+            if !line.trim_start().starts_with('#') {
                 if let Some((key, value)) = line.split_once(':') {
                     let key = normalize_key(key);
                     if key == "traced-from-mission" || key == "tracedfrommission" {
-                        existing = Some((i, unquote(value.trim())));
+                        existing.push((i, unquote(value.trim())));
                     }
                 }
             }
@@ -1608,12 +1715,12 @@ impl Ticket {
                 "ticket {slug}: frontmatter opened with `---` but was never closed"
             )));
         }
-        if let Some((_, value)) = &existing {
-            if value == mission_id {
-                return Ok(false);
-            }
+        if existing.len() == 1 && existing[0].1 == mission_id {
+            return Ok(false);
         }
-        let replace_idx = existing.as_ref().map(|(i, _)| *i);
+        let replace_idx = existing.first().map(|(i, _)| *i);
+        let duplicate_indices: std::collections::HashSet<usize> =
+            existing.iter().skip(1).map(|(i, _)| *i).collect();
         for (i, line) in lines.iter().enumerate() {
             // No existing link: insert one right after the opening fence.
             if i == 1 && replace_idx.is_none() {
@@ -1623,6 +1730,8 @@ impl Ticket {
             if replace_idx == Some(i) {
                 out.push_str(&new_line);
                 out.push('\n');
+            } else if duplicate_indices.contains(&i) {
+                continue;
             } else {
                 out.push_str(line);
             }
@@ -1633,7 +1742,7 @@ impl Ticket {
 
     /// Upsert `signal-proposal: consented` in the ticket's frontmatter block.
     /// Returns `Ok(true)` if the file was modified, `Ok(false)` if already
-    /// `"consented"`.
+    /// cleanly `"consented"` with no duplicate key lines.
     pub fn mark_signal_consented(repo_root: &Path, slug: &str) -> Result<bool> {
         Self::ensure_valid_slug(slug)?;
         let md = Self::md_path(repo_root, slug);
@@ -1656,17 +1765,17 @@ impl Ticket {
         }
 
         let mut closing: Option<usize> = None;
-        let mut existing: Option<(usize, String)> = None;
+        let mut existing: Vec<(usize, String)> = Vec::new();
         for (i, line) in lines.iter().enumerate().skip(1) {
             if line.trim_end() == "---" {
                 closing = Some(i);
                 break;
             }
-            if existing.is_none() && !line.trim_start().starts_with('#') {
+            if !line.trim_start().starts_with('#') {
                 if let Some((key, value)) = line.split_once(':') {
                     let key = normalize_key(key);
                     if key == "signal-proposal" || key == "signalproposal" {
-                        existing = Some((i, unquote(value.trim())));
+                        existing.push((i, unquote(value.trim())));
                     }
                 }
             }
@@ -1676,14 +1785,14 @@ impl Ticket {
                 "ticket {slug}: frontmatter opened with `---` but was never closed"
             )));
         }
-        if let Some((_, value)) = &existing {
-            if value.eq_ignore_ascii_case("consented") {
-                return Ok(false);
-            }
+        if existing.len() == 1 && existing[0].1.eq_ignore_ascii_case("consented") {
+            return Ok(false);
         }
         let mut out = String::with_capacity(text.len() + new_line.len() + 8);
         out.push_str(bom);
-        let replace_idx = existing.as_ref().map(|(i, _)| *i);
+        let replace_idx = existing.first().map(|(i, _)| *i);
+        let duplicate_indices: std::collections::HashSet<usize> =
+            existing.iter().skip(1).map(|(i, _)| *i).collect();
         for (i, line) in lines.iter().enumerate() {
             if i == 1 && replace_idx.is_none() {
                 out.push_str(new_line);
@@ -1692,6 +1801,8 @@ impl Ticket {
             if replace_idx == Some(i) {
                 out.push_str(new_line);
                 out.push('\n');
+            } else if duplicate_indices.contains(&i) {
+                continue;
             } else {
                 out.push_str(line);
             }
@@ -1776,6 +1887,11 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     let tickets_path = path.parent().ok_or_else(unsafe_path)?;
     let kranz_path = tickets_path.parent().ok_or_else(unsafe_path)?;
     let repo_path = kranz_path.parent().ok_or_else(unsafe_path)?;
+    let repo_path = if repo_path.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        repo_path
+    };
     if tickets_path.file_name() != Some(std::ffi::OsStr::new("tickets"))
         || kranz_path.file_name() != Some(std::ffi::OsStr::new(".kranz"))
     {
@@ -1973,11 +2089,12 @@ fn upsert_frontmatter_state(
         return Ok(out);
     }
 
-    // Scan the frontmatter block for its closing fence and any existing
-    // state lines (key spelling-tolerant, like the parser).
+    // Scan the frontmatter block for its closing fence and ALL existing
+    // state lines (deduplicating repeated keys so a trailing duplicate can
+    // never override the updated state under last-key-wins parsing).
     let mut closing: Option<usize> = None;
-    let mut state_idx: Option<usize> = None;
-    let mut note_idx: Option<usize> = None;
+    let mut state_indices: Vec<usize> = Vec::new();
+    let mut note_indices: Vec<usize> = Vec::new();
     for (i, line) in lines.iter().enumerate().skip(1) {
         if line.trim_end() == "---" {
             closing = Some(i);
@@ -1986,8 +2103,8 @@ fn upsert_frontmatter_state(
         if !line.trim_start().starts_with('#') {
             if let Some((key, _)) = line.split_once(':') {
                 match normalize_key(key).as_str() {
-                    "state" if state_idx.is_none() => state_idx = Some(i),
-                    "state-note" | "statenote" if note_idx.is_none() => note_idx = Some(i),
+                    "state" => state_indices.push(i),
+                    "state-note" | "statenote" => note_indices.push(i),
                     _ => {}
                 }
             }
@@ -1998,6 +2115,12 @@ fn upsert_frontmatter_state(
             "ticket {slug}: frontmatter opened with `---` but was never closed"
         )));
     }
+    let state_idx = state_indices.first().copied();
+    let dup_state_indices: std::collections::HashSet<usize> =
+        state_indices.iter().skip(1).copied().collect();
+    let note_idx = note_indices.first().copied();
+    let dup_note_indices: std::collections::HashSet<usize> =
+        note_indices.iter().skip(1).copied().collect();
 
     for (i, line) in lines.iter().enumerate() {
         // Missing keys insert right after the opening fence, state first.
@@ -2018,6 +2141,9 @@ fn upsert_frontmatter_state(
             out.push('\n');
             continue;
         }
+        if dup_state_indices.contains(&i) {
+            continue;
+        }
         if note_idx == Some(i) {
             // Replace in place, or drop the line entirely when no note
             // remains — a stale note must not outlive its state.
@@ -2025,6 +2151,9 @@ fn upsert_frontmatter_state(
                 out.push_str(line);
                 out.push('\n');
             }
+            continue;
+        }
+        if dup_note_indices.contains(&i) {
             continue;
         }
         out.push_str(line);
@@ -2379,6 +2508,32 @@ mod tests {
             Some((TicketState::Review, Some("original".into())))
         );
         assert_eq!(Ticket::mission_for(repo, slug).as_deref(), Some("m-before"));
+    }
+
+    /// A draft that finishes after the ticket moved on must not flip it to
+    /// Review: only the mission that still owns the draft may park it.
+    #[test]
+    fn park_for_review_requires_the_owning_draft() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path();
+        let slug = "draft-park";
+        let path = Ticket::scaffold(repo, slug, "Title", Some("Goal"), None).unwrap();
+        let ticket = Ticket::load(&path).unwrap();
+        let _reservation = ticket.reserve_draft(repo, "m-owner").unwrap();
+
+        let err = Ticket::park_draft_for_review(repo, slug, "m-other").unwrap_err();
+        assert!(
+            err.to_string().contains("no longer belongs to draft"),
+            "{err}"
+        );
+        assert_eq!(Ticket::read_state(repo, slug), TicketState::Drafting);
+
+        Ticket::park_draft_for_review(repo, slug, "m-owner").unwrap();
+        assert_eq!(Ticket::read_state(repo, slug), TicketState::Review);
+        assert_eq!(Ticket::mission_for(repo, slug).as_deref(), Some("m-owner"));
+
+        // Already parked: a late second draft result is refused too.
+        assert!(Ticket::park_draft_for_review(repo, slug, "m-owner").is_err());
     }
 
     #[test]

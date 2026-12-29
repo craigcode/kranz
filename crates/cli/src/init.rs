@@ -36,6 +36,7 @@ const RUNTIME_IGNORE_PATTERNS: &[&str] = &[
     ".kranz/serve.token",
     ".kranz/serve.read.token",
     ".kranz/serve.grant.key",
+    ".kranz/serve.addr",
 ];
 
 #[derive(Debug, Clone, Default)]

@@ -162,7 +162,7 @@ export async function getJson<T>(path: string, opts?: GetJsonOptions): Promise<T
       if (opts?.tokenGate === false) {
         throw await errorFrom(res, `GET ${path} failed: 401 token required`);
       }
-      await awaitToken(opts?.signal);
+      await awaitToken(opts?.signal, token);
       continue;
     }
     if (!res.ok) {
@@ -193,7 +193,7 @@ export async function postJson<T>(path: string, body: unknown, scope?: RequestSc
       body: JSON.stringify(body),
     });
     if (res.status === 401) {
-      await awaitToken(scope?.signal); // clears stale token, then waits for a fresh paste
+      await awaitToken(scope?.signal, token); // clears stale token, then waits for a fresh paste
       continue;
     }
     if (!res.ok) {
@@ -253,8 +253,8 @@ export const api = {
 
   /** The ephemeral hook-signal projection (ticket
    *  `agent-hooks-status-signals`) — hook-derived, never mission state. */
-  hookStatus(id: string): Promise<MissionHookStatus> {
-    return getJson(`/api/missions/${encodeURIComponent(id)}/hook-status`);
+  hookStatus(id: string, opts?: GetJsonOptions): Promise<MissionHookStatus> {
+    return getJson(`/api/missions/${encodeURIComponent(id)}/hook-status`, opts);
   },
 
   events(id: string, since?: number): Promise<MissionEvent[]> {
@@ -490,8 +490,8 @@ export const api = {
     return getJson('/api/queue', opts);
   },
 
-  drainQueue(): Promise<DrainState> {
-    return postJson('/api/queue/drain', {});
+  drainQueue(scope?: RequestScope): Promise<DrainState> {
+    return postJson('/api/queue/drain', {}, scope);
   },
 
   // --- delivered stage (gated Merge action) --------------------------------

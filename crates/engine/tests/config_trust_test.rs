@@ -66,6 +66,8 @@ fn sensitive_keys_and_children_preserve_project_operator_and_inbox_policies() {
         "hooks.allowUsers",
         "hooksByRepository",
         "workspace.remote",
+        "workspace.provider",
+        "workspace.teardownMode",
     ] {
         cases.push((key.to_owned(), false, false));
     }
@@ -82,6 +84,7 @@ fn sensitive_keys_and_children_preserve_project_operator_and_inbox_policies() {
             "acpProfile",
             "baseUrl",
             "sandbox.extraWrite",
+            "sandbox.gatePty",
             "sandbox.egress",
             "sandbox.provider",
             "sandbox.image",
@@ -525,6 +528,10 @@ fn project_layer_refuses_every_execution_credential_and_containment_key() {
         (
             "worker.sandbox.extraWrite",
             json!({ "worker": { "sandbox": { "extraWrite": ["/"] } } }),
+        ),
+        (
+            "worker.sandbox.gatePty",
+            json!({ "worker": { "sandbox": { "gatePty": true } } }),
         ),
         (
             "worker.sandbox.egress",

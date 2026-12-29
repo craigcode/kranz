@@ -76,13 +76,19 @@ pub fn assess_all(config_path: &Path, window_days: u64, now: Timestamp) -> OrgMe
         } else {
             None
         };
-        let report = unavailable
-            .is_none()
-            .then(|| {
-                kranz_engine::outcomes::compute_cost_per_merged_change(&repo.root, window_days, now)
-                    .ok()
-            })
-            .flatten();
+        // A repo whose fold fails is unavailable like a missing root: one bad
+        // event log must not take the whole catalog report down.
+        let (report, unavailable) = match unavailable {
+            Some(reason) => (None, Some(reason)),
+            None => match kranz_engine::outcomes::compute_cost_per_merged_change(
+                &repo.root,
+                window_days,
+                now,
+            ) {
+                Ok(report) => (Some(report), None),
+                Err(error) => (None, Some(format!("cost report failed: {error}"))),
+            },
+        };
         repos.push(RepoMergedCosts {
             id: repo.id.clone(),
             name,
@@ -132,7 +138,14 @@ pub fn render_org(report: &OrgMergedCosts) -> String {
             ));
             continue;
         }
-        let report = repo.report.as_ref().expect("available repos have a report");
+        let Some(report) = repo.report.as_ref() else {
+            out.push_str(&format!(
+                "  {:<20} —   unavailable ({})\n",
+                repo.name,
+                repo.root.display()
+            ));
+            continue;
+        };
         out.push_str(&format!(
             "  {:<20} {:>8} per merged change  ({} merged, ${:.2} spend, {} closed; autonomy {})\n",
             repo.name,
@@ -242,6 +255,26 @@ mod tests {
         assert!(text.contains("unavailable: root missing"), "{text}");
         // The absent ratio renders as an em dash, never $0.00.
         assert!(!text.contains("$0.00 per merged change"), "{text}");
+    }
+
+    /// A row with neither a report nor a reason renders as unavailable; it
+    /// used to panic the whole text report.
+    #[test]
+    fn outcomes_report_org_row_without_a_report_does_not_panic() {
+        let report = OrgMergedCosts {
+            window_days: 30,
+            repos: vec![RepoMergedCosts {
+                id: "a".into(),
+                name: "alpha".into(),
+                root: PathBuf::from("/nonexistent/alpha"),
+                report: None,
+                unavailable: None,
+            }],
+            note: None,
+        };
+        let text = render_org(&report);
+        assert!(text.contains("alpha"), "{text}");
+        assert!(text.contains("unavailable"), "{text}");
     }
 
     #[test]

@@ -1316,6 +1316,14 @@ pub struct SandboxConfig {
     /// [`SandboxProvider::enforces_hard_net_boundary`]); an empty list keeps
     /// the hard `--network none` boundary.
     pub egress: Vec<String>,
+    /// Operator opt-in: every engine-run gate under this sandbox gets the
+    /// macOS pseudo-terminal device surface (`/dev/ptmx` and the tty slave
+    /// class), not only the gates of a contract that carries a pty-script
+    /// assertion. Off by default because that device class is also the
+    /// operator's terminal pool (see `command_exec::gate_profile_extras`).
+    /// Additive: `skip_serializing_if` keeps existing configs byte-identical.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub gate_pty: bool,
 }
 
 /// One backend+model pairing in the heterogeneous dispatch pool

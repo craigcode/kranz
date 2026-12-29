@@ -300,6 +300,51 @@ Ticket frontmatter owns ordering and dependencies. No live-provider run, host
 execution fallback, prompt ownership transfer or release is authorized by this
 backlog. Each later integration must supply its own lifecycle and authority proof.
 
+## Beta 8: evidence a third party can check (proposed 2026-12-27)
+
+Proposed scope for the release after v0.7.0, planned as v0.8.0. The operator
+has not yet approved it. The theme is evidence that someone outside the
+mission can read and check: a mission's commits bound to the record of how
+they were planned, approved, checked and merged, in a format other tools
+already understand. Nothing here changes who may approve a plan or a merge.
+
+In scope:
+
+- [ ] Beta 7 audit follow-up: merge the hardening of the surfaces the audit
+  flagged, with the gaps its review found closed.
+- [ ] [In-toto attestation export](../.kranz/tickets/in-toto-evidence-attestation.md):
+  a deterministic, unsigned in-toto Statement in `kranz evidence-bundle`,
+  projected from the existing bundle and sealed event log. Each result states
+  whether the engine, a validator or the worker produced it.
+- [ ] [Delegated plan consent](../.kranz/tickets/delegated-plan-consent.md):
+  the scoping doc and the recorded operator decision. If the operator picks
+  D-X1, approval provenance ships in this release.
+- [ ] [Operator key design](../.kranz/tickets/operator-key-two-class-design.md):
+  the scoping doc, its two hand-run interoperability checks and the recorded
+  operator decision. No signing code.
+
+Not in this release:
+
+- Signing of any kind: the operator key, signed checkpoints, a DSSE envelope
+  and offline verification. They follow the operator-key decision.
+- Standing plan consent in shadow mode or active. It waits on both D-X
+  decisions.
+- Merge consent, external timestamp anchoring, witness cosigning and public
+  transparency logs.
+
+**Done when:** `kranz evidence-bundle` on a completed mission writes a
+Statement whose subjects are the mission head commit and tree, the merge
+commit and the bundle manifest, and whose content is byte-identical across
+two exports of the same mission. Both scoping docs exist under
+`docs/scoping/` with the operator's D-X choice recorded in each. The audit
+follow-up is merged with the full gate suite green.
+
+The Statement is unsigned, so standard verifiers that require a signature
+will not accept it on its own. This release fixes the format and the
+content; the signature comes with the operator key. The open hygiene tickets
+are picked up alongside by their own priority and are not release
+prerequisites. Ticket frontmatter owns ordering and dependencies.
+
 ## M6 — Cloud missions ◑ (scoped push, Dockerfile, deploy docs, exec --push shipped; Railway live deploy operator-gated)
 
 Run missions on rented compute; the event-sourced core and the M2.5 HTTP

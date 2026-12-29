@@ -314,6 +314,9 @@ pub struct MissionEngine {
     pub(crate) repo: GitRepo,
     /// Long-lived streaming orchestrator session (lazy; None until needed).
     orch: Option<Box<dyn AgentSession>>,
+    /// Owner of the live orchestrator session's scratch home, which holds a
+    /// credential copy. Declared after `orch` so the session ends first.
+    orch_scratch: Option<crate::session_scratch::SessionScratch>,
     /// Sdk session id of the current/most recent orchestrator session, used
     /// for `--resume` across engine restarts.
     orch_session_id: Option<String>,
@@ -546,7 +549,11 @@ impl MissionEngine {
         let routing_summary = task_class
             .as_deref()
             .map(|task_class| config::route_task_class_executor(&mut cfg, Some(task_class)).1);
-        config::validate_session_limits(&cfg)?;
+        // Routing can activate a previously dormant endpoint. Enforce the
+        // host allowlist, sandbox compatibility and role floors before I/O.
+        if routing_summary.is_some() {
+            config::validate(&cfg)?;
+        }
 
         let mission_id = format!("m-{}", &uuid::Uuid::new_v4().simple().to_string()[..6]);
         let paths = MissionPaths::new(&repo_root, &mission_id);
@@ -583,6 +590,7 @@ impl MissionEngine {
             state,
             repo,
             orch: None,
+            orch_scratch: None,
             orch_session_id: None,
             orch_run_id: None,
             orch_transcript: None,
@@ -650,6 +658,9 @@ impl MissionEngine {
 
         let events = crate::event_log::read_events_checked(&paths)?;
         let state = reducer::fold(&events)?;
+        if state.config.backend_kind(Role::Worker) == BackendKind::Local {
+            config::validate(&state.config)?;
+        }
         // The most recent orchestrator session's sdk id (events are in seq
         // order, so the last matching worker.spawned wins).
         let orch_session_id = events.iter().rev().find_map(|e| match &e.kind {
@@ -720,6 +731,7 @@ impl MissionEngine {
             state,
             repo,
             orch: None,
+            orch_scratch: None,
             orch_session_id,
             orch_run_id: None,
             orch_transcript: None,
@@ -861,6 +873,7 @@ impl MissionEngine {
     /// `kill_on_drop`; the mock simply drops.
     pub fn force_reseed(&mut self) {
         self.orch = None;
+        self.orch_scratch = None;
         self.orch_run_id = None;
         self.orch_transcript = None;
         self.orch_session_id = None;
@@ -1796,6 +1809,8 @@ impl MissionEngine {
                     &self.paths.mission_dir(),
                     crate::command_exec::GateHome::Existing(&scratch),
                     &self.paths.runs_dir(),
+                    // Lint runs before the human has seen the contract.
+                    crate::command_exec::GatePty::OperatorOptIn,
                 ) {
                     Ok(resolution) => {
                         let mut sandbox = resolution.sandbox;
@@ -1855,12 +1870,17 @@ impl MissionEngine {
             }
         };
 
+        // Control commands are planner-authored and run before human review,
+        // like the lint above, so they get no `contractEnvPassthrough`
+        // credentials. Final validation runs them with the approved config.
+        let mut pre_review_config = self.state.config.clone();
+        pre_review_config.contract_env_passthrough.clear();
         let control_reports = crate::contract_controls::evaluate(
             &self.repo,
             &self.paths,
             &base_sha,
             &plan.validation_contract,
-            &self.state.config,
+            &pre_review_config,
         );
 
         // Named, deterministic contract-validation gates (ticket
@@ -1939,27 +1959,24 @@ impl MissionEngine {
             let commit_result = (|| -> Result<()> {
                 let wt_paths = MissionPaths::new(wt_path.clone(), self.state.mission.id.clone());
                 let plan_file = wt_paths.plan_file();
-                if let Some(parent) = plan_file.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                std::fs::write(&plan_file, &plan_json)?;
+                crate::paths::write_mission_record(&plan_file, &plan_json)?;
                 let plan_md = wt_paths.plan_md_file();
-                std::fs::write(&plan_md, &plan_md_body)?;
+                crate::paths::write_mission_record(&plan_md, &plan_md_body)?;
                 // Browsable catalog: date + goal-as-title + link per mission.
                 // The canonical plan path stays stable; discovery lives here.
                 let index = wt_paths.missions_dir().join("index.md");
                 let index_body = upsert_mission_index(
-                    &std::fs::read_to_string(&index).unwrap_or_default(),
+                    &crate::paths::read_mission_record(&index)?.unwrap_or_default(),
                     &self.state.mission.id,
                     &plan.goal,
                     crate::timestamp::Timestamp::now().date(),
                 );
-                std::fs::write(&index, index_body)?;
+                crate::paths::write_mission_record(&index, index_body)?;
                 let research_file = wt_paths.research_file();
                 let mut to_commit: Vec<&Path> =
                     vec![plan_file.as_path(), plan_md.as_path(), index.as_path()];
                 if let Some(body) = &research_md {
-                    std::fs::write(&research_file, body)?;
+                    crate::paths::write_mission_record(&research_file, body)?;
                     to_commit.push(research_file.as_path());
                 }
                 wt_repo.commit_paths(
@@ -1978,11 +1995,8 @@ impl MissionEngine {
             // checkout. Never committed here — the canonical copies live on
             // the mission branch above.
             let primary_plan = self.paths.plan_file();
-            if let Some(parent) = primary_plan.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::write(&primary_plan, &plan_json)?;
-            std::fs::write(self.paths.plan_md_file(), &plan_md_body)?;
+            crate::paths::write_mission_record(&primary_plan, &plan_json)?;
+            crate::paths::write_mission_record(self.paths.plan_md_file(), &plan_md_body)?;
             // Do NOT write missions/index.md on the primary: that catalog is
             // tracked on main in repos with merged missions, and a primary
             // rewrite would trip the worktree-mode cleanliness sweep (a
@@ -1990,29 +2004,26 @@ impl MissionEngine {
             // index lives on the mission branch above; REST/CLI read it from
             // there or from later merge.
             if let Some(body) = &research_md {
-                std::fs::write(self.paths.research_file(), body)?;
+                crate::paths::write_mission_record(self.paths.research_file(), body)?;
             }
         } else {
             let plan_file = self.paths.plan_file();
-            if let Some(parent) = plan_file.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::write(&plan_file, &plan_json)?;
+            crate::paths::write_mission_record(&plan_file, &plan_json)?;
             let plan_md = self.paths.plan_md_file();
-            std::fs::write(&plan_md, &plan_md_body)?;
+            crate::paths::write_mission_record(&plan_md, &plan_md_body)?;
             let index = self.paths.missions_dir().join("index.md");
             let index_body = upsert_mission_index(
-                &std::fs::read_to_string(&index).unwrap_or_default(),
+                &crate::paths::read_mission_record(&index)?.unwrap_or_default(),
                 &self.state.mission.id,
                 &plan.goal,
                 crate::timestamp::Timestamp::now().date(),
             );
-            std::fs::write(&index, index_body)?;
+            crate::paths::write_mission_record(&index, index_body)?;
             let research_file = self.paths.research_file();
             let mut to_commit: Vec<&Path> =
                 vec![plan_file.as_path(), plan_md.as_path(), index.as_path()];
             if let Some(body) = &research_md {
-                std::fs::write(&research_file, body)?;
+                crate::paths::write_mission_record(&research_file, body)?;
                 to_commit.push(research_file.as_path());
             }
             self.repo.commit_paths(
@@ -2824,10 +2835,7 @@ impl MissionEngine {
     /// number the operator actually approved, not one recomputed later.
     fn persist_approved_estimate(&self, estimate: &cost::CostEstimate) -> Result<()> {
         let path = self.paths.estimate_file();
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(&path, serde_json::to_string_pretty(estimate)?)?;
+        crate::paths::write_mission_record(&path, serde_json::to_string_pretty(estimate)?)?;
         Ok(())
     }
 
@@ -2869,20 +2877,17 @@ impl MissionEngine {
         let plan_file = active_paths.plan_file();
         let plan_md = active_paths.plan_md_file();
         let revised_md = active_paths.mission_dir().join("revised-plan.md");
-        if let Some(parent) = plan_file.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(&plan_file, &plan_json)?;
-        std::fs::write(&plan_md, &plan_md_body)?;
-        std::fs::write(&revised_md, &revised_md_body)?;
+        crate::paths::write_mission_record(&plan_file, &plan_json)?;
+        crate::paths::write_mission_record(&plan_md, &plan_md_body)?;
+        crate::paths::write_mission_record(&revised_md, &revised_md_body)?;
         let index = active_paths.missions_dir().join("index.md");
         let index_body = upsert_mission_index(
-            &std::fs::read_to_string(&index).unwrap_or_default(),
+            &crate::paths::read_mission_record(&index)?.unwrap_or_default(),
             &self.state.mission.id,
             &plan.goal,
             crate::timestamp::Timestamp::now().date(),
         );
-        std::fs::write(&index, index_body)?;
+        crate::paths::write_mission_record(&index, index_body)?;
         let research_file = active_paths.research_file();
         let mut to_commit: Vec<&Path> = vec![
             plan_file.as_path(),
@@ -2891,7 +2896,7 @@ impl MissionEngine {
             index.as_path(),
         ];
         if let Some(body) = &research_md {
-            std::fs::write(&research_file, body)?;
+            crate::paths::write_mission_record(&research_file, body)?;
             to_commit.push(research_file.as_path());
         }
         self.active_repo().commit_paths(
@@ -2904,17 +2909,14 @@ impl MissionEngine {
 
         if self.active_tree.is_some() {
             let primary_plan_file = self.paths.plan_file();
-            if let Some(parent) = primary_plan_file.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::write(&primary_plan_file, &plan_json)?;
-            std::fs::write(self.paths.plan_md_file(), &plan_md_body)?;
-            std::fs::write(
+            crate::paths::write_mission_record(&primary_plan_file, &plan_json)?;
+            crate::paths::write_mission_record(self.paths.plan_md_file(), &plan_md_body)?;
+            crate::paths::write_mission_record(
                 self.paths.mission_dir().join("revised-plan.md"),
                 revised_md_body,
             )?;
             if let Some(body) = &research_md {
-                std::fs::write(self.paths.research_file(), body)?;
+                crate::paths::write_mission_record(self.paths.research_file(), body)?;
             }
         }
         self.pin_plan_records(&plan_json, &plan_md_body)?;
@@ -3094,10 +3096,7 @@ impl MissionEngine {
             let commit_result = (|| -> Result<()> {
                 let wt_paths = MissionPaths::new(wt_path.clone(), self.state.mission.id.clone());
                 let revised_md = wt_paths.mission_dir().join("revised-plan.md");
-                if let Some(parent) = revised_md.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                std::fs::write(&revised_md, &revised_md_body)?;
+                crate::paths::write_mission_record(&revised_md, &revised_md_body)?;
                 wt_repo.commit_paths(
                     &[revised_md.as_path()],
                     &format!("[kranz] revised plan for {}", self.state.mission.id),
@@ -3110,16 +3109,10 @@ impl MissionEngine {
             // Untracked human-readable twin in the primary runtime dir, same
             // rationale as `approve_plan`'s `primary_plan_md` twin.
             let primary_revised_md = self.paths.mission_dir().join("revised-plan.md");
-            if let Some(parent) = primary_revised_md.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::write(&primary_revised_md, &revised_md_body)?;
+            crate::paths::write_mission_record(&primary_revised_md, &revised_md_body)?;
         } else {
             let revised_md = self.paths.mission_dir().join("revised-plan.md");
-            if let Some(parent) = revised_md.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::write(&revised_md, &revised_md_body)?;
+            crate::paths::write_mission_record(&revised_md, &revised_md_body)?;
             self.repo.commit_paths(
                 &[revised_md.as_path()],
                 &format!("[kranz] revised plan for {}", self.state.mission.id),
@@ -6304,6 +6297,9 @@ impl MissionEngine {
             &self.paths.mission_dir(),
             crate::command_exec::GateHome::Fresh(snapshot.home()),
             &self.paths.runs_dir(),
+            // The pty harness drives the approved contract's pty-script
+            // assertions inside this wrap, due or not.
+            crate::command_exec::GatePty::for_contract(&self.state.mission.validation_contract),
         )?;
         match &resolution.note {
             Some(note) => {
@@ -8184,8 +8180,9 @@ impl MissionEngine {
         // compares against the exact number the operator approved (M1). Missions
         // approved before estimate.json existed fall back to a calibrated
         // recompute (still better than the old default-params number).
-        let estimate = std::fs::read_to_string(self.paths.estimate_file())
+        let estimate = crate::paths::read_mission_record(self.paths.estimate_file())
             .ok()
+            .flatten()
             .and_then(|s| serde_json::from_str::<cost::CostEstimate>(&s).ok())
             .unwrap_or_else(|| {
                 let calibration = cost::calibrate(&self.paths.repo_root);
@@ -8221,10 +8218,7 @@ impl MissionEngine {
 
         let active_paths = self.active_paths();
         let report_file = active_paths.mission_dir().join("report.md");
-        if let Some(parent) = report_file.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(&report_file, &report)?;
+        crate::paths::write_mission_record(&report_file, &report)?;
 
         // Index line: append " · [report](<id>/report.md)" to this mission's
         // entry; the line format is otherwise kept stable (see
@@ -8232,16 +8226,16 @@ impl MissionEngine {
         // report itself is the deliverable.
         let index = active_paths.missions_dir().join("index.md");
         let mut commit: Vec<&std::path::Path> = vec![report_file.as_path()];
-        let index_changed = match std::fs::read_to_string(&index) {
-            Ok(existing) => {
+        let index_changed = match crate::paths::read_mission_record(&index) {
+            Ok(Some(existing)) => {
                 let updated = mark_mission_index_report(&existing, &self.state.mission.id);
                 let changed = updated != existing;
                 if changed {
-                    std::fs::write(&index, updated)?;
+                    crate::paths::write_mission_record(&index, updated)?;
                 }
                 changed
             }
-            Err(_) => false,
+            Ok(None) | Err(_) => false,
         };
         if index_changed {
             commit.push(index.as_path());
@@ -8261,10 +8255,7 @@ impl MissionEngine {
 
         if self.state.config.isolation() == WorkerIsolation::Worktree {
             let primary_report = self.paths.mission_dir().join("report.md");
-            if let Some(parent) = primary_report.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::write(&primary_report, &report)?;
+            crate::paths::write_mission_record(&primary_report, &report)?;
         }
         Ok(tip)
     }
@@ -8287,7 +8278,9 @@ impl MissionEngine {
     pub(crate) fn render_knowledge_for_planning(&self) -> Option<String> {
         let ticket_body = Ticket::slug_for_mission(&self.paths.repo_root, &self.state.mission.id)
             .and_then(|slug| {
-                std::fs::read_to_string(Ticket::md_path(&self.paths.repo_root, &slug)).ok()
+                let path = Ticket::md_path(&self.paths.repo_root, &slug);
+                let file = crate::paths::open_read_nofollow(&path).ok()?;
+                crate::paths::read_regular_file_bounded(file, 2 * 1024 * 1024).ok()
             });
         let changed = self.knowledge_changed_files();
         knowledge::render_knowledge_for_planning(
@@ -8440,11 +8433,17 @@ impl MissionEngine {
         }
         if let Some(block) = self.render_knowledge_for_planning() {
             seed.push_str("\n\n");
-            seed.push_str(&block);
+            seed.push_str(&crate::presentation::fence_repository_context(
+                "REPOSITORY KNOWLEDGE",
+                &block,
+            ));
         }
         if let Some(index) = self.render_lessons_for_planning() {
             seed.push_str("\n\n");
-            seed.push_str(&index);
+            seed.push_str(&crate::presentation::fence_repository_context(
+                "REPOSITORY LESSONS",
+                &index,
+            ));
         }
         Ok(())
     }
@@ -8735,6 +8734,8 @@ impl MissionEngine {
             spec
         };
 
+        // Owned from before the start, so a failed start removes it too.
+        let scratch = crate::session_scratch::SessionScratch::for_session(&session_id);
         let session = self.backend.start(spec).await?;
 
         // Bookkeeping mirrors runner::run_session: the recorded sdk id is the
@@ -8748,11 +8749,28 @@ impl MissionEngine {
             .count();
         let run_id = format!("orch-{}", orch_count + 1);
 
-        std::fs::create_dir_all(self.paths.runs_dir())?;
-        let transcript = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(self.paths.transcript_file(&run_id))?;
+        let transcript = {
+            use cap_fs_ext::OpenOptionsFollowExt as _;
+            use cap_primitives::fs::FollowSymlinks;
+            let mission_dir = self.paths.open_mission_dir_nofollow(true)?;
+            let runs_dir =
+                crate::paths::open_real_subdir(&mission_dir, "runs", &self.paths.runs_dir(), true)?;
+            let mut opts = cap_std::fs::OpenOptions::new();
+            opts.create(true)
+                .append(true)
+                .write(true)
+                .follow(FollowSymlinks::No);
+            let file = runs_dir
+                .open_with(format!("{run_id}.jsonl"), &opts)?
+                .into_std();
+            if !file.metadata()?.is_file() {
+                return Err(EngineError::InvalidState(format!(
+                    "refusing non-regular orchestrator transcript {}",
+                    self.paths.transcript_file(&run_id).display()
+                )));
+            }
+            file
+        };
 
         self.emit(EventKind::WorkerSpawned {
             backend: Some(BackendKind::Claude),
@@ -8771,6 +8789,7 @@ impl MissionEngine {
         })?;
 
         self.orch = Some(session);
+        self.orch_scratch = Some(scratch);
         self.orch_session_id = Some(sdk_session_id);
         self.orch_run_id = Some(run_id);
         self.orch_transcript = Some(transcript);
@@ -8789,6 +8808,7 @@ impl MissionEngine {
             }
             Err(e) => {
                 self.orch = None;
+                self.orch_scratch = None;
                 self.orch_run_id = None;
                 self.orch_transcript = None;
                 Err(e)
@@ -9018,7 +9038,7 @@ impl MissionEngine {
             paths.push(active);
         }
         for path in paths {
-            let Ok(text) = std::fs::read_to_string(&path) else {
+            let Ok(Some(text)) = crate::paths::read_mission_record(&path) else {
                 continue;
             };
             let diverges = match serde_json::from_str::<serde_json::Value>(&text) {
@@ -9702,14 +9722,35 @@ fn pty_finding(assertion: &Assertion, missing: bool) -> Finding {
 }
 
 /// A skipped session, setup failure or missing artifact in the current
-/// round must never inherit a verdict from a previous candidate. All
-/// assertions are due by the final milestone.
+/// round must never inherit a verdict from a previous candidate. Any
+/// milestone start, feature completion, fix creation, or unblock after the
+/// last `MilestoneValidating` invalidates earlier PTY verdicts.
 fn latest_pty_round(events: &[Event]) -> &[Event] {
-    let start = events
+    let is_work_after_validation = |e: &Event| {
+        matches!(
+            e.kind,
+            EventKind::MilestoneStarted { .. }
+                | EventKind::FeatureCompleted { .. }
+                | EventKind::FixFeatureCreated { .. }
+                | EventKind::MilestoneUnblocked { .. }
+        )
+    };
+    let Some(last_val_idx) = events
         .iter()
         .rposition(|e| matches!(e.kind, EventKind::MilestoneValidating { .. }))
-        .map_or(0, |index| index + 1);
-    &events[start..]
+    else {
+        return if events.iter().any(is_work_after_validation) {
+            &[]
+        } else {
+            events
+        };
+    };
+    let tail = &events[last_val_idx + 1..];
+    if tail.iter().any(is_work_after_validation) {
+        &[]
+    } else {
+        tail
+    }
 }
 
 fn unexecuted_pty_assertions<'a>(
@@ -9933,20 +9974,45 @@ pub(crate) fn canonical_root(root: PathBuf) -> PathBuf {
 
 /// Write `.kranz/.gitignore` (module docs: keep engine churn out of the §4.4
 /// dirty-tree discipline; plan.json stays committable). Never overwrites a
-/// user-edited file.
+/// user-edited file and never follows a dangling symlink at `.kranz/.gitignore`.
 fn write_kranz_gitignore(paths: &MissionPaths) -> Result<()> {
-    let dir = paths.kranz_dir();
-    std::fs::create_dir_all(&dir)?;
-    let file = dir.join(".gitignore");
-    if !file.exists() {
-        let mut text = "# kranz engine bookkeeping — never part of mission commits\n".to_string();
-        for rule in crate::paths::KRANZ_GITIGNORE_RULES {
-            text.push_str(rule);
-            text.push('\n');
+    use cap_fs_ext::OpenOptionsFollowExt as _;
+    use cap_primitives::fs::FollowSymlinks;
+    use std::io::Write as _;
+    let repo_root = if paths.repo_root.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        paths.repo_root.as_path()
+    };
+    let repo_dir = cap_std::fs::Dir::open_ambient_dir(repo_root, cap_std::ambient_authority())?;
+    let kranz_dir = crate::paths::open_real_subdir(&repo_dir, ".kranz", &paths.kranz_dir(), true)?;
+    let mut opts = cap_std::fs::OpenOptions::new();
+    opts.write(true).create_new(true).follow(FollowSymlinks::No);
+    match kranz_dir.open_with(".gitignore", &opts) {
+        Ok(mut file) => {
+            let mut text =
+                "# kranz engine bookkeeping — never part of mission commits\n".to_string();
+            for rule in crate::paths::KRANZ_GITIGNORE_RULES {
+                text.push_str(rule);
+                text.push('\n');
+            }
+            file.write_all(text.as_bytes())?;
+            Ok(())
         }
-        std::fs::write(&file, text)?;
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            if kranz_dir
+                .symlink_metadata(".gitignore")
+                .is_ok_and(|m| m.file_type().is_symlink())
+            {
+                return Err(EngineError::InvalidState(format!(
+                    "refusing symlinked {}",
+                    paths.kranz_dir().join(".gitignore").display()
+                )));
+            }
+            Ok(())
+        }
+        Err(e) => Err(e.into()),
     }
-    Ok(())
 }
 
 /// Pre-flight a `config.changed` patch: the merged result must deserialize
@@ -10360,6 +10426,210 @@ pub(crate) mod tests {
                 .len(),
             event_count
         );
+    }
+
+    /// Planner-authored control commands run before human review, so the
+    /// approval pass must not hand them `contractEnvPassthrough` values.
+    #[test]
+    fn negative_control_approval_withholds_passthrough_credentials() {
+        let Some((_dir, root)) = lessons_test_repo() else {
+            return;
+        };
+        // Any inherited variable the cleared contract environment does not
+        // already manage stands in for an operator credential.
+        let baseline = crate::agent_env::contract_command_env_preview(
+            std::path::Path::new("/kranz-probe"),
+            None,
+            &[],
+        );
+        let Some(probe) = std::env::vars_os()
+            .filter_map(|(name, _)| name.into_string().ok())
+            .find(|name| {
+                let listed = [name.clone()];
+                !baseline.contains_key(name)
+                    && crate::agent_env::contract_command_env_preview(
+                        std::path::Path::new("/kranz-probe"),
+                        None,
+                        &listed,
+                    )
+                    .contains_key(name)
+            })
+        else {
+            return;
+        };
+        // A checker that matches the committed file, so the control cases
+        // get as far as building their environment and running.
+        let checker = "exit 0\n";
+        std::fs::write(root.join("check.sh"), checker).unwrap();
+        let backend = Arc::new(crate::backend_mock::MockBackend::new());
+        let config = MissionConfig {
+            contract_env_passthrough: vec![probe.clone()],
+            ..MissionConfig::default()
+        };
+        let mut engine = MissionEngine::create(backend, &root, "goal", config).unwrap();
+        engine
+            .repo
+            .commit_paths(&[root.join("check.sh").as_path()], "add checker")
+            .unwrap();
+        let mut plan = flight_rules_pin_plan(vec!["delivered.txt".into()]);
+        plan.validation_contract = serde_json::from_value(serde_json::json!([{
+            "id": "a-control", "statement": "reject wrong output", "check": "command",
+            "command": "sh check.sh",
+            "negativeControl": {
+                "checkerFiles": [{"path": "check.sh", "content": checker}],
+                "validFiles": [{"path": "value.txt", "content": "valid"}],
+                "defectiveFiles": [{"path": "value.txt", "content": "defect"}],
+                "expectedFailure": "wrong-value"
+            }
+        }]))
+        .unwrap();
+        engine.approve_plan(plan).unwrap();
+        let mut ran = false;
+        for entry in std::fs::read_dir(engine.paths.runs_dir()).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            if !name.starts_with("control-") || !name.ends_with(".json") {
+                continue;
+            }
+            let receipt: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            let names: Vec<&str> = receipt["environmentNames"]
+                .as_array()
+                .map(|names| names.iter().filter_map(|name| name.as_str()).collect())
+                .unwrap_or_default();
+            ran |= !names.is_empty();
+            assert!(
+                !names.contains(&probe.as_str()),
+                "pre-review control saw passthrough variable {probe}"
+            );
+        }
+        if !ran {
+            // No containment here (for example a nested sandbox): the control
+            // never built an environment, so there is nothing to observe.
+            eprintln!("SKIP-UNDER-WRAP: pre-review control did not run");
+        }
+    }
+
+    /// A `pty-script` assertion has no `command`; its terminal command and
+    /// every scripted step must still appear in what the operator reviews.
+    #[test]
+    fn pty_script_command_and_steps_appear_in_plan_and_review_packet() {
+        let Some((_dir, root)) = lessons_test_repo() else {
+            return;
+        };
+        let backend = Arc::new(crate::backend_mock::MockBackend::new());
+        let mut engine =
+            MissionEngine::create(backend, &root, "goal", MissionConfig::default()).unwrap();
+        let mut plan = flight_rules_pin_plan(vec!["delivered.txt".into()]);
+        plan.validation_contract = serde_json::from_value(serde_json::json!([{
+            "id": "a-pty", "statement": "the prompt answers", "check": "pty-script",
+            "ptyScript": {
+                "command": "./repl --fixture",
+                "steps": [
+                    {"op": "send", "text": "status\n"},
+                    {"op": "expect", "pattern": "ready"}
+                ]
+            }
+        }]))
+        .unwrap();
+        engine.approve_plan(plan).unwrap();
+
+        let plan_md = std::fs::read_to_string(engine.paths.plan_md_file()).unwrap();
+        for shown in [
+            "./repl --fixture",
+            "send `\"status\\n\"`",
+            "expect `\"ready\"`",
+        ] {
+            assert!(plan_md.contains(shown), "plan.md lacks {shown}: {plan_md}");
+        }
+
+        let events = EventLog::read_events(&engine.paths.events_file()).unwrap();
+        let packet = crate::review_packet::project(
+            &engine.paths.mission_dir(),
+            &engine.state,
+            &events,
+            Some(&engine.repo),
+            crate::timestamp::Timestamp::now(),
+        )
+        .unwrap();
+        let markdown = crate::review_packet::render_markdown(&packet);
+        assert!(!markdown.contains("(judgment)"), "{markdown}");
+        for shown in ["repl", "pty send:", "status", "pty expect:", "ready"] {
+            assert!(markdown.contains(shown), "packet lacks {shown}: {markdown}");
+        }
+    }
+
+    /// The engine runs outside the worker sandbox. A link planted at a
+    /// mission record must be replaced, never written through, and a linked
+    /// mission directory must be refused.
+    #[cfg(unix)]
+    #[test]
+    fn mission_record_writes_never_follow_planted_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("checkout");
+        let mission = root.join(".kranz/missions/m-1");
+        std::fs::create_dir_all(&mission).unwrap();
+        let outside = dir.path().join("outside.txt");
+        std::fs::write(&outside, "operator file").unwrap();
+
+        for record in [
+            mission.join("report.md"),
+            root.join(".kranz/missions/index.md"),
+        ] {
+            std::os::unix::fs::symlink(&outside, &record).unwrap();
+            assert!(crate::paths::read_mission_record(&record).is_err());
+            crate::paths::write_mission_record(&record, "report").unwrap();
+            assert_eq!(std::fs::read_to_string(&outside).unwrap(), "operator file");
+            assert!(std::fs::symlink_metadata(&record).unwrap().is_file());
+            assert_eq!(
+                crate::paths::read_mission_record(&record)
+                    .unwrap()
+                    .as_deref(),
+                Some("report")
+            );
+        }
+
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        let linked = root.join(".kranz/missions/m-2");
+        std::os::unix::fs::symlink(&elsewhere, &linked).unwrap();
+        assert!(crate::paths::write_mission_record(linked.join("plan.json"), "{}").is_err());
+        assert!(crate::paths::read_mission_record(linked.join("plan.json")).is_err());
+        assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
+        assert_eq!(
+            crate::paths::read_mission_record(mission.join("absent.md")).unwrap(),
+            None
+        );
+        assert!(crate::paths::write_mission_record(root.join("stray.md"), "x").is_err());
+    }
+
+    /// End to end: a worker links `report.md` in its worktree to a host file
+    /// before completion. The report lands in the worktree, not the target.
+    #[cfg(unix)]
+    #[test]
+    fn mission_report_replaces_a_linked_report_without_touching_its_target() {
+        let Some((dir, root)) = lessons_test_repo() else {
+            return;
+        };
+        let backend = Arc::new(crate::backend_mock::MockBackend::new());
+        let mut engine =
+            MissionEngine::create(backend, &root, "goal", MissionConfig::default()).unwrap();
+        engine
+            .approve_plan(flight_rules_pin_plan(vec!["delivered.txt".into()]))
+            .unwrap();
+        engine.primary_branch_at_start = Some("main".into());
+        engine.active_tree = Some(engine.setup_mission_worktree().unwrap());
+        let outside = dir.path().join("operator-file");
+        std::fs::write(&outside, "operator file").unwrap();
+        let report = engine.active_paths().mission_dir().join("report.md");
+        let _ = std::fs::remove_file(&report);
+        std::os::unix::fs::symlink(&outside, &report).unwrap();
+        let written = engine.try_write_mission_report(None);
+        let replaced = std::fs::symlink_metadata(&report).map(|m| m.is_file());
+        engine.teardown_mission_worktree();
+        written.unwrap();
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "operator file");
+        assert!(replaced.unwrap());
     }
 
     #[tokio::test]
@@ -14099,13 +14369,20 @@ pub(crate) mod tests {
         cfg.worker.max_turns = None;
         cfg.worker.max_budget_usd = None;
         cfg.worker.backend = Some("local".to_string());
-        cfg.worker.base_url = Some("http://localhost:8080".to_string());
-        cfg.worker.context_budget = Some(8192);
+        let (base_url, _, received) = crate::backend_local::tests::spawn_stub(
+            "HTTP/1.1 200 OK",
+            local_stub_body(serde_json::json!({"summary": "done"})),
+        )
+        .await;
+        cfg.worker.base_url = Some(base_url);
+        cfg.worker.context_budget = Some(100_000);
         cfg.worker.local_model = Some("my-local-model".to_string());
         cfg.allow_below_default_worker_model = true;
 
-        let backend: Arc<dyn AgentBackend> =
-            Arc::new(crate::backend_mock::MockBackend::with_scripts(vec![]));
+        let mock = Arc::new(crate::backend_mock::MockBackend::with_scripts(vec![
+            clean_validator_script(),
+        ]));
+        let backend: Arc<dyn AgentBackend> = mock.clone();
         let mut engine = MissionEngine::create(backend, &root, "goal", cfg).expect("create engine");
         engine.state.mission.milestones.push(Milestone {
             id: "ms-1".to_string(),
@@ -14117,9 +14394,58 @@ pub(crate) mod tests {
             validator_guidance: None,
         });
 
+        let feature = Feature {
+            id: "f-1".into(),
+            title: "task".into(),
+            spec: "fixture".into(),
+            validation_criteria: vec![],
+            origin: FeatureOrigin::Plan,
+            status: FeatureStatus::Pending,
+            worker_runs: vec![],
+            commits: vec![],
+            respawns: 0,
+        };
+        let run = async |selection: &SelectedBackend, paths: &MissionPaths| {
+            let (events, _) = crate::runner::run_worker_in_buffered(
+                selection.backend.as_ref(),
+                paths,
+                &selection.cfg,
+                &feature,
+                "goal",
+                "m",
+                None,
+                &root,
+                None,
+                &[],
+                &[],
+                &[],
+                crate::auth_verify::AuthVerdict::Inconclusive,
+                &[],
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            events
+                .into_iter()
+                .find_map(|event| match event {
+                    EventKind::WorkerSpawned { model, .. } => Some(model),
+                    _ => None,
+                })
+                .expect("spawn attribution")
+        };
         let local = engine.select_backend(Role::Worker);
         assert_eq!(local.kind, BackendKind::Local);
         assert_eq!(local.cfg.worker.model, "my-local-model");
+        assert_eq!(run(&local, engine.paths()).await, "my-local-model");
+        let raw = received.lock().unwrap().clone();
+        let body = raw
+            .windows(4)
+            .position(|bytes| bytes == b"\r\n\r\n")
+            .unwrap()
+            + 4;
+        let request: serde_json::Value = serde_json::from_slice(&raw[body..]).unwrap();
+        assert_eq!(request["model"], "my-local-model");
         // Selection normalizes a clone; the mission config keeps both ids.
         assert_eq!(engine.state.config.worker.model, "sonnet");
 
@@ -14135,6 +14461,8 @@ pub(crate) mod tests {
         let frontier = engine.select_backend(Role::Worker);
         assert_eq!(frontier.kind, BackendKind::Claude);
         assert_eq!(frontier.cfg.worker.model, "sonnet");
+        assert_eq!(run(&frontier, engine.paths()).await, "sonnet");
+        assert_eq!(mock.started_specs()[0].model, "sonnet");
     }
 
     /// A cap-exhausted milestone whose executor is on the local tier

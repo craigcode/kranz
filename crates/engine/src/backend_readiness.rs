@@ -9,7 +9,7 @@ use crate::error::Result;
 use crate::paths::MissionPaths;
 use crate::types::{BackendKind, MissionConfig, Role, SandboxEnforce};
 use serde::{Deserialize, Serialize};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::TcpStream;
 use std::path::Path;
 use std::time::Duration;
 
@@ -122,9 +122,14 @@ pub fn probe_mission(repo_root: &Path, mission_id: &str) -> Result<ReadinessRepo
 }
 
 fn load_mission_config(repo_root: &Path, mission_id: &str) -> Result<MissionConfig> {
+    if !MissionPaths::is_safe_id(mission_id) {
+        return Err(crate::error::EngineError::InvalidState(format!(
+            "unsafe mission id `{mission_id}`"
+        )));
+    }
     let paths = MissionPaths::new(repo_root, mission_id);
-    // A snapshot is a disposable projection. It must never select a host
-    // executable, even on a read-only status request.
+    // A snapshot or unsealed mission log must never select a host executable
+    // or widen local-backend probe targets on a read-only readiness check.
     let trusted = config::load(repo_root)?;
     if !paths.events_file().try_exists()? && !paths.state_file().try_exists()? {
         return Ok(trusted);
@@ -132,6 +137,7 @@ fn load_mission_config(repo_root: &Path, mission_id: &str) -> Result<MissionConf
     let events = crate::event_log::read_events_checked(&paths)?;
     let mut cfg = crate::reducer::fold(&events)?.config;
     cfg.claude_binary = trusted.claude_binary;
+    cfg.local_backend_allowed_hosts = trusted.local_backend_allowed_hosts;
     Ok(cfg)
 }
 
@@ -365,16 +371,25 @@ fn probe_local_reachability(base_url: Option<&str>) -> (ReadinessStatus, String,
         }
     };
 
-    let (Some(host), Some(port)) = (url.host_str(), url.port_or_known_default()) else {
+    let Some(host) = url.host_str() else {
         return (
             ReadinessStatus::Unknown,
             format!("baseUrl {base_url:?} has no resolvable host/port"),
             "fix the role's baseUrl and re-queue".into(),
         );
     };
+    if url.port_or_known_default().is_none() {
+        return (
+            ReadinessStatus::Unknown,
+            format!("baseUrl {base_url:?} has no resolvable host/port"),
+            "fix the role's baseUrl and re-queue".into(),
+        );
+    }
 
-    let addr = match (host, port).to_socket_addrs() {
-        Ok(mut addrs) => addrs.next(),
+    // Use `Url::socket_addrs` rather than `(host_str, port).to_socket_addrs()`
+    // so IPv6 bracketed literals like `http://[::1]:11434` resolve properly.
+    let addr = match url.socket_addrs(|| None) {
+        Ok(addrs) => addrs.into_iter().next(),
         Err(_) => None,
     };
     let Some(addr) = addr else {

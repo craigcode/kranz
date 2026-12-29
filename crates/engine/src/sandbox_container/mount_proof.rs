@@ -444,12 +444,7 @@ impl Helper {
                 "the host sentinel was not visible inside the container",
             ));
         }
-        if std::fs::read_to_string(probe.join("guest.txt"))
-            .ok()
-            .as_deref()
-            .map(str::trim)
-            != Some(guest)
-        {
+        if read_guest_sentinel(probe).as_deref().map(str::trim) != Some(guest) {
             return Err(unshared_path_reason(
                 ContainerRuntime::Docker,
                 &self.root,
@@ -562,7 +557,7 @@ impl Drop for Helper {
     }
 }
 
-fn owner_pid_is_provably_dead(owner_pid: u32, owner_identity: Option<&str>) -> bool {
+pub(crate) fn owner_pid_is_provably_dead(owner_pid: u32, owner_identity: Option<&str>) -> bool {
     let Ok(pid_i32) = i32::try_from(owner_pid) else {
         return false;
     };
@@ -581,7 +576,7 @@ fn owner_pid_is_provably_dead(owner_pid: u32, owner_identity: Option<&str>) -> b
 }
 
 /// Owned by this user and not writable by group or other.
-fn owned_private(meta: &std::fs::Metadata) -> bool {
+pub(crate) fn owned_private(meta: &std::fs::Metadata) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -595,7 +590,7 @@ fn owned_private(meta: &std::fs::Metadata) -> bool {
 }
 
 /// A `unix://` endpoint whose socket exists and belongs to this user.
-fn owned_local_socket(endpoint: &str) -> bool {
+pub(crate) fn owned_local_socket(endpoint: &str) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::{FileTypeExt, MetadataExt};
@@ -768,6 +763,21 @@ pub(super) async fn reap_dead_owner_ledgers(
     reaped
 }
 
+/// Largest guest sentinel read back from a probe directory.
+const GUEST_SENTINEL_MAX: u64 = 4096;
+
+/// Read the sentinel the helper wrote into the mounted probe directory.
+/// Whatever runs in the container can put anything at that name, so the
+/// open follows no link, never waits on a FIFO, and the read is bounded.
+fn read_guest_sentinel(probe: &Path) -> Option<String> {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(probe.join("guest.txt"))
+        .ok()?;
+    crate::paths::read_regular_file_bounded(file, GUEST_SENTINEL_MAX).ok()
+}
+
 fn full_id(id: &str) -> bool {
     id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit())
 }
@@ -843,6 +853,44 @@ mod containment_remediation_tests {
                 .mode()
                 & 0o777,
             0o700
+        );
+    }
+
+    /// The guest sentinel sits in a directory the container writes. A
+    /// link, a FIFO or an oversized file there reads as absent.
+    #[test]
+    fn mount_proof_guest_sentinel_read_refuses_links_fifos_and_large_files() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let probe = tempfile::tempdir().unwrap();
+        let path = probe.path().join("guest.txt");
+        std::fs::write(&path, "guest-1\n").unwrap();
+        assert_eq!(
+            read_guest_sentinel(probe.path()).as_deref(),
+            Some("guest-1\n")
+        );
+
+        std::fs::write(&path, vec![b'g'; GUEST_SENTINEL_MAX as usize + 1]).unwrap();
+        assert_eq!(read_guest_sentinel(probe.path()), None);
+
+        std::fs::remove_file(&path).unwrap();
+        let outside = probe.path().join("outside.txt");
+        std::fs::write(&outside, "guest-1\n").unwrap();
+        std::os::unix::fs::symlink(&outside, &path).unwrap();
+        assert_eq!(read_guest_sentinel(probe.path()), None);
+
+        std::fs::remove_file(&path).unwrap();
+        let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: the NUL-terminated path outlives the call.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let probe_dir = probe.path().to_path_buf();
+        let (done, read) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done.send(read_guest_sentinel(&probe_dir));
+        });
+        assert_eq!(
+            read.recv_timeout(Duration::from_secs(10))
+                .expect("reading a FIFO sentinel must not wait for a writer"),
+            None
         );
     }
 

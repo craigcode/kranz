@@ -2,7 +2,7 @@
 title: Mission gates and deterministic safety nets
 owner: agent
 freshness: check-on-touch
-last_verified: 2026-12-25
+last_verified: 2026-12-29
 verified_against:
   - crates/engine/src/build_output.rs
   - crates/engine/src/config.rs
@@ -85,11 +85,25 @@ verified_against:
   - docs/pack-contract.md
 ---
 
-Rechecked 2026-12-25 (UTC) against `crates/engine/src/config.rs` and
+Rechecked 2026-12-29 (UTC) against `crates/engine/src/config.rs` and
 `crates/engine/src/orchestrator.rs`. A role on the local backend can send an
 optional `localModel` in place of `model`. Validator routing, the
 fix-cycle cap and tier escalation are unchanged. The gates described here
 are unchanged.
+
+Rechecked 2026-12-28 (UTC) for 0.7.1. Git handoff checks the exact destination and rejects remote aliases. The launcher closes the Windows plan reader before cleanup. The validation gates and their authority are unchanged.
+
+Rechecked 2026-12-27 (UTC) against the Beta 7 security audit remediation across `git_ops.rs`, `config.rs`, `validator_snapshot.rs`, `container_egress.rs`, `acp_container.rs`, `command_exec.rs`, `contract_controls/readback.rs`, `scrub.rs`, `event_log.rs`, `orchestrator.rs`, `orchestrator/finalization.rs`, `orchestrator/external_gates.rs`, `orchestrator/live_permissions.rs`, `pack.rs`, and `cli/src/commands.rs`. The gate architecture and contracts in this note still hold.
+
+Rechecked 2026-12-27 (UTC) against `scripts/check-rust-notices.sh`: the notices check now retries a failed upstream license fetch up to four times and fails if every attempt fails. What it checks and rejects is unchanged, and the statements in this note still hold.
+
+Rechecked 2026-12-26 (UTC) against the security audit fixes in this release: macOS gates lose Keychain, Mach registration, IOKit and default pseudo-terminal access (`gatePty` or a `pty-script` contract grants it), every profile denies the clipboard, `runs/pty-transcripts` is session-denied, planning prompts fence repository knowledge and lessons, `workspace.provider` is operator-only, the Slack bridge no longer falls back to a sole healthy repository, and event log appends check the lock holder's token. The statements in this note still hold.
+
+Rechecked 2026-12-26 (UTC) against `crates/engine/src/orchestrator.rs`,
+`report_render.rs` and `review_packet.rs`. Approval-time negative
+controls run without `contractEnvPassthrough` values, like the contract
+lint. `plan.md` and the review packet show a pty-script assertion's
+command and steps. The gates described here are unchanged.
 
 Rechecked 2026-12-24 (UTC) against
 `crates/engine/src/validator_snapshot.rs`. The non-Unix snapshot walk now

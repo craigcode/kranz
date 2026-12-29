@@ -73,30 +73,36 @@ pub fn gate_draft_command(
 /// posting the orchestrator's clarifying questions back to the invoker on
 /// `NeedsContext` and the escalation reason on `WrongPlan`.
 pub async fn run_draft(host: &SharedHost, slug: &str) -> Vec<Value> {
+    let safe_slug = escape_mrkdwn(slug);
     match host.draft(slug).await {
         Ok(DraftOutcome::ParkedForReview {
             mission_id,
             mission_branch,
         }) => error_blocks(&format!(
-            ":white_check_mark: Draft ready for review — mission `{mission_id}`, \
-             branch `{mission_branch}`. Ticket `{slug}` is now in review."
+            ":white_check_mark: Draft ready for review — mission `{}`, \
+             branch `{}`. Ticket `{safe_slug}` is now in review.",
+            escape_mrkdwn(&mission_id),
+            escape_mrkdwn(&mission_branch),
         )),
         Ok(DraftOutcome::PlanAsProse { mission_id }) => error_blocks(&format!(
-            ":warning: Draft for `{slug}` NOT queued — mission `{mission_id}`'s orchestrator \
+            ":warning: Draft for `{safe_slug}` NOT queued — mission `{}`'s orchestrator \
              produced a plan but emitted it as prose instead of through the plan channel, so \
-             nothing was queued. Run `/kranz draft {slug}` again."
+             nothing was queued. Run `/kranz draft {safe_slug}` again.",
+            escape_mrkdwn(&mission_id),
         )),
         Ok(DraftOutcome::Enqueued { mission_id }) => error_blocks(&format!(
-            ":white_check_mark: Draft approved and queued — mission `{mission_id}`. \
-             Ticket `{slug}` is now queued."
+            ":white_check_mark: Draft approved and queued — mission `{}`. \
+             Ticket `{safe_slug}` is now queued.",
+            escape_mrkdwn(&mission_id),
         )),
         Ok(DraftOutcome::NeedsContext {
             mission_id,
             questions,
         }) => {
             let mut text = format!(
-                ":question: Mission `{mission_id}` needs more context before drafting \
-                 `{slug}` can continue:\n"
+                ":question: Mission `{}` needs more context before drafting \
+                 `{safe_slug}` can continue:\n",
+                escape_mrkdwn(&mission_id),
             );
             for q in &questions {
                 // Orchestrator-authored: escape so `<!channel>` and
@@ -106,13 +112,14 @@ pub async fn run_draft(host: &SharedHost, slug: &str) -> Vec<Value> {
             error_blocks(text.trim_end())
         }
         Ok(DraftOutcome::WrongPlan { mission_id, reason }) => error_blocks(&format!(
-            ":warning: Mission `{mission_id}` escalated while drafting `{slug}` — the planner \
+            ":warning: Mission `{}` escalated while drafting `{safe_slug}` — the planner \
              can produce a plan but believes it is likely WRONG:\n{}\nEdit or re-scope \
-             the ticket, then run `/kranz draft {slug}` again.",
+             the ticket, then run `/kranz draft {safe_slug}` again.",
+            escape_mrkdwn(&mission_id),
             escape_mrkdwn(&reason)
         )),
         Err(e) => error_blocks(&format!(
-            "Couldn't draft `{slug}`: {}",
+            "Couldn't draft `{safe_slug}`: {}",
             escape_mrkdwn(&e.to_string())
         )),
     }
@@ -208,11 +215,12 @@ pub fn gate_merge_command(
 /// commit, or the refusal (dirty tree / failing gate / conflict). Long gate
 /// failures preserve their useful tail within Slack's Block Kit limit.
 pub async fn run_merge(host: &SharedHost, mission_id: &str) -> Vec<Value> {
+    let safe_mission = escape_mrkdwn(mission_id);
     match host.merge(mission_id).await {
         Ok(value) => {
-            let commit = value.get("commit").and_then(Value::as_str).unwrap_or("?");
+            let commit = escape_mrkdwn(value.get("commit").and_then(Value::as_str).unwrap_or("?"));
             let mut message =
-                format!(":white_check_mark: Merged `{mission_id}` — commit `{commit}`.");
+                format!(":white_check_mark: Merged `{safe_mission}` — commit `{commit}`.");
             if let Some(warning) = value
                 .get("staleBase")
                 .and_then(|v| v.get("message"))
@@ -254,20 +262,22 @@ pub async fn run_approve_ticket_command(
             result: None,
         };
     }
+    let safe_slug = escape_mrkdwn(slug);
     let Some(host) = host else {
         return ApproveTicketInvocation {
             authorized: true,
             result: Some(error_blocks(&format!(
                 "This bridge has no hosted planning engine (it was started without \
-                 `kranz serve`). Use `kranz ticket approve {slug}` in a terminal, or the \
+                 `kranz serve`). Use `kranz ticket approve {safe_slug}` in a terminal, or the \
                  web UI via `kranz serve --open`."
             ))),
         };
     };
     let result = match host.approve_ticket(slug, reviewed_mission).await {
         Ok(mission_id) => error_blocks(&format!(
-            ":white_check_mark: Approved and queued — ticket `{slug}` \u{2192} mission \
-             `{mission_id}`. The `kranz work` dispatcher runs it next."
+            ":white_check_mark: Approved and queued — ticket `{safe_slug}` \u{2192} mission \
+             `{}`. The `kranz work` dispatcher runs it next.",
+            escape_mrkdwn(&mission_id),
         )),
         // VERBATIM: `e` is the engine's own refusal message (blocked-by,
         // not-REVIEW, or a blocked-by cycle) — forwarded unchanged, never
@@ -298,5 +308,8 @@ fn merge_error_blocks(mission_id: &str, detail: &str) -> Vec<Value> {
     } else {
         detail.to_string()
     };
-    error_blocks(&format!("Couldn't merge `{mission_id}`:\n{clipped}"))
+    error_blocks(&format!(
+        "Couldn't merge `{}`:\n{clipped}",
+        escape_mrkdwn(mission_id)
+    ))
 }

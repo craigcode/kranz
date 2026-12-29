@@ -9,8 +9,13 @@ by the standalone desktop workspace, never by the published Kranz CLI crates.
   `05dff0ee696f9bcd8617cd48c4b812d046d440cb`. The C out-argument points to a
   mutable local through `&mut p`, addressing RUSTSEC-2024-0429.
   A separate local change uses `PtrSlice::pop` in `truncate` so the slice is
-  null-terminated before each removed element's destructor runs. The optimized
-  desktop tests check prefix retention, object lifetimes and reuse.
+  null-terminated before each removed element's destructor runs, hardens
+  `PtrSlice::as_mut_ptr` and `reserve` (avoiding casting immutable static data
+  to `*mut`, keeping allocations null-terminated, and enforcing `isize::MAX`
+  allocation bounds), and mirrors the drop-panic-safe `clear` (delegating to
+  `truncate(0)`) and checked capacity arithmetic in `Slice`. The optimized
+  desktop tests check prefix retention, object lifetimes, writable pointers,
+  drop-panic safety, and reuse.
 - `glib-macros` 0.18.5 and `gtk3-macros` 0.18.2: replace `proc-macro-error`
   with a small Kranz-maintained diagnostic adapter using existing `syn` and
   standard-library facilities. It retains diagnostic spans, converts only its

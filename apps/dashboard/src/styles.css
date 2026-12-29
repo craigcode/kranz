@@ -1116,6 +1116,10 @@ button {
   margin: 0;
 }
 
+.standards-waiver-form .standards-evidence {
+  color: var(--text);
+}
+
 .standards-waiver-form label {
   display: grid;
   gap: 2px;
@@ -1252,6 +1256,14 @@ button {
 
 /* model panel */
 
+.model-panel {
+  --dim: #6c675f;
+  --accent: #b24d2e;
+  max-height: 100%;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+}
+
 .model-list {
   list-style: none;
   margin: 0;
@@ -1287,7 +1299,7 @@ button {
   flex: none;
   overflow: hidden;
   color: var(--dim);
-  font-size: 10px;
+  font-size: 11px;
   text-overflow: ellipsis;
   text-transform: uppercase;
   white-space: nowrap;
@@ -1300,6 +1312,24 @@ button {
   text-overflow: ellipsis;
   white-space: nowrap;
   color: var(--text);
+}
+
+/* Local endpoint IDs often include a namespace and quantization suffix. */
+.model-row-local {
+  flex-wrap: wrap;
+  height: auto;
+  padding-block: 4px;
+  row-gap: 0;
+}
+
+.model-row-local .model-name {
+  order: 1;
+  flex-basis: 100%;
+  white-space: normal;
+}
+
+.model-row-local .pips {
+  margin-left: auto;
 }
 
 .pips {
@@ -1393,6 +1423,17 @@ button {
 
 .btn-primary:disabled {
   opacity: 0.4;
+}
+
+.model-panel .role-editor-note,
+.model-panel .panel-notice {
+  font-size: 13px;
+}
+
+@media (pointer: coarse) {
+  .model-panel :is(button, input, select) {
+    min-height: 44px;
+  }
 }
 
 .panel-notice {
@@ -1773,6 +1814,7 @@ button {
 
 .picker-title {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 4px;
   padding: 8px 10px 0;
@@ -1847,6 +1889,7 @@ button {
 
 .lens-bar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
   padding: 8px 10px 0;
@@ -2446,6 +2489,34 @@ button {
 .token-prompt-input:focus {
   outline: none;
   border-color: var(--accent);
+}
+
+.token-prompt-input::placeholder {
+  color: var(--text);
+  opacity: 0.7;
+}
+
+@media (max-width: 640px) {
+  .token-prompt {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    width: 94vw;
+  }
+
+  .token-prompt-text,
+  .token-prompt-input {
+    grid-column: 1 / -1;
+  }
+
+  .token-prompt-input {
+    width: 100%;
+    font-size: 16px;
+  }
+
+  .token-prompt-input,
+  .token-prompt .btn-small {
+    height: 44px;
+  }
 }
 
 /* -------------------------------------------------------- flight surgeon */

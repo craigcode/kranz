@@ -2,7 +2,7 @@
 title: Slack /kranz command surface
 owner: agent
 freshness: check-on-touch
-last_verified: 2026-12-24
+last_verified: 2026-12-28
 verified_against:
   - crates/slack/src/catalog.rs
   - crates/slack/src/inbound.rs
@@ -20,6 +20,12 @@ verified_against:
   - crates/engine/src/event_log.rs
   - 'command: cargo test -p kranz-slack'
 ---
+
+Rechecked 2026-12-28 (UTC) for 0.7.1. The Slack bridge checks workspace identity before consent and the event log still checks the writer identity. The command vocabulary is unchanged.
+
+Rechecked 2026-12-27 (UTC) against the Beta 7 security audit remediation in `crates/slack` (`catalog.rs` fails closed when authenticated `team_id` is absent or external on Slack Connect and supports Enterprise Grid `user.team_id`/`authorizations`; `dispatch.rs` gates signal consent on named `permission_actor` and offloads sync folds via `spawn_blocking`; `bridge.rs` bounds concurrent slow tasks and fixes multi-repo backlog links; `outbound_engine.rs` preserves cursors on load errors; `format.rs`/`commands.rs`/`threads.rs` harden escaping, clipping, and atomic writes). The statements in this note still hold.
+
+Rechecked 2026-12-26 (UTC) against the security audit fixes in this release: macOS gates lose Keychain, Mach registration, IOKit and default pseudo-terminal access (`gatePty` or a `pty-script` contract grants it), every profile denies the clipboard, `runs/pty-transcripts` is session-denied, planning prompts fence repository knowledge and lessons, `workspace.provider` is operator-only, the Slack bridge no longer falls back to a sole healthy repository, and event log appends check the lock holder's token. The statements in this note still hold.
 
 Rechecked 2026-12-24 (UTC) against `format.rs`, `bridge.rs`, `dispatch.rs`,
 `commands.rs` and `crates/engine/src/ticket.rs`. Ticket titles on the Home

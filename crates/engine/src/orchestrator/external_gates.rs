@@ -13,7 +13,7 @@ impl MissionEngine {
         &mut self,
     ) -> Result<(authority::Authority, Vec<crate::events::Event>)> {
         self.log.flush()?;
-        let events = crate::event_log::EventLog::read_events(self.log.events_path())?;
+        let events = crate::event_log::read_events_checked(&self.paths)?;
         let authority = authority::Authority::from_events(&self.repo, &self.state, &events)?;
         Ok((authority, events))
     }

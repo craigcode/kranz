@@ -458,14 +458,16 @@ export interface SandboxConfig {
   enforce: SandboxEnforce;
   extraWrite: string[];
   egress: string[];
+  gatePty?: boolean;
 }
 
 export interface RoleConfig {
   model: string;
+  readonly localModel?: string;
   reasoningEffort: string;
   maxTurns?: number;
   maxBudgetUsd?: number;
-  backend?: AgentBackend;
+  backend?: AgentBackend | 'local';
   sandbox?: SandboxConfig;
 }
 

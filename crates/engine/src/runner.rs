@@ -1606,6 +1606,7 @@ async fn build_worker_spec(
 )> {
     let role = Role::Worker;
     let role_cfg = cfg.role(role);
+    let model = crate::config::role_effective_model(role, cfg.backend_kind(role), role_cfg);
 
     let criteria = bullet_list(&feature.validation_criteria);
     let turn_budget = role_cfg
@@ -1691,7 +1692,7 @@ async fn build_worker_spec(
         cwd: session_cwd.to_path_buf(),
         prompt: PromptMode::SingleShot(task),
         append_system_prompt: Some(role_prompt),
-        model: role_cfg.model.clone(),
+        model: model.clone(),
         effort: role_cfg.reasoning_effort.clone(),
         session_id: uuid::Uuid::new_v4().to_string(),
         resume: None,
@@ -1819,7 +1820,7 @@ async fn build_worker_spec(
         role,
         feature_id: Some(feature.id.clone()),
         milestone_id: None,
-        model: role_cfg.model.clone(),
+        model,
         prompt_hash: extended_prompt_hash.unwrap_or_else(|| prompts::hash(role)),
         executor_route,
     };
@@ -1932,6 +1933,7 @@ pub async fn run_validator_in(
         )));
     }
     let role_cfg = cfg.role(kind);
+    let model = crate::config::role_effective_model(kind, cfg.backend_kind(kind), role_cfg);
 
     let contract_rendered = if contract.is_empty() {
         "- (none)".to_string()
@@ -2123,7 +2125,7 @@ pub async fn run_validator_in(
         cwd: session_cwd.to_path_buf(),
         prompt: PromptMode::SingleShot(task),
         append_system_prompt: Some(role_prompt),
-        model: role_cfg.model.clone(),
+        model: model.clone(),
         effort: role_cfg.reasoning_effort.clone(),
         session_id: uuid::Uuid::new_v4().to_string(),
         resume: None,
@@ -2174,7 +2176,7 @@ pub async fn run_validator_in(
         role: kind,
         feature_id: None,
         milestone_id: Some(milestone.id.clone()),
-        model: role_cfg.model.clone(),
+        model,
         prompt_hash: extended_prompt_hash.unwrap_or_else(|| prompts::hash(kind)),
         // Task-class routing decides the WORKER executor tier only; validator
         // sessions are never routed, so there is no route to record.

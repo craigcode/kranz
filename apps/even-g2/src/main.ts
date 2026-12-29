@@ -63,7 +63,7 @@ tokenForm.addEventListener('submit', (event) => {
   if (tokenInput.disabled || !tokenInput.value.trim()) return
   setMutationToken(tokenInput.value)
   tokenInput.value = ''
-  void loadMissions()
+  void loadMissions(true).catch(handleLoadError)
 })
 
 const bridge = await waitForEvenAppBridge().catch((error: unknown) => {
@@ -139,7 +139,16 @@ const controller = new KranzGlassesController(
   renderGlasses,
 )
 
-async function loadMissions(): Promise<void> {
+let activeInput: Promise<unknown> = Promise.resolve()
+let refreshInFlight: Promise<void> | null = null
+let retryAfterInFlight = false
+
+function handleLoadError(error: unknown): void {
+  console.error(error)
+  mirrorElement.textContent = error instanceof Error ? error.message : String(error)
+}
+
+async function runLoadMissions(): Promise<void> {
   if (!demo && mutationToken() === null) {
     await renderGlasses({
       title: 'KRANZ · AUTH',
@@ -150,7 +159,35 @@ async function loadMissions(): Promise<void> {
     tokenInput.focus()
     return
   }
+  await activeInput
   await controller.refresh()
+}
+
+async function loadMissions(retryIfBusy = false): Promise<void> {
+  if (refreshInFlight !== null) {
+    if (retryIfBusy) retryAfterInFlight = true
+    await refreshInFlight
+    return
+  }
+  const run = (async () => {
+    try {
+      for (;;) {
+        retryAfterInFlight = false
+        try {
+          await runLoadMissions()
+        } catch (error) {
+          if (!retryAfterInFlight) throw error
+          console.error(error)
+        }
+        if (!retryAfterInFlight) break
+      }
+    } finally {
+      refreshInFlight = null
+      retryAfterInFlight = false
+    }
+  })()
+  refreshInFlight = run
+  await run
 }
 
 function eventType(envelope?: { eventType?: OsEventTypeList }): OsEventTypeList | null {
@@ -159,7 +196,9 @@ function eventType(envelope?: { eventType?: OsEventTypeList }): OsEventTypeList 
 }
 
 function dispatch(input: Input): void {
-  void controller.input(input).catch((error: unknown) => console.error(error))
+  const pending = controller.input(input)
+  activeInput = pending.catch(() => undefined)
+  void pending.catch((error: unknown) => console.error(error))
 }
 
 const unsubscribe = bridge.onEvenHubEvent((event) => {
@@ -189,7 +228,9 @@ const unsubscribe = bridge.onEvenHubEvent((event) => {
 for (const button of document.querySelectorAll<HTMLButtonElement>('[data-input]')) {
   button.addEventListener('click', () => dispatch(button.dataset.input as Input))
 }
-document.querySelector('#refresh')?.addEventListener('click', () => void loadMissions())
+document.querySelector('#refresh')?.addEventListener('click', () => {
+  void loadMissions().catch(handleLoadError)
+})
 tokenInput.disabled = demo
 tokenSubmit.disabled = demo
 

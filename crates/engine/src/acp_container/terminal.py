@@ -27,6 +27,14 @@ def send(value):
         data = data[written:]
 
 
+def signal_name(number):
+    # Most Linux real-time signals (35-63) have no signal.Signals member.
+    try:
+        return signal.Signals(number).name
+    except ValueError:
+        return "SIG" + str(number)
+
+
 def children():
     # Linux supplies the kernel's direct-child list for this single-threaded
     # subreaper. Reparented descendants appear here even after setsid/double-fork.
@@ -51,13 +59,16 @@ def stop_children(peer):
     deadline = time.monotonic() + CLEANUP_SECONDS
     while time.monotonic() < deadline:
         peer_was_reaped = peer.returncode is not None
+        # Only signal peer's process group while peer itself is unreaped so its
+        # PID/pgid cannot have been recycled by a sibling concurrent terminal.
+        if not peer_was_reaped:
+            try:
+                os.killpg(peer.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
         if reap(peer):
             return
         before = set(children())
-        try:
-            os.killpg(peer.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            pass
         for pid in before:
             try:
                 fd = os.pidfd_open(pid)
@@ -260,7 +271,7 @@ def main():
             code = peer.returncode
             send({"event": "exit", "status": {
                 "exitCode": code if code >= 0 else None,
-                "signal": signal.Signals(-code).name if code < 0 else None},
+                "signal": signal_name(-code) if code < 0 else None},
                 "descendantsReaped": True, "outputDrained": True, "budget": budget})
             exit_sent = True
             retention_deadline = min(session_deadline, time.monotonic() + retention_ms / 1000)

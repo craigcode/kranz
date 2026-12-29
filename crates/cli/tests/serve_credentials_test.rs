@@ -72,6 +72,7 @@ async fn serve_rejects_invalid_read_credentials_before_binding_or_publishing() {
             assert!(!repo.join(".kranz/serve.token").exists());
             assert!(!repo.join(".kranz/serve.read.token").exists());
             assert!(!repo.join(".kranz/serve.grant.key").exists());
+            assert!(!repo.join(".kranz/serve.addr").exists());
             assert!(!operator.join("serve").exists());
         }
     }
@@ -136,6 +137,16 @@ async fn serve_published_read_credential_matches_live_server() {
     let published = std::fs::read_to_string(repo.join(".kranz/serve.read.token")).unwrap();
     assert_eq!(published, "dummy-read");
     assert_eq!(body["token"], published);
+    // The bound address is recorded beside the repo token so `kranz release`
+    // offers that token to this listener only.
+    let recorded: std::net::SocketAddr = std::fs::read_to_string(repo.join(".kranz/serve.addr"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(
+        Some(recorded.port()),
+        reqwest::Url::parse(&url.to_string()).unwrap().port()
+    );
     let grant_key_path = repo.join(".kranz/serve.grant.key");
     let grant_key = std::fs::read_to_string(&grant_key_path).unwrap();
     assert!(grant_key.starts_with("sgk_"));

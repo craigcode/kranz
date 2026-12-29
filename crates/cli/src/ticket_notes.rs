@@ -26,6 +26,7 @@ pub fn note_author() -> String {
 /// discussion. Refuses on an unknown ticket (a typo'd slug must not orphan a
 /// notes sidecar with no ticket behind it).
 pub fn cmd_ticket_note(repo: &Path, slug: &str, text: &str) -> Result<String> {
+    Ticket::ensure_valid_slug(slug)?;
     let path = Ticket::tickets_dir(repo).join(format!("{slug}.md"));
     if !path.is_file() {
         bail!("ticket '{slug}' not found at {}", path.display());
@@ -51,8 +52,8 @@ pub fn render_ticket_notes(slug: &str, notes: &[TicketNote]) -> String {
         out.push_str(&format!(
             "{}  {}: {}\n",
             note.ts.to_rfc3339(),
-            note.author,
-            note.text
+            crate::output::sanitize_untrusted(&note.author),
+            crate::output::sanitize_untrusted(&note.text)
         ));
     }
     out

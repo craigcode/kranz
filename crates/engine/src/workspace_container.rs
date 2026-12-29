@@ -505,14 +505,22 @@ pub(crate) fn render_compose_file(
                 "workspace mounts require existing absolute directories outside metadata".into(),
             ));
         }
+        let overlaps_global = |candidate: Option<PathBuf>| -> bool {
+            candidate.is_some_and(|raw| {
+                let resolved = raw
+                    .canonicalize()
+                    .unwrap_or_else(|_| crate::sandbox::absolutize(&raw));
+                resolved.starts_with(&path) || path.starts_with(&resolved)
+            })
+        };
         if root.starts_with(&path)
             || path.starts_with(root.join(".git"))
             || path.starts_with(root.join(".kranz"))
             || path
                 .components()
                 .any(|c| c.as_os_str() == ".kranz" || c.as_os_str() == ".git")
-            || crate::paths::global_config()
-                .is_some_and(|file| crate::sandbox::absolutize(&file).starts_with(&path))
+            || overlaps_global(crate::paths::global_kranz_dir())
+            || overlaps_global(crate::paths::global_config())
         {
             return Err(EngineError::Config(
                 "workspace mount overlaps protected paths".into(),
@@ -742,10 +750,37 @@ impl WorkspaceProvider for LocalContainerProvider {
         // runtime dir (gitignored), named for the mission, never shared.
         let project = compose_project_name(&spec.mission_id);
         let workspace_dir = spec.runtime_dir.join(WORKSPACE_DIR);
-        std::fs::create_dir_all(&workspace_dir)?;
         let compose_file = workspace_dir.join(COMPOSE_FILE_NAME);
         let doc = render_compose_file(&project, contract, &spec.repo_root, &env)?;
-        std::fs::write(&compose_file, serde_json::to_vec_pretty(&doc)?)?;
+        let compose_bytes = serde_json::to_vec_pretty(&doc)?;
+        let runtime_dir_cap = if spec.runtime_dir.parent().and_then(Path::file_name)
+            == Some(std::ffi::OsStr::new("missions"))
+            && spec
+                .runtime_dir
+                .parent()
+                .and_then(Path::parent)
+                .and_then(Path::file_name)
+                == Some(std::ffi::OsStr::new(".kranz"))
+        {
+            let primary_root = spec
+                .runtime_dir
+                .parent()
+                .and_then(Path::parent)
+                .and_then(Path::parent)
+                .unwrap_or_else(|| Path::new("."));
+            let id = spec
+                .runtime_dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(&spec.mission_id);
+            crate::paths::MissionPaths::new(primary_root, id).open_mission_dir_nofollow(true)?
+        } else {
+            std::fs::create_dir_all(&spec.runtime_dir)?;
+            cap_std::fs::Dir::open_ambient_dir(&spec.runtime_dir, cap_std::ambient_authority())?
+        };
+        let ws_dir =
+            crate::paths::open_real_subdir(&runtime_dir_cap, WORKSPACE_DIR, &workspace_dir, true)?;
+        crate::lessons::atomic_replace(&ws_dir, COMPOSE_FILE_NAME, &compose_bytes)?;
 
         let up = self
             .run_argv(

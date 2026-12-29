@@ -2,7 +2,7 @@
 title: Mission pipeline & event-sourced core
 owner: agent
 freshness: check-on-touch
-last_verified: 2026-12-25
+last_verified: 2026-12-29
 verified_against:
   - crates/engine/src/git_ops.rs
   - crates/engine/src/contract_standard_gates.rs
@@ -57,11 +57,24 @@ verified_against:
   - crates/engine/src/config.rs
 ---
 
-Rechecked 2026-12-25 (UTC) against `crates/engine/src/types.rs`,
+Rechecked 2026-12-29 (UTC) against `crates/engine/src/types.rs`,
 `crates/engine/src/config.rs` and `crates/engine/src/orchestrator.rs`. A role
 gains an optional `localModel`, sent in place of `model` only while the role
 runs on the local backend. `worker.spawned` still records the model the
 session was sent. The pipeline stages are unchanged.
+
+Rechecked 2026-12-28 (UTC) for 0.7.1. The queue checks the filename and mission ID against a bounded record under a retained directory. Signal appends check the size of the sealed record before writing. The pipeline stages are unchanged.
+
+Rechecked 2026-12-27 (UTC) against the Beta 7 security audit remediation: `git_ops` enforces single-URL remote pinning and blocks `http.sslVerify`/`cookieFile`/`saveCookies`/`schannelCheckRevoke`, `EventLog` strictly fences buffered flushes and `Drop` on `(pid, generation, token)` and pre-creates `runs/pty-transcripts`, `SignalLedger` unconditionally sets the seal floor and enforces monotonic MACs, `standards_coverage` resets evidence across re-approvals and scopes waivers before later gate failures, `paths::open_read_nofollow`/`open_parent_nofollow` fail closed on unsafe `.kranz/` paths, `orchestrator` removes symlink-following `create_dir_all` ahead of `write_mission_record`, and all REST mutation POST routes use `parse_json_object`. The statements in this note still hold.
+
+Rechecked 2026-12-26 (UTC) against the security audit fixes in this release: macOS gates lose Keychain, Mach registration, IOKit and default pseudo-terminal access (`gatePty` or a `pty-script` contract grants it), every profile denies the clipboard, `runs/pty-transcripts` is session-denied, planning prompts fence repository knowledge and lessons, `workspace.provider` is operator-only, the Slack bridge no longer falls back to a sole healthy repository, and event log appends check the lock holder's token. The statements in this note still hold.
+
+Rechecked 2026-12-26 (UTC) against `crates/engine/src/orchestrator.rs`,
+`paths.rs` and `review_packet.rs`. Mission records in a checkout
+(`plan.json`, `plan.md`, `report.md`, the missions index and their
+siblings) are written and read without following links. Approval runs
+negative controls without `contractEnvPassthrough` values. The pipeline
+stages are unchanged.
 
 Rechecked 2026-12-24 (UTC) against `crates/engine/src/outcomes.rs` and
 `crates/engine/src/escalation_metrics.rs`. Ratio fields changed from a

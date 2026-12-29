@@ -60,9 +60,18 @@ pub fn excluded(path: &str) -> bool {
 fn contains_private_key(bytes: &[u8]) -> bool {
     bytes.split(|b| *b == b'\n').any(|line| {
         let line = line.trim_ascii();
+        // `PRIVATE KEY-----` covers the PKCS and OpenSSH forms; PGP armour
+        // ends `PRIVATE KEY BLOCK-----`. Labels may carry digits.
         line.strip_prefix(b"-----BEGIN ")
-            .and_then(|label| label.strip_suffix(b"PRIVATE KEY-----"))
-            .is_some_and(|kind| kind.iter().all(|b| b.is_ascii_uppercase() || *b == b' '))
+            .and_then(|label| {
+                label
+                    .strip_suffix(b"PRIVATE KEY-----")
+                    .or_else(|| label.strip_suffix(b"PRIVATE KEY BLOCK-----"))
+            })
+            .is_some_and(|kind| {
+                kind.iter()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b' ')
+            })
     })
 }
 
@@ -298,4 +307,28 @@ fn read_source(root: &Dir, path: &WirePath) -> Result<Option<(Vec<u8>, bool)>, S
     #[cfg(not(unix))]
     let executable = false;
     Ok(Some((bytes, executable)))
+}
+
+#[cfg(test)]
+mod private_key_tests {
+    use super::contains_private_key;
+
+    #[test]
+    fn private_key_labels_with_digits_and_pgp_armour_are_recognised() {
+        // Assembled at run time so this file holds no key header itself.
+        let dashes = "-".repeat(5);
+        for (indent, kind, suffix) in [
+            ("", "", ""),
+            ("", "OPENSSH ", ""),
+            ("", "EC2 ", ""),
+            ("  ", "PGP ", " BLOCK"),
+        ] {
+            let label = format!("{indent}{dashes}BEGIN {kind}PRIVATE KEY{suffix}{dashes}");
+            let text = format!("header\n{label}\nAAAA\n");
+            assert!(contains_private_key(text.as_bytes()), "{label}");
+        }
+        for label in ["-----BEGIN PUBLIC KEY-----", "-----BEGIN CERTIFICATE-----"] {
+            assert!(!contains_private_key(label.as_bytes()), "{label}");
+        }
+    }
 }

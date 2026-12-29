@@ -47,15 +47,15 @@ EXPLICIT_VALUE_RE = re.compile(r"^\s*(?:-\s+)*:(?:\s|$)")
 # A quoted key needs no space after its colon (`"steps":[...]` is valid YAML),
 # so the space is required only after a plain key.
 NODE_PROPERTY_RE = re.compile(
-    r"""^\s*(?:-\s+)*(?:[A-Za-z_][\w.-]*\s*:\s+|(?:"[^"\\]*"|'[^']*')\s*:\s*)?[&*!]"""
+    r"""^\s*(?:-\s+)*(?:[A-Za-z_][\w.-]*\s*:\s+|(?:"(?:[^"\\]|\\.)*"|'(?:[^']|'')*')\s*:\s*)?[&*!]"""
 )
 # A `{` that begins a node (flow mapping) or a `[` that begins a node (flow
 # sequence), in either a sequence-entry or a mapping-value position.
 FLOW_MAP_START_RE = re.compile(
-    r"""^\s*(?:-\s+)*(?:[A-Za-z_][\w.-]*\s*:\s+|(?:"[^"\\]*"|'[^']*')\s*:\s*)?\{"""
+    r"""^\s*(?:-\s+)*(?:[A-Za-z_][\w.-]*\s*:\s+|(?:"(?:[^"\\]|\\.)*"|'(?:[^']|'')*')\s*:\s*)?\{"""
 )
 FLOW_SEQ_START_RE = re.compile(
-    r"""^\s*(?:-\s+)*(?:[A-Za-z_][\w.-]*\s*:\s+|(?:"[^"\\]*"|'[^']*')\s*:\s*)?\["""
+    r"""^\s*(?:-\s+)*(?:[A-Za-z_][\w.-]*\s*:\s+|(?:"(?:[^"\\]|\\.)*"|'(?:[^']|'')*')\s*:\s*)?\["""
 )
 # Line-break characters `str.splitlines()` treats as breaks but YAML 1.2 does
 # not; a line hidden behind one of these is invisible to our `\n`-based
@@ -180,8 +180,8 @@ def load_allowlist(path: Path) -> tuple[bool, list[str]]:
 
 def _flow_sequence_closes_safely(after_bracket: str) -> bool:
     """True if a `[` flow sequence holds only plain/quoted scalars and closes
-    on this same line: no nested `{`, no `?` entry, and no `:` that would
-    read as a mapping entry rather than part of a plain scalar."""
+    on this same line with no trailing non-comment tokens: no nested `{`, no
+    `?` entry, no unquoted `:`, and no unquoted `&`/`*`/`!` node properties."""
     depth = 1
     in_single = False
     in_double = False
@@ -191,11 +191,16 @@ def _flow_sequence_closes_safely(after_bracket: str) -> bool:
         ch = after_bracket[idx]
         if in_single:
             if ch == "'":
+                if idx + 1 < length and after_bracket[idx + 1] == "'":
+                    idx += 2
+                    continue
                 in_single = False
             idx += 1
             continue
         if in_double:
             if ch == "\\":
+                if idx + 1 >= length:
+                    return False
                 idx += 2
                 continue
             if ch == '"':
@@ -213,14 +218,13 @@ def _flow_sequence_closes_safely(after_bracket: str) -> bool:
         elif ch == "]":
             depth -= 1
             if depth == 0:
-                return True
+                return strip_yaml_comment(after_bracket[idx + 1 :]).strip() == ""
+        elif ch in (":", "&", "*", "!"):
+            return False
         elif ch == "?" and (idx == 0 or after_bracket[idx - 1] in " \t,["):
             return False
-        elif ch == ":":
-            prev_ch = after_bracket[idx - 1] if idx > 0 else ""
-            next_ch = after_bracket[idx + 1] if idx + 1 < length else ""
-            if prev_ch in ("'", '"') or next_ch == "" or next_ch in " \t,]":
-                return False
+        elif ch == "#" and (idx == 0 or after_bracket[idx - 1].isspace()):
+            return False
         idx += 1
     return False
 
@@ -242,9 +246,19 @@ def extract_workflow_uses(path: Path) -> tuple[list[tuple[int, str]], list[str]]
     seen_content = False
     suppress_colon_value_line = False
 
-    text = path.read_text(encoding="utf-8")
+    # Read exact UTF-8 bytes so standalone `\r` is never silently normalized by
+    # Python's universal-newline reader before we scan for it.
+    text = path.read_bytes().decode("utf-8")
     for idx, ch in enumerate(text):
-        if ch in FORBIDDEN_LINEBREAK_CHARS:
+        if ch == "\r":
+            if idx + 1 >= len(text) or text[idx + 1] != "\n":
+                lineno = text.count("\n", 0, idx) + 1
+                errors.append(
+                    f"{path}:{lineno}: line contains U+000D (carriage return) not "
+                    "followed by LF, which YAML treats as a line break; forbidden"
+                )
+                return uses_entries, errors
+        elif ch in FORBIDDEN_LINEBREAK_CHARS:
             lineno = text.count("\n", 0, idx) + 1
             errors.append(
                 f"{path}:{lineno}: line contains {FORBIDDEN_LINEBREAK_NAMES[ord(ch)]}, "
@@ -556,7 +570,7 @@ class CheckActionsAllowlistTests(unittest.TestCase):
             ),
             encoding="utf-8",
         )
-        (wf / "ci.yml").write_text(workflow_body, encoding="utf-8")
+        (wf / "ci.yml").write_bytes(workflow_body.encode("utf-8"))
         return allowlist_path, wf
 
     def test_accepts_sha_pinned_allowlisted_actions_and_ignores_statuses_and_run_blocks(self) -> None:
@@ -942,6 +956,60 @@ jobs:
             )
             _, errors = verify_workflows(allowlist_path, wf)
             self.assertEqual(errors, [])
+
+    def test_rejects_bare_cr_hiding_uses_and_accepts_crlf(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            allowlist_path, wf = self._write_fixture(
+                Path(tmp),
+                "jobs:\n  a:\n    steps:\n"
+                f"      - uses: actions/checkout@{self.SHA_A}\n"
+                "      - name: ok\r        uses: evil/action@main\n",
+            )
+            _, errors = verify_workflows(allowlist_path, wf)
+            self.assertTrue(
+                any("ci.yml:5:" in err and "U+000D" in err for err in errors), errors
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            allowlist_path, wf = self._write_fixture(
+                Path(tmp),
+                f"jobs:\n  a:\n    steps:\n      - uses: actions/checkout@{self.SHA_A}\r",
+            )
+            _, errors = verify_workflows(allowlist_path, wf)
+            self.assertTrue(
+                any("ci.yml:4:" in err and "U+000D" in err for err in errors), errors
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            allowlist_path, wf = self._write_fixture(
+                Path(tmp),
+                "jobs:\r\n  a:\r\n    steps:\r\n"
+                f"      - uses: actions/checkout@{self.SHA_A}\r\n",
+            )
+            count, errors = verify_workflows(allowlist_path, wf)
+            self.assertEqual(errors, [])
+            self.assertEqual(count, 1)
+
+    def test_rejects_flow_sequence_evasions(self) -> None:
+        prefix = "jobs:\n  a:\n    steps:\n" f"      - uses: actions/checkout@{self.SHA_A}\n"
+        cases = [
+            'steps: ["uses" :"evil/action@main"]',
+            "steps: ['uses' :evil/action@main]",
+            "steps: [a] trailing",
+            "steps: [a] : evil/action@main",
+            "steps: [a] {uses: evil/action@main}",
+            "steps: [&anchor foo]",
+            "steps: [*alias]",
+            "steps: [!tag foo]",
+        ]
+        for case in cases:
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                allowlist_path, wf = self._write_fixture(Path(tmp), prefix + f"    {case}\n")
+                _, errors = verify_workflows(allowlist_path, wf)
+                self.assertTrue(
+                    any("ci.yml:5:" in err and "forbidden" in err for err in errors),
+                    f"expected a refusal for {case!r}: {errors}",
+                )
 
     def test_accepts_legal_syntax_control_fixture(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

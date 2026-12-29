@@ -80,6 +80,7 @@ PORT = int(sys.argv[2])
 AUTHORITY = open(sys.argv[3], "rb").read().strip()
 BIND_HOST = socket.gethostbyname("kranz-egress")
 MAX_HEAD = 8192
+MAX_CONNS = asyncio.Semaphore(64)
 
 async def pump(reader, writer):
     try:
@@ -98,18 +99,19 @@ async def pump(reader, writer):
 async def relay(client_reader, client_writer):
     upstream_writer = None
     try:
-        head = await asyncio.wait_for(client_reader.readuntil(b"\r\n\r\n"), 10)
-        if len(head) > MAX_HEAD:
-            raise ValueError("CONNECT head exceeds 8 KiB")
-        upstream_reader, upstream_writer = await asyncio.open_connection(HOST, PORT)
-        authenticated = head[:-2] + b"Proxy-Authorization: Bearer " + AUTHORITY + b"\r\n\r\n"
-        upstream_writer.write(authenticated)
-        await upstream_writer.drain()
-        tasks = [
-            asyncio.create_task(pump(client_reader, upstream_writer)),
-            asyncio.create_task(pump(upstream_reader, client_writer)),
-        ]
-        await asyncio.gather(*tasks, return_exceptions=True)
+        async with MAX_CONNS:
+            head = await asyncio.wait_for(client_reader.readuntil(b"\r\n\r\n"), 10)
+            if len(head) > MAX_HEAD:
+                raise ValueError("CONNECT head exceeds 8 KiB")
+            upstream_reader, upstream_writer = await asyncio.open_connection(HOST, PORT)
+            authenticated = head[:-2] + b"Proxy-Authorization: Bearer " + AUTHORITY + b"\r\n\r\n"
+            upstream_writer.write(authenticated)
+            await upstream_writer.drain()
+            tasks = [
+                asyncio.create_task(pump(client_reader, upstream_writer)),
+                asyncio.create_task(pump(upstream_reader, client_writer)),
+            ]
+            await asyncio.gather(*tasks, return_exceptions=True)
     except Exception as exc:
         print(f"relay connection failed: {exc}", file=sys.stderr, flush=True)
     finally:
@@ -417,6 +419,10 @@ impl ContainerEgressBoundary {
                 "no-new-privileges".to_string(),
                 "--pids-limit".to_string(),
                 "64".to_string(),
+                "--memory".to_string(),
+                "64m".to_string(),
+                "--memory-swap".to_string(),
+                "64m".to_string(),
                 "--tmpfs".to_string(),
                 "/tmp:rw,noexec,nosuid,size=1m".to_string(),
                 "-e".to_string(),
@@ -985,7 +991,19 @@ fn remove_recovered_credential_dir(raw: &str, id: &str) -> Result<()> {
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or("");
-    let root = credential_root()?.canonicalize().map_err(EngineError::Io)?;
+    let root_path = credential_root()?;
+    let root = match root_path.canonicalize() {
+        Ok(root) => root,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if std::fs::symlink_metadata(&path).is_err() {
+                return Ok(());
+            }
+            return Err(EngineError::Backend(format!(
+                "refusing to remove recovered credential path {raw:?} while credential root is absent"
+            )));
+        }
+        Err(error) => return Err(EngineError::Io(error)),
+    };
     let parent = path
         .parent()
         .and_then(|parent| parent.canonicalize().ok())

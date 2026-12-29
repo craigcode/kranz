@@ -15,6 +15,7 @@
 
 import { useEffect, useState } from 'react';
 import { api } from '../lib/api';
+import { visible } from '../lib/presentation';
 import { useKranzStore } from '../lib/store';
 import type { HookStatusSignalKind, MissionHookStatus } from '../lib/types';
 
@@ -39,7 +40,7 @@ function HookSignals({ missionId }: { missionId: string }) {
     let cancelled = false;
     const refresh = () => {
       void api
-        .hookStatus(missionId)
+        .hookStatus(missionId, { tokenGate: false })
         .then((value) => !cancelled && setProjection(value))
         .catch(() => {
           // The lane is optional and advisory: a missing/again-later
@@ -68,10 +69,10 @@ function HookSignals({ missionId }: { missionId: string }) {
         return (
           <div className="revision-body" key={run.runId}>
             <div className="dim">
-              {SIGNAL_LABEL[record.signal]} · run {run.runId.slice(0, 8)}… · hook-derived, not
+              {SIGNAL_LABEL[record.signal]} · run {visible(run.runId.slice(0, 8))}… · hook-derived, not
               mission state
             </div>
-            {record.detail !== undefined && <pre className="revision-diff">{record.detail}</pre>}
+            {record.detail !== undefined && <pre className="revision-diff">{visible(record.detail)}</pre>}
           </div>
         );
       })}

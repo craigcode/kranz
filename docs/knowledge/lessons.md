@@ -2,7 +2,7 @@
 title: Lessons — curated index
 owner: mixed
 freshness: check-on-touch
-last_verified: 2026-12-25
+last_verified: 2026-12-29
 verified_against:
   - .kranz/lessons/index.md
   - crates/engine/src/lessons.rs
@@ -14,9 +14,19 @@ verified_against:
   - docs/knowledge/decisions/inviolable-invariants.md
 ---
 
-Rechecked 2026-12-25 (UTC) against the invariants note's recheck line for
+Rechecked 2026-12-29 (UTC) against the invariants note's recheck line for
 the optional `localModel` role key. The lessons and their checklist are
 unchanged.
+
+Rechecked 2026-12-28 (UTC) for 0.7.1. Event log lock checks still require matching writer identity. The lesson receipt requirements and index are unchanged.
+
+Rechecked 2026-12-27 (UTC) against `event_log.rs`, `orchestrator/finalization.rs`, and `inviolable-invariants.md` after the Beta 7 security audit remediation (strict `EventLog` lock fencing across `flush`/`Drop` and rollback-checked reads in finalization). The lessons index in this note still holds.
+
+Rechecked 2026-12-26 (UTC) against the security audit fixes in this release: macOS gates lose Keychain, Mach registration, IOKit and default pseudo-terminal access (`gatePty` or a `pty-script` contract grants it), every profile denies the clipboard, `runs/pty-transcripts` is session-denied, planning prompts fence repository knowledge and lessons, `workspace.provider` is operator-only, the Slack bridge no longer falls back to a sole healthy repository, and event log appends check the lock holder's token. The statements in this note still hold.
+
+Rechecked 2026-12-26 (UTC) against the invariants note, which gained only
+a dated recheck line for the mission record write change. The lessons
+index is unchanged.
 
 Rechecked 2026-12-24 (UTC) against `crates/engine/src/judgement.rs` and
 the invariants note's recheck line. Check-line parsing no longer panics on

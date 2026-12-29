@@ -10,8 +10,9 @@ import tomllib
 root = Path(__file__).resolve().parent.parent
 base = root / "apps/dashboard/src-tauri"
 manifest = json.loads((base / "vendor/backports.json").read_text())
-locks = [tomllib.loads((base / path).read_text()) for path in ["Cargo.lock", "security-tests/Cargo.lock"]]
-packages = locks[0]["package"]
+lock_paths = ["Cargo.lock", "security-tests/Cargo.lock"]
+locks = [(path, tomllib.loads((base / path).read_text())) for path in lock_paths]
+packages = locks[0][1]["package"]
 for crate in manifest["crates"]:
     name, version = crate["name"], crate["version"]
     directory = base / "vendor" / name
@@ -24,11 +25,13 @@ for crate in manifest["crates"]:
     expected = set(crate["patchFiles"])
     if changed != expected:
         sys.exit(f"unexpected desktop backport patch scope: {name}")
-    resolved = [p for p in packages if p["name"] == name]
-    if len(resolved) != 1 or resolved[0]["version"] != version or "source" in resolved[0]:
-        sys.exit(f"desktop backport bypassed by lockfile: {name}")
+    for lock_path, lock in locks:
+        resolved = [p for p in lock["package"] if p["name"] == name]
+        if lock_path == "Cargo.lock" or resolved:
+            if len(resolved) != 1 or resolved[0]["version"] != version or "source" in resolved[0]:
+                sys.exit(f"desktop backport bypassed by {lock_path}: {name}")
 if any(p["name"] in {"proc-macro-error", "proc-macro-error-attr", "proc-macro-error2", "proc-macro-error-attr2"}
-       for lock in locks for p in lock["package"]):
+       for _, lock in locks for p in lock["package"]):
     sys.exit("unmaintained macro helper returned to the desktop dependency graph")
 
 # Cargo resolves weak optional features in the lockfile even when the

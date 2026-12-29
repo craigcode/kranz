@@ -223,7 +223,7 @@ impl Audit {
         snapshot
             .verify_candidate(scratch, &self.state.mission.id)
             .map_err(driver::invalid)?;
-        let events = EventLog::read_events(self.log.events_path())?;
+        let events = crate::event_log::read_events_checked(&self.paths)?;
         let authority = Authority::from_events(repo, &self.state, &events)?;
         self.authority.verify(&authority)?;
         let paths = self.paths.clone();

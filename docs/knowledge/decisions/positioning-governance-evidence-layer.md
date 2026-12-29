@@ -2,7 +2,7 @@
 title: Positioning — kranz is a governance and evidence layer
 owner: operator
 freshness: check-on-touch
-last_verified: 2026-12-24
+last_verified: 2026-12-28
 verified_against:
   - crates/acp/src/lib.rs
   - docs/scoping/shared-acp-client.md
@@ -14,6 +14,12 @@ verified_against:
   - crates/engine/src/trace_export.rs
   - crates/cli/src/ready.rs
 ---
+
+Rechecked 2026-12-28 (UTC) for 0.7.1. The roadmap proposes an evidence export and two design decisions for Beta 8. It adds no execution or prompt-optimization capability. The positioning decision and freeze are unchanged.
+
+Rechecked 2026-12-27 (UTC) by an agent under the human-note rule in `CONVENTIONS.md`, against `crates/cli/src/ready.rs` (`.kranz/serve.addr` added to runtime gitignore sentinels). The positioning decision and freeze in this note are unchanged.
+
+Rechecked 2026-12-26 (UTC) against the security audit fixes in this release: macOS gates lose Keychain, Mach registration, IOKit and default pseudo-terminal access (`gatePty` or a `pty-script` contract grants it), every profile denies the clipboard, `runs/pty-transcripts` is session-denied, planning prompts fence repository knowledge and lessons, `workspace.provider` is operator-only, the Slack bridge no longer falls back to a sole healthy repository, and event log appends check the lock holder's token. The statements in this note still hold.
 
 Rechecked 2026-12-24 (UTC) against `crates/engine/src/outcomes.rs`. Ratio
 fields changed from a closure to an eager value for a compiler lint. The

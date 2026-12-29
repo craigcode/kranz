@@ -56,7 +56,7 @@ local-backend role config (`baseUrl` + `contextBudget`, with `localModel`
 naming the model), not routing-table content.
 
 A worker that can route either way needs a model id for each tier.
-`worker.model` stays the frontier id. `worker.localModel` is the id sent to
+`worker.model` must name a Claude model for escalation. `worker.localModel` is the id sent to
 the local endpoint, and only there:
 
 ```json
@@ -69,6 +69,9 @@ the local endpoint, and only there:
   }
 }
 ```
+
+Both IDs follow the same character rules even before routing. Use ASCII letters,
+digits and `._-:/@+[]`, with no leading dash or consecutive dots.
 
 A task routed `local` is sent `localModel`, and its `worker.spawned` record
 carries that id. After `tier.escalated` the same worker is sent `model`

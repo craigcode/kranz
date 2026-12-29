@@ -2,7 +2,7 @@
 title: Tracked vs runtime files
 owner: human
 freshness: check-on-touch
-last_verified: 2026-12-13
+last_verified: 2026-12-26
 verified_against:
   - AGENTS.md
   - crates/engine/src/workspace_contract.rs
@@ -12,6 +12,13 @@ verified_against:
   - crates/engine/src/hook_status.rs
   - crates/engine/src/migrate_state.rs
 ---
+
+Rechecked 2026-12-26 (UTC) against the security audit fixes in this release: macOS gates lose Keychain, Mach registration, IOKit and default pseudo-terminal access (`gatePty` or a `pty-script` contract grants it), every profile denies the clipboard, `runs/pty-transcripts` is session-denied, planning prompts fence repository knowledge and lessons, `workspace.provider` is operator-only, the Slack bridge no longer falls back to a sole healthy repository, and event log appends check the lock holder's token. The statements in this note still hold.
+
+Rechecked 2026-12-26 (UTC) by an agent under the human-note rule in
+`CONVENTIONS.md`, against `crates/cli/src/commands.rs`. A single-repo
+serve now also writes `.kranz/serve.addr`, its bound address, as gitignored
+runtime state beside `serve.token`. The lists in this note do not name it yet.
 
 Rechecked 2026-12-13 (UTC) by an agent under the human-note rule in
 `CONVENTIONS.md`, against `crates/engine/src/hook_status.rs` (hook-status

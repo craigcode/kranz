@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { HttpKranzApi, setMutationToken } from './api'
+import { clearMutationToken, HttpKranzApi, mutationToken, setMutationToken } from './api'
 
 afterEach(() => {
+  clearMutationToken()
   vi.unstubAllGlobals()
 })
 
@@ -95,5 +96,76 @@ describe('HttpKranzApi', () => {
     await expect(new HttpKranzApi(fetchMock).listMissions()).rejects.toThrow(
       'missing or invalid token',
     )
+  })
+
+  it('retains and clears the submitted token in memory when sessionStorage throws', async () => {
+    const blocked = () => {
+      throw new Error('SecurityError: storage disabled')
+    }
+    vi.stubGlobal('sessionStorage', {
+      getItem: blocked,
+      setItem: blocked,
+      removeItem: blocked,
+    })
+
+    setMutationToken('  mem-only-token  ')
+    expect(mutationToken()).toBe('mem-only-token')
+
+    const fetchMock = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        new Response('[{"id":"kranz","displayName":"Kranz","pinned":true,"isDefault":true,"status":"healthy"}]', {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response('[]', {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response('{"error":"token expired"}', {
+          status: 401,
+          statusText: 'Unauthorized',
+          headers: { 'content-type': 'application/json' },
+        }),
+      )
+
+    const api = new HttpKranzApi(fetchMock)
+    await api.listMissions()
+    expect(new Headers(fetchMock.mock.calls[0]?.[1]?.headers).get('x-kranz-token')).toBe(
+      'mem-only-token',
+    )
+
+    await expect(api.listMissions()).rejects.toThrow('token expired')
+    expect(mutationToken()).toBeNull()
+  })
+
+  it('does not clear a freshly submitted token when a stale in-flight request returns 401', async () => {
+    vi.stubGlobal('sessionStorage', {
+      getItem: () => null,
+      setItem: () => undefined,
+      removeItem: () => undefined,
+    })
+    setMutationToken('old-token')
+    let resolveStale!: (response: Response) => void
+    const fetchMock = vi.fn<typeof fetch>().mockReturnValueOnce(
+      new Promise((resolve) => { resolveStale = resolve }),
+    )
+    const api = new HttpKranzApi(fetchMock)
+    const pending = api.listMissions()
+
+    setMutationToken('new-token')
+    resolveStale(
+      new Response('{"error":"invalid token"}', {
+        status: 401,
+        statusText: 'Unauthorized',
+        headers: { 'content-type': 'application/json' },
+      }),
+    )
+
+    await expect(pending).rejects.toThrow('invalid token')
+    expect(mutationToken()).toBe('new-token')
   })
 })

@@ -9,9 +9,9 @@ use crate::bridge::{
     build_ticket_show_reply, build_todo_reply, build_work_reply, change_config, create_ticket,
     error_blocks, esc, grant_control, guidance, is_ticket_slug, looks_like_mission_id,
     looks_like_plan_json, mission_dir_exists, mission_status, new_mission, no_host_blocks,
-    not_authorized_blocks_for, not_authorized_text_for, post_thread_note, post_to_mission_thread,
-    question_control, reply_ephemeral, revision_control, scaffold_ticket, slugify, steer,
-    user_reply, ModalScope, SharedThreads,
+    not_authorized_blocks_for, not_authorized_text_for, permission_actor, post_thread_note,
+    post_to_mission_thread, question_control, reply_ephemeral, revision_control, scaffold_ticket,
+    slugify, steer, user_reply, ModalScope, SharedThreads,
 };
 use crate::client::SlackClient;
 use crate::commands::{
@@ -49,61 +49,61 @@ pub(crate) async fn dispatch_action(
             mission_id,
             response_url,
         } => {
-            if mission_id.is_none() {
-                reply_ephemeral(
-                    cfg,
-                    client,
-                    response_url.as_deref(),
-                    &build_pipeline_status_reply(repo_root),
-                )
-                .await;
-            } else {
-                match build_status_reply(repo_root, mission_id.as_deref()) {
-                    Ok(blocks) => {
-                        reply_ephemeral(cfg, client, response_url.as_deref(), &blocks).await
-                    }
-                    Err(e) => {
-                        tracing::warn!(error = %e, "failed to build Slack status reply");
-                        reply_ephemeral(
-                            cfg,
-                            client,
-                            response_url.as_deref(),
-                            &error_blocks(&format!("Couldn't read that mission: {}", esc(&e))),
-                        )
-                        .await;
-                    }
+            let root = repo_root.to_path_buf();
+            let mid = mission_id.clone();
+            let built = tokio::task::spawn_blocking(move || match mid.as_deref() {
+                None => Ok(build_pipeline_status_reply(&root)),
+                Some(id) => build_status_reply(&root, Some(id)),
+            })
+            .await;
+            match built {
+                Ok(Ok(blocks)) => {
+                    reply_ephemeral(cfg, client, response_url.as_deref(), &blocks).await
+                }
+                Ok(Err(e)) => {
+                    tracing::warn!(error = %e, "failed to build Slack status reply");
+                    reply_ephemeral(
+                        cfg,
+                        client,
+                        response_url.as_deref(),
+                        &error_blocks(&format!("Couldn't read that mission: {}", esc(&e))),
+                    )
+                    .await;
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "Slack status blocking task panicked");
                 }
             }
         }
 
         Action::Todo { response_url } => {
-            reply_ephemeral(
-                cfg,
-                client,
-                response_url.as_deref(),
-                &build_todo_reply(repo_root, cfg.dashboard_url.as_deref()),
-            )
-            .await;
+            let root = repo_root.to_path_buf();
+            let dashboard_url = cfg.dashboard_url.clone();
+            if let Ok(blocks) = tokio::task::spawn_blocking(move || {
+                build_todo_reply(&root, dashboard_url.as_deref())
+            })
+            .await
+            {
+                reply_ephemeral(cfg, client, response_url.as_deref(), &blocks).await;
+            }
         }
 
         Action::Roadmap { response_url } => {
-            reply_ephemeral(
-                cfg,
-                client,
-                response_url.as_deref(),
-                &build_roadmap_reply(repo_root),
-            )
-            .await;
+            let root = repo_root.to_path_buf();
+            if let Ok(blocks) =
+                tokio::task::spawn_blocking(move || build_roadmap_reply(&root)).await
+            {
+                reply_ephemeral(cfg, client, response_url.as_deref(), &blocks).await;
+            }
         }
 
         Action::Outcomes { response_url } => {
-            reply_ephemeral(
-                cfg,
-                client,
-                response_url.as_deref(),
-                &build_outcomes_reply(repo_root),
-            )
-            .await;
+            let root = repo_root.to_path_buf();
+            if let Ok(blocks) =
+                tokio::task::spawn_blocking(move || build_outcomes_reply(&root)).await
+            {
+                reply_ephemeral(cfg, client, response_url.as_deref(), &blocks).await;
+            }
         }
 
         Action::Ask {
@@ -172,23 +172,22 @@ pub(crate) async fn dispatch_action(
         // Read-only backlog verbs (no `user_id`, so structurally not
         // allowlist-gated — same shape as Status).
         Action::TicketList { response_url } => {
-            reply_ephemeral(
-                cfg,
-                client,
-                response_url.as_deref(),
-                &build_ticket_list_reply(repo_root),
-            )
-            .await;
+            let root = repo_root.to_path_buf();
+            if let Ok(blocks) =
+                tokio::task::spawn_blocking(move || build_ticket_list_reply(&root)).await
+            {
+                reply_ephemeral(cfg, client, response_url.as_deref(), &blocks).await;
+            }
         }
 
         Action::TicketShow { slug, response_url } => {
-            reply_ephemeral(
-                cfg,
-                client,
-                response_url.as_deref(),
-                &build_ticket_show_reply(repo_root, slug),
-            )
-            .await;
+            let root = repo_root.to_path_buf();
+            let slug = slug.clone();
+            if let Ok(blocks) =
+                tokio::task::spawn_blocking(move || build_ticket_show_reply(&root, &slug)).await
+            {
+                reply_ephemeral(cfg, client, response_url.as_deref(), &blocks).await;
+            }
         }
 
         Action::NewMission {
@@ -748,30 +747,80 @@ pub(crate) async fn dispatch_action(
                 reply_ephemeral(cfg, client, response_url.as_deref(), &blocks).await;
             }
             DraftGate::Ready(ack) => {
-                reply_ephemeral(cfg, client, response_url.as_deref(), &ack).await;
-                if let Ok(ticket) = kranz_engine::ticket::Ticket::load(
-                    &kranz_engine::ticket::Ticket::md_path(repo_root, slug),
-                ) {
-                    if ticket.is_unconsented_signal_proposal() {
-                        let actor =
-                            format!("slack:{}", user_id.as_deref().unwrap_or("allowed-user"));
-                        if let Err(error) = kranz_engine::signals::proposal::consent_signal_proposal(
-                            repo_root, slug, &actor, None, None,
-                        ) {
-                            reply_ephemeral(
-                                cfg,
-                                client,
-                                response_url.as_deref(),
-                                &error_blocks(&format!(
-                                    "Couldn't record signal consent: {}",
-                                    esc(error.to_string())
-                                )),
+                // Check unconsented signal proposal + actor attribution off the
+                // async worker thread BEFORE posting the ack or consenting:
+                // signal consent always requires a named Slack user (never a
+                // fabricated "allowed-user" fallback under `allowAllUsers`) and
+                // refuses to consent tickets that are not in a draftable state.
+                let consent_root = repo_root.to_path_buf();
+                let consent_slug = slug.clone();
+                let named_actor = permission_actor(cfg, user_id.as_deref()).map(str::to_string);
+                let precheck = tokio::task::spawn_blocking(move || -> std::result::Result<(), String> {
+                    let md_path = kranz_engine::ticket::Ticket::md_path(&consent_root, &consent_slug);
+                    if let Ok(ticket) = kranz_engine::ticket::Ticket::load(&md_path) {
+                        if ticket.is_unconsented_signal_proposal() {
+                            let Some(user) = named_actor else {
+                                return Err(
+                                    "Signal consent requires an identified Slack user; anonymous or blank user ids cannot consent a signal proposal."
+                                        .to_string(),
+                                );
+                            };
+                            let state =
+                                kranz_engine::ticket::Ticket::read_state(&consent_root, &consent_slug);
+                            if !matches!(
+                                state,
+                                kranz_engine::ticket::TicketState::New
+                                    | kranz_engine::ticket::TicketState::NeedsContext
+                                    | kranz_engine::ticket::TicketState::WrongPlan
+                            ) {
+                                return Err(format!(
+                                    "Ticket `{}` is {state:?} and cannot be drafted right now.",
+                                    esc(&consent_slug)
+                                ));
+                            }
+                            let actor = format!("slack:{user}");
+                            kranz_engine::signals::proposal::consent_signal_proposal(
+                                &consent_root,
+                                &consent_slug,
+                                &actor,
+                                None,
+                                None,
                             )
-                            .await;
-                            return;
+                            .map_err(|error| {
+                                format!("Couldn't record signal consent: {}", esc(error.to_string()))
+                            })?;
                         }
                     }
+                    Ok(())
+                })
+                .await;
+                match precheck {
+                    Ok(Ok(())) => {}
+                    Ok(Err(message)) => {
+                        reply_ephemeral(
+                            cfg,
+                            client,
+                            response_url.as_deref(),
+                            &error_blocks(&message),
+                        )
+                        .await;
+                        return;
+                    }
+                    Err(error) => {
+                        reply_ephemeral(
+                            cfg,
+                            client,
+                            response_url.as_deref(),
+                            &error_blocks(&format!(
+                                "Couldn't check signal consent: {}",
+                                esc(error.to_string())
+                            )),
+                        )
+                        .await;
+                        return;
+                    }
                 }
+                reply_ephemeral(cfg, client, response_url.as_deref(), &ack).await;
                 let host = host.expect("DraftGate::Ready only returned with a host present");
                 let result = run_draft(host, slug).await;
                 reply_ephemeral(cfg, client, response_url.as_deref(), &result).await;
@@ -985,7 +1034,8 @@ pub(crate) async fn dispatch_action(
                 client,
                 response_url.as_deref(),
                 &error_blocks(&format!(
-                    "That grant card for `{mission_id}` is out of date — use the newest card or the dashboard."
+                    "That grant card for `{}` is out of date — use the newest card or the dashboard.",
+                    esc(mission_id)
                 )),
             )
             .await;
@@ -1014,13 +1064,10 @@ pub(crate) async fn dispatch_action(
         // queue on the socket loop (that would spawn `claude`); it reads the
         // queue state and points at the `kranz work` dispatcher.
         Action::Work { response_url } => {
-            reply_ephemeral(
-                cfg,
-                client,
-                response_url.as_deref(),
-                &build_work_reply(repo_root),
-            )
-            .await;
+            let root = repo_root.to_path_buf();
+            if let Ok(blocks) = tokio::task::spawn_blocking(move || build_work_reply(&root)).await {
+                reply_ephemeral(cfg, client, response_url.as_deref(), &blocks).await;
+            }
         }
 
         // `/kranz work run` — SPEND action, gated EXACTLY like `draft`
@@ -1085,12 +1132,20 @@ pub(crate) async fn dispatch_action(
         // view. Read-only (no allowlist gate); a publish failure is logged, not
         // surfaced (there's no response_url — the user just opened a tab).
         Action::AppHome { user_id } => {
-            let view = crate::format::label_home_view(
-                build_home_view(repo_root, cfg.dashboard_url.as_deref()),
-                cfg.instance_name.as_deref(),
-            );
-            if let Err(e) = client.publish_home_view(user_id, &view).await {
-                tracing::warn!(user = %user_id, error = %e, "failed to publish App Home view");
+            let root = repo_root.to_path_buf();
+            let dashboard_url = cfg.dashboard_url.clone();
+            let instance_name = cfg.instance_name.clone();
+            if let Ok(view) = tokio::task::spawn_blocking(move || {
+                crate::format::label_home_view(
+                    build_home_view(&root, dashboard_url.as_deref()),
+                    instance_name.as_deref(),
+                )
+            })
+            .await
+            {
+                if let Err(e) = client.publish_home_view(user_id, &view).await {
+                    tracing::warn!(user = %user_id, error = %e, "failed to publish App Home view");
+                }
             }
         }
 

@@ -182,20 +182,78 @@ lease_pid_token() {
     ps -o lstart= -p "$1" 2>/dev/null | tr -s ' ' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//'
 }
 
-valid_mission_id() {
-    printf '%s\n' "$1" | grep -qE '^m-[0-9a-f]{6}$'
+valid_mission_id() (
+    LC_ALL=C
+    export LC_ALL
+    _id=${1:-}
+    _nl='
+'
+    case $_id in
+        "" | *"$_nl"*) exit 1 ;;
+        m-[0123456789abcdef][0123456789abcdef][0123456789abcdef][0123456789abcdef][0123456789abcdef][0123456789abcdef])
+            exit 0
+            ;;
+        *) exit 1 ;;
+    esac
+)
+
+# An invalid id is reported with every byte outside the id alphabet replaced,
+# so a hostile id cannot write terminal controls into the operator's log.
+printable_id() {
+    printf '%s' "$1" | LC_ALL=C tr -c 'A-Za-z0-9._-' '?'
 }
 
-# A runtime file this adapter may act on: a regular file, not a link, that
-# git does not track. kranz never commits anything under .kranz/missions/, so
-# a tracked receipt or state file came with the repository, not from a
-# mission this host ran, and must not decide which bead is closed.
+valid_bead_id() (
+    LC_ALL=C
+    export LC_ALL
+    _id=${1:-}
+    _nl='
+'
+    case $_id in
+        "" | *"$_nl"*) exit 1 ;;
+        [ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789]*) ;;
+        *) exit 1 ;;
+    esac
+    case $_id in
+        *[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-]*) exit 1 ;;
+    esac
+    [ "${#_id}" -le 128 ]
+)
+
+# A runtime file this adapter may act on: a regular file, not a link (nor under
+# any symlinked ancestor directory from .kranz down to the leaf), that git does
+# not track. kranz never commits anything under .kranz/missions/, so a tracked
+# receipt or state file came with the repository, not from a mission this host
+# ran, and must not decide which bead is closed.
 runtime_file() {
     # $1 = rig directory, $2 = path relative to it.
-    [ -f "$1/$2" ] && [ ! -L "$1/$2" ] || return 1
-    if git -C "$1" ls-files --error-unmatch -- "$2" >/dev/null 2>&1; then
+    [ -n "$2" ] || return 1
+    case $2 in
+        /* | *..* ) return 1 ;;
+    esac
+    _rf_cur="$1"
+    _rf_rest="$2"
+    while [ -n "$_rf_rest" ]; do
+        case $_rf_rest in
+            */*)
+                _rf_part=${_rf_rest%%/*}
+                _rf_rest=${_rf_rest#*/}
+                ;;
+            *)
+                _rf_part=$_rf_rest
+                _rf_rest=""
+                ;;
+        esac
+        [ -n "$_rf_part" ] || return 1
+        _rf_cur="$_rf_cur/$_rf_part"
+        [ ! -L "$_rf_cur" ] || return 1
+    done
+    [ -f "$1/$2" ] || return 1
+    _rf_tracked=$(git -C "$1" -c core.fsmonitor= ls-files -- ":(literal,icase)$2" 2>/dev/null) || {
+        echo "kranz: git could not say whether $2 is tracked in $1; refusing it as a runtime file" >&2
         return 1
-    fi
+    }
+    [ -z "$_rf_tracked" ] || return 1
     return 0
 }
 
@@ -241,6 +299,7 @@ native_queue_contains_mission() {
     # $1 = rig directory, $2 = mission id.
     for ENTRY in "$1"/.kranz/queue/*.json "$1"/.kranz/queue/*.json.claimed.*; do
         [ -e "$ENTRY" ] || continue
+        runtime_file "$1" "${ENTRY#"$1"/}" || continue
         ENTRY_MID=$(jq -r '.missionId // empty' < "$ENTRY" 2>/dev/null) || ENTRY_MID=""
         [ "$ENTRY_MID" = "$2" ] && return 0
     done
@@ -289,6 +348,7 @@ remove_spool_pair() {
     if [ "$NATIVE_QUEUE" = "1" ]; then
         MID=$(native_binding_mission "$1") || return 0
         RIG_DIR=$(resolve_rig "$1")
+        [ -n "$RIG_DIR" ] || return 0
         ( cd "$RIG_DIR" && kranz abandon "$MID" --reason "Gas City reclaimed bead $1 before execution" >/dev/null 2>&1 ) || true
         QUEUE_REMOVED=0
         ( cd "$RIG_DIR" && kranz queue --remove "$MID" >/dev/null 2>&1 ) && QUEUE_REMOVED=1
@@ -318,8 +378,15 @@ reclaim_sweep() {
     # only trusted to the server-side --label filter.
     CLAIMED=$(gc bd list --status in_progress --limit 0 --label "$LABEL" --json 2>/dev/null |
         jq -r --arg label "$LABEL" \
-            '.[] | select(.status == "in_progress") | select((.labels // []) | index($label) != null) | .id') || CLAIMED=""
-    for CID in $CLAIMED; do
+            '.[] | select(.status == "in_progress") | select((.labels // []) | index($label) != null) | select((.id | type == "string") and (.id | contains("\n") | not)) | .id') || CLAIMED=""
+    # Read line by line on fd 3: an unquoted `for` would word-split and glob
+    # the ids, and a child that reads stdin must not eat the rest of the list.
+    while IFS= read -r CID <&3; do
+        [ -n "$CID" ] || continue
+        if ! valid_bead_id "$CID"; then
+            echo "kranz-dispatch: reclaim sweep skipped invalid bead id '$(printable_id "$CID")'" >&2
+            continue
+        fi
         # A native queue/source binding is durable ownership, not an idle
         # process lease. It may wait behind unrelated repo work for longer
         # than KRANZ_CLAIM_TTL, and any valid kranz dispatcher may consume its
@@ -424,7 +491,9 @@ reclaim_sweep() {
                 echo "kranz-dispatch: reclaim sweep could not release $CID (bd update failed); claim, lease, and spool entry LEFT INTACT" >&2
             fi
         fi
-    done
+    done 3<<EOF
+$CLAIMED
+EOF
 }
 
 reclaim_sweep
@@ -433,11 +502,17 @@ if [ "${1:-}" = "--reclaim" ]; then
     exit 0
 fi
 
-READY=$(gc bd ready --label "$LABEL" --json 2>/dev/null | jq -r '.[].id') || READY=""
+READY=$(gc bd ready --label "$LABEL" --json 2>/dev/null |
+    jq -r '.[] | select((.id | type == "string") and (.id | contains("\n") | not)) | .id') || READY=""
 
 [ -n "$READY" ] || { echo "kranz-dispatch: no ready beads labeled '$LABEL'"; exit 0; }
 
-for ID in $READY; do
+while IFS= read -r ID <&3; do
+    [ -n "$ID" ] || continue
+    if ! valid_bead_id "$ID"; then
+        echo "kranz-dispatch: skipped invalid bead id '$(printable_id "$ID")'; bead left open" >&2
+        continue
+    fi
     RIG_DIR=$(resolve_rig "$ID")
     if [ -z "$RIG_DIR" ] || [ ! -d "$RIG_DIR/.git" ]; then
         gc bd comment "$ID" "kranz-dispatch: no routable rig for prefix '${ID%%-*}' (set KRANZ_RIG_DIR or register the rig); bead left open" >/dev/null 2>&1
@@ -500,7 +575,7 @@ for ID in $READY; do
         printf '## Scoping answers\nNo human is available during this run. Prefer the smallest faithful interpretation; if materially ambiguous, block rather than guess. Validators stay enabled.\n\n'
         printf '## Acceptance hints\n%s\n' "${ACCEPT:-The goal above is demonstrably met.}"
     } > "$MFILE" || {
-        rm -f "$SPOOL/$STAMP-$ID.md" "$SPOOL/$STAMP-$ID.json"
+        rm -f "$MFILE" "$SPOOL/$STAMP-$ID.md" "$SPOOL/$STAMP-$ID.json"
         [ -n "$BRIEF_DIR" ] && rmdir "$BRIEF_DIR" 2>/dev/null
         release_claim
         continue
@@ -552,4 +627,6 @@ for ID in $READY; do
     }
 
     echo "kranz-dispatch: bead $ID spooled for $RIG_DIR"
-done
+done 3<<EOF
+$READY
+EOF

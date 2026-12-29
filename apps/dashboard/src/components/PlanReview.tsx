@@ -191,6 +191,28 @@ export function PlanReview() {
                 sha256:{standards.digest}
               </code>
             </div>
+            {standards.gates !== undefined && standards.gates.length > 0 && (
+              <div className="standards-rfc">
+                <h3>Pinned gate commands</h3>
+                <ul className="standards-rule-list">
+                  {standards.gates.map((gate) => (
+                    <li key={gate.id} className="standards-rule-card">
+                      <div className="standards-rule-head">
+                        <code className="mono">{visible(gate.id)}</code>
+                      </div>
+                      <p>
+                        Runs: <code className="mono">{visible(gate.command)}</code>
+                      </p>
+                      {gate.whenPaths !== undefined && gate.whenPaths.length > 0 && (
+                        <div className="standards-rule-meta">
+                          <span>when paths change: {visible(gate.whenPaths.join(', '))}</span>
+                        </div>
+                      )}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
             {[...new Set(standards.rules.map((rule) => rule.rfc))].map((rfc) => (
               <div className="standards-rfc" key={rfc}>
                 <h3>{visible(rfc)}</h3>
@@ -235,6 +257,28 @@ export function PlanReview() {
                       {' — '}
                       <code className="mono">{visible(a.command)}</code>
                     </>
+                  )}
+                  {a.ptyScript !== undefined && (
+                    <div className="pty-script-review" aria-label={`Terminal script for ${a.id}`}>
+                      <p>
+                        Runs in a terminal: <code className="mono">{visible(a.ptyScript.command)}</code>
+                        {a.ptyScript.timeoutSecs !== undefined && ` (timeout ${a.ptyScript.timeoutSecs}s)`}
+                      </p>
+                      {a.ptyScript.steps.length === 0 ? (
+                        <p className="dim">No scripted steps</p>
+                      ) : (
+                        <ol>
+                          {a.ptyScript.steps.map((step, i) => (
+                            <li key={i}>
+                              {step.op === 'send' ? 'types ' : step.regex === true ? 'expects pattern ' : 'expects '}
+                              <code className="mono">
+                                {visible(JSON.stringify(step.op === 'send' ? step.text : step.pattern))}
+                              </code>
+                            </li>
+                          ))}
+                        </ol>
+                      )}
+                    </div>
                   )}
                   {a.negativeControl !== undefined && (
                     <NegativeControlReview assertionId={a.id} control={a.negativeControl} />

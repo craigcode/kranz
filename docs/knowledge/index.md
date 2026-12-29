@@ -2,7 +2,7 @@
 title: Kranz knowledge vault — index
 owner: mixed
 freshness: live
-last_verified: 2026-12-24
+last_verified: 2026-12-28
 verified_against:
   - docs/scoping/repo-knowledge-store.md
   - crates/engine/src/knowledge.rs
@@ -10,6 +10,12 @@ verified_against:
   - docs/knowledge/decisions/skill-capture-boundary.md
   - .kranz/tickets/repo-knowledge-refresh-drift.md
 ---
+
+Rechecked 2026-12-28 (UTC) for 0.7.1. The 0.7.1 audit updates and proposed Beta 8 roadmap leave the knowledge map and freshness policy unchanged.
+
+Rechecked 2026-12-27 (UTC) against the Beta 7 security audit remediation and refreshed knowledge notes. The knowledge map and freshness rules in this note are unchanged.
+
+Rechecked 2026-12-26 (UTC) against the security audit fixes in this release: macOS gates lose Keychain, Mach registration, IOKit and default pseudo-terminal access (`gatePty` or a `pty-script` contract grants it), every profile denies the clipboard, `runs/pty-transcripts` is session-denied, planning prompts fence repository knowledge and lessons, `workspace.provider` is operator-only, the Slack bridge no longer falls back to a sole healthy repository, and event log appends check the lock holder's token. The statements in this note still hold.
 
 Rechecked 2026-12-24 (UTC) against the skill capture note's recheck line for
 `crates/engine/src/judgement.rs`. The map and the skill capture boundary are

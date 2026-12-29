@@ -6,7 +6,7 @@ use tokio::sync::mpsc;
 
 impl MissionEngine {
     fn permission_authority(&self) -> Result<(String, String)> {
-        let events = EventLog::read_events(&self.paths.events_file())?;
+        let events = crate::event_log::read_events_checked(&self.paths)?;
         let plan = events
             .iter()
             .rev()
