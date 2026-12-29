@@ -1256,6 +1256,14 @@ button {
 
 /* model panel */
 
+.model-panel {
+  --dim: #6c675f;
+  --accent: #b24d2e;
+  max-height: 100%;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+}
+
 .model-list {
   list-style: none;
   margin: 0;
@@ -1291,7 +1299,7 @@ button {
   flex: none;
   overflow: hidden;
   color: var(--dim);
-  font-size: 10px;
+  font-size: 11px;
   text-overflow: ellipsis;
   text-transform: uppercase;
   white-space: nowrap;
@@ -1304,6 +1312,24 @@ button {
   text-overflow: ellipsis;
   white-space: nowrap;
   color: var(--text);
+}
+
+/* Local endpoint IDs often include a namespace and quantization suffix. */
+.model-row-local {
+  flex-wrap: wrap;
+  height: auto;
+  padding-block: 4px;
+  row-gap: 0;
+}
+
+.model-row-local .model-name {
+  order: 1;
+  flex-basis: 100%;
+  white-space: normal;
+}
+
+.model-row-local .pips {
+  margin-left: auto;
 }
 
 .pips {
@@ -1397,6 +1423,17 @@ button {
 
 .btn-primary:disabled {
   opacity: 0.4;
+}
+
+.model-panel .role-editor-note,
+.model-panel .panel-notice {
+  font-size: 13px;
+}
+
+@media (pointer: coarse) {
+  .model-panel :is(button, input, select) {
+    min-height: 44px;
+  }
 }
 
 .panel-notice {

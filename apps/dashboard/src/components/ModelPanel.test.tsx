@@ -86,6 +86,67 @@ describe('ModelPanel', () => {
     expect((screen.getByRole('option', { name: 'claude' }) as HTMLOptionElement).disabled).toBe(false);
   });
 
+  it('shows the active local model and edits only the Claude fallback', async () => {
+    const state = missionState();
+    state.config.worker = { ...role('sonnet'), backend: 'local', localModel: 'org/model:7b' };
+    const sendControl = vi.fn().mockResolvedValue(undefined);
+    useKranzStore.setState({ state, sendControl });
+    render(<ModelPanel />);
+
+    fireEvent.click(screen.getByRole('button', { name: /Worker.*local.*org\/model:7b/ }));
+    const backend = screen.getByLabelText('Worker backend') as HTMLSelectElement;
+    expect(backend.value).toBe('local');
+    const fallback = screen.getByLabelText('Worker fallback model') as HTMLInputElement;
+    expect(fallback.value).toBe('sonnet');
+    expect(screen.queryByDisplayValue('org/model:7b')).toBeNull();
+    expect(screen.getByText(/Claude fallback applies on escalation/)).toBeTruthy();
+    fireEvent.change(fallback, { target: { value: 'opus' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Apply' }));
+
+    expect((await screen.findByRole('status')).textContent).toContain('Fallback change queued');
+    expect(sendControl).toHaveBeenCalledWith({
+      kind: 'config-change',
+      patch: { worker: { model: 'opus' } },
+    });
+  });
+
+  it('follows backend changes without leaking the local override into the patch', async () => {
+    const state = missionState();
+    state.config.worker = { ...role('sonnet'), backend: 'local', localModel: 'org/model:7b' };
+    const sendControl = vi.fn().mockResolvedValue(undefined);
+    useKranzStore.setState({ state, sendControl });
+    render(<ModelPanel />);
+
+    fireEvent.click(screen.getByRole('button', { name: /Worker/ }));
+    const backend = screen.getByLabelText('Worker backend');
+    fireEvent.change(backend, { target: { value: 'claude' } });
+    expect(screen.getByLabelText('Worker model')).toBeTruthy();
+    fireEvent.change(backend, { target: { value: 'local' } });
+    expect(screen.getByLabelText('Worker fallback model')).toBeTruthy();
+
+    const updated = missionState();
+    updated.config.worker = { ...state.config.worker, backend: 'claude' };
+    useKranzStore.setState({ state: updated });
+    expect(await screen.findByRole('button', { name: /Worker.*claude.*sonnet/ })).toBeTruthy();
+    expect(screen.queryByText('org/model:7b')).toBeNull();
+    fireEvent.change(screen.getByLabelText('Worker model'), { target: { value: 'opus' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Apply' }));
+    expect((await screen.findByRole('status')).textContent).toContain('next spawn');
+    expect(sendControl).toHaveBeenCalledWith({
+      kind: 'config-change',
+      patch: { worker: { model: 'opus' } },
+    });
+  });
+
+  it('preserves the single-model local editor without an override', () => {
+    const state = missionState();
+    state.config.worker = { ...role('legacy-model'), backend: 'local' };
+    useKranzStore.setState({ state });
+    render(<ModelPanel />);
+    fireEvent.click(screen.getByRole('button', { name: /Worker.*local.*legacy-model/ }));
+    expect((screen.getByLabelText('Worker model') as HTMLInputElement).value).toBe('legacy-model');
+  });
+
   it('queues a backend-aware worker patch', async () => {
     const sendControl = vi.fn().mockResolvedValue(undefined);
     useKranzStore.setState({ sendControl });

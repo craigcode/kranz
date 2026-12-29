@@ -463,10 +463,11 @@ export interface SandboxConfig {
 
 export interface RoleConfig {
   model: string;
+  readonly localModel?: string;
   reasoningEffort: string;
   maxTurns?: number;
   maxBudgetUsd?: number;
-  backend?: AgentBackend;
+  backend?: AgentBackend | 'local';
   sandbox?: SandboxConfig;
 }
 

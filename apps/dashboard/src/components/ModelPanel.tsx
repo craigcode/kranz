@@ -2,7 +2,7 @@
 // Clicking a row opens a small inline editor that POSTs a config-change
 // control command (applies to the NEXT spawn — the engine emits config.changed).
 
-import { useState } from 'react';
+import { useId, useState } from 'react';
 import { useKranzStore } from '../lib/store';
 import {
   BACKEND_OPTIONS,
@@ -50,6 +50,9 @@ function RoleEditor(props: {
   // belong in the patch. Operator consent cannot travel through this inbox.
   const [changes, setChanges] = useState<RoleSelectionPatch>({});
   const backend = changes.backend ?? props.config.backend ?? 'claude';
+  const localModel = backend === 'local' ? props.config.localModel : undefined;
+  const modelLabel = localModel ? 'fallback model' : 'model';
+  const modelHelpId = useId();
   const model = changes.model ?? props.config.model;
   const effort = changes.effort ?? props.config.reasoningEffort;
   const capped = props.config.maxTurns != null || props.config.maxBudgetUsd != null;
@@ -63,10 +66,14 @@ function RoleEditor(props: {
           value={backend}
           disabled={props.roleKey === 'orchestrator'}
           onChange={(e) => {
-            setChanges({ ...changes, backend: e.target.value as AgentBackend });
+            const next = { ...changes };
+            if (e.target.value === currentBackend) delete next.backend;
+            else next.backend = e.target.value as AgentBackend;
+            setChanges(next);
           }}
           aria-label={`${props.label} backend`}
         >
+          {currentBackend === 'local' && <option value="local">local</option>}
           {BACKEND_OPTIONS.map((option) => (
             <option
               key={option}
@@ -79,16 +86,17 @@ function RoleEditor(props: {
         </select>
       </label>
       <label className="role-editor-field">
-        model
+        {modelLabel}
         <input
           type="text"
           className="mono"
           value={model}
-          placeholder={MODEL_PLACEHOLDERS[backend]}
+          placeholder={backend === 'local' ? undefined : MODEL_PLACEHOLDERS[backend]}
           onChange={(e) => {
             setChanges({ ...changes, model: e.target.value });
           }}
-          aria-label={`${props.label} model`}
+          aria-label={`${props.label} ${modelLabel}`}
+          aria-describedby={localModel ? modelHelpId : undefined}
         />
       </label>
       <label className="role-editor-field">
@@ -119,7 +127,16 @@ function RoleEditor(props: {
           controlled by operator configuration.
         </div>
       )}
-      <div className="role-editor-note dim">applies to next spawn</div>
+      {localModel ? (
+        <div className="role-editor-note" id={modelHelpId}>
+          Local runs use <bdi className="mono">{localModel}</bdi>.{' '}
+          {props.roleKey === 'worker'
+            ? 'The Claude fallback applies on escalation.'
+            : 'The fallback applies when you switch backends.'}
+        </div>
+      ) : (
+        <div className="role-editor-note dim">applies to next spawn</div>
+      )}
       <div className="role-editor-actions">
         <button type="button" className="btn-small" onClick={props.onCancel}>
           Cancel
@@ -179,7 +196,16 @@ function MissionModels({ missionId }: { missionId: string | null }) {
     try {
       await sendControl({ kind: 'config-change', patch });
       if (useKranzStore.getState().missionId !== missionAtSubmit) return;
-      setNotice({ kind: 'ok', text: 'queued — applies to next spawn' });
+      const fallbackChanged =
+        selection.model !== undefined &&
+        (selection.backend ?? config[key].backend) === 'local' &&
+        config[key].localModel !== undefined;
+      setNotice({
+        kind: 'ok',
+        text: fallbackChanged
+          ? 'Fallback change queued. The local model stays the same.'
+          : 'queued — applies to next spawn',
+      });
       setEditing(null);
     } catch (err) {
       if (useKranzStore.getState().missionId !== missionAtSubmit) return;
@@ -193,22 +219,24 @@ function MissionModels({ missionId }: { missionId: string | null }) {
   };
 
   return (
-    <section className="panel">
+    <section className="panel model-panel">
       <div className="section-label">Models</div>
       <ul className="model-list">
         {ROLE_ROWS.map(({ key, label }) => {
           const rc = config[key];
+          const model = rc.backend === 'local' ? rc.localModel ?? rc.model : rc.model;
           return (
             <li key={key}>
               <button
                 type="button"
-                className="model-row"
+                className={rc.backend === 'local' ? 'model-row model-row-local' : 'model-row'}
                 onClick={() => setEditing(editing === key ? null : key)}
-                title="click to edit (applies to next spawn)"
+                aria-expanded={editing === key}
+                title={`Edit ${label} settings`}
               >
                 <span className="model-role">{label}</span>
                 <span className="model-backend mono">{rc.backend ?? 'claude'}</span>
-                <span className="model-name mono">{rc.model}</span>
+                <span className="model-name mono" title={model}>{model}</span>
                 <EffortPips effort={rc.reasoningEffort} />
               </button>
               {editing === key && (

@@ -628,6 +628,7 @@ fn schema_tree() -> Value {
         &mut cfg.validator_scrutiny,
         &mut cfg.validator_functional,
     ] {
+        role.local_model = Some(String::new());
         role.max_turns = Some(0);
         role.max_budget_usd = Some(0.0);
     }
@@ -1354,6 +1355,28 @@ mod tests {
         assert!(
             !layers.project.exists(),
             "no typo'd set ever materialized the file"
+        );
+    }
+
+    #[test]
+    fn local_model_key_can_be_set_and_unset_without_changing_frontier_id() {
+        let tmp = TempDir::new().unwrap();
+        let layers = temp_layers(&tmp);
+        set_key(&layers, false, "worker.model", "sonnet").unwrap();
+        set_key(&layers, false, "worker.localModel", "local:7b").unwrap();
+        assert_eq!(
+            read_json(&layers.project)["worker"]["localModel"],
+            "local:7b"
+        );
+        assert!(set_key(&layers, false, "worker.localModel", "-flag").is_err());
+        assert_eq!(
+            read_json(&layers.project)["worker"]["localModel"],
+            "local:7b"
+        );
+        unset_key(&layers, false, "worker.localModel").unwrap();
+        assert_eq!(
+            read_json(&layers.project),
+            json!({"worker":{"model":"sonnet"}})
         );
     }
 

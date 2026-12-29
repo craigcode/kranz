@@ -9253,6 +9253,37 @@ fn commit_routing_rules(root: &Path, rules_json: &str) {
     raw_git(root, &["commit", "-m", "routing rules"]);
 }
 
+#[test]
+fn local_model_key_validates_the_routed_endpoint_before_writing_mission_records() {
+    use kranz_engine::types::SandboxEnforce;
+    assert!(setup(), "routing requires git");
+    for (host, sandbox, expected) in [
+        (
+            "not-allowed.invalid",
+            SandboxEnforce::Off,
+            "localBackendAllowedHosts",
+        ),
+        ("127.0.0.1", SandboxEnforce::Fs, "sandbox.enforce"),
+    ] {
+        let (_dir, root) = init_repo();
+        let mut cfg = test_cfg();
+        cfg.worker.base_url = Some(format!("http://{host}:8080"));
+        cfg.worker.context_budget = Some(16384);
+        cfg.worker.local_model = Some("my-local-model".into());
+        cfg.worker.sandbox.enforce = sandbox;
+        let err = MissionEngine::create(
+            Arc::new(MockBackend::new()),
+            &root,
+            &execution_class_goal(),
+            cfg,
+        )
+        .err()
+        .expect("refuse the effective local configuration");
+        assert!(err.to_string().contains(expected), "{err}");
+        assert!(!root.join(".kranz/missions").exists());
+    }
+}
+
 fn execution_class_goal() -> String {
     kranz_engine::ticket::Ticket::parse(
         "bump-dep",

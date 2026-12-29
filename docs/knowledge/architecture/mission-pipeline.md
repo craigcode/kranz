@@ -2,7 +2,7 @@
 title: Mission pipeline & event-sourced core
 owner: agent
 freshness: check-on-touch
-last_verified: 2026-12-28
+last_verified: 2026-12-29
 verified_against:
   - crates/engine/src/git_ops.rs
   - crates/engine/src/contract_standard_gates.rs
@@ -56,6 +56,12 @@ verified_against:
   - crates/engine/src/build_output.rs
   - crates/engine/src/config.rs
 ---
+
+Rechecked 2026-12-29 (UTC) against `crates/engine/src/types.rs`,
+`crates/engine/src/config.rs` and `crates/engine/src/orchestrator.rs`. A role
+gains an optional `localModel`, sent in place of `model` only while the role
+runs on the local backend. `worker.spawned` still records the model the
+session was sent. The pipeline stages are unchanged.
 
 Rechecked 2026-12-28 (UTC) for 0.7.1. The queue checks the filename and mission ID against a bounded record under a retained directory. Signal appends check the size of the sealed record before writing. The pipeline stages are unchanged.
 

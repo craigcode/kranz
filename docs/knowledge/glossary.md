@@ -2,7 +2,7 @@
 title: Glossary
 owner: mixed
 freshness: check-on-touch
-last_verified: 2026-12-28
+last_verified: 2026-12-29
 verified_against:
   - crates/engine/src/build_output.rs
   - crates/engine/src/git_ops.rs
@@ -32,6 +32,12 @@ verified_against:
   - crates/slack/src/format.rs
   - AGENTS.md
 ---
+
+Rechecked 2026-12-29 (UTC) against `crates/engine/src/types.rs`,
+`crates/engine/src/config.rs` and `crates/engine/src/orchestrator.rs`. The
+optional `<role>.localModel` names the model sent to a local endpoint. It is
+not an operator-only key; `<role>.baseUrl` still is. The terms defined here
+are unchanged.
 
 Rechecked 2026-12-28 (UTC) for 0.7.1. The Git remote checks and event log lock checks use the existing definitions. The glossary is unchanged.
 
