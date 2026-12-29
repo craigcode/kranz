@@ -1900,7 +1900,7 @@ dependencies = [
 
 [[package]]
 name = "kranz-acp"
-version = "0.7.1"
+version = "0.8.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1909,7 +1909,7 @@ dependencies = [
 
 [[package]]
 name = "kranz-dashboard"
-version = "0.7.1"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "kranz-engine",
@@ -1925,7 +1925,7 @@ dependencies = [
 
 [[package]]
 name = "kranz-engine"
-version = "0.7.1"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1952,7 +1952,7 @@ dependencies = [
 
 [[package]]
 name = "kranz-server"
-version = "0.7.1"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "axum",
