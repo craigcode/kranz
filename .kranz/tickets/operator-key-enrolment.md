@@ -1,6 +1,6 @@
 ---
 title: Enrol and rotate operator and tool public keys per repository
-priority: 3
+priority: 1
 schedule: once
 blocked-by: [operator-key-two-class-design]
 ---

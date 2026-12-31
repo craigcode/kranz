@@ -1,6 +1,6 @@
 ---
 title: Sign checked evidence and log checkpoints under a dedicated tool key
-priority: 3
+priority: 2
 schedule: once
 blocked-by: [operator-key-enrolment, in-toto-evidence-attestation]
 ---

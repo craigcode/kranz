@@ -1,6 +1,6 @@
 ---
 title: Enforce signed operator decisions above a protected floor
-priority: 3
+priority: 2
 schedule: once
 blocked-by: [operator-key-enrolment, approval-source-provenance]
 ---
