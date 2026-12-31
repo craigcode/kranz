@@ -313,18 +313,57 @@ impl StandardsMergeEvidence {
 /// has moved since (2026-11-10 audit INT-2).
 pub const VALIDATED_TIP_DECISION: &str = "validated mission tip: ";
 
-/// The commit recorded by the latest [`VALIDATED_TIP_DECISION`], if any.
-/// Missions completed before the record existed have none and merge as before.
-pub fn validated_tip(events: &[crate::events::Event]) -> Option<String> {
-    events.iter().rev().find_map(|event| match &event.kind {
-        crate::events::EventKind::OrchestratorDecision { summary, .. } => summary
-            .strip_prefix(VALIDATED_TIP_DECISION)
-            .map(|sha| sha.trim().to_string())
-            .filter(|sha| {
-                matches!(sha.len(), 40 | 64) && sha.bytes().all(|b| b.is_ascii_hexdigit())
-            }),
+/// The summary of a decision the engine wrote on its own account. A turn
+/// that consulted queued user messages records a nonzero count, and its
+/// summary is the model's own first line: prose, never an engine marker.
+pub fn engine_decision_summary(kind: &crate::events::EventKind) -> Option<&str> {
+    match kind {
+        crate::events::EventKind::OrchestratorDecision {
+            summary,
+            consumed_user_messages: None | Some(0),
+            ..
+        } => Some(summary),
         _ => None,
-    })
+    }
+}
+
+/// The text after [`VALIDATED_TIP_DECISION`] when `kind` is the engine's
+/// tip record, which never carries a detail.
+pub fn tip_marker(kind: &crate::events::EventKind) -> Option<&str> {
+    match kind {
+        crate::events::EventKind::OrchestratorDecision { detail: None, .. } => {
+            engine_decision_summary(kind)?.strip_prefix(VALIDATED_TIP_DECISION)
+        }
+        _ => None,
+    }
+}
+
+/// The commit recorded by the latest [`VALIDATED_TIP_DECISION`], if any.
+/// Missions completed before the record existed have none and merge as
+/// before. The latest record decides: a malformed one is an error, never a
+/// reason to fall back to an earlier pin.
+pub fn validated_tip_checked(events: &[crate::events::Event]) -> Result<Option<String>> {
+    let Some(sha) = events
+        .iter()
+        .rev()
+        .find_map(|event| tip_marker(&event.kind))
+    else {
+        return Ok(None);
+    };
+    let sha = sha.trim();
+    if matches!(sha.len(), 40 | 64) && sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Ok(Some(sha.to_string()))
+    } else {
+        Err(crate::error::EngineError::InvalidState(
+            "the latest validated mission tip record does not name a commit".into(),
+        ))
+    }
+}
+
+/// [`validated_tip_checked`] for callers that treat an unusable record the
+/// same as none and then refuse for want of a pin.
+pub fn validated_tip(events: &[crate::events::Event]) -> Option<String> {
+    validated_tip_checked(events).ok().flatten()
 }
 
 /// Runs the gated merge: refuse-if-dirty, then gates, then `--no-ff` merge.
@@ -421,7 +460,7 @@ where
     let mut audit = external::Audit::open(repo, paths, actor)?;
     let events_file = paths.events_file();
     let validated = if events_file.exists() {
-        validated_tip(&crate::event_log::read_events_checked(paths)?)
+        validated_tip_checked(&crate::event_log::read_events_checked(paths)?)?
     } else {
         None
     };
@@ -888,4 +927,46 @@ fn strip_identical_untracked_twins(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tip_marker_tests {
+    use super::*;
+    use crate::events::{Event, EventKind};
+
+    fn decision(seq: u64, summary: String, detail: Option<&str>, consumed: Option<u32>) -> Event {
+        Event {
+            seq,
+            ts: "2026-12-31T00:00:00Z".parse().unwrap(),
+            mission_id: "m-tip".into(),
+            kind: EventKind::OrchestratorDecision {
+                summary,
+                detail: detail.map(str::to_string),
+                consumed_user_messages: consumed,
+            },
+        }
+    }
+
+    /// 2026-12-31 audit H2: only the engine's own record pins the tip.
+    #[test]
+    fn validated_tip_ignores_prose_and_fails_closed_on_a_malformed_record() {
+        let pin = |sha: &str| format!("{VALIDATED_TIP_DECISION}{sha}");
+        let (a, b) = ("a".repeat(40), "b".repeat(40));
+        let engine = decision(1, pin(&a), None, Some(0));
+        let legacy = decision(1, pin(&a), None, None);
+        let consulted = decision(2, pin(&b), Some("model reply"), Some(1));
+        let detailed = decision(2, pin(&b), Some("model reply"), Some(0));
+        assert_eq!(
+            validated_tip(std::slice::from_ref(&legacy)),
+            Some(a.clone())
+        );
+        for prose in [consulted, detailed] {
+            assert_eq!(validated_tip(std::slice::from_ref(&prose)), None);
+            assert_eq!(validated_tip(&[engine.clone(), prose]), Some(a.clone()));
+        }
+        let malformed = decision(2, pin("HEAD~1"), None, Some(0));
+        let events = [engine, malformed];
+        assert!(validated_tip_checked(&events).is_err());
+        assert_eq!(validated_tip(&events), None);
+    }
 }

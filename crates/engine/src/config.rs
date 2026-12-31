@@ -118,7 +118,9 @@ pub fn apply_executor_routing(
             config.worker.base_url = Some(endpoint.base_url.clone());
             config.worker.context_budget = Some(endpoint.context_budget);
             config.worker.temperature = endpoint.temperature;
-            config.allow_below_default_worker_model = true;
+            // Admit the routed local model only. The operator's consent to
+            // a below-default worker is a separate, operator-only key.
+            config.local_route_admitted = true;
             ExecutorTier::Local
         }
     }
@@ -453,6 +455,11 @@ const CONFIG_TRUST_RULES: &[ConfigTrustRule] = &[
         "allowBelowDefaultWorkerModel",
         PatchClass::Consent,
         "it lifts the worker model floor the operator set",
+    ),
+    ConfigTrustRule::operator_only(
+        "localRouteAdmitted",
+        PatchClass::Never,
+        "executor routing sets it when it admits the local worker",
     ),
     ConfigTrustRule {
         key: "consideredAlternativesFeatureThreshold",
@@ -1614,10 +1621,22 @@ pub fn validate(cfg: &MissionConfig) -> Result<()> {
             } else {
                 kind
             };
-            if model_tier(fallback, &role_cfg.model).is_none() {
+            let Some(fallback_tier) = model_tier(fallback, &role_cfg.model) else {
                 return Err(EngineError::Config(format!(
                     "{name}.model must be a valid {} fallback when localModel is set",
                     fallback.as_str()
+                )));
+            };
+            // The fallback is what runs after escalation, so it meets the
+            // worker floor now. Routing admitted the local model, not this.
+            if role == Role::Worker
+                && fallback_tier < ModelTier::Default
+                && !cfg.allow_below_default_worker_model
+            {
+                return Err(EngineError::Config(format!(
+                    "worker.model {:?} is the claude fallback and is below the default worker tier; set \
+                     allowBelowDefaultWorkerModel=true on this mission to opt in",
+                    role_cfg.model
                 )));
             }
         }
@@ -1759,6 +1778,7 @@ pub fn validate(cfg: &MissionConfig) -> Result<()> {
         if role == Role::Worker
             && tier < ModelTier::Default
             && !cfg.allow_below_default_worker_model
+            && !(cfg.local_route_admitted && kind == BackendKind::Local)
         {
             return Err(EngineError::Config(format!(
                 "worker effective model {effective:?} (configured as {:?}) on backend {:?} is below the default worker tier; set \
@@ -3073,9 +3093,38 @@ mod tests {
         );
         assert_eq!(cfg.worker.context_budget, Some(endpoint.context_budget));
         assert_eq!(cfg.worker.temperature, endpoint.temperature);
-        assert!(cfg.allow_below_default_worker_model);
+        assert!(cfg.local_route_admitted);
+        assert!(!cfg.allow_below_default_worker_model);
         assert_eq!(cfg.validator_scrutiny, validator_scrutiny_before);
         assert_eq!(cfg.validator_functional, validator_functional_before);
+    }
+
+    /// Routing to a local worker admits the local model only. It must not
+    /// stand in for the operator's consent to a below-default worker once
+    /// the mission escalates, nor for the Claude fallback while it is local
+    /// (2026-12-31 audit H5).
+    #[test]
+    fn local_routing_does_not_lift_the_worker_floor_for_other_backends() {
+        let mut cfg = MissionConfig::default();
+        apply_executor_routing(&mut cfg, ExecutorTier::Local, Some(&test_local_endpoint()));
+        cfg.worker.local_model = Some("qwen:14b".into());
+        validate(&cfg).expect("the routed local worker is admitted");
+        let haiku = serde_json::json!({"worker": {"model": "haiku"}});
+        apply_validated_patch_from(&cfg, &haiku, PatchSource::Inbox)
+            .expect_err("a below-default fallback needs operator consent");
+
+        // What the reducer folds on `tier.escalated`.
+        cfg.worker.backend = None;
+        cfg.worker.base_url = None;
+        cfg.worker.context_budget = None;
+        cfg.worker.temperature = None;
+        validate(&cfg).expect("the escalated frontier worker is valid");
+        apply_validated_patch_from(&cfg, &haiku, PatchSource::Inbox)
+            .expect_err("escalation must not leave the worker floor lifted");
+
+        // The operator's own opt-in still lifts it.
+        cfg.allow_below_default_worker_model = true;
+        apply_validated_patch_from(&cfg, &haiku, PatchSource::Inbox).unwrap();
     }
 
     #[test]

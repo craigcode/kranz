@@ -539,7 +539,13 @@ fn in_toto_statement_merge_checks_keep_verdict_and_disposition_distinct() {
         chain_json["gateEvaluations"][0]["resolution"]["consent"]["actor"]["kind"],
         "slack-user"
     );
-    for file in [CHAIN_FILE, STATEMENT_FILE, SUMMARY_FILE] {
+    for file in [
+        CHAIN_FILE,
+        STATEMENT_FILE,
+        SUMMARY_FILE,
+        COST_FILE,
+        ESCALATIONS_FILE,
+    ] {
         assert!(!fs::read_to_string(out.join(file))
             .unwrap()
             .contains("Uprivate-fixture"));
@@ -578,4 +584,138 @@ fn in_toto_statement_ambiguous_or_indirect_merge_is_unavailable() {
     let indirect = merge(&base, &first);
     git(root, &["update-ref", "refs/heads/main", &indirect]);
     assert_eq!(git_repo.evidence_merge(&head, "main"), None);
+}
+
+/// A consultation reply is model prose. Its first line must never read as
+/// the engine's tip pin or waiver marker (2026-12-31 audit H2).
+#[test]
+fn in_toto_statement_ignores_markers_in_consultation_prose() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    let (base, head) = repo(root);
+    let prose = |summary: String| EventKind::OrchestratorDecision {
+        summary,
+        detail: Some("model reply".into()),
+        consumed_user_messages: Some(1),
+    };
+    seed_mission(
+        root,
+        "m-prose",
+        vec![
+            created(),
+            EventKind::PlanApproved {
+                plan: sample_plan(),
+                base_sha: Some(base.clone()),
+                approval: None,
+            },
+            prose(format!("{}{base}", crate::merge::VALIDATED_TIP_DECISION)),
+            prose("waived 3 finding(s): a-1, a-2, a-3".into()),
+            prose(format!(
+                "{}not-a-commit",
+                crate::merge::VALIDATED_TIP_DECISION
+            )),
+        ],
+    );
+    let out = root.join("m-prose");
+    export_evidence_bundle(root, "m-prose", &out).unwrap();
+    let statement = read_json(&out.join(STATEMENT_FILE));
+    let pred = &statement["predicate"];
+    assert_eq!(pred["headSource"], "local-branch");
+    assert_eq!(statement["subject"][0]["digest"]["gitCommit"], head);
+    assert!(pred["decisions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|row| row.get("waivedFindings").is_none()));
+}
+
+/// A recorded waiver or attestation is only authority while it binds the
+/// standing pin, comes from a human surface and has not expired
+/// (2026-12-31 audit H4).
+#[test]
+fn in_toto_statement_projects_only_binding_standards_decisions() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    let (base, _) = repo(root);
+    let rule = |id: &str, waivable: bool, checker: Option<&str>| {
+        json!({"id": id, "revision": 2, "rfc": "RFC-1", "level": "must",
+            "effectiveStatus": "enforced", "statement": "s", "waivable": waivable,
+            "checker": checker})
+    };
+    let mut plan = sample_plan();
+    plan.standards_manifest = Some(Box::new(
+        serde_json::from_value(json!({
+            "packName": "pack", "packDir": "pack", "standardsRoot": "standards",
+            "digest": "d".repeat(64), "source": "repo-tracked",
+            "rules": [rule("R-waivable", true, None), rule("R-fixed", false, None),
+                rule("R-manual", true, Some("manual-attestation"))],
+        }))
+        .unwrap(),
+    ));
+    let waiver = |rule: &str, approval_seq: u64, surface: &str, approver: &str, expires: &str| {
+        EventKind::StandardsWaiverApproved {
+            rule_id: rule.into(),
+            rule_revision: 2,
+            manifest_digest: "d".repeat(64),
+            approval_seq,
+            finding_fingerprint: "f".repeat(64),
+            paths: vec![],
+            diff_digest: "0".repeat(64),
+            reason: "private reason".into(),
+            approver: approver.into(),
+            surface: surface.into(),
+            expires_at: expires.parse().unwrap(),
+        }
+    };
+    let attestation = |rule: &str, surface: &str| EventKind::StandardsAttestationApproved {
+        rule_id: rule.into(),
+        rule_revision: 2,
+        manifest_digest: "d".repeat(64),
+        approval_seq: 2,
+        paths: vec![],
+        diff_digest: "0".repeat(64),
+        reason: "private reason".into(),
+        approver: "local-operator".into(),
+        surface: surface.into(),
+    };
+    let (live, past) = ("2999-01-01T00:00:00Z", "2000-01-01T00:00:00Z");
+    seed_mission(
+        root,
+        "m-waivers",
+        vec![
+            created(),
+            EventKind::PlanApproved {
+                plan,
+                base_sha: Some(base),
+                approval: None,
+            },
+            waiver("R-waivable", 2, "cli", "local-operator", live), // seq 3: binds
+            waiver("R-waivable", 2, "model", "local-operator", live),
+            waiver("R-waivable", 2, "cli", " ", live),
+            waiver("R-waivable", 2, "cli", "local-operator", past),
+            waiver("R-waivable", 0, "cli", "local-operator", live),
+            waiver("R-fixed", 2, "cli", "local-operator", live),
+            waiver("R-unknown", 2, "cli", "local-operator", live),
+            attestation("R-manual", "rest"), // seq 10: binds
+            attestation("R-manual", "model"),
+            attestation("R-waivable", "cli"),
+        ],
+    );
+    let out = root.join("m-waivers");
+    export_evidence_bundle(root, "m-waivers", &out).unwrap();
+    let pred = &read_json(&out.join(STATEMENT_FILE))["predicate"];
+    let rows: Vec<(u64, &str)> = pred["decisions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row.get("ruleId").is_some())
+        .map(|row| (row["seq"].as_u64().unwrap(), row["type"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            (3, "standards.waiver.approved"),
+            (10, "standards.attestation.approved")
+        ]
+    );
 }

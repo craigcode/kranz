@@ -99,7 +99,12 @@ the projection and the bundled `events.jsonl`.
   capability does not identify a person. The Statement omits Slack account
   IDs and decision prose. An orchestrator finding waiver reports only
   the recorded count (`waivedFindings`) and leaves the actor unknown.
-  It does not establish a human waiver.
+  It does not establish a human waiver. A standards waiver or attestation
+  appears only while it binds the approved standards pin, comes from a
+  human surface with a named approver and, for a waiver, has not expired
+  at the last event in the log. The finding and diff it covers are
+  checked at enforcement, not here. A record that no longer binds stays
+  in the verbatim log.
 - `sessions` records each role, run, session ID, milestone, model and
   backend from `worker.spawned`. The exporter never substitutes today's
   configuration for missing history.
@@ -126,7 +131,7 @@ the projection and the bundled `events.jsonl`.
   null status and a recorded path and digest.
 - `redactionFingerprints` contains fingerprints from `secret.redacted`
   events. Review the full bundle for sensitive operational details before
-  sharing it. In the derived chain, a nested Slack consent retains the
+  sharing it. In the derived chain and in `cost.json`, a Slack actor retains the
   actor class but has an empty account ID. Its verbatim log and retained artefacts contain more context
   than the Statement.
 

@@ -1236,7 +1236,7 @@ impl EventLog {
             if version == 1 {
                 restore_legacy_float_parsing(&mut value)?;
             }
-            let event: Event = match serde_json::from_value(value) {
+            let event: Event = match serde::Deserialize::deserialize(&value) {
                 Ok(e) => e,
                 Err(err) => {
                     if can_drop_torn_final {
@@ -1255,6 +1255,20 @@ impl EventLog {
                     )));
                 }
             };
+            // `h` covers the event as it re-serializes, so serde defaults and
+            // ignored keys would let a line lose or gain fields under an
+            // unchanged `h` and `m`. Every line this engine wrote at this
+            // version already equals its canonical form.
+            if version == EXACT_FLOAT_VERSION
+                && presented_hash.is_some()
+                && serde_json::to_value(&event)? != value
+            {
+                return Err(EngineError::LogCorruption(format!(
+                    "chained line at {}:{} differs from its canonical form: a field was removed or added outside the integrity chain",
+                    path.display(),
+                    line_no
+                )));
+            }
             if event.seq != expected {
                 return Err(EngineError::LogCorruption(format!(
                     "seq discontinuity at {}:{}: expected {expected}, found {}",
@@ -2950,6 +2964,41 @@ mod tests {
         assert!(crate::paths::load_authority_key(copy.path()).is_none());
         assert_eq!(read_events_checked(&imported).unwrap().len(), 1);
         assert!(read_authenticated_events(&imported).is_err());
+    }
+
+    /// The chain covers the event as it re-serializes, so a sealed line must
+    /// carry exactly those fields: a dropped default or an added key would
+    /// otherwise keep its `h` and `m` (2026-12-31 audit H1).
+    #[test]
+    fn sealed_line_must_match_its_canonical_form() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = MissionPaths::new(dir.path(), "m-exact");
+        let mut log = EventLog::acquire(&paths, "m-exact", Duration::ZERO, LockForce::No).unwrap();
+        log.append(EventKind::ContractCommandResult {
+            milestone_id: "ms-1".into(),
+            result: serde_json::from_value(
+                serde_json::json!({"assertionId": "a1", "stage": "final-gate"}),
+            )
+            .unwrap(),
+        })
+        .unwrap();
+        log.flush().unwrap();
+        drop(log);
+        let sealed = std::fs::read_to_string(paths.events_file()).unwrap();
+        assert!(sealed.contains(r#""m":"#), "fixture must be MAC-sealed");
+        assert_eq!(read_events_checked(&paths).unwrap().len(), 1);
+
+        let erased = sealed.replacen(r#""passed":false,"#, "", 1);
+        assert_ne!(erased, sealed, "fixture must record the failing verdict");
+        let added = sealed.replacen(r#""passed":false,"#, r#""passed":false,"note":"x","#, 1);
+        for forged in [erased, added] {
+            std::fs::write(paths.events_file(), forged).unwrap();
+            let err = read_events_checked(&paths).expect_err("altered sealed line must be refused");
+            assert!(
+                matches!(&err, EngineError::LogCorruption(m) if m.contains("canonical form")),
+                "expected a canonical-form refusal, got {err:?}"
+            );
+        }
     }
 
     #[test]
