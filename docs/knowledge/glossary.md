@@ -2,7 +2,7 @@
 title: Glossary
 owner: mixed
 freshness: check-on-touch
-last_verified: 2026-12-29
+last_verified: 2026-12-31
 verified_against:
   - crates/engine/src/approval.rs
   - crates/engine/src/build_output.rs
@@ -33,6 +33,8 @@ verified_against:
   - crates/slack/src/format.rs
   - AGENTS.md
 ---
+
+Rechecked 2026-12-31 (UTC) against the pre-release audit fixes. The validated tip is read only from an engine-written record, and a malformed latest record fails the handoff. `localRouteAdmitted` is set by executor routing and is operator-only. The terms defined here are unchanged.
 
 Rechecked 2026-12-29 (UTC) against `approval.rs` and `events.rs`.
 The approval source names the route that committed the plan. The actor

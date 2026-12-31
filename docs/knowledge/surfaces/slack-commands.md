@@ -2,7 +2,7 @@
 title: Slack /kranz command surface
 owner: agent
 freshness: check-on-touch
-last_verified: 2026-12-29
+last_verified: 2026-12-31
 verified_against:
   - crates/engine/src/approval.rs
   - crates/slack/src/catalog.rs
@@ -21,6 +21,8 @@ verified_against:
   - crates/engine/src/event_log.rs
   - 'command: cargo test -p kranz-slack'
 ---
+
+Rechecked 2026-12-31 (UTC) against `crates/engine/src/event_log.rs`. Reading a sealed line now also checks its canonical form. The Slack command surface is unchanged.
 
 Rechecked 2026-12-29 (UTC) against the Slack bridge, dispatch, approval
 flow and both hosts. The slash command and plan card pass the authenticated

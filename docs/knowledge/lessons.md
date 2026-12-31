@@ -2,7 +2,7 @@
 title: Lessons — curated index
 owner: mixed
 freshness: check-on-touch
-last_verified: 2026-12-29
+last_verified: 2026-12-31
 verified_against:
   - .kranz/lessons/index.md
   - crates/engine/src/lessons.rs
@@ -13,6 +13,8 @@ verified_against:
   - AGENTS.md
   - docs/knowledge/decisions/inviolable-invariants.md
 ---
+
+Rechecked 2026-12-31 (UTC) against `crates/engine/src/event_log.rs` and the invariants note's recheck line for the pre-release audit fixes. The lessons and their checklist are unchanged.
 
 Rechecked 2026-12-29 (UTC) against the invariants note's recheck line for
 the optional `localModel` role key. The lessons and their checklist are

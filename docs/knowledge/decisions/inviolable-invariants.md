@@ -2,7 +2,7 @@
 title: Inviolable invariants
 owner: agent
 freshness: check-on-touch
-last_verified: 2026-12-29
+last_verified: 2026-12-31
 verified_against:
   - crates/engine/src/approval.rs
   - crates/engine/src/build_output.rs
@@ -50,6 +50,8 @@ verified_against:
   - crates/engine/src/reducer.rs
   - crates/engine/src/events.rs
 ---
+
+Rechecked 2026-12-31 (UTC) against the pre-release audit fixes. `MissionConfig` gains one `#[serde(default)]` field, `localRouteAdmitted`, which no file or patch may set, so `types.rs` stays additive and no event changed. A sealed `v:2` line must now equal its canonical form, which tightens the sealed-log rule without relaxing a hash check. Routing no longer sets the operator's worker-floor consent. No invariant changed.
 
 Rechecked 2026-12-29 (UTC) against `events.rs` and `approval.rs`.
 The optional approval record is omitted when absent, preserving historical
