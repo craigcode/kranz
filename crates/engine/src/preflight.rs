@@ -10,7 +10,6 @@ use crate::contract_sweep;
 use crate::orchestrator::MissionEngine;
 use crate::paths::MissionPaths;
 use crate::types::*;
-use std::net::ToSocketAddrs;
 use std::time::Duration;
 
 /// One environment-preflight issue surfaced at run start (roadmap M2).
@@ -606,11 +605,10 @@ fn probe_local_endpoint_reachable(base_url: &str) -> bool {
     let Ok(url) = reqwest::Url::parse(base_url) else {
         return true; // can't probe; don't manufacture a false warning
     };
-    let (Some(host), Some(port)) = (url.host_str(), url.port_or_known_default()) else {
-        return true;
-    };
-    let addr = match (host, port).to_socket_addrs() {
-        Ok(mut addrs) => addrs.next(),
+    // `Url::socket_addrs`, not `(host_str, port)`: `host_str` keeps the
+    // brackets of an IPv6 literal, which never resolves.
+    let addr = match url.socket_addrs(|| None) {
+        Ok(addrs) => addrs.into_iter().next(),
         Err(_) => None,
     };
     let Some(addr) = addr else {
@@ -788,6 +786,21 @@ mod tests {
             !issues.iter().any(|i| i.severity == "error"),
             "local reachability must never escalate to an error, got {issues:?}"
         );
+    }
+
+    /// A bracketed IPv6 literal must reach the probe as an address
+    /// (2026-12-31 audit M11). Before, it never resolved and the probe
+    /// reported every IPv6 endpoint reachable.
+    #[test]
+    fn local_endpoint_probe_resolves_an_ipv6_literal() {
+        let Ok(listener) = std::net::TcpListener::bind("[::1]:0") else {
+            return; // no IPv6 loopback on this host
+        };
+        let port = listener.local_addr().unwrap().port();
+        let url = format!("http://[::1]:{port}");
+        assert!(probe_local_endpoint_reachable(&url));
+        drop(listener);
+        assert!(!probe_local_endpoint_reachable(&url));
     }
 
     /// Regression test for the nested-runtime panic: `preflight()` must be

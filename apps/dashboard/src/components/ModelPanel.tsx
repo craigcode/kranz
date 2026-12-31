@@ -10,6 +10,7 @@ import {
   MODEL_PLACEHOLDERS,
   effortLevel,
 } from '../lib/format';
+import { visible } from '../lib/presentation';
 import type { AgentBackend, RoleConfig } from '../lib/types';
 
 type ConfigRoleKey = 'orchestrator' | 'worker' | 'validatorScrutiny' | 'validatorFunctional';
@@ -30,7 +31,7 @@ const ROLE_ROWS: { key: ConfigRoleKey; label: string }[] = [
 function EffortPips({ effort }: { effort: string }) {
   const level = effortLevel(effort);
   return (
-    <span className="pips" title={`effort: ${effort}`}>
+    <span className="pips" title={`effort: ${visible(effort)}`}>
       {[1, 2, 3, 4, 5].map((i) => (
         <span key={i} className={`pip${i <= level ? ' pip-on' : ''}`} aria-hidden="true" />
       ))}
@@ -73,7 +74,11 @@ function RoleEditor(props: {
           }}
           aria-label={`${props.label} backend`}
         >
-          {currentBackend === 'local' && <option value="local">local</option>}
+          {/* A backend only operator configuration can select stays visible
+              as the current choice instead of reading as claude. */}
+          {!(BACKEND_OPTIONS as string[]).includes(currentBackend) && (
+            <option value={currentBackend}>{visible(currentBackend)}</option>
+          )}
           {BACKEND_OPTIONS.map((option) => (
             <option
               key={option}
@@ -91,7 +96,11 @@ function RoleEditor(props: {
           type="text"
           className="mono"
           value={model}
-          placeholder={backend === 'local' ? undefined : MODEL_PLACEHOLDERS[backend]}
+          placeholder={
+            (BACKEND_OPTIONS as string[]).includes(backend)
+              ? MODEL_PLACEHOLDERS[backend as AgentBackend]
+              : undefined
+          }
           onChange={(e) => {
             setChanges({ ...changes, model: e.target.value });
           }}
@@ -129,7 +138,7 @@ function RoleEditor(props: {
       )}
       {localModel ? (
         <div className="role-editor-note" id={modelHelpId}>
-          Local runs use <bdi className="mono">{localModel}</bdi>.{' '}
+          Local runs use <bdi className="mono">{visible(localModel)}</bdi>.{' '}
           {props.roleKey === 'worker'
             ? 'The Claude fallback applies on escalation.'
             : 'The fallback applies when you switch backends.'}
@@ -235,8 +244,8 @@ function MissionModels({ missionId }: { missionId: string | null }) {
                 title={`Edit ${label} settings`}
               >
                 <span className="model-role">{label}</span>
-                <span className="model-backend mono">{rc.backend ?? 'claude'}</span>
-                <span className="model-name mono" title={model}>{model}</span>
+                <span className="model-backend mono">{visible(rc.backend ?? 'claude')}</span>
+                <span className="model-name mono" title={visible(model)}>{visible(model)}</span>
                 <EffortPips effort={rc.reasoningEffort} />
               </button>
               {editing === key && (
@@ -259,7 +268,7 @@ function MissionModels({ missionId }: { missionId: string | null }) {
           className={`panel-notice${notice.kind === 'error' ? ' panel-error' : ' dim'}`}
           role={notice.kind === 'error' ? 'alert' : 'status'}
         >
-          {notice.text}
+          {visible(notice.text)}
         </div>
       )}
     </section>

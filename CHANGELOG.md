@@ -5,6 +5,30 @@ Notable user-visible changes are documented here. This project follows
 
 ## Unreleased
 
+### Fixes from the pre-release audit
+
+- A sealed log line that no longer matches its canonical form is refused.
+  The Statement reads engine markers from engine-written decisions only,
+  lists a standards waiver or attestation only while it binds, counts only
+  the first plan approval, labels engine unblocks, keeps results with no
+  known producer as `unknown`, and resolves a branch recorded as
+  `heads/<name>`. Exports no longer carry a Slack account ID in
+  `cost.json` or `escalations.json`.
+- A plan approval whose source does not match its actor fails replay.
+- Routed local workers no longer lift the worker model floor for other
+  backends. Resume checks every local role against the current
+  `localBackendAllowedHosts`, which now matches IPv6 literals by address.
+  A `baseUrl` with whitespace is refused.
+- A local model request can be paused while in flight, and a response cut
+  short reports the read failure.
+- `kranz config role` checks the change before queueing it. On a local role
+  with `localModel` set, it and Slack `/kranz config` change `localModel`.
+  `kranz config set` accepts `backend`, `baseUrl`, `contextBudget`,
+  `temperature` and `acpCommand` on a role.
+- A Slack plan card clicked where no plan is parked approves and queues
+  nothing. Slack approvals always carry the Slack actor.
+- Consultation summaries in the decision log start with `consultation: `.
+
 ## 0.8.0 - 2026-12-29
 
 ### Mission evidence

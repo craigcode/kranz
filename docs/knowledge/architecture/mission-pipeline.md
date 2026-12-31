@@ -60,6 +60,8 @@ verified_against:
   - crates/engine/src/config.rs
 ---
 
+Rechecked 2026-12-31 (UTC) against the audit's Medium fixes. Replay refuses a plan approval whose source does not match its actor. The provenance chain, outcomes, review packet and Statement count only the first `plan.approved`, which is the one `apply` honours. The chain folds the log whenever a gate or permission resolution is present, so an orphan fails the export. A local model request now runs inside its session, so a pause can drop it, and a local worker is issued no Sgian token. The pipeline stages are unchanged.
+
 Rechecked 2026-12-31 (UTC) against the pre-release audit fixes. `parse_log_bytes` refuses a sealed `v:2` line that differs from its canonical form. The validated tip, waiver counts and contract-lint counts are read from engine-written decisions only, and consultation summaries carry a `consultation: ` prefix. Merge and `exec --push` fail on a malformed latest tip record. A partial waiver granted alongside fix features is recorded. The Statement lists a standards waiver or attestation only while it binds the approved pin. Routing admits the local worker through `localRouteAdmitted`, and resume validates any local role against the current allowed hosts. The pipeline stages are unchanged.
 
 Rechecked 2026-12-29 (UTC) for 0.8.0. The caller that commits the plan

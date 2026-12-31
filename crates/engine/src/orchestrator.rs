@@ -1618,7 +1618,7 @@ impl MissionEngine {
         plan: Plan,
         source: crate::approval::ApprovalSource,
     ) -> Result<()> {
-        self.commit_approved_plan(plan, crate::approval::PlanApproval::repository(source))
+        self.commit_approved_plan(plan, crate::approval::PlanApproval::repository(source)?)
     }
 
     fn commit_approved_plan(

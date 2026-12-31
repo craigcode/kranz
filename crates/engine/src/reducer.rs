@@ -58,7 +58,11 @@ pub fn apply(state: &mut MissionState, event: &Event) -> Result<()> {
             )));
         }
 
-        EventKind::PlanApproved { plan, base_sha, .. } => {
+        EventKind::PlanApproved {
+            plan,
+            base_sha,
+            approval,
+        } => {
             // Status guard, the sibling of `expect_pending_grant` below
             // (audit 2026-09-01 H6). `approve_plan` only ever emits this from
             // `Planning`, so a `plan.approved` folded on top of a running,
@@ -76,6 +80,9 @@ pub fn apply(state: &mut MissionState, event: &Event) -> Result<()> {
                 );
                 state.last_seq = event.seq;
                 return Ok(());
+            }
+            if let Some(approval) = approval {
+                approval.validate()?;
             }
             crate::contract_controls::validate(&plan.validation_contract)?;
             crate::contract_timeout::validate(&plan.validation_contract)?;
@@ -1411,6 +1418,43 @@ mod negative_control_tests {
             }],
             "milestones": [{"title": "one", "features": [{"title": "change", "spec": "change", "validationCriteria": []}]}]
         })).unwrap()
+    }
+
+    /// A crafted line cannot attribute the plan to policy (2026-12-31
+    /// audit M2).
+    #[test]
+    fn plan_approval_with_a_mismatched_actor_fails_replay() {
+        use crate::approval::{ApprovalSource, PlanApproval};
+        let fold_with = |approval| {
+            fold(&[
+                event(
+                    1,
+                    EventKind::MissionCreated {
+                        goal: "g".into(),
+                        base_branch: "main".into(),
+                        mission_branch: "kranz/mission-m-controls".into(),
+                        config: MissionConfig::default(),
+                    },
+                ),
+                event(
+                    2,
+                    EventKind::PlanApproved {
+                        approval: Some(approval),
+                        plan: serde_json::from_value(serde_json::json!({
+                            "goal":"g","validationContract":[],"milestones":[]
+                        }))
+                        .unwrap(),
+                        base_sha: None,
+                    },
+                ),
+            ])
+        };
+        assert!(fold_with(PlanApproval {
+            source: ApprovalSource::Repository,
+            actor: crate::live_permission::Actor::Policy,
+        })
+        .is_err());
+        fold_with(PlanApproval::repository(ApprovalSource::Exec).unwrap()).unwrap();
     }
 
     fn approved(plan: &Plan) -> Result<MissionState> {

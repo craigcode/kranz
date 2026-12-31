@@ -14,6 +14,21 @@ use kranz_engine::types::MissionStatus;
 use serde_json::Value;
 use std::path::Path;
 
+/// Run a synchronous engine read or write off the async workers. Each of
+/// these folds a whole event log (hashing and authenticating every line) or
+/// takes file locks, which would otherwise stall the Socket Mode loop's
+/// executor thread for as long as it runs.
+async fn off_loop<T: Send + 'static>(
+    repo_root: &Path,
+    mission_id: &str,
+    call: impl FnOnce(&Path, &str) -> anyhow::Result<T> + Send + 'static,
+) -> anyhow::Result<T> {
+    let (root, id) = (repo_root.to_path_buf(), mission_id.to_string());
+    tokio::task::spawn_blocking(move || call(&root, &id))
+        .await
+        .map_err(|e| anyhow::anyhow!("background task failed: {e}"))?
+}
+
 /// Shared approve path for the slash command and both buttons.
 ///
 /// The reviewed plan is parked HOST-SIDE by a Ready `request_plan` — one
@@ -59,9 +74,26 @@ pub(crate) async fn approve_flow(
     // identity and then approving is check-then-act across two host lock
     // takes, and `Approve`/`ApproveStart`/`RequestPlan` all run concurrently
     // on spawned tasks, so the check and the commit go through
-    // `approve_pending_if`, which does both under ONE lock. The slash twin
+    // `approve_pending_if_as`, which does both under ONE lock. The slash twin
     // reviews no card, claims no plan, and keeps the unbound approve.
     let approved = match (button, host) {
+        // No host parks plans, so the plan a card names cannot be the one
+        // awaiting approval. Same refusal as `NothingParked` below.
+        (true, None) if plan_identity.is_some() => {
+            reply_ephemeral(
+                cfg,
+                client,
+                response_url,
+                &error_blocks(&format!(
+                    "This card's plan is not parked for `{mission}` here, so nothing was \
+                     approved or started. Run `/kranz plan {mission}` and approve from the \
+                     new card.",
+                    mission = esc(mission_id)
+                )),
+            )
+            .await;
+            return;
+        }
         (_, None) => None,
         (true, Some(host)) => match host
             .approve_pending_if_as(mission_id, plan_identity, approver)
@@ -201,7 +233,7 @@ pub(crate) async fn approve_flow(
                     tracing::warn!(mission = %mission_id, error = %e, "release after approve failed")
                 }
             }
-            match approve_mission(repo_root, mission_id) {
+            match off_loop(repo_root, mission_id, approve_mission).await {
                 Ok(()) => {
                     post_thread_note(
                         cfg,
@@ -238,7 +270,7 @@ pub(crate) async fn approve_flow(
     // No parked plan (or no host). Route by actual mission state instead of blindly
     // queueing (the old behavior, which dead-ended at run time on unapproved
     // missions).
-    match mission_status(repo_root, mission_id) {
+    match off_loop(repo_root, mission_id, mission_status).await {
         Ok(MissionStatus::Planning) => {
             reply_ephemeral(
                 cfg,
@@ -350,7 +382,13 @@ pub(crate) async fn approve_flow(
                 }
                 // Host-free (or released): a LIVE lock holder now means an
                 // external process is running the mission.
-                if kranz_engine::queue::is_repo_busy(repo_root).as_deref() == Some(mission_id) {
+                let busy = off_loop(repo_root, mission_id, |root, _| {
+                    Ok(kranz_engine::queue::is_repo_busy(root))
+                })
+                .await;
+                // Unknown counts as busy: never queue over a run we could
+                // not rule out.
+                if !matches!(&busy, Ok(holder) if holder.as_deref() != Some(mission_id)) {
                     reply_ephemeral(
                         cfg,
                         client,
@@ -364,7 +402,7 @@ pub(crate) async fn approve_flow(
                     .await;
                     return;
                 }
-                match approve_mission(repo_root, mission_id) {
+                match off_loop(repo_root, mission_id, approve_mission).await {
                     Ok(()) => {
                         if button {
                             retire_plan_card(client, response_url, mission_id, None, false).await;
@@ -515,7 +553,7 @@ mod tests {
     /// is refused WITHOUT approving anything, and only a matching card
     /// commits. Pinned against the trait's own default so a host that does
     /// not override it still behaves.
-    mod approve_pending_if {
+    mod approve_pending_if_as {
         use crate::host::{ApprovePendingOutcome, BoxFuture, PlanOutcome, PlanningHost};
         use kranz_engine::draft::DraftOutcome;
         use serde_json::Value;
@@ -523,14 +561,16 @@ mod tests {
 
         struct Fake {
             parked: Option<String>,
+            fail: bool,
             approves: AtomicUsize,
-            attributed: std::sync::Mutex<Vec<(String, Option<String>)>>,
+            attributed: std::sync::Mutex<Vec<String>>,
         }
 
         impl Fake {
             fn with(parked: Option<&str>) -> Self {
                 Fake {
                     parked: parked.map(str::to_string),
+                    fail: false,
                     approves: AtomicUsize::new(0),
                     attributed: Default::default(),
                 }
@@ -554,34 +594,21 @@ mod tests {
             ) -> BoxFuture<'a, anyhow::Result<PlanOutcome>> {
                 Box::pin(async { unreachable!() })
             }
-            fn approve_pending<'a>(
-                &'a self,
-                _id: &'a str,
-            ) -> BoxFuture<'a, anyhow::Result<Option<String>>> {
-                self.approves.fetch_add(1, Ordering::SeqCst);
-                let parked = self.parked.clone();
-                Box::pin(async move { Ok(parked.map(|_| "kranz/mission-m-42".to_string())) })
-            }
             fn approve_pending_as<'a>(
                 &'a self,
                 id: &'a str,
                 user: &'a str,
             ) -> BoxFuture<'a, anyhow::Result<Option<String>>> {
                 assert_eq!(id, "m-42");
-                self.attributed.lock().unwrap().push((user.into(), None));
-                Box::pin(async { anyhow::bail!("fixture stops before starting the mission") })
-            }
-            fn approve_pending_if_as<'a>(
-                &'a self,
-                id: &'a str,
-                expected: Option<&'a str>,
-                user: &'a str,
-            ) -> BoxFuture<'a, anyhow::Result<ApprovePendingOutcome>> {
-                self.attributed
-                    .lock()
-                    .unwrap()
-                    .push((user.into(), expected.map(str::to_owned)));
-                self.approve_pending_if(id, expected)
+                self.attributed.lock().unwrap().push(user.into());
+                if self.fail {
+                    return Box::pin(async {
+                        anyhow::bail!("fixture stops before starting the mission")
+                    });
+                }
+                self.approves.fetch_add(1, Ordering::SeqCst);
+                let parked = self.parked.clone();
+                Box::pin(async move { Ok(parked.map(|_| "kranz/mission-m-42".to_string())) })
             }
             fn pending_plan_identity<'a>(
                 &'a self,
@@ -638,7 +665,10 @@ mod tests {
                 instance_name: None,
             };
             let client = SlackClient::new(&cfg).unwrap();
-            let fake = std::sync::Arc::new(Fake::with(Some("new-plan")));
+            let fake = std::sync::Arc::new(Fake {
+                fail: true,
+                ..Fake::with(Some("new-plan"))
+            });
             let host: SharedHost = fake.clone();
             for (user, button) in [
                 (Some("U1"), false),
@@ -661,10 +691,9 @@ mod tests {
                 )
                 .await;
             }
-            assert_eq!(
-                *fake.attributed.lock().unwrap(),
-                vec![("U1".into(), None), ("U2".into(), Some("old-plan".into())),]
-            );
+            // The slash twin reaches the host as U1. U2's card names a plan
+            // that is no longer parked, so it is refused before any approval.
+            assert_eq!(*fake.attributed.lock().unwrap(), vec!["U1".to_string()]);
             assert_eq!(fake.approves.load(Ordering::SeqCst), 0);
         }
 
@@ -672,7 +701,7 @@ mod tests {
         async fn a_stale_card_is_refused_and_nothing_is_approved() {
             let host = Fake::with(Some("bbbbbbbbbbbbbbbb"));
             let outcome = host
-                .approve_pending_if("m-42", Some("aaaaaaaaaaaaaaaa"))
+                .approve_pending_if_as("m-42", Some("aaaaaaaaaaaaaaaa"), "U9")
                 .await
                 .unwrap();
             assert_eq!(
@@ -692,7 +721,9 @@ mod tests {
         async fn a_card_naming_no_plan_is_refused_while_one_is_parked() {
             let host = Fake::with(Some("bbbbbbbbbbbbbbbb"));
             assert!(matches!(
-                host.approve_pending_if("m-42", None).await.unwrap(),
+                host.approve_pending_if_as("m-42", None, "U9")
+                    .await
+                    .unwrap(),
                 ApprovePendingOutcome::StalePlan { .. }
             ));
             assert_eq!(host.approves.load(Ordering::SeqCst), 0);
@@ -702,16 +733,19 @@ mod tests {
         async fn the_matching_card_commits_and_an_empty_cache_reports_nothing_parked() {
             let host = Fake::with(Some("aaaaaaaaaaaaaaaa"));
             assert_eq!(
-                host.approve_pending_if("m-42", Some("aaaaaaaaaaaaaaaa"))
+                host.approve_pending_if_as("m-42", Some("aaaaaaaaaaaaaaaa"), "U9")
                     .await
                     .unwrap(),
                 ApprovePendingOutcome::Approved("kranz/mission-m-42".to_string())
             );
+            // The composed default carries the Slack actor to the commit
+            // (2026-12-31 audit M7).
+            assert_eq!(*host.attributed.lock().unwrap(), vec!["U9".to_string()]);
 
             let empty = Fake::with(None);
             assert_eq!(
                 empty
-                    .approve_pending_if("m-42", Some("aaaaaaaaaaaaaaaa"))
+                    .approve_pending_if_as("m-42", Some("aaaaaaaaaaaaaaaa"), "U9")
                     .await
                     .unwrap(),
                 ApprovePendingOutcome::NothingParked

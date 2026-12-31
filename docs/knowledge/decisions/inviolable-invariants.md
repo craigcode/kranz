@@ -51,6 +51,8 @@ verified_against:
   - crates/engine/src/events.rs
 ---
 
+Rechecked 2026-12-31 (UTC) against the audit's Medium fixes. `PlanApproval` gained a replay check and no field, and no event changed, so the contract files stay additive. The evidence reader resolves a branch recorded as `heads/<name>` to `refs/heads/<name>`, as `branch_tip` already did. No invariant changed.
+
 Rechecked 2026-12-31 (UTC) against the pre-release audit fixes. `MissionConfig` gains one `#[serde(default)]` field, `localRouteAdmitted`, which no file or patch may set, so `types.rs` stays additive and no event changed. A sealed `v:2` line must now equal its canonical form, which tightens the sealed-log rule without relaxing a hash check. Routing no longer sets the operator's worker-floor consent. No invariant changed.
 
 Rechecked 2026-12-29 (UTC) against `events.rs` and `approval.rs`.

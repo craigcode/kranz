@@ -34,7 +34,7 @@ pub enum PlanOutcome {
     NotReady(String),
 }
 
-/// What [`PlanningHost::approve_pending_if`] did.
+/// What [`PlanningHost::approve_pending_if_as`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ApprovePendingOutcome {
     /// Committed; carries the mission branch.
@@ -83,7 +83,15 @@ pub trait PlanningHost: Send + Sync + 'static {
     /// `Ok(None)` = nothing parked (never requested, or forfeited by a serve
     /// restart / idle release — re-run `/kranz plan`). A failed approve
     /// re-parks the plan so a retry can fire.
-    fn approve_pending<'a>(&'a self, id: &'a str) -> BoxFuture<'a, anyhow::Result<Option<String>>>;
+    ///
+    /// `user` is the authenticated Slack actor and reaches the engine as the
+    /// plan's approver. There is no unattributed form: a host cannot record
+    /// a Slack approval under another route's name.
+    fn approve_pending_as<'a>(
+        &'a self,
+        id: &'a str,
+        user: &'a str,
+    ) -> BoxFuture<'a, anyhow::Result<Option<String>>>;
 
     /// The identity ([`crate::format::plan_identity`]) of the plan currently
     /// parked for `id`, without consuming it. The bridge compares it to the
@@ -103,12 +111,12 @@ pub trait PlanningHost: Send + Sync + 'static {
         Box::pin(async { Ok(None) })
     }
 
-    /// [`Self::approve_pending`] fused with the identity check, in ONE host
-    /// lock acquisition.
+    /// [`Self::approve_pending_as`] fused with the identity check, in ONE
+    /// host lock acquisition.
     ///
     /// Threat (follow-up review M-13): reading
     /// [`Self::pending_plan_identity`] and then calling
-    /// [`Self::approve_pending`] is check-then-act across two independent
+    /// [`Self::approve_pending_as`] is check-then-act across two independent
     /// lock takes, and the bridge runs its slow actions concurrently on
     /// spawned tasks (`Approve`, `ApproveStart` and `RequestPlan` are all
     /// slow). A `/kranz plan` or a web-UI approve landing between the two
@@ -124,10 +132,11 @@ pub trait PlanningHost: Send + Sync + 'static {
     /// The default composes the two calls and is therefore still racy. It
     /// exists so a host that cannot do better (a test fake) is no worse than
     /// before. `kranz serve`'s adapter overrides it with the atomic version.
-    fn approve_pending_if<'a>(
+    fn approve_pending_if_as<'a>(
         &'a self,
         id: &'a str,
         expected_identity: Option<&'a str>,
+        user: &'a str,
     ) -> BoxFuture<'a, anyhow::Result<ApprovePendingOutcome>> {
         Box::pin(async move {
             let committed = |branch: Option<String>| match branch {
@@ -137,32 +146,13 @@ pub trait PlanningHost: Send + Sync + 'static {
             match self.pending_plan_identity(id).await? {
                 // Nothing parked, or a host that cannot report an identity:
                 // degrade to the old mission-id binding.
-                None => Ok(committed(self.approve_pending(id).await?)),
+                None => Ok(committed(self.approve_pending_as(id, user).await?)),
                 Some(parked) if Some(parked.as_str()) == expected_identity => {
-                    Ok(committed(self.approve_pending(id).await?))
+                    Ok(committed(self.approve_pending_as(id, user).await?))
                 }
                 Some(parked) => Ok(ApprovePendingOutcome::StalePlan { parked }),
             }
         })
-    }
-
-    /// Forward the authenticated Slack actor to the engine. Older adapters
-    /// retain their existing behavior until they implement attribution.
-    fn approve_pending_as<'a>(
-        &'a self,
-        id: &'a str,
-        _user: &'a str,
-    ) -> BoxFuture<'a, anyhow::Result<Option<String>>> {
-        self.approve_pending(id)
-    }
-
-    fn approve_pending_if_as<'a>(
-        &'a self,
-        id: &'a str,
-        expected_identity: Option<&'a str>,
-        _user: &'a str,
-    ) -> BoxFuture<'a, anyhow::Result<ApprovePendingOutcome>> {
-        self.approve_pending_if(id, expected_identity)
     }
 
     /// Start execution: the host consumes the engine into a background run.

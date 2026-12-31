@@ -50,7 +50,8 @@ pub(super) fn resolve_subjects(
         (pin.to_ascii_lowercase(), "validated-tip")
     } else {
         let name = chain.mission_branch.as_deref()?;
-        if Some(name) == chain.base_branch.as_deref()
+        let short = |name: &'_ str| name.strip_prefix("heads/").unwrap_or(name).to_owned();
+        if Some(short(name)) == chain.base_branch.as_deref().map(short)
             || name == "HEAD"
             || events
                 .iter()
@@ -245,7 +246,18 @@ fn decision(
         WorkerEscalated {
             run_id, from, to, ..
         } => json!({"runId": run_id,"from": from,"to": to}),
-        MilestoneUnblocked { milestone_id, .. } => json!({"milestoneId": milestone_id}),
+        MilestoneUnblocked {
+            milestone_id,
+            reason,
+            block_context,
+            ..
+        } => {
+            // The engine lifts its own workspace-gate and disk blocks. Say
+            // so, or the row reads as an operator skipping findings.
+            let engine = crate::escalation_metrics::is_engine_lift(reason, block_context.as_ref())
+                .then_some("engine");
+            json!({"milestoneId": milestone_id, "source": engine, "actorClass": engine})
+        }
         QuestionAnswered {
             via, question_id, ..
         } => json!({"source": via, "questionId":question_id}),
@@ -331,11 +343,14 @@ fn predicate(log: &BundleLog, chain: &ProvenanceChain) -> anyhow::Result<Value> 
     let mut fingerprints = Vec::new();
     let mut plan = Value::Null;
     let standing = Standing::of(&log.events);
+    let approved = crate::approval::effective_seq(&log.events, &chain.mission_id);
     for (event, line) in log.events.iter().zip(log.bytes.split(|b| *b == b'\n')) {
         let seq = event.seq;
         let kind = event.kind.type_name();
         let chained = log.chained_from.is_some_and(|from| seq >= from);
-        if let Some(row) = decision(event, line, chained, &standing)? {
+        // The reducer applies one approval. A later line approved nothing.
+        let late = matches!(event.kind, PlanApproved { .. }) && Some(seq) != approved;
+        if let Some(row) = decision(event, line, chained, &standing)?.filter(|_| !late) {
             if let Some(digest) = row.get("planSha256") {
                 plan = digest.clone();
             }
@@ -366,17 +381,20 @@ fn predicate(log: &BundleLog, chain: &ProvenanceChain) -> anyhow::Result<Value> 
                 report,
                 ..
             } => {
-                let Some((role, milestone_id)) = runs.get(run_id).copied().flatten() else {
-                    continue;
-                };
+                // A run with no spawn, or a reused ID, has no producer the
+                // log can name. Keep the result and say so.
+                let run = runs.get(run_id).copied().flatten();
+                let role = run.map(|(role, _)| role);
+                let milestone_id = run.and_then(|(_, milestone_id)| milestone_id.as_ref());
                 let producer = match role {
-                    Role::Orchestrator => continue,
-                    Role::Worker => "worker",
-                    Role::ValidatorFunctional | Role::ValidatorScrutiny => "validator",
+                    Some(Role::Orchestrator) => continue,
+                    Some(Role::Worker) => "worker",
+                    Some(Role::ValidatorFunctional | Role::ValidatorScrutiny) => "validator",
+                    None => "unknown",
                 };
                 let verdict = report
                     .as_ref()
-                    .filter(|_| role == Role::Worker)
+                    .filter(|_| role == Some(Role::Worker))
                     .map(|r| r.result);
                 results.push(json!({
                     "seq":seq, "type":kind, "producer":producer, "role":role,
@@ -398,8 +416,12 @@ fn predicate(log: &BundleLog, chain: &ProvenanceChain) -> anyhow::Result<Value> 
                 let role = runs.get(run_id).copied().flatten().map(|(role, _)| role);
                 let producer = match role {
                     Some(Role::ValidatorFunctional | Role::ValidatorScrutiny) => "validator",
-                    None if run_id == crate::reducer::ENGINE_RUN_ID => "engine",
-                    _ => continue,
+                    None if run_id == crate::reducer::ENGINE_RUN_ID
+                        && !runs.contains_key(run_id) =>
+                    {
+                        "engine"
+                    }
+                    _ => "unknown",
                 };
                 results.push(json!({
                     "seq":seq, "type":kind, "producer":producer, "role":role,
@@ -479,7 +501,8 @@ fn predicate(log: &BundleLog, chain: &ProvenanceChain) -> anyhow::Result<Value> 
         _ => "legacy",
     };
     let mut value = json!({
-        "missionId":chain.mission_id, "baseSha":chain.base_sha, "planSha256":plan,
+        "missionId":chain.mission_id,
+        "baseSha":chain.base_sha.as_deref().map(str::to_ascii_lowercase), "planSha256":plan,
         "log":{"eventCount":log.events.len(), "h":log.last_hash, "verification":verification,
             "chainedFrom":log.chained_from, "authenticatedFrom":log.authenticated_from},
         "mergeGates":merge_gates(chain), "redactionFingerprints":fingerprints,

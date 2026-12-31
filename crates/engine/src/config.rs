@@ -1320,7 +1320,9 @@ pub(crate) fn validated_change(
 /// and fragments are rejected so WHATWG `reqwest::Url` parsing and validation
 /// agree on the exact target host.
 fn base_url_host(url: &str) -> String {
-    if url.contains('\\') {
+    // `reqwest::Url` trims padding and drops tabs and newlines, but the
+    // request is built from the string as written.
+    if url.contains('\\') || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return String::new();
     }
     let Some(rest) = url
@@ -1351,6 +1353,23 @@ fn base_url_host(url: &str) -> String {
         .and_then(|h| h.strip_suffix(']'))
         .unwrap_or(host)
         .to_string()
+}
+
+/// An allowlist entry names `host`. IP literals compare by address, so a
+/// bracketed or uncompressed IPv6 entry matches the host a URL parses to.
+fn allowed_host_matches(allowed: &str, host: &str) -> bool {
+    let allowed = allowed.trim();
+    let allowed = allowed
+        .strip_prefix('[')
+        .and_then(|a| a.strip_suffix(']'))
+        .unwrap_or(allowed);
+    match (
+        allowed.parse::<std::net::IpAddr>(),
+        host.parse::<std::net::IpAddr>(),
+    ) {
+        (Ok(allowed), Ok(host)) => allowed == host,
+        _ => allowed.eq_ignore_ascii_case(host),
+    }
 }
 
 /// `localhost` or any address in a loopback range (127.0.0.0/8, ::1).
@@ -1696,7 +1715,7 @@ pub fn validate(cfg: &MissionConfig) -> Result<()> {
                         && !cfg
                             .local_backend_allowed_hosts
                             .iter()
-                            .any(|allowed| allowed.trim().eq_ignore_ascii_case(&host))
+                            .any(|allowed| allowed_host_matches(allowed, &host))
                     {
                         return Err(EngineError::Config(format!(
                             "{name}.baseUrl host {host:?} is not loopback: the engine POSTs \
@@ -3609,6 +3628,37 @@ mod tests {
                 "ambiguous baseUrl {bad:?} must be rejected"
             );
         }
+    }
+
+    /// `reqwest::Url` trims what the request path keeps, so a padded URL
+    /// would validate and then fail every request (2026-12-31 audit M11).
+    #[test]
+    fn base_url_with_whitespace_or_controls_is_rejected() {
+        for bad in [
+            "http://127.0.0.1:8080 ",
+            " http://127.0.0.1:8080",
+            "http://127.0.0.1:8080\n",
+            "http://127.0.0.1:8080/a b",
+        ] {
+            let mut cfg = local_worker_cfg();
+            cfg.worker.base_url = Some(bad.to_string());
+            assert!(validate(&cfg).is_err(), "{bad:?} must be rejected");
+        }
+    }
+
+    /// An operator may write an IPv6 host bracketed or uncompressed
+    /// (2026-12-31 audit M11).
+    #[test]
+    fn local_backend_allowed_hosts_match_ipv6_literals_by_address() {
+        let mut cfg = local_worker_cfg();
+        cfg.worker.base_url = Some("http://[fd00::1]:8080".into());
+        assert!(validate(&cfg).is_err());
+        for allowed in ["[fd00::1]", "fd00:0::1", "FD00::1"] {
+            cfg.local_backend_allowed_hosts = vec![allowed.into()];
+            validate(&cfg).unwrap_or_else(|e| panic!("{allowed}: {e}"));
+        }
+        cfg.local_backend_allowed_hosts = vec!["fd00::2".into()];
+        assert!(validate(&cfg).is_err());
     }
 
     #[test]

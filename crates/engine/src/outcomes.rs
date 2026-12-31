@@ -886,6 +886,8 @@ pub fn mission_outcomes(mission_id: &str, events: &[Event]) -> MissionOutcomes {
             ),
             _ => None,
         })
+        // The reducer applies one approval; a later line is not a source.
+        .take(1)
         .collect();
     MissionOutcomes {
         plan_approval_sources,
@@ -1562,7 +1564,7 @@ mod tests {
             0,
             EventKind::PlanApproved {
                 plan: sample_plan(),
-                approval: Some(PlanApproval::repository(ApprovalSource::Exec)),
+                approval: Some(PlanApproval::repository(ApprovalSource::Exec).unwrap()),
                 base_sha: None,
             },
         )];

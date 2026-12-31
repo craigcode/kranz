@@ -719,3 +719,160 @@ fn in_toto_statement_projects_only_binding_standards_decisions() {
         ]
     );
 }
+
+fn kind(value: Value) -> EventKind {
+    serde_json::from_value(value).unwrap()
+}
+
+/// A later `plan.approved` is not applied by the reducer, so it must not
+/// move the base, the plan digest or the decision list. Engine lifts are
+/// labelled, and a result with no known producer is kept (2026-12-31 audit
+/// M1, M3, M5, M6).
+#[test]
+fn in_toto_statement_keeps_the_effective_approval_and_unattributed_results() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    let (base, head) = repo(root);
+    let finding = |run: &str| EventKind::ValidationFinding {
+        run_id: run.into(),
+        milestone_id: "ms".into(),
+        finding: serde_json::from_value(json!({
+            "subject":"test","severity":"major","evidence":"e"
+        }))
+        .unwrap(),
+    };
+    let mut late = sample_plan();
+    late.goal = "replaced".into();
+    let unblocked = |reason: &str| {
+        kind(json!({"type":"milestone.unblocked","payload":{"milestoneId":"ms","reason":reason}}))
+    };
+    seed_mission(
+        root,
+        "m-late",
+        vec![
+            created(),
+            EventKind::PlanApproved {
+                plan: sample_plan(),
+                base_sha: Some(base.to_ascii_uppercase()),
+                approval: None,
+            },
+            unblocked(crate::workspace_gate::GATE_LIFT_REASON),
+            unblocked("user skipped findings"),
+            finding("never-spawned"),
+            completion("never-spawned", true),
+            worker_spawned(crate::reducer::ENGINE_RUN_ID, Role::Worker, "sonnet"),
+            worker_spawned(crate::reducer::ENGINE_RUN_ID, Role::Worker, "sonnet"),
+            finding(crate::reducer::ENGINE_RUN_ID),
+            EventKind::PlanApproved {
+                plan: late,
+                base_sha: None,
+                approval: None,
+            },
+            pin(&head),
+        ],
+    );
+    let out = root.join("m-late");
+    export_evidence_bundle(root, "m-late", &out).unwrap();
+    let statement = read_json(&out.join(STATEMENT_FILE));
+    let pred = &statement["predicate"];
+    assert_eq!(pred["baseSha"], json!(base));
+    let rows = |name: &str| pred[name].as_array().unwrap().clone();
+    let decisions = rows("decisions");
+    let approvals: Vec<_> = decisions
+        .iter()
+        .filter(|row| row["type"] == "plan.approved")
+        .collect();
+    assert_eq!(approvals.len(), 1);
+    assert_eq!(approvals[0]["seq"], 2);
+    assert_eq!(pred["planSha256"], approvals[0]["planSha256"]);
+    let lifts: Vec<_> = decisions
+        .iter()
+        .filter(|row| row["type"] == "milestone.unblocked")
+        .map(|row| (row["source"].clone(), row["actorClass"].clone()))
+        .collect();
+    assert_eq!(
+        lifts,
+        [
+            (json!("engine"), json!("engine")),
+            (Value::Null, Value::Null)
+        ]
+    );
+    let producers: Vec<_> = rows("results")
+        .iter()
+        .map(|row| (row["seq"].as_u64().unwrap(), row["producer"].clone()))
+        .collect();
+    assert_eq!(
+        producers,
+        [
+            (5, json!("unknown")),
+            (6, json!("unknown")),
+            (9, json!("unknown"))
+        ]
+    );
+}
+
+/// `current_branch` records `heads/<name>` when a tag shares the name
+/// (2026-12-31 audit M4).
+#[test]
+fn in_toto_statement_resolves_a_branch_recorded_with_its_heads_prefix() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    let (base, head) = repo(root);
+    let mut created = created();
+    if let EventKind::MissionCreated {
+        mission_branch,
+        base_branch,
+        ..
+    } = &mut created
+    {
+        *mission_branch = "heads/kranz/mission-x".into();
+        *base_branch = "heads/main".into();
+    }
+    seed_mission(
+        root,
+        "m-heads",
+        vec![
+            created.clone(),
+            EventKind::PlanApproved {
+                plan: sample_plan(),
+                base_sha: Some(base),
+                approval: None,
+            },
+        ],
+    );
+    let out = root.join("m-heads");
+    export_evidence_bundle(root, "m-heads", &out).unwrap();
+    let statement = read_json(&out.join(STATEMENT_FILE));
+    assert_eq!(statement["subject"][0]["digest"]["gitCommit"], head);
+    // The same branch under two spellings is still no delivered commit.
+    if let EventKind::MissionCreated { base_branch, .. } = &mut created {
+        *base_branch = "kranz/mission-x".into();
+    }
+    seed_mission(root, "m-same", vec![created]);
+    let out = root.join("m-same");
+    let outcome = export_evidence_bundle(root, "m-same", &out).unwrap();
+    assert_eq!(outcome.statement_status, NO_COMMIT);
+}
+
+/// A resolution with no request behind it is not a recorded decision
+/// (2026-12-31 audit M1).
+#[test]
+fn in_toto_statement_refuses_an_orphan_permission_resolution() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    repo(root);
+    seed_mission(
+        root,
+        "m-orphan",
+        vec![
+            created(),
+            kind(
+                json!({"type":"permission.resolved","payload":{"resolution":{
+                    "requestId":"r-1","bindingDigest":"d","allow":true,
+                    "actor":{"kind":"policy"},"reason":"",
+                }}}),
+            ),
+        ],
+    );
+    assert!(export_evidence_bundle(root, "m-orphan", &root.join("m-orphan")).is_err());
+}

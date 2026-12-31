@@ -56,7 +56,7 @@
     "maybeSeq": {"oneOf": [{"$ref": "#/$defs/seq"}, {"type": "null"}]},
     "maybeText": {"type": ["string", "null"]},
     "role": {"enum": ["worker", "orchestrator", "validator-scrutiny", "validator-functional"]},
-    "producer": {"enum": ["engine", "validator", "worker"]},
+    "producer": {"enum": ["engine", "validator", "worker", "unknown"]},
     "log": {
       "type": "object",
       "required": ["h", "eventCount", "verification", "chainedFrom", "authenticatedFrom"],
@@ -137,7 +137,7 @@
           "if": {"properties": {"type": {"const": "worker.completed"}}},
           "then": {
             "required": ["role", "runResult", "runId"],
-            "properties": {"producer": {"enum": ["worker", "validator"]}}
+            "properties": {"producer": {"enum": ["worker", "validator", "unknown"]}}
           }
         }
       ]

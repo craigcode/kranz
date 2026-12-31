@@ -85,6 +85,8 @@ verified_against:
   - docs/pack-contract.md
 ---
 
+Rechecked 2026-12-31 (UTC) against the audit's Medium fixes in `config.rs`, `git_ops.rs`, `orchestrator.rs`, `reducer.rs`, `review_packet.rs` and `runner.rs`. The review packet takes the plan in force from the first `plan.approved` or a later revision. The gates described here are unchanged.
+
 Rechecked 2026-12-31 (UTC) against the pre-release audit fixes. The merge pin reads the validated tip from engine-written decisions only and fails on a malformed latest record. A partial waiver granted alongside fix features is recorded as a decision. With `localModel` set, the worker's fallback model must still meet the worker floor unless the operator allowed a lower one. Resume validates any local role against the current allowed hosts. The gates described here are unchanged.
 
 Rechecked 2026-12-29 (UTC) against `crates/engine/src/config.rs` and

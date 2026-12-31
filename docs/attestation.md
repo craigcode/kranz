@@ -78,7 +78,9 @@ The exporter preserves log order and uses one validated snapshot for both
 the projection and the bundled `events.jsonl`.
 
 - `missionId` and `baseSha` identify the mission and the base pinned at
-  approval. `planSha256` covers the latest approved or revised typed plan,
+  approval, in lowercase. Only the first `plan.approved` counts, because it
+  is the one the engine applies. A later one changes neither the base nor
+  the plan digest and is not listed as a decision. `planSha256` covers the latest approved or revised typed plan,
   serialized as compact JSON in Kranz field order without a trailing
   newline, as for the engine's gate input. Each approval or revision
   retains its own digest. The separate manifest entry for `plan.json`
@@ -104,11 +106,16 @@ the projection and the bundled `events.jsonl`.
   human surface with a named approver and, for a waiver, has not expired
   at the last event in the log. The finding and diff it covers are
   checked at enforcement, not here. A record that no longer binds stays
-  in the verbatim log.
+  in the verbatim log. A `milestone.unblocked` row the engine made itself,
+  after a workspace gate or a disk check cleared, carries `engine` as its
+  source and actor class. Any other unblock leaves both unknown. A
+  permission or gate resolution with no matching request fails the export.
 - `sessions` records each role, run, session ID, milestone, model and
   backend from `worker.spawned`. The exporter never substitutes today's
   configuration for missing history.
 - `results` identifies the producer as `engine`, `validator` or `worker`.
+  A finding or completion whose run was never spawned in the log, or whose
+  run ID was spawned twice, is kept with the producer `unknown`.
   Join by `runId` and `milestoneId` to inspect scrutiny and functional
   reviews separately. A worker verdict is its own report. A successful
   validator `runResult` means its report parsed, even if it found defects.

@@ -22,6 +22,8 @@ verified_against:
   - 'command: cargo test -p kranz-slack'
 ---
 
+Rechecked 2026-12-31 (UTC) against the audit's Medium fixes. `PlanningHost` has no unattributed approve: `approve_pending_as` is required and the composed default of `approve_pending_if_as` carries the Slack actor. A plan-bound card clicked with no host is refused like one whose plan is no longer parked. `/kranz config` on a local role with `localModel` set changes `localModel`. The approve flow runs its engine reads and queue writes on the blocking pool. The command surface is otherwise unchanged.
+
 Rechecked 2026-12-31 (UTC) against `crates/engine/src/event_log.rs`. Reading a sealed line now also checks its canonical form. The Slack command surface is unchanged.
 
 Rechecked 2026-12-29 (UTC) against the Slack bridge, dispatch, approval
@@ -252,7 +254,7 @@ the entities would show literally. That is why `/kranz ticket show`'s header
 Approve buttons carry `<mission-id>:<plan-identity>` (the full sha256 of the
 plan's canonical JSON, including optional baseline/candidate expectations, shared with dashboard previews through
 `planning::plan_identity`). `approve_flow` commits through
-`PlanningHost::approve_pending_if`, which compares the clicked card's identity
+`PlanningHost::approve_pending_if_as`, which compares the clicked card's identity
 against the parked plan and commits while holding the engine and pending-plan
 locks. Failed approval leaves the original plan parked without a later restore
 that could overwrite a replacement.

@@ -43,11 +43,7 @@ impl PlanApproval {
         let source = match &actor {
             Actor::LocalRepositoryAuthority => ApprovalSource::Repository,
             Actor::LocalMutationCapability => ApprovalSource::Api,
-            Actor::SlackUser(id)
-                if !id.trim().is_empty() && id.len() <= 256 && !id.contains(char::is_control) =>
-            {
-                ApprovalSource::Slack
-            }
+            Actor::SlackUser(id) if valid_slack_approver(id) => ApprovalSource::Slack,
             Actor::SlackUser(_) => {
                 return Err(EngineError::InvalidState("invalid Slack approver".into()))
             }
@@ -60,10 +56,34 @@ impl PlanApproval {
         Ok(Self { source, actor })
     }
 
-    pub(crate) fn repository(source: ApprovalSource) -> Self {
-        Self {
+    pub(crate) fn repository(source: ApprovalSource) -> Result<Self> {
+        let approval = Self {
             source,
             actor: Actor::LocalRepositoryAuthority,
+        };
+        approval.validate()?;
+        Ok(approval)
+    }
+
+    /// The pairs the constructors above can produce. Replay checks a
+    /// recorded approval against the same rule, so a crafted line cannot
+    /// attribute a plan to policy or to a route its actor never used.
+    pub(crate) fn validate(&self) -> Result<()> {
+        let valid = match (self.source, &self.actor) {
+            (ApprovalSource::Slack, Actor::SlackUser(id)) => valid_slack_approver(id),
+            (ApprovalSource::Api, Actor::LocalMutationCapability) => true,
+            (ApprovalSource::Slack | ApprovalSource::Api, _) => false,
+            (_, Actor::LocalRepositoryAuthority) => true,
+            _ => false,
+        };
+        if valid {
+            Ok(())
+        } else {
+            Err(EngineError::InvalidState(format!(
+                "plan approval source {} does not match its {} actor",
+                self.source.as_str(),
+                self.actor_class()
+            )))
         }
     }
 
@@ -75,6 +95,25 @@ impl PlanApproval {
             Actor::Policy => "policy",
         }
     }
+}
+
+fn valid_slack_approver(id: &str) -> bool {
+    !id.trim().is_empty()
+        && id.len() <= 256
+        && !id
+            .chars()
+            .any(|c| c.is_control() || crate::presentation::ambiguous(c))
+}
+
+/// Seq of the approval the reducer applies. It only honours `plan.approved`
+/// from `Planning`, which the first one ends, so a later one is a line
+/// appended outside the approval path and changes nothing.
+pub(crate) fn effective_seq(events: &[crate::events::Event], mission_id: &str) -> Option<u64> {
+    events.iter().find_map(|event| {
+        (event.mission_id == mission_id
+            && matches!(event.kind, crate::events::EventKind::PlanApproved { .. }))
+        .then_some(event.seq)
+    })
 }
 
 /// Portable projection. Keep account identifiers out of derived reports,
@@ -154,6 +193,29 @@ mod tests {
             Actor::SlackUser("x".repeat(257)),
         ] {
             assert!(PlanApproval::from_actor(actor).is_err());
+        }
+    }
+
+    #[test]
+    fn plan_approval_validate_refuses_pairs_no_constructor_produces() {
+        let pair = |source, actor| PlanApproval { source, actor };
+        for approval in [
+            pair(ApprovalSource::Repository, Actor::Policy),
+            pair(ApprovalSource::Slack, Actor::LocalRepositoryAuthority),
+            pair(ApprovalSource::Api, Actor::SlackUser("U1".into())),
+            pair(ApprovalSource::Exec, Actor::LocalMutationCapability),
+            pair(ApprovalSource::Slack, Actor::SlackUser("U\u{202e}1".into())),
+        ] {
+            assert!(approval.validate().is_err(), "{approval:?}");
+        }
+        assert!(PlanApproval::repository(ApprovalSource::Slack).is_err());
+        assert!(PlanApproval::repository(ApprovalSource::Api).is_err());
+        for approval in [
+            PlanApproval::repository(ApprovalSource::Exec).unwrap(),
+            PlanApproval::from_actor(Actor::LocalMutationCapability).unwrap(),
+            PlanApproval::from_actor(Actor::SlackUser("U1".into())).unwrap(),
+        ] {
+            approval.validate().unwrap();
         }
     }
 }

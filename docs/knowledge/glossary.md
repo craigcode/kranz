@@ -34,6 +34,8 @@ verified_against:
   - AGENTS.md
 ---
 
+Rechecked 2026-12-31 (UTC) against the audit's Medium fixes in `approval.rs`, `config.rs`, `git_ops.rs` and `orchestrator.rs`. `localBackendAllowedHosts` matches IP literals by address and a `baseUrl` with whitespace is refused. The terms defined here are unchanged.
+
 Rechecked 2026-12-31 (UTC) against the pre-release audit fixes. The validated tip is read only from an engine-written record, and a malformed latest record fails the handoff. `localRouteAdmitted` is set by executor routing and is operator-only. The terms defined here are unchanged.
 
 Rechecked 2026-12-29 (UTC) against `approval.rs` and `events.rs`.

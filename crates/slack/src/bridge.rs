@@ -2150,9 +2150,9 @@ fn config_change(
     //    more than one mission is active.
     let mission_id = resolve_active_config_target(repo_root, mission_id)?;
     let paths = MissionPaths::new(repo_root, &mission_id);
-    let patch = crate::inbound::config_patch_with_backend(role, backend, model, effort)
-        .ok_or_else(|| anyhow::anyhow!("unknown role `{role}`"))?;
     let state = read_mission_state(&paths)?;
+    let patch = crate::inbound::config_patch_for(&state.config, role, backend, model, effort)
+        .ok_or_else(|| anyhow::anyhow!("unknown role `{role}`"))?;
     kranz_engine::config::apply_validated_patch_from(
         &state.config,
         &patch,
@@ -3186,6 +3186,68 @@ mod tests {
             mission_status(tmp.path(), "m-nope").is_err(),
             "unknown mission is an error"
         );
+    }
+
+    /// With no host nothing is parked, so a card that names a plan cannot
+    /// be approving it. The click must not queue an already approved
+    /// mission; the slash twin, which names no plan, still may (2026-12-31
+    /// audit M8).
+    #[tokio::test]
+    async fn a_plan_bound_card_without_a_host_queues_nothing() {
+        use kranz_engine::events::{Event, EventKind};
+        let tmp = TempDir::new().unwrap();
+        seed_mission(tmp.path(), "m-a", "approved");
+        let paths = MissionPaths::new(tmp.path(), "m-a");
+        let event = Event {
+            seq: 2,
+            ts: Timestamp::now(),
+            mission_id: "m-a".to_string(),
+            kind: EventKind::PlanApproved {
+                approval: None,
+                plan: serde_json::from_value(serde_json::json!({
+                    "goal":"approved","validationContract":[],
+                    "milestones":[{"title":"M1","features":[
+                        {"title":"F1","spec":"s","validationCriteria":["c"]}]}],
+                }))
+                .unwrap(),
+                base_sha: None,
+            },
+        };
+        let mut log = std::fs::read_to_string(paths.events_file()).unwrap();
+        log.push_str(&serde_json::to_string(&event).unwrap());
+        log.push('\n');
+        std::fs::write(paths.events_file(), log).unwrap();
+        let cfg = SlackConfig {
+            bot_token: "fixture".into(),
+            app_token: "fixture".into(),
+            channel: "C1".into(),
+            notify: Default::default(),
+            allow_users: vec!["U1".into()],
+            allow_all_users: false,
+            dashboard_url: None,
+            instance_name: None,
+        };
+        let client = crate::client::SlackClient::new(&cfg).unwrap();
+        let threads = SharedThreads::load(tmp.path()).unwrap();
+        let click = |card: Option<&'static str>| {
+            crate::approve_flow::approve_flow(
+                &cfg,
+                &client,
+                tmp.path(),
+                &threads,
+                None,
+                "m-a",
+                card,
+                Some("U1"),
+                None,
+                false,
+                card.is_some(),
+            )
+        };
+        click(Some("aaaaaaaaaaaaaaaa")).await;
+        assert!(kranz_engine::queue::list(tmp.path()).is_empty());
+        click(None).await;
+        assert_eq!(kranz_engine::queue::list(tmp.path()).len(), 1);
     }
 
     fn seed_mission(repo_root: &Path, mission_id: &str, goal: &str) {
