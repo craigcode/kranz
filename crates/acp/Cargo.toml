@@ -7,7 +7,6 @@ license.workspace = true
 description = "Bounded ACP v1 protocol client without mission or process authority."
 readme = "README.md"
 repository.workspace = true
-homepage.workspace = true
 
 [features]
 conformance = []

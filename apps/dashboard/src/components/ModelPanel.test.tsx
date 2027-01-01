@@ -236,6 +236,39 @@ describe('ModelPanel', () => {
     });
   });
 
+  it('escapes display controls in configured names and server errors', async () => {
+    const state = missionState();
+    state.config.worker = { ...role('son\u202enet'), backend: 'local', localModel: 'q\u200bwen' };
+    const sendControl = vi.fn().mockRejectedValue(new Error('refused\u202e: txet'));
+    useKranzStore.setState({ state, sendControl });
+    render(<ModelPanel />);
+
+    const row = screen.getByRole('button', { name: /Worker/ });
+    expect(row.textContent).toContain('q\\u200bwen');
+    expect(row.textContent).not.toContain('\u200b');
+    fireEvent.click(row);
+    expect(screen.getByText(/Local runs use/).textContent).toContain('q\\u200bwen');
+    fireEvent.change(screen.getByLabelText('Worker reasoning effort'), {
+      target: { value: 'high' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Apply' }));
+    const alert = await screen.findByRole('alert');
+    expect(alert.textContent).toContain('refused\\u202e: txet');
+  });
+
+  it('shows a backend outside the selectable list as the current choice', () => {
+    for (const backend of ['acp', 'cursor'] as const) {
+      const state = missionState();
+      state.config.worker = { ...role('agent-model'), backend };
+      useKranzStore.setState({ state });
+      render(<ModelPanel />);
+      fireEvent.click(screen.getByRole('button', { name: /Worker/ }));
+      const select = screen.getByLabelText('Worker backend') as HTMLSelectElement;
+      expect(select.value).toBe(backend);
+      cleanup();
+    }
+  });
+
   it('lists kimi as a selectable worker backend', async () => {
     const sendControl = vi.fn().mockResolvedValue(undefined);
     useKranzStore.setState({ sendControl });

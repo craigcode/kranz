@@ -124,16 +124,21 @@ fn extract_completion(body: &Value) -> std::result::Result<(String, TokenUsage),
 /// Read a response body retaining only the bounded tail (chunked via
 /// `Response::chunk` — the core reqwest API, no `stream` feature needed): a
 /// malicious endpoint streaming an unbounded body cannot exhaust host
-/// memory. Like the old `.text().await.unwrap_or_default()`, a read error
-/// keeps whatever was already received rather than failing the session.
-async fn read_body_tail(mut response: reqwest::Response, cap: usize) -> String {
+/// memory. A read error is returned beside whatever was already received,
+/// so a body cut short reports the transport failure and not a parse error.
+async fn read_body_tail(
+    mut response: reqwest::Response,
+    cap: usize,
+) -> (String, Option<reqwest::Error>) {
     let mut window = TailWindow::new(cap);
-    // A read error ends the body exactly like the old
-    // `.text().await.unwrap_or_default()`: keep whatever was received.
-    while let Ok(Some(chunk)) = response.chunk().await {
-        window.push(&chunk);
-    }
-    window.render()
+    let error = loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) => window.push(&chunk),
+            Ok(None) => break None,
+            Err(e) => break Some(e),
+        }
+    };
+    (window.render(), error)
 }
 
 // ---------------------------------------------------------------------------
@@ -150,7 +155,10 @@ pub struct LocalBackend {
     context_budget: u32,
     request_timeout: Duration,
     body_cap: usize,
-    client: reqwest::Client,
+    /// `None` when the restricted client could not be built. A default
+    /// client would follow redirects and honour proxy variables, so the
+    /// session fails instead.
+    client: Option<reqwest::Client>,
 }
 
 impl LocalBackend {
@@ -159,7 +167,7 @@ impl LocalBackend {
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
             .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+            .ok();
         LocalBackend {
             base_url,
             temperature,
@@ -180,6 +188,11 @@ impl AgentBackend for LocalBackend {
             ));
         }
 
+        let Some(client) = self.client.clone() else {
+            return Err(EngineError::Backend(
+                "local backend could not build its HTTP client".to_string(),
+            ));
+        };
         let session_id = spec.session_id.clone();
         let model = spec.model.clone();
         let messages = build_messages(&spec);
@@ -206,41 +219,52 @@ impl AgentBackend for LocalBackend {
             "{}/v1/chat/completions",
             self.base_url.trim_end_matches('/')
         );
-        let outcome = match self
-            .client
-            .post(&url)
-            .json(&request_body)
-            .timeout(self.request_timeout)
-            .send()
-            .await
-        {
-            Ok(response) => {
-                let status = response.status();
-                let body_text = read_body_tail(response, self.body_cap).await;
-                if status.is_success() {
-                    match serde_json::from_str::<Value>(&body_text) {
-                        Ok(parsed) => Ok(parsed),
-                        Err(e) => Err(format!(
-                            "failed to parse local backend response as JSON: {e}; body tail: {}",
+        // The round trip runs inside the session, so the runner's cancel
+        // select can drop it. Awaiting it here made a pause wait out the
+        // whole request timeout.
+        let (request_timeout, body_cap) = (self.request_timeout, self.body_cap);
+        let request = async move {
+            match client
+                .post(&url)
+                .json(&request_body)
+                .timeout(request_timeout)
+                .send()
+                .await
+            {
+                Ok(response) => {
+                    let status = response.status();
+                    let (body_text, read_error) = read_body_tail(response, body_cap).await;
+                    if let Some(e) = read_error {
+                        Err(format!(
+                            "local backend response body read failed: {e}; body tail: {}",
                             last_chars(&body_text, BODY_TAIL_CHARS)
-                        )),
+                        ))
+                    } else if status.is_success() {
+                        match serde_json::from_str::<Value>(&body_text) {
+                            Ok(parsed) => Ok(parsed),
+                            Err(e) => Err(format!(
+                                "failed to parse local backend response as JSON: {e}; body tail: {}",
+                                last_chars(&body_text, BODY_TAIL_CHARS)
+                            )),
+                        }
+                    } else {
+                        Err(format!(
+                            "local backend request failed with HTTP {status}; body tail: {}",
+                            last_chars(&body_text, BODY_TAIL_CHARS)
+                        ))
                     }
-                } else {
-                    Err(format!(
-                        "local backend request failed with HTTP {status}; body tail: {}",
-                        last_chars(&body_text, BODY_TAIL_CHARS)
-                    ))
                 }
+                Err(e) if e.is_timeout() => Err(format!(
+                    "local backend request timed out after {:?}",
+                    request_timeout
+                )),
+                Err(e) => Err(format!("local backend request failed: {e}")),
             }
-            Err(e) if e.is_timeout() => Err(format!(
-                "local backend request timed out after {:?}",
-                self.request_timeout
-            )),
-            Err(e) => Err(format!("local backend request failed: {e}")),
         };
-
-        Ok(Box::new(LocalSession::from_response(
-            session_id, model, outcome,
+        Ok(Box::new(LocalSession::pending(
+            session_id,
+            model,
+            Box::pin(request),
         )))
     }
 }
@@ -249,18 +273,34 @@ impl AgentBackend for LocalBackend {
 // Session
 // ---------------------------------------------------------------------------
 
-/// A "session" over a single already-completed HTTP round trip: the request
-/// happens synchronously in [`LocalBackend::start`], so this is just a
-/// pre-computed event queue plus a terminal [`SessionExit`], drained by
-/// `next_event`.
+type Request =
+    std::pin::Pin<Box<dyn std::future::Future<Output = std::result::Result<Value, String>> + Send>>;
+
+/// A "session" over a single HTTP round trip. The first `next_event`
+/// drives the request to completion and turns its outcome into an event
+/// queue plus a terminal [`SessionExit`]; `abort` drops a request still in
+/// flight.
 pub struct LocalSession {
     session_id: String,
+    model: String,
+    request: Option<Request>,
     queue: VecDeque<AgentEvent>,
     pending_exit: Option<SessionExit>,
     exit: Option<SessionExit>,
 }
 
 impl LocalSession {
+    fn pending(session_id: String, model: String, request: Request) -> Self {
+        LocalSession {
+            session_id,
+            model,
+            request: Some(request),
+            queue: VecDeque::new(),
+            pending_exit: None,
+            exit: None,
+        }
+    }
+
     /// Build the event queue from the outcome of the HTTP round trip: `Ok`
     /// carries the parsed JSON body of a 2xx response, `Err` carries a
     /// descriptive failure message (transport error, non-2xx status, or an
@@ -293,6 +333,8 @@ impl LocalSession {
                     });
                     LocalSession {
                         session_id,
+                        model: String::new(),
+                        request: None,
                         queue,
                         pending_exit: Some(SessionExit::Completed),
                         exit: None,
@@ -300,6 +342,8 @@ impl LocalSession {
                 }
                 Err(message) => LocalSession {
                     session_id,
+                    model: String::new(),
+                    request: None,
                     queue: VecDeque::new(),
                     pending_exit: Some(SessionExit::Failed(message)),
                     exit: None,
@@ -307,6 +351,8 @@ impl LocalSession {
             },
             Err(message) => LocalSession {
                 session_id,
+                model: String::new(),
+                request: None,
                 queue: VecDeque::new(),
                 pending_exit: Some(SessionExit::Failed(message)),
                 exit: None,
@@ -331,6 +377,8 @@ impl LocalSession {
         });
         LocalSession {
             session_id,
+            model: String::new(),
+            request: None,
             queue,
             pending_exit: Some(SessionExit::Failed(format!(
                 "prompt estimated at {estimated_tokens} tokens exceeds context budget of \
@@ -348,6 +396,19 @@ impl AgentSession for LocalSession {
     }
 
     async fn next_event(&mut self) -> Result<Option<AgentEvent>> {
+        // Cancel-safe: a dropped call leaves the request in place for the
+        // next call, or for `abort` to drop.
+        if let Some(request) = self.request.as_mut() {
+            let outcome = request.await;
+            self.request = None;
+            let settled = LocalSession::from_response(
+                self.session_id.clone(),
+                std::mem::take(&mut self.model),
+                outcome,
+            );
+            self.queue = settled.queue;
+            self.pending_exit = settled.pending_exit;
+        }
         if let Some(event) = self.queue.pop_front() {
             return Ok(Some(event));
         }
@@ -364,6 +425,7 @@ impl AgentSession for LocalSession {
     }
 
     async fn abort(&mut self) -> Result<()> {
+        self.request = None;
         self.queue.clear();
         if self.exit.is_none() {
             self.exit = Some(SessionExit::Aborted);
@@ -682,6 +744,58 @@ pub(crate) mod tests {
             }
         });
         format!("http://{addr}")
+    }
+
+    /// A pause must not wait out the request timeout: `start` returns
+    /// before the endpoint answers and `abort` drops the request
+    /// (2026-12-31 audit M10).
+    #[tokio::test]
+    async fn local_http_request_in_flight_can_be_aborted() {
+        let base_url = spawn_hung_stub().await;
+        let backend = LocalBackend::new(base_url, None, 100_000);
+        let spec = base_spec("sess-abort", "do the thing", false);
+        let mut session = tokio::time::timeout(Duration::from_secs(5), backend.start(spec))
+            .await
+            .expect("start must not wait for the endpoint")
+            .expect("start");
+        // The runner's cancel select drops an unfinished `next_event`.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), session.next_event())
+                .await
+                .is_err()
+        );
+        session.abort().await.expect("abort");
+        assert!(session.next_event().await.expect("next_event").is_none());
+        assert_eq!(session.exit_status(), Some(SessionExit::Aborted));
+    }
+
+    /// A body cut short is a transport failure, named as one (2026-12-31
+    /// audit M10).
+    #[tokio::test]
+    async fn local_http_truncated_body_reports_the_read_failure() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let _ = read_http_request(&mut socket).await;
+                let _ = socket
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{\"cho")
+                    .await;
+                let _ = socket.shutdown().await;
+            }
+        });
+        let backend = LocalBackend::new(format!("http://{addr}"), None, 100_000);
+        let mut session = backend
+            .start(base_spec("sess-cut", "do the thing", false))
+            .await
+            .expect("start");
+        drain(session.as_mut()).await;
+        match session.exit_status() {
+            Some(SessionExit::Failed(message)) => {
+                assert!(message.contains("body read failed"), "{message}")
+            }
+            other => panic!("expected SessionExit::Failed, got {other:?}"),
+        }
     }
 
     /// A hung endpoint must fail the session at the request timeout, not

@@ -207,12 +207,18 @@ pub fn project(
     repo: Option<&GitRepo>,
     now: Timestamp,
 ) -> Result<ReviewPacket> {
-    let approved = events.iter().rev().find_map(|e| match &e.kind {
-        EventKind::PlanApproved { plan, .. } | EventKind::PlanRevised { plan, .. } => {
-            Some((e.seq, plan))
-        }
-        _ => None,
-    });
+    // The plan in force: the approval the reducer applied, or a later
+    // revision of it. A second `plan.approved` replaced nothing.
+    let first = crate::approval::effective_seq(events, &state.mission.id);
+    let approved = events
+        .iter()
+        .rev()
+        .filter(|e| e.mission_id == state.mission.id)
+        .find_map(|e| match &e.kind {
+            EventKind::PlanApproved { plan, .. } if Some(e.seq) == first => Some((e.seq, plan)),
+            EventKind::PlanRevised { plan, .. } => Some((e.seq, plan)),
+            _ => None,
+        });
     let mut packet = ReviewPacket {
         schema_version: SCHEMA_VERSION,
         mission_id: state.mission.id.clone(),

@@ -1751,6 +1751,13 @@ pub struct MissionConfig {
     /// Default false: cheap/lower-tier workers must be chosen deliberately on
     /// the mission config rather than becoming a silent global default.
     pub allow_below_default_worker_model: bool,
+    /// Set by executor routing when it sends the worker to the local
+    /// endpoint. It admits the local model below the worker floor and
+    /// nothing else: unlike `allow_below_default_worker_model` it is not
+    /// the operator's consent, so it lifts no floor for another backend
+    /// or for the Claude fallback. Additive; absent means false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub local_route_admitted: bool,
     /// Path to the claude binary (auto-discovered when None).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub claude_binary: Option<String>,
@@ -1983,6 +1990,7 @@ impl Default for MissionConfig {
             allow_validator_commands: vec![],
             dangerously_allow_all: false,
             allow_below_default_worker_model: false,
+            local_route_admitted: false,
             claude_binary: None,
             worker_isolation: WorkerIsolation::Worktree,
             contract_env_passthrough: vec![],

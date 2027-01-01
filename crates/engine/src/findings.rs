@@ -231,6 +231,18 @@ impl MissionEngine {
             merged.extend(synthesize_fix_specs(uncovered));
             merged
         };
+        // A finding waived beside fix features gets no fix this round, so
+        // record that waiver too; the all-waived round is recorded by the
+        // caller, which may still refuse it.
+        let mut seen = std::collections::HashSet::new();
+        let partial: Vec<WaivedFinding> = waived
+            .into_iter()
+            .filter(|w| findings.iter().any(|f| f.subject == w.subject))
+            .filter(|w| seen.insert(w.subject.clone()))
+            .collect();
+        if !partial.is_empty() {
+            self.emit_waive_decision(&partial)?;
+        }
         Ok(FindingsConversion::Fix {
             specs,
             summary,
@@ -457,6 +469,14 @@ mod tests {
             }
             FindingsConversion::Escalate { .. } => panic!("no command-assertion finding here"),
         }
+        // The waived half gets no fix, so the log must say who waived it.
+        let events = crate::event_log::read_events_checked(&engine.paths).unwrap();
+        assert!(
+            events.iter().any(|event| matches!(&event.kind,
+                EventKind::OrchestratorDecision { summary, consumed_user_messages: Some(0), .. }
+                if summary == "waived 1 finding(s): covered")),
+            "a partial-round waiver must be recorded"
+        );
     }
 
     #[tokio::test]

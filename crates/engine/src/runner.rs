@@ -1802,13 +1802,17 @@ async fn build_worker_spec(
     let session_run = (role_cfg.acp_profile.is_none()
         && role_cfg.sandbox.enforce == crate::types::SandboxEnforce::Off)
         .then(|| crate::sgian_terminal::bind_session_run(&spec.session_id, &run_id));
-    let revocation =
+    // The local backend is an HTTP call with no child to hand a token to.
+    let revocation = if cfg.backend_kind(role) == crate::types::BackendKind::Local {
+        None
+    } else {
         crate::sgian::issue_worker(repo_root, session_cwd, &run_id, role_cfg.sandbox.enforce)
             .await
             .map(|(guard, token)| {
                 crate::sgian::seed_env(&mut spec.env, token);
                 guard
-            });
+            })
+    };
     let sgian = WorkerSgianLease {
         revocation,
         _session_run: session_run,

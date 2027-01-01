@@ -1,6 +1,6 @@
 ---
 title: Verify exported approval and tool signatures offline against public policy
-priority: 3
+priority: 2
 schedule: once
 blocked-by: [operator-key-signed-acts, tool-key-evidence-signing]
 ---

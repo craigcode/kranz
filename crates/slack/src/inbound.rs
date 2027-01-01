@@ -1572,6 +1572,39 @@ pub fn config_patch_with_backend(
     Some(Value::Object(patch))
 }
 
+/// State-aware form for a change to a live mission. A role that will be on
+/// the local backend with `localModel` set sends that model, and `model`
+/// stays its Claude fallback, so the named model replaces `localModel`.
+/// Without this the change either fails validation or reports success and
+/// leaves the model in use untouched.
+pub fn config_patch_for(
+    current: &kranz_engine::types::MissionConfig,
+    role: &str,
+    backend: Option<&str>,
+    model: &str,
+    effort: Option<&str>,
+) -> Option<Value> {
+    let mut patch = config_patch_with_backend(role, backend, model, effort)?;
+    let role_cfg = match role {
+        "orchestrator" => &current.orchestrator,
+        "worker" => &current.worker,
+        "scrutiny" => &current.validator_scrutiny,
+        "functional" => &current.validator_functional,
+        _ => return None,
+    };
+    let local = backend.or(role_cfg.backend.as_deref()) == Some("local");
+    if local && role_cfg.local_model.is_some() {
+        let role_obj = patch
+            .as_object_mut()?
+            .values_mut()
+            .next()?
+            .as_object_mut()?;
+        let model = role_obj.remove("model")?;
+        role_obj.insert("localModel".to_string(), model);
+    }
+    Some(patch)
+}
+
 /// Strip a leading case-insensitive word `prefix` from `text`, requiring a word
 /// boundary (end of string or whitespace) after it. Returns the remainder.
 fn strip_ci_prefix<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
@@ -3079,6 +3112,42 @@ mod tests {
                 "role {role} maps to {key} with reasoningEffort"
             );
         }
+    }
+
+    /// A role on the local backend with `localModel` set runs that model,
+    /// so naming a model for it must change `localModel` (2026-12-31 audit
+    /// M9).
+    #[test]
+    fn config_patch_for_targets_the_local_model_of_a_local_role() {
+        use kranz_engine::types::MissionConfig;
+        let mut cfg = MissionConfig::default();
+        cfg.worker.backend = Some("local".into());
+        cfg.worker.local_model = Some("qwen:7b".into());
+        assert_eq!(
+            config_patch_for(&cfg, "worker", None, "qwen:14b", None).unwrap(),
+            json!({ "worker": { "localModel": "qwen:14b" } })
+        );
+        assert_eq!(
+            config_patch_for(&cfg, "worker", Some("local"), "qwen:14b", Some("high")).unwrap(),
+            json!({ "worker": {
+                "backend": "local", "localModel": "qwen:14b", "reasoningEffort": "high"
+            } })
+        );
+        // Leaving the local backend, or a role with no local model, names
+        // the model the backend is sent.
+        assert_eq!(
+            config_patch_for(&cfg, "worker", Some("claude"), "opus", None).unwrap(),
+            json!({ "worker": { "backend": "claude", "model": "opus" } })
+        );
+        assert_eq!(
+            config_patch_for(&cfg, "scrutiny", None, "opus", None).unwrap(),
+            config_patch("scrutiny", "opus", None).unwrap()
+        );
+        cfg.worker.local_model = None;
+        assert_eq!(
+            config_patch_for(&cfg, "worker", None, "qwen:14b", None).unwrap(),
+            json!({ "worker": { "model": "qwen:14b" } })
+        );
     }
 
     #[test]

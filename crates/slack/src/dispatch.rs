@@ -1216,7 +1216,8 @@ pub(crate) async fn dispatch_action(
                             &format!(
                                 "This mission is still in planning, and this bridge has no hosted \
                              engine (it was started without `kranz serve`). Continue with \
-                             `kranz plan --mission {mission_id}` in a terminal."
+                             `kranz plan --mission {}` in a terminal.",
+                                esc(mission_id)
                             ),
                         )
                         .await;

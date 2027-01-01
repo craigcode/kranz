@@ -467,7 +467,9 @@ export interface RoleConfig {
   reasoningEffort: string;
   maxTurns?: number;
   maxBudgetUsd?: number;
-  backend?: AgentBackend | 'local';
+  /** `local`, `acp` and `cursor` are set by operator configuration and are
+   * never offered as a choice here. */
+  backend?: AgentBackend | 'local' | 'acp' | 'cursor';
   sandbox?: SandboxConfig;
 }
 

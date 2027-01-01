@@ -385,11 +385,12 @@ impl PlanningHost for FakeHost {
         Box::pin(async { unreachable!("draft tests never call request_plan") })
     }
 
-    fn approve_pending<'a>(
+    fn approve_pending_as<'a>(
         &'a self,
         _id: &'a str,
+        _user: &'a str,
     ) -> BoxFuture<'a, anyhow::Result<Option<String>>> {
-        Box::pin(async { unreachable!("draft tests never call approve_pending") })
+        Box::pin(async { unreachable!("draft tests never call approve_pending_as") })
     }
 
     fn start<'a>(&'a self, _id: &'a str) -> BoxFuture<'a, anyhow::Result<()>> {

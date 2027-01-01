@@ -1063,7 +1063,11 @@ impl GitRepo {
     }
 
     pub(crate) fn evidence_branch(&self, branch: &str) -> Option<String> {
-        let name = format!("refs/heads/{branch}");
+        // `current_branch` records `heads/<name>` beside a same-named tag.
+        let name = format!(
+            "refs/heads/{}",
+            branch.strip_prefix("heads/").unwrap_or(branch)
+        );
         self.evidence_read(&["check-ref-format", &name])?;
         self.evidence_read(&["show-ref", "--verify", "--hash", "--", &name])
             .map(|s| s.trim().to_owned())

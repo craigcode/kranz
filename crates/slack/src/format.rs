@@ -1831,6 +1831,18 @@ pub fn build_outcomes_summary(outcomes: &kranz_engine::outcomes::Outcomes) -> Ve
     };
     blocks.push(section(&cycle_line));
 
+    if !outcomes.plan_approval_sources.is_empty() {
+        let sources: Vec<String> = outcomes
+            .plan_approval_sources
+            .iter()
+            .map(|(source, count)| format!("{} {count}", escape_mrkdwn(source)))
+            .collect();
+        blocks.push(section(&format!(
+            "*PLAN APPROVALS BY SOURCE*\n{}",
+            clip(&sources.join(" · "))
+        )));
+    }
+
     blocks.push(context(&format!(
         "{} escalation{} logged (block/grant/revision) — full ledger on the dashboard.",
         outcomes.escalations.len(),

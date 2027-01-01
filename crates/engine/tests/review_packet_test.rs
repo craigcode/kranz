@@ -604,6 +604,15 @@ fn plan_approval_source_is_bound_to_original_event_after_revision() {
     revision.seq = 5;
     revision.kind = EventKind::PlanRevised { revision: 1, plan };
     events.push(revision);
+    // A second approval is not applied by the reducer, so it replaces
+    // neither the plan in force nor the original attribution.
+    let mut late = events[1].clone();
+    late.seq = 6;
+    if let EventKind::PlanApproved { approval, plan, .. } = &mut late.kind {
+        *approval = None;
+        plan.goal = "replaced".to_owned();
+    }
+    events.push(late);
     let state = reducer::fold(&events).unwrap();
     let packet = review_packet::project(
         &f.paths.mission_dir(),
@@ -614,6 +623,7 @@ fn plan_approval_source_is_bound_to_original_event_after_revision() {
     )
     .unwrap();
     assert_eq!(packet.approval_seq, Some(5));
+    assert_eq!(packet.approved_plan.as_ref().unwrap().goal, "revised");
     let original = packet.initial_approval.as_ref().unwrap();
     assert_eq!(original.seq, 2);
     assert_eq!(original.source, Some(ApprovalSource::Slack));

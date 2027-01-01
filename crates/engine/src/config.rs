@@ -118,7 +118,9 @@ pub fn apply_executor_routing(
             config.worker.base_url = Some(endpoint.base_url.clone());
             config.worker.context_budget = Some(endpoint.context_budget);
             config.worker.temperature = endpoint.temperature;
-            config.allow_below_default_worker_model = true;
+            // Admit the routed local model only. The operator's consent to
+            // a below-default worker is a separate, operator-only key.
+            config.local_route_admitted = true;
             ExecutorTier::Local
         }
     }
@@ -453,6 +455,11 @@ const CONFIG_TRUST_RULES: &[ConfigTrustRule] = &[
         "allowBelowDefaultWorkerModel",
         PatchClass::Consent,
         "it lifts the worker model floor the operator set",
+    ),
+    ConfigTrustRule::operator_only(
+        "localRouteAdmitted",
+        PatchClass::Never,
+        "executor routing sets it when it admits the local worker",
     ),
     ConfigTrustRule {
         key: "consideredAlternativesFeatureThreshold",
@@ -1313,7 +1320,9 @@ pub(crate) fn validated_change(
 /// and fragments are rejected so WHATWG `reqwest::Url` parsing and validation
 /// agree on the exact target host.
 fn base_url_host(url: &str) -> String {
-    if url.contains('\\') {
+    // `reqwest::Url` trims padding and drops tabs and newlines, but the
+    // request is built from the string as written.
+    if url.contains('\\') || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return String::new();
     }
     let Some(rest) = url
@@ -1344,6 +1353,23 @@ fn base_url_host(url: &str) -> String {
         .and_then(|h| h.strip_suffix(']'))
         .unwrap_or(host)
         .to_string()
+}
+
+/// An allowlist entry names `host`. IP literals compare by address, so a
+/// bracketed or uncompressed IPv6 entry matches the host a URL parses to.
+fn allowed_host_matches(allowed: &str, host: &str) -> bool {
+    let allowed = allowed.trim();
+    let allowed = allowed
+        .strip_prefix('[')
+        .and_then(|a| a.strip_suffix(']'))
+        .unwrap_or(allowed);
+    match (
+        allowed.parse::<std::net::IpAddr>(),
+        host.parse::<std::net::IpAddr>(),
+    ) {
+        (Ok(allowed), Ok(host)) => allowed == host,
+        _ => allowed.eq_ignore_ascii_case(host),
+    }
 }
 
 /// `localhost` or any address in a loopback range (127.0.0.0/8, ::1).
@@ -1614,10 +1640,22 @@ pub fn validate(cfg: &MissionConfig) -> Result<()> {
             } else {
                 kind
             };
-            if model_tier(fallback, &role_cfg.model).is_none() {
+            let Some(fallback_tier) = model_tier(fallback, &role_cfg.model) else {
                 return Err(EngineError::Config(format!(
                     "{name}.model must be a valid {} fallback when localModel is set",
                     fallback.as_str()
+                )));
+            };
+            // The fallback is what runs after escalation, so it meets the
+            // worker floor now. Routing admitted the local model, not this.
+            if role == Role::Worker
+                && fallback_tier < ModelTier::Default
+                && !cfg.allow_below_default_worker_model
+            {
+                return Err(EngineError::Config(format!(
+                    "worker.model {:?} is the claude fallback and is below the default worker tier; set \
+                     allowBelowDefaultWorkerModel=true on this mission to opt in",
+                    role_cfg.model
                 )));
             }
         }
@@ -1677,7 +1715,7 @@ pub fn validate(cfg: &MissionConfig) -> Result<()> {
                         && !cfg
                             .local_backend_allowed_hosts
                             .iter()
-                            .any(|allowed| allowed.trim().eq_ignore_ascii_case(&host))
+                            .any(|allowed| allowed_host_matches(allowed, &host))
                     {
                         return Err(EngineError::Config(format!(
                             "{name}.baseUrl host {host:?} is not loopback: the engine POSTs \
@@ -1759,6 +1797,7 @@ pub fn validate(cfg: &MissionConfig) -> Result<()> {
         if role == Role::Worker
             && tier < ModelTier::Default
             && !cfg.allow_below_default_worker_model
+            && !(cfg.local_route_admitted && kind == BackendKind::Local)
         {
             return Err(EngineError::Config(format!(
                 "worker effective model {effective:?} (configured as {:?}) on backend {:?} is below the default worker tier; set \
@@ -3073,9 +3112,38 @@ mod tests {
         );
         assert_eq!(cfg.worker.context_budget, Some(endpoint.context_budget));
         assert_eq!(cfg.worker.temperature, endpoint.temperature);
-        assert!(cfg.allow_below_default_worker_model);
+        assert!(cfg.local_route_admitted);
+        assert!(!cfg.allow_below_default_worker_model);
         assert_eq!(cfg.validator_scrutiny, validator_scrutiny_before);
         assert_eq!(cfg.validator_functional, validator_functional_before);
+    }
+
+    /// Routing to a local worker admits the local model only. It must not
+    /// stand in for the operator's consent to a below-default worker once
+    /// the mission escalates, nor for the Claude fallback while it is local
+    /// (2026-12-31 audit H5).
+    #[test]
+    fn local_routing_does_not_lift_the_worker_floor_for_other_backends() {
+        let mut cfg = MissionConfig::default();
+        apply_executor_routing(&mut cfg, ExecutorTier::Local, Some(&test_local_endpoint()));
+        cfg.worker.local_model = Some("qwen:14b".into());
+        validate(&cfg).expect("the routed local worker is admitted");
+        let haiku = serde_json::json!({"worker": {"model": "haiku"}});
+        apply_validated_patch_from(&cfg, &haiku, PatchSource::Inbox)
+            .expect_err("a below-default fallback needs operator consent");
+
+        // What the reducer folds on `tier.escalated`.
+        cfg.worker.backend = None;
+        cfg.worker.base_url = None;
+        cfg.worker.context_budget = None;
+        cfg.worker.temperature = None;
+        validate(&cfg).expect("the escalated frontier worker is valid");
+        apply_validated_patch_from(&cfg, &haiku, PatchSource::Inbox)
+            .expect_err("escalation must not leave the worker floor lifted");
+
+        // The operator's own opt-in still lifts it.
+        cfg.allow_below_default_worker_model = true;
+        apply_validated_patch_from(&cfg, &haiku, PatchSource::Inbox).unwrap();
     }
 
     #[test]
@@ -3560,6 +3628,37 @@ mod tests {
                 "ambiguous baseUrl {bad:?} must be rejected"
             );
         }
+    }
+
+    /// `reqwest::Url` trims what the request path keeps, so a padded URL
+    /// would validate and then fail every request (2026-12-31 audit M11).
+    #[test]
+    fn base_url_with_whitespace_or_controls_is_rejected() {
+        for bad in [
+            "http://127.0.0.1:8080 ",
+            " http://127.0.0.1:8080",
+            "http://127.0.0.1:8080\n",
+            "http://127.0.0.1:8080/a b",
+        ] {
+            let mut cfg = local_worker_cfg();
+            cfg.worker.base_url = Some(bad.to_string());
+            assert!(validate(&cfg).is_err(), "{bad:?} must be rejected");
+        }
+    }
+
+    /// An operator may write an IPv6 host bracketed or uncompressed
+    /// (2026-12-31 audit M11).
+    #[test]
+    fn local_backend_allowed_hosts_match_ipv6_literals_by_address() {
+        let mut cfg = local_worker_cfg();
+        cfg.worker.base_url = Some("http://[fd00::1]:8080".into());
+        assert!(validate(&cfg).is_err());
+        for allowed in ["[fd00::1]", "fd00:0::1", "FD00::1"] {
+            cfg.local_backend_allowed_hosts = vec![allowed.into()];
+            validate(&cfg).unwrap_or_else(|e| panic!("{allowed}: {e}"));
+        }
+        cfg.local_backend_allowed_hosts = vec!["fd00::2".into()];
+        assert!(validate(&cfg).is_err());
     }
 
     #[test]
