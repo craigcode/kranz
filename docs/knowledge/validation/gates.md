@@ -2,7 +2,7 @@
 title: Mission gates and deterministic safety nets
 owner: agent
 freshness: check-on-touch
-last_verified: 2026-12-31
+last_verified: 2027-01-01
 verified_against:
   - crates/engine/src/build_output.rs
   - crates/engine/src/config.rs
@@ -84,6 +84,8 @@ verified_against:
   - crates/engine/src/pack.rs
   - docs/pack-contract.md
 ---
+
+Rechecked 2027-01-01 (UTC) against the working-tree pack digest in `pack/integrity.rs`, wired into `orchestrator.rs`, `runner.rs` and `finalization.rs`. A pack loaded from disk (absolute, or not tracked at the mission's base) is digested at run start as an engine decision. Each worker and validator spawn refuses a pack that no longer matches, and the final gate parks the mission on a `Validation` block before any gate or assertion runs. Tracked packs are unaffected: they still load from the pinned base. Details are in `docs/pack-contract.md`.
 
 Rechecked 2026-12-31 (UTC) against the audit's Medium fixes in `config.rs`, `git_ops.rs`, `orchestrator.rs`, `reducer.rs`, `review_packet.rs` and `runner.rs`. The review packet takes the plan in force from the first `plan.approved` or a later revision. The gates described here are unchanged.
 
