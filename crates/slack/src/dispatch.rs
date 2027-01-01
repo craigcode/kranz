@@ -747,63 +747,27 @@ pub(crate) async fn dispatch_action(
                 reply_ephemeral(cfg, client, response_url.as_deref(), &blocks).await;
             }
             DraftGate::Ready(ack) => {
-                // Check unconsented signal proposal + actor attribution off the
-                // async worker thread BEFORE posting the ack or consenting:
-                // signal consent always requires a named Slack user (never a
-                // fabricated "allowed-user" fallback under `allowAllUsers`) and
-                // refuses to consent tickets that are not in a draftable state.
-                let consent_root = repo_root.to_path_buf();
-                let consent_slug = slug.clone();
-                let named_actor = permission_actor(cfg, user_id.as_deref()).map(str::to_string);
-                let precheck = tokio::task::spawn_blocking(move || -> std::result::Result<(), String> {
-                    let md_path = kranz_engine::ticket::Ticket::md_path(&consent_root, &consent_slug);
-                    if let Ok(ticket) = kranz_engine::ticket::Ticket::load(&md_path) {
-                        if ticket.is_unconsented_signal_proposal() {
-                            let Some(user) = named_actor else {
-                                return Err(
-                                    "Signal consent requires an identified Slack user; anonymous or blank user ids cannot consent a signal proposal."
-                                        .to_string(),
-                                );
-                            };
-                            let state =
-                                kranz_engine::ticket::Ticket::read_state(&consent_root, &consent_slug);
-                            if !matches!(
-                                state,
-                                kranz_engine::ticket::TicketState::New
-                                    | kranz_engine::ticket::TicketState::NeedsContext
-                                    | kranz_engine::ticket::TicketState::WrongPlan
-                            ) {
-                                return Err(format!(
-                                    "Ticket `{}` is {state:?} and cannot be drafted right now.",
-                                    esc(&consent_slug)
-                                ));
-                            }
-                            let actor = format!("slack:{user}");
-                            kranz_engine::signals::proposal::consent_signal_proposal(
-                                &consent_root,
-                                &consent_slug,
-                                &actor,
-                                None,
-                                None,
+                // A draft request never consents on its own. An unconsented
+                // signal proposal gets the consent card, which names the
+                // signal and carries the one button that records consent.
+                let card_root = repo_root.to_path_buf();
+                let card_slug = slug.clone();
+                let card = tokio::task::spawn_blocking(move || {
+                    let md_path = kranz_engine::ticket::Ticket::md_path(&card_root, &card_slug);
+                    kranz_engine::ticket::Ticket::load(&md_path)
+                        .ok()
+                        .filter(|ticket| ticket.is_unconsented_signal_proposal())
+                        .map(|ticket| {
+                            crate::format::build_signal_proposal_ready(
+                                &crate::format::SignalProposalReady::of(&ticket),
                             )
-                            .map_err(|error| {
-                                format!("Couldn't record signal consent: {}", esc(error.to_string()))
-                            })?;
-                        }
-                    }
-                    Ok(())
+                        })
                 })
                 .await;
-                match precheck {
-                    Ok(Ok(())) => {}
-                    Ok(Err(message)) => {
-                        reply_ephemeral(
-                            cfg,
-                            client,
-                            response_url.as_deref(),
-                            &error_blocks(&message),
-                        )
-                        .await;
+                match card {
+                    Ok(None) => {}
+                    Ok(Some(blocks)) => {
+                        reply_ephemeral(cfg, client, response_url.as_deref(), &blocks).await;
                         return;
                     }
                     Err(error) => {
@@ -819,6 +783,64 @@ pub(crate) async fn dispatch_action(
                         .await;
                         return;
                     }
+                }
+                reply_ephemeral(cfg, client, response_url.as_deref(), &ack).await;
+                let host = host.expect("DraftGate::Ready only returned with a host present");
+                let result = run_draft(host, slug).await;
+                reply_ephemeral(cfg, client, response_url.as_deref(), &result).await;
+            }
+        },
+
+        // "Consent and draft" on a signal proposal card. Gated like `draft`;
+        // the consent itself also needs a named Slack user and is recorded
+        // against the signal id the card carried.
+        Action::ConsentSignal {
+            slug,
+            signal_id,
+            user_id,
+            response_url,
+        } => match gate_draft_command(cfg, host, slug, user_id.as_deref()) {
+            DraftGate::Unauthorized => {
+                reply_ephemeral(
+                    cfg,
+                    client,
+                    response_url.as_deref(),
+                    &not_authorized_blocks_for(cfg),
+                )
+                .await;
+            }
+            DraftGate::NoHost(blocks) | DraftGate::InvalidSlug(blocks) => {
+                reply_ephemeral(cfg, client, response_url.as_deref(), &blocks).await;
+            }
+            DraftGate::Ready(ack) => {
+                let consent_root = repo_root.to_path_buf();
+                let consent_slug = slug.clone();
+                let consent_signal = signal_id.clone();
+                let named_actor = permission_actor(cfg, user_id.as_deref()).map(str::to_string);
+                let consent = tokio::task::spawn_blocking(move || {
+                    consent_signal_from_card(
+                        &consent_root,
+                        &consent_slug,
+                        &consent_signal,
+                        named_actor.as_deref(),
+                    )
+                })
+                .await
+                .unwrap_or_else(|error| {
+                    Err(format!(
+                        "Couldn't check signal consent: {}",
+                        esc(error.to_string())
+                    ))
+                });
+                if let Err(message) = consent {
+                    reply_ephemeral(
+                        cfg,
+                        client,
+                        response_url.as_deref(),
+                        &error_blocks(&message),
+                    )
+                    .await;
+                    return;
                 }
                 reply_ephemeral(cfg, client, response_url.as_deref(), &ack).await;
                 let host = host.expect("DraftGate::Ready only returned with a host present");
@@ -1311,6 +1333,81 @@ pub(crate) async fn dispatch_action(
     }
 }
 
+/// Record consent for the signal a proposal card named. `named_actor` is the
+/// authorized, named Slack user ([`permission_actor`]); without one nothing is
+/// recorded, even when spend is open to everyone. The ticket must still be an
+/// unconsented proposal for exactly `signal_id` and be in a draftable state.
+/// An already consented proposal for that signal passes, so a second click
+/// on the card only drafts.
+pub(crate) fn consent_signal_from_card(
+    repo_root: &Path,
+    slug: &str,
+    signal_id: &str,
+    named_actor: Option<&str>,
+) -> Result<(), String> {
+    use kranz_engine::ticket::{Ticket, TicketState};
+    let Some(user) = named_actor else {
+        return Err(
+            "Signal consent requires an identified Slack user; anonymous or blank user ids cannot consent a signal proposal."
+                .to_string(),
+        );
+    };
+    let ticket = Ticket::load(&Ticket::md_path(repo_root, slug)).map_err(|error| {
+        format!(
+            "Couldn't read ticket `{}`: {}",
+            esc(slug),
+            esc(error.to_string())
+        )
+    })?;
+    let current = ticket
+        .signal
+        .clone()
+        .unwrap_or_else(|| format!("sig-{}", ticket.slug));
+    if (ticket.signal.is_none() && ticket.signal_proposal.is_none()) || current != signal_id {
+        return Err(format!(
+            "This card is out of date: ticket `{}` no longer carries signal `{}`. Nothing was consented.",
+            esc(slug),
+            esc(signal_id)
+        ));
+    }
+    if !ticket.is_unconsented_signal_proposal() {
+        return Ok(());
+    }
+    let state = Ticket::read_state(repo_root, slug);
+    if !matches!(
+        state,
+        TicketState::New | TicketState::NeedsContext | TicketState::WrongPlan
+    ) {
+        return Err(format!(
+            "Ticket `{}` is {state:?} and cannot be drafted right now.",
+            esc(slug)
+        ));
+    }
+    // A ticket with no `signal:` line has only the derived id, which the
+    // ledger cannot resolve, so it is consented by slug.
+    let selector = if ticket.signal.is_some() {
+        signal_id
+    } else {
+        slug
+    };
+    let receipt = kranz_engine::signals::proposal::consent_signal_proposal(
+        repo_root,
+        selector,
+        &format!("slack:{user}"),
+        None,
+        None,
+    )
+    .map_err(|error| format!("Couldn't record signal consent: {}", esc(error.to_string())))?;
+    if receipt.ticket_slug != slug {
+        return Err(format!(
+            "Signal `{}` now belongs to ticket `{}`; consent was recorded there. Draft that ticket instead.",
+            esc(signal_id),
+            esc(&receipt.ticket_slug)
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1354,6 +1451,73 @@ mod tests {
         };
         let line = serde_json::to_string(&event).unwrap();
         std::fs::write(paths.events_file(), format!("{line}\n")).unwrap();
+    }
+
+    /// Seed an unconsented signal proposal ticket and its ledger entry.
+    fn seed_signal_proposal(repo_root: &Path, slug: &str) {
+        use kranz_engine::signals::ledger::{SignalLedger, SignalRecordKind};
+        let dir = repo_root.join(".kranz/tickets");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(format!("{slug}.md")),
+            format!("---\nsignal: sig-{slug}\nsignal-proposal: unconsented\n---\n# {slug}\n\n## Goal\nFix it\n\n## Context\nSource: sentry\n"),
+        )
+        .unwrap();
+        SignalLedger::append(
+            repo_root,
+            SignalRecordKind::Proposed {
+                signal_id: format!("sig-{slug}"),
+                ticket_slug: slug.to_string(),
+                fingerprint: format!("fp-{slug}"),
+                dedupe_count: 1,
+            },
+        )
+        .unwrap();
+    }
+
+    fn load_ticket(repo_root: &Path, slug: &str) -> kranz_engine::ticket::Ticket {
+        use kranz_engine::ticket::Ticket;
+        Ticket::load(&Ticket::md_path(repo_root, slug)).unwrap()
+    }
+
+    /// Consent from a card is recorded only for a named user, and only while
+    /// the ticket still carries the signal the card named.
+    #[test]
+    fn card_consent_needs_a_named_user_and_the_signal_the_card_named() {
+        let tmp = TempDir::new().unwrap();
+        seed_signal_proposal(tmp.path(), "checkout");
+
+        let err =
+            consent_signal_from_card(tmp.path(), "checkout", "sig-checkout", None).unwrap_err();
+        assert!(err.contains("identified Slack user"), "{err}");
+        let err =
+            consent_signal_from_card(tmp.path(), "checkout", "sig-other", Some("U1")).unwrap_err();
+        assert!(err.contains("out of date"), "{err}");
+        assert!(
+            load_ticket(tmp.path(), "checkout").is_unconsented_signal_proposal(),
+            "a refused click consents nothing"
+        );
+
+        consent_signal_from_card(tmp.path(), "checkout", "sig-checkout", Some("U1")).unwrap();
+        let ticket = load_ticket(tmp.path(), "checkout");
+        assert!(!ticket.is_unconsented_signal_proposal());
+        ticket
+            .ensure_recorded_signal_consent(tmp.path())
+            .expect("the ledger holds a consent receipt for this signal");
+        // A second click on the same card only drafts.
+        consent_signal_from_card(tmp.path(), "checkout", "sig-checkout", Some("U2")).unwrap();
+    }
+
+    /// The card a draft request answers with names the ticket's own signal
+    /// and the source triage recorded.
+    #[test]
+    fn signal_card_inputs_come_from_the_proposal_ticket() {
+        let tmp = TempDir::new().unwrap();
+        seed_signal_proposal(tmp.path(), "checkout");
+        let card = crate::format::SignalProposalReady::of(&load_ticket(tmp.path(), "checkout"));
+        assert_eq!(card.ticket_slug, "checkout");
+        assert_eq!(card.signal_id, "sig-checkout");
+        assert_eq!(card.source.as_deref(), Some("sentry"));
     }
 
     #[test]

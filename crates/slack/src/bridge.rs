@@ -868,6 +868,7 @@ fn is_slow_action(action: &Action) -> bool {
             | Action::ApproveMission { .. }
             | Action::QueueTicket { .. }
             | Action::Draft { .. }
+            | Action::ConsentSignal { .. }
             | Action::Ask { .. }
             | Action::WorkRun { .. }
             | Action::CreateTicket { .. }
@@ -1289,6 +1290,7 @@ pub(crate) fn apply_action(repo_root: &Path, action: &Action) -> Result<()> {
         | Action::QueueTicket { .. }
         | Action::ApproveStart { .. }
         | Action::Draft { .. }
+        | Action::ConsentSignal { .. }
         | Action::Ask { .. }
         | Action::Config { .. }
         | Action::Pause { .. }
