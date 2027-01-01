@@ -2,7 +2,7 @@
 title: Inviolable invariants
 owner: agent
 freshness: check-on-touch
-last_verified: 2026-12-31
+last_verified: 2027-01-01
 verified_against:
   - crates/engine/src/approval.rs
   - crates/engine/src/build_output.rs
@@ -50,6 +50,8 @@ verified_against:
   - crates/engine/src/reducer.rs
   - crates/engine/src/events.rs
 ---
+
+Rechecked 2027-01-01 (UTC) against the audit's Low fixes in `crates/engine/src/paths.rs`. A seal floor file reading `0` now seals from the first seq instead of none. The floor still sits beside the authority key and no invariant moved.
 
 Rechecked 2026-12-31 (UTC) against the audit's Medium fixes. `PlanApproval` gained a replay check and no field, and no event changed, so the contract files stay additive. The evidence reader resolves a branch recorded as `heads/<name>` to `refs/heads/<name>`, as `branch_tip` already did. No invariant changed.
 

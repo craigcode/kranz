@@ -2,7 +2,7 @@
 title: Slack /kranz command surface
 owner: agent
 freshness: check-on-touch
-last_verified: 2026-12-31
+last_verified: 2027-01-01
 verified_against:
   - crates/engine/src/approval.rs
   - crates/slack/src/catalog.rs
@@ -21,6 +21,8 @@ verified_against:
   - crates/engine/src/event_log.rs
   - 'command: cargo test -p kranz-slack'
 ---
+
+Rechecked 2027-01-01 (UTC) against the audit's Low fixes. A Slack user ID that is empty, longer than 256 bytes or holds a control character is treated as unnamed, and an allowed caller is told the request named no user. Mission ids and branches in replies are escaped. The outcomes card lists plan approvals by source. REST approval refuses a body that names `actor` or `source` with 422. Command routing and allowlists are unchanged.
 
 Rechecked 2026-12-31 (UTC) against the audit's Medium fixes. `PlanningHost` has no unattributed approve: `approve_pending_as` is required and the composed default of `approve_pending_if_as` carries the Slack actor. A plan-bound card clicked with no host is refused like one whose plan is no longer parked. `/kranz config` on a local role with `localModel` set changes `localModel`. The approve flow runs its engine reads and queue writes on the blocking pool. The command surface is otherwise unchanged.
 
