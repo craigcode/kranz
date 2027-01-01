@@ -57,6 +57,9 @@ mod toml;
 /// Content-pinned external checkers. Their asynchronous driver is separate
 /// from legacy command gates; mission-stage consumption follows in S5.
 pub mod evaluator;
+/// Digest of a pack read from the working tree, recorded at run start and
+/// checked at the final gate.
+pub mod integrity;
 
 /// The Flight Rules standards corpus (KRZ-341): the additive schema-4
 /// `[standards]` root, its strict RFC/rule loader, the normalized manifest +

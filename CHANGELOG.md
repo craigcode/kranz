@@ -5,6 +5,25 @@ Notable user-visible changes are documented here. This project follows
 
 ## Unreleased
 
+### Consent and pack integrity
+
+- Slack no longer records signal consent from `/kranz draft` or the old
+  **Draft** button. An unconsented signal proposal answers with a card that
+  names the signal's source and title. Its **Consent and draft** button
+  records consent against that signal id under the clicking user and is
+  refused when the ticket no longer carries that signal.
+- The dashboard labels unconsented signal rows, names their action
+  **Consent and draft**, sends consent only for an unconsented proposal, and
+  shows the drafted plan above **Queue for run** on a ticket page.
+- `slack.restrictReads: true` gates read-only Slack commands by the same
+  allowlist as spend. The default keeps them open to workspace members.
+- A pack loaded from disk (an absolute `packDir`, or one not tracked at the
+  mission's base) is digested at run start. The final gate parks the mission
+  if the pack changed. See [the pack contract](docs/pack-contract.md).
+- The Gas City `kranz-dispatch` script reads the merged `skipScrutiny` from
+  `kranz config show`, so a value set in the global config counts, and it
+  refuses to dispatch when kranz cannot answer.
+
 ### Fixes from the pre-release audit
 
 - A sealed log line that no longer matches its canonical form is refused.

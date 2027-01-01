@@ -309,6 +309,45 @@ impl MissionEngine {
             }
         }
 
+        // A pack read from the working tree must still be the pack run start
+        // recorded. Checked before any gate or assertion runs, so a pack
+        // rewritten during the mission never judges that mission.
+        let pack_events = crate::event_log::read_events_checked(&self.paths)?;
+        if let Some(recorded) = crate::pack::integrity::recorded_digest(&pack_events) {
+            let current = crate::pack::integrity::working_tree_digest(
+                &self.state.config,
+                &self.repo,
+                &self.paths.repo_root,
+                self.state.mission.base_sha.as_deref(),
+            );
+            let park_reason = match current {
+                Ok(Some(current)) if current == recorded => None,
+                Ok(_) => Some(
+                    "the pack this mission reads from the working tree is not the pack \
+                     recorded at run start; restore the pack directory to its state at run \
+                     start (remove any files generated since, such as caches) and unblock, \
+                     or abandon this mission and start a new one against the changed pack"
+                        .to_string(),
+                ),
+                // An unreadable pack cannot be shown to be unchanged.
+                Err(error) => Some(format!("cannot verify the working-tree pack: {error}")),
+            };
+            if let Some(reason) = park_reason {
+                let li = self.state.mission.milestones.len() - 1;
+                let last_milestone_id = self.state.mission.milestones[li].id.clone();
+                self.emit_decision(
+                    "working-tree pack changed since run start — parked",
+                    Some(reason.clone()),
+                )?;
+                self.emit(EventKind::MilestoneBlocked {
+                    block_context: Some(BlockContext::engine(BlockCause::Validation)),
+                    milestone_id: last_milestone_id,
+                    reason,
+                })?;
+                return Ok(None);
+            }
+        }
+
         let contract = self.state.mission.validation_contract.clone();
         let mut findings: Vec<Finding> = Vec::new();
         if let Some(review) = crate::review_artifact::parse_from_goal(&self.state.mission.goal)? {
