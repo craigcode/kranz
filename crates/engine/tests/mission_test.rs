@@ -14875,6 +14875,70 @@ async fn working_tree_pack_changed_during_the_mission_parks_the_final_gate() {
     );
 }
 
+/// The digest is checked at every pack load, not only at the final gate: a
+/// pack changed while one worker runs is refused when the next one spawns,
+/// so changing it and putting it back later cannot slip a session through.
+#[tokio::test(flavor = "multi_thread")]
+async fn working_tree_pack_changed_is_refused_at_the_next_spawn() {
+    if !setup() {
+        return;
+    }
+    let (_dir, root) = init_repo();
+    let pack_dir = root.join("zz-spawn-pack");
+    std::fs::create_dir_all(pack_dir.join("prompts")).unwrap();
+    std::fs::write(
+        pack_dir.join("pack.toml"),
+        "[pack]\nname = \"zz-spawn-pack\"\nschema = 3\n\n\
+         [[prompt]]\nname = \"zz-spawn-prompt\"\nrole = \"worker\"\ntextFile = \"prompts/worker.md\"\n",
+    )
+    .unwrap();
+    std::fs::write(pack_dir.join("prompts/worker.md"), "BASE PACK MARKER\n").unwrap();
+
+    let backend = Arc::new(MockBackend::with_scripts(vec![
+        worker_pass(),
+        worker_pass(),
+        orch_script(vec![
+            dirty_tree_commit_as_is(),
+            judgement("complete", ""),
+            no_lesson(),
+        ]),
+    ]));
+    let target = pack_dir.join("prompts/worker.md");
+    backend.observe_start(move |_| {
+        std::fs::write(&target, "EDITED PACK MARKER\n").unwrap();
+    });
+    let cfg = MissionConfig {
+        pack_dir: Some("zz-spawn-pack".to_string()),
+        max_parallel_workers: 1,
+        ..test_cfg()
+    };
+    let mut engine = make_engine(&backend, &root, cfg);
+    engine.approve_plan(simple_plan(2, vec![])).unwrap();
+    let outcome = timeout(TEST_TIMEOUT, engine.run())
+        .await
+        .expect("run must not hang");
+    let error = outcome.expect_err("the second worker's spawn is refused");
+    assert!(
+        error
+            .to_string()
+            .contains("not the pack recorded at run start"),
+        "{error}"
+    );
+    let edited_prompts = backend
+        .started_specs()
+        .into_iter()
+        .filter(|spec| {
+            spec.append_system_prompt
+                .as_deref()
+                .is_some_and(|prompt| prompt.contains("EDITED PACK MARKER"))
+        })
+        .count();
+    assert_eq!(
+        edited_prompts, 0,
+        "no session ever ran with the edited pack"
+    );
+}
+
 /// Regression: with no packDir configured the mission is byte-identical to
 /// a pack-less engine — no pack decisions, the worker prompt is the bare
 /// rendered template, and the recorded hash is the template hash.

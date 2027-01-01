@@ -702,7 +702,12 @@ where
                                     envelope_type,
                                     "slack envelope routing refused"
                                 );
-                                reply_routing_error(cfg, client, &envelope, &esc(&error)).await;
+                                // Under `restrictReads` an unlisted caller
+                                // learns nothing from a routing refusal.
+                                let payload = envelope.get("payload").unwrap_or(&Value::Null);
+                                if cfg.may_read(envelope_user_id(payload)) {
+                                    reply_routing_error(cfg, client, &envelope, &esc(&error)).await;
+                                }
                                 continue;
                             }
                         };
@@ -811,8 +816,9 @@ fn envelope_user_id(payload: &Value) -> Option<&str> {
 
 /// Whether `slack.restrictReads` refuses this envelope outright. Off by
 /// default. When on, every routed action (the spend actions keep their own
-/// gates as well) needs a caller the allowlist authorizes; an envelope that
-/// names no user is refused. `Ignore` is never answered.
+/// gates as well) needs a caller [`SlackConfig::is_authorized`] accepts, so an
+/// envelope naming no user is refused unless spend is open to everyone.
+/// `Ignore` is never answered.
 fn read_gate_refuses(cfg: &SlackConfig, envelope: &Value, action: &Action) -> bool {
     if matches!(action, Action::Ignore) {
         return false;

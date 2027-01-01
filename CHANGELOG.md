@@ -18,8 +18,9 @@ Notable user-visible changes are documented here. This project follows
 - `slack.restrictReads: true` gates read-only Slack commands by the same
   allowlist as spend. The default keeps them open to workspace members.
 - A pack loaded from disk (an absolute `packDir`, or one not tracked at the
-  mission's base) is digested at run start. The final gate parks the mission
-  if the pack changed. See [the pack contract](docs/pack-contract.md).
+  mission's base) is digested at run start. A later worker or validator
+  spawn is refused, and the final gate parks the mission, if the pack
+  changed. See [the pack contract](docs/pack-contract.md).
 - The Gas City `kranz-dispatch` script reads the merged `skipScrutiny` from
   `kranz config show`, so a value set in the global config counts, and it
   refuses to dispatch when kranz cannot answer.

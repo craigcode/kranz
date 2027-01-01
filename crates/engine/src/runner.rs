@@ -1641,6 +1641,14 @@ async fn build_worker_spec(
         None => None,
         Some(_) => {
             let repo = crate::git_ops::GitRepo::open(repo_root)?;
+            // A working-tree pack must still be the one run start recorded.
+            crate::pack::integrity::ensure_unchanged(
+                cfg,
+                &repo,
+                &crate::paths::MissionPaths::new(repo_root, mission_id),
+                base_sha,
+            )
+            .map_err(EngineError::Config)?;
             crate::pack::load_for_config_at_ref(cfg, &repo, repo_root, base_sha)
                 .map_err(EngineError::Config)?
         }
@@ -2032,6 +2040,9 @@ pub async fn run_validator_in(
         None => None,
         Some(_) => {
             let repo = crate::git_ops::GitRepo::open(&paths.repo_root)?;
+            // As on the worker path: refuse a pack changed since run start.
+            crate::pack::integrity::ensure_unchanged(cfg, &repo, paths, base_sha)
+                .map_err(EngineError::Config)?;
             crate::pack::load_for_config_at_ref(cfg, &repo, &paths.repo_root, base_sha)
                 .map_err(EngineError::Config)?
         }

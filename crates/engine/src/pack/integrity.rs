@@ -1,17 +1,22 @@
 //! Integrity of a pack that is read from the working tree.
 //!
 //! A repo-relative pack tracked at the mission's pinned base loads from git
-//! objects ([`super::load_for_config_at_ref`]), so nothing written during the
-//! mission can change it. An absolute `packDir`, or a repo-relative one that
-//! is not tracked at the base, has no such pin: every load reads whatever is
-//! on disk at that moment. This module closes that gap without refusing
-//! operator-owned packs. Run start records a digest of the pack's files as
-//! an engine decision, and the final gate recomputes it. A different digest
-//! parks the mission before any gate runs.
+//! objects ([`crate::pack::load_for_config_at_ref`]), so nothing written
+//! during the mission can change it. An absolute `packDir`, or a
+//! repo-relative one that is not tracked at the base, has no such pin: every
+//! load reads whatever is on disk at that moment. This module closes that gap
+//! without refusing operator-owned packs. Run start records a digest of the
+//! pack as an engine decision. Every later load (each worker and validator
+//! spawn, and the final gate) recomputes it first, so a pack changed and then
+//! put back between two loads is still caught at the load in between.
 //!
-//! The digest covers every file and symlink under the pack directory. When
-//! the pack directory is the repository root the pack is only its manifest,
-//! so only [`super::PACK_MANIFEST`] is covered there.
+//! The digest covers every file and link under the pack directory except
+//! `.git` and `.DS_Store` entries, which the pack loader never reads and
+//! which change on their own. A link is recorded by its target and never
+//! followed, so the contents of a linked directory are not covered. When the
+//! pack directory is the repository root the files around the manifest are
+//! the mission's own work, so the digest covers [`crate::pack::PACK_MANIFEST`]
+//! and the loaded pack (its gates and the prompt and standards text it read).
 
 use super::{normalize_pack_rel, validate_pack_relative_path, PACK_MANIFEST};
 use crate::events::{Event, EventKind};
@@ -43,7 +48,7 @@ pub fn working_tree_digest(
     };
     let raw = Path::new(configured);
     if raw.is_absolute() {
-        return digest_dir(raw, false).map(Some);
+        return digest_dir(raw).map(Some);
     }
     validate_pack_relative_path(configured, "mission config", "packDir")?;
     let prefix = normalize_pack_rel(configured);
@@ -66,8 +71,42 @@ pub fn working_tree_digest(
             return Ok(None);
         }
     }
-    digest_dir(&repo_root.join(raw), prefix.is_empty()).map(Some)
+    if prefix.is_empty() {
+        return digest_root_pack(cfg, repo_root).map(Some);
+    }
+    digest_dir(&repo_root.join(raw)).map(Some)
 }
+
+/// Refuse when this mission recorded a working-tree pack digest and the pack
+/// no longer matches it. `Ok` when nothing was recorded: a tracked pack, no
+/// pack, or a mission started before digests were recorded.
+pub fn ensure_unchanged(
+    cfg: &MissionConfig,
+    repo: &crate::git_ops::GitRepo,
+    paths: &crate::paths::MissionPaths,
+    base_ref: Option<&str>,
+) -> Result<(), String> {
+    if cfg.pack_dir.is_none() || !paths.events_file().exists() {
+        return Ok(());
+    }
+    let events = crate::event_log::read_events_checked(paths)
+        .map_err(|e| format!("cannot read the recorded pack digest: {e}"))?;
+    let Some(recorded) = recorded_digest(&events) else {
+        return Ok(());
+    };
+    match working_tree_digest(cfg, repo, &paths.repo_root, base_ref) {
+        Ok(Some(current)) if current == recorded => Ok(()),
+        Ok(_) => Err(CHANGED.to_string()),
+        // An unreadable pack cannot be shown to be unchanged.
+        Err(error) => Err(format!("cannot verify the working-tree pack: {error}")),
+    }
+}
+
+/// What a changed pack is told, with the two ways out.
+const CHANGED: &str = "the pack this mission reads from the working tree is not the pack \
+    recorded at run start; restore the pack directory to its state at run start (remove \
+    any files generated since, such as caches) and resume or unblock the mission, or \
+    abandon it and start a new one against the changed pack";
 
 /// The digest run start recorded for this mission, if it recorded one. The
 /// first record wins, so a resume cannot replace it.
@@ -82,44 +121,76 @@ pub fn recorded_digest(events: &[Event]) -> Option<String> {
     })
 }
 
-fn digest_dir(dir: &Path, manifest_only: bool) -> Result<String, String> {
+/// A pack at the repository root: the manifest bytes plus everything the
+/// loader resolved from it.
+fn digest_root_pack(cfg: &MissionConfig, repo_root: &Path) -> Result<String, String> {
+    let manifest = std::fs::read(repo_root.join(PACK_MANIFEST))
+        .map_err(|e| format!("cannot read {PACK_MANIFEST}: {e}"))?;
+    let pack = super::load_for_config(cfg, repo_root)?;
+    let mut hasher = Sha256::new();
+    field(&mut hasher, &manifest);
+    field(&mut hasher, format!("{pack:?}").as_bytes());
+    Ok(hex(hasher))
+}
+
+fn digest_dir(dir: &Path) -> Result<String, String> {
     let mut entries: Vec<(String, PathBuf)> = Vec::new();
-    if manifest_only {
-        entries.push((PACK_MANIFEST.to_string(), dir.join(PACK_MANIFEST)));
-    } else {
-        collect(dir, String::new(), &mut entries)?;
-        entries.sort();
-    }
+    collect(dir, String::new(), &mut entries)?;
+    entries.sort();
     let mut hasher = Sha256::new();
     let mut total: u64 = 0;
     for (rel, path) in &entries {
         let meta = std::fs::symlink_metadata(path)
             .map_err(|e| format!("cannot read pack file {}: {e}", path.display()))?;
-        let (tag, body) = if meta.file_type().is_symlink() {
+        let file_type = meta.file_type();
+        let (tag, body) = if file_type.is_symlink() {
             let target = std::fs::read_link(path)
                 .map_err(|e| format!("cannot read pack link {}: {e}", path.display()))?;
             (b'l', target.to_string_lossy().into_owned().into_bytes())
-        } else {
-            total = total.saturating_add(meta.len());
+        } else if file_type.is_file() {
+            // Read one byte past the budget so a file that grew after the
+            // listing cannot be read without bound.
+            use std::io::Read;
+            let budget = MAX_BYTES - total;
+            let mut body = Vec::new();
+            std::fs::File::open(path)
+                .and_then(|file| file.take(budget + 1).read_to_end(&mut body))
+                .map_err(|e| format!("cannot read pack file {}: {e}", path.display()))?;
+            total += body.len() as u64;
             if total > MAX_BYTES {
                 return Err(too_large(dir));
             }
-            let body = std::fs::read(path)
-                .map_err(|e| format!("cannot read pack file {}: {e}", path.display()))?;
             (b'f', body)
+        } else {
+            // A FIFO, socket or device is never opened: reading one could
+            // block the gate. Its presence alone is part of the digest.
+            (b'o', Vec::new())
         };
-        // Length-prefix each field so no two file sets share an encoding.
-        hasher.update((rel.len() as u64).to_le_bytes());
-        hasher.update(rel.as_bytes());
+        field(&mut hasher, rel.as_bytes());
         hasher.update([tag]);
-        hasher.update((body.len() as u64).to_le_bytes());
-        hasher.update(&body);
+        field(&mut hasher, &body);
     }
-    Ok(hasher
+    Ok(hex(hasher))
+}
+
+/// Length-prefix each field so no two inputs share an encoding.
+fn field(hasher: &mut Sha256, bytes: &[u8]) {
+    hasher.update((bytes.len() as u64).to_le_bytes());
+    hasher.update(bytes);
+}
+
+fn hex(hasher: Sha256) -> String {
+    hasher
         .finalize()
         .iter()
         .map(|byte| format!("{byte:02x}"))
-        .collect())
+        .collect()
+}
+
+/// Entries the pack loader never reads and that change without anyone
+/// editing the pack: a git checkout's own state and Finder metadata.
+fn ignored(name: &str) -> bool {
+    name == ".git" || name == ".DS_Store"
 }
 
 fn collect(dir: &Path, prefix: String, out: &mut Vec<(String, PathBuf)>) -> Result<(), String> {
@@ -129,6 +200,9 @@ fn collect(dir: &Path, prefix: String, out: &mut Vec<(String, PathBuf)>) -> Resu
         let entry =
             entry.map_err(|e| format!("cannot list pack directory {}: {e}", dir.display()))?;
         let name = entry.file_name().to_string_lossy().into_owned();
+        if ignored(&name) {
+            continue;
+        }
         let rel = if prefix.is_empty() {
             name
         } else {
@@ -176,35 +250,49 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         write(tmp.path(), PACK_MANIFEST, "name = \"p\"\n");
         write(tmp.path(), "gates/check.sh", "exit 0\n");
-        let start = digest_dir(tmp.path(), false).unwrap();
-        assert_eq!(start, digest_dir(tmp.path(), false).unwrap(), "stable");
+        let start = digest_dir(tmp.path()).unwrap();
+        assert_eq!(start, digest_dir(tmp.path()).unwrap(), "stable");
 
         write(tmp.path(), "gates/check.sh", "exit 1\n");
-        let edited = digest_dir(tmp.path(), false).unwrap();
+        let edited = digest_dir(tmp.path()).unwrap();
         assert_ne!(start, edited, "an edited gate script changes the digest");
 
         write(tmp.path(), "gates/check.sh", "exit 0\n");
-        assert_eq!(start, digest_dir(tmp.path(), false).unwrap(), "restored");
+        assert_eq!(start, digest_dir(tmp.path()).unwrap(), "restored");
 
         write(tmp.path(), "gates/extra.sh", "");
-        assert_ne!(
-            start,
-            digest_dir(tmp.path(), false).unwrap(),
-            "an added file"
-        );
+        assert_ne!(start, digest_dir(tmp.path()).unwrap(), "an added file");
         std::fs::remove_file(tmp.path().join("gates/extra.sh")).unwrap();
-        assert_eq!(start, digest_dir(tmp.path(), false).unwrap());
+        assert_eq!(start, digest_dir(tmp.path()).unwrap());
     }
 
     #[test]
-    fn repo_root_pack_covers_only_the_manifest() {
+    fn git_state_and_finder_metadata_are_not_part_of_the_pack() {
         let tmp = tempfile::tempdir().unwrap();
         write(tmp.path(), PACK_MANIFEST, "name = \"p\"\n");
-        let start = digest_dir(tmp.path(), true).unwrap();
-        write(tmp.path(), "src/lib.rs", "// the mission's own work\n");
-        assert_eq!(start, digest_dir(tmp.path(), true).unwrap());
-        write(tmp.path(), PACK_MANIFEST, "name = \"q\"\n");
-        assert_ne!(start, digest_dir(tmp.path(), true).unwrap());
+        let start = digest_dir(tmp.path()).unwrap();
+        write(tmp.path(), ".git/index", "refreshed");
+        write(tmp.path(), ".DS_Store", "finder");
+        write(tmp.path(), "gates/.DS_Store", "finder");
+        assert_eq!(start, digest_dir(tmp.path()).unwrap());
+        write(tmp.path(), "gates/.gitignore", "x");
+        assert_ne!(start, digest_dir(tmp.path()).unwrap(), "only exact names");
+    }
+
+    /// A FIFO planted in the pack is never opened (reading it would block
+    /// the gate forever) and still changes the digest.
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_changes_the_digest_without_being_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        write(tmp.path(), PACK_MANIFEST, "name = \"p\"\n");
+        let start = digest_dir(tmp.path()).unwrap();
+        let fifo = tmp.path().join("pipe");
+        let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+        if !matches!(made, Ok(status) if status.success()) {
+            return;
+        }
+        assert_ne!(start, digest_dir(tmp.path()).unwrap());
     }
 
     #[cfg(unix)]
@@ -215,19 +303,15 @@ mod tests {
         write(outside.path(), "secret", "one");
         write(tmp.path(), PACK_MANIFEST, "name = \"p\"\n");
         std::os::unix::fs::symlink(outside.path().join("secret"), tmp.path().join("link")).unwrap();
-        let start = digest_dir(tmp.path(), false).unwrap();
+        let start = digest_dir(tmp.path()).unwrap();
         write(outside.path(), "secret", "two");
         assert_eq!(
             start,
-            digest_dir(tmp.path(), false).unwrap(),
+            digest_dir(tmp.path()).unwrap(),
             "the target's contents are not read"
         );
         std::fs::remove_file(tmp.path().join("link")).unwrap();
         std::os::unix::fs::symlink(outside.path(), tmp.path().join("link")).unwrap();
-        assert_ne!(
-            start,
-            digest_dir(tmp.path(), false).unwrap(),
-            "a retargeted link"
-        );
+        assert_ne!(start, digest_dir(tmp.path()).unwrap(), "a retargeted link");
     }
 }
