@@ -255,6 +255,9 @@ Regression coverage: `cargo test --workspace reviewer_independence`.
 
 ### 6. Slack spend allowlist (`crates/slack/src/config.rs`)
 
+- `restrictReads: true` (global only, default off) extends the same gate to
+  read-only commands. It can only narrow: it adds a check and never
+  authorizes anyone the list refuses.
 - **Composition: replace-by-deliberate-choice, guarded.** An empty
   `allowUsers` FAILS CLOSED for money-spending actions unless the operator
   sets `allowAllUsers: true` (a loud, explicit open-posture

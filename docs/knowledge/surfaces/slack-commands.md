@@ -158,6 +158,14 @@ Read-only slash actions don't even carry a `user_id` (structurally ungated). The
 one read-only action that *does* carry a `user_id` is `app_home_opened`
 (`Action::AppHome`), and it carries one only to target *which* user's home tab to
 publish — it is still ungated (its dispatch arm makes no `is_authorized` check).
+
+Reads stay open to every workspace member by default. An operator who wants
+them gated sets `slack.restrictReads: true`: the bridge loop then refuses any
+routed action, read-only ones included, whose envelope names no user the
+allowlist authorizes (`read_gate_refuses` in
+[bridge.rs](../../../crates/slack/src/bridge.rs), `SlackConfig::may_read`).
+The refusal is the standard not-authorized reply. The switch reuses the spend
+list, so an empty `allowUsers` without `allowAllUsers` refuses every read.
 Spend/mutation actions carry the invoking `user_id`, and their dispatch path —
 the `dispatch_action` arm itself or a gate helper it calls (`approve_flow`,
 `steer`, `revision_control`, `gate_draft_command`, `run_approve_ticket_command`,

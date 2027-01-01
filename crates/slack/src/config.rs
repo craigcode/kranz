@@ -71,6 +71,11 @@ pub struct SlackConfig {
     /// Resolved from `slack.allowAllUsers` in the config file; ignored when
     /// `allow_users` is non-empty (the list then gates on its own).
     pub allow_all_users: bool,
+    /// Opt-in: read-only commands (status, todo, roadmap, outcomes, queue
+    /// report, help, App Home) also require the caller to pass
+    /// [`SlackConfig::is_authorized`]. Resolved from `slack.restrictReads`;
+    /// default `false` keeps reads open to every workspace member.
+    pub restrict_reads: bool,
     /// Base URL of the web dashboard (e.g. `http://127.0.0.1:4600/`). When set,
     /// mission notifications carry an "Open in dashboard" deep link pointing at
     /// `<dashboard_url>#/m/<mission_id>`; when `None`, no link is added (no
@@ -98,6 +103,7 @@ impl fmt::Debug for SlackConfig {
             .field("notify", &self.notify)
             .field("allow_users", &self.allow_users)
             .field("allow_all_users", &self.allow_all_users)
+            .field("restrict_reads", &self.restrict_reads)
             .field("dashboard_url", &self.dashboard_url)
             .field("instance_name", &self.instance_name)
             .finish()
@@ -123,6 +129,14 @@ impl SlackConfig {
             Some(u) => self.allow_users.iter().any(|allowed| allowed == u),
             None => false,
         }
+    }
+
+    /// Whether `user_id` may run a read-only action. Open to everyone unless
+    /// the operator set `restrictReads`, in which case the spend gate
+    /// decides (so an empty list still fails closed without
+    /// `allowAllUsers`, and an absent `user_id` is refused).
+    pub fn may_read(&self, user_id: Option<&str>) -> bool {
+        !self.restrict_reads || self.is_authorized(user_id)
     }
 
     /// Resolve the spend allowlist for a catalog repository.
@@ -161,6 +175,10 @@ struct SlackFileConfig {
     /// Absent/false = an empty list fails closed.
     #[serde(default)]
     allow_all_users: bool,
+    /// `restrictReads: true` gates read-only commands by the same allowlist
+    /// as spend. Absent/false = reads stay open to workspace members.
+    #[serde(default)]
+    restrict_reads: bool,
     /// Optional web-dashboard base URL (`dashboardUrl`) for deep-link buttons.
     #[serde(default)]
     dashboard_url: Option<String>,
@@ -302,6 +320,7 @@ fn resolve(file: SlackFileConfig, env: EnvVars) -> Option<SlackConfig> {
                 .filter(|u| !u.is_empty())
                 .collect(),
             allow_all_users: file.allow_all_users,
+            restrict_reads: file.restrict_reads,
             dashboard_url,
             instance_name,
         }),
@@ -322,6 +341,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn restrict_reads_gates_reads_by_the_allowlist_and_defaults_open() {
+        let file: RootConfig = serde_json::from_str(
+            r#"{ "slack": { "allowUsers": ["U123"], "restrictReads": true } }"#,
+        )
+        .unwrap();
+        let env = EnvVars {
+            bot_token: Some("b".into()),
+            app_token: Some("a".into()),
+            channel: Some("C1".into()),
+            ..EnvVars::default()
+        };
+        let mut cfg = resolve(file.slack.unwrap_or_default(), env).expect("configured");
+        assert!(cfg.restrict_reads, "resolved from the file");
+        assert!(cfg.may_read(Some("U123")), "listed user reads");
+        assert!(!cfg.may_read(Some("U999")), "unlisted user refused");
+        assert!(!cfg.may_read(None), "unnamed caller refused");
+        cfg.allow_users.clear();
+        assert!(!cfg.may_read(Some("U123")), "empty list fails closed");
+        cfg.restrict_reads = false;
+        assert!(cfg.may_read(Some("U999")), "default keeps reads open");
+        assert!(cfg.may_read(None));
+    }
+
+    #[test]
     fn debug_redacts_slack_tokens() {
         // Avoid ≥8-char RHS on secret-ish field inits in this test body: the
         // trusted CI scanner judges the PR diff with main's allowlist only.
@@ -336,6 +379,7 @@ mod tests {
             notify: NotifyFlags::default(),
             allow_users: vec!["U1".into()],
             allow_all_users: false,
+            restrict_reads: false,
             dashboard_url: None,
             instance_name: Some("studio".into()),
         };
@@ -512,6 +556,7 @@ mod tests {
                 notify: None,
                 allow_users: vec![],
                 allow_all_users: true,
+                restrict_reads: false,
                 ..SlackFileConfig::default()
             },
             EnvVars::default(),
@@ -627,6 +672,7 @@ mod tests {
                 notify: NotifyFlags::default(),
                 allow_users: vec![],
                 allow_all_users: false,
+                restrict_reads: false,
                 dashboard_url: None,
                 instance_name: None,
             }

@@ -704,6 +704,7 @@ mod tests {
             notify: NotifyFlags::default(),
             allow_users: vec![],
             allow_all_users: false,
+            restrict_reads: false,
             dashboard_url: None,
             instance_name: None,
         }

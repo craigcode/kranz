@@ -1330,6 +1330,7 @@ mod tests {
             // The tests using this cfg exercise ungated behavior, so they
             // deliberately acknowledge the open posture.
             allow_all_users: true,
+            restrict_reads: false,
             dashboard_url: None,
             instance_name: None,
         }
@@ -1399,6 +1400,7 @@ mod tests {
             notify: NotifyFlags::default(),
             allow_users: vec!["U-allowed".into()],
             allow_all_users: false,
+            restrict_reads: false,
             dashboard_url: None,
             instance_name: None,
         };
@@ -1438,6 +1440,7 @@ mod tests {
             notify: NotifyFlags::default(),
             allow_users: vec!["U-allowed".into()],
             allow_all_users: false,
+            restrict_reads: false,
             dashboard_url: None,
             instance_name: None,
         };
@@ -1566,6 +1569,7 @@ mod tests {
             notify: NotifyFlags::default(),
             allow_users: vec!["U-allowed".into()],
             allow_all_users: false,
+            restrict_reads: false,
             dashboard_url: None,
             instance_name: None,
         };
