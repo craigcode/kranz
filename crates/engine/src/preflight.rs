@@ -800,7 +800,17 @@ mod tests {
         let url = format!("http://[::1]:{port}");
         assert!(probe_local_endpoint_reachable(&url));
         drop(listener);
-        assert!(!probe_local_endpoint_reachable(&url));
+        // A parallel test can take a freed port, so one closed port is not
+        // proof. The old probe called every IPv6 port reachable.
+        let mut closed = std::iter::once(url).chain((0..4).filter_map(|_| {
+            let port = std::net::TcpListener::bind("[::1]:0")
+                .ok()?
+                .local_addr()
+                .ok()?
+                .port();
+            Some(format!("http://[::1]:{port}"))
+        }));
+        assert!(closed.any(|url| !probe_local_endpoint_reachable(&url)));
     }
 
     /// Regression test for the nested-runtime panic: `preflight()` must be

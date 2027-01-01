@@ -1166,9 +1166,9 @@ fn approved_card(mission_id: &str, branch: Option<&str>, started: bool) -> Vec<V
     } else {
         (":white_check_mark:", "approved & queued")
     };
-    let mut headline = format!("{emoji} *Plan {verb} — `{mission_id}`*");
+    let mut headline = format!("{emoji} *Plan {verb} — `{}`*", esc(mission_id));
     if let Some(branch) = branch {
-        headline.push_str(&format!("\nbranch `{branch}`"));
+        headline.push_str(&format!("\nbranch `{}`", esc(branch)));
     }
     let followup = if started {
         "Progress posts in the mission thread · deep inspection in the web UI."
@@ -2316,7 +2316,7 @@ pub(crate) async fn revision_control(
                 cfg,
                 client,
                 response_url,
-                &error_blocks(&format!(":memo: {queued} for `{applied_to}`.")),
+                &error_blocks(&format!(":memo: {queued} for `{}`.", esc(&applied_to))),
             )
             .await;
         }
@@ -2377,7 +2377,13 @@ pub(crate) async fn permission_control(
     // The answer is recorded against its actor, so a blank or
     // whitespace-only id is no actor at all, `allowAllUsers` included.
     let Some(user_id) = permission_actor(cfg, user_id) else {
-        reply_ephemeral(cfg, client, response_url, &not_authorized_blocks_for(cfg)).await;
+        reply_ephemeral(
+            cfg,
+            client,
+            response_url,
+            &unnamed_actor_blocks(cfg, user_id),
+        )
+        .await;
         return;
     };
     let outcome = enqueue_permission_control(
@@ -2399,8 +2405,25 @@ pub(crate) async fn permission_control(
 
 /// The Slack user a one-call answer is attributed to: authorized and named.
 pub(crate) fn permission_actor<'a>(cfg: &SlackConfig, user_id: Option<&'a str>) -> Option<&'a str> {
-    let user_id = user_id.map(str::trim).filter(|u| !u.is_empty())?;
+    // The id is written into the log as the actor, so every caller gets the
+    // same bounds.
+    let user_id = user_id
+        .map(str::trim)
+        .filter(|u| !u.is_empty() && u.len() <= 256 && !u.contains(char::is_control))?;
     cfg.is_authorized(Some(user_id)).then_some(user_id)
+}
+
+/// The refusal for a caller [`permission_actor`] turned away. Someone the
+/// workspace does allow is told the request named no usable Slack user,
+/// which "not authorized" would hide.
+pub(crate) fn unnamed_actor_blocks(cfg: &SlackConfig, user_id: Option<&str>) -> Vec<Value> {
+    if cfg.is_authorized(user_id) {
+        error_blocks(
+            "This action is recorded against an identified Slack user, and this request did not name one.",
+        )
+    } else {
+        not_authorized_blocks_for(cfg)
+    }
 }
 
 fn enqueue_permission_control(
@@ -2457,7 +2480,7 @@ pub(crate) async fn grant_control(
                 cfg,
                 client,
                 response_url,
-                &error_blocks(&format!(":memo: {queued} for `{applied_to}`.")),
+                &error_blocks(&format!(":memo: {queued} for `{}`.", esc(&applied_to))),
             )
             .await;
         }
@@ -2544,7 +2567,9 @@ pub(crate) async fn question_control(
                 client,
                 response_url,
                 &error_blocks(&format!(
-                    ":memo: answer for question {question_id} queued for `{applied_to}`."
+                    ":memo: answer for question {} queued for `{}`.",
+                    esc(question_id),
+                    esc(&applied_to)
                 )),
             )
             .await;
@@ -5758,10 +5783,34 @@ mod tests {
         assert_eq!(permission_actor(&cfg, None), None);
         assert_eq!(permission_actor(&cfg, Some("")), None);
         assert_eq!(permission_actor(&cfg, Some(" \t ")), None);
+        // Open spend does not make an unusable id an actor.
+        assert_eq!(permission_actor(&cfg, Some("U1\u{7}")), None);
+        assert_eq!(permission_actor(&cfg, Some(&"U".repeat(257))), None);
+        assert_eq!(
+            permission_actor(&cfg, Some(&"U".repeat(256))).map(str::len),
+            Some(256)
+        );
+        let text = serde_json::to_string(&unnamed_actor_blocks(&cfg, Some(""))).unwrap();
+        assert!(text.contains("identified Slack user"), "{text}");
 
         cfg.allow_all_users = false;
         cfg.allow_users = vec!["U1".into()];
         assert_eq!(permission_actor(&cfg, Some("U1")), Some("U1"));
         assert_eq!(permission_actor(&cfg, Some("U2")), None);
+        assert_eq!(
+            unnamed_actor_blocks(&cfg, Some("U2")),
+            not_authorized_blocks_for(&cfg)
+        );
+    }
+
+    #[test]
+    fn approved_card_escapes_the_mission_and_branch() {
+        let card = approved_card("m-<1>", Some("kranz/<!channel>&x"), true);
+        let text = card[0]["text"]["text"].as_str().unwrap();
+        assert!(
+            !text.contains("<!channel>") && !text.contains("m-<1>"),
+            "{text}"
+        );
+        assert!(text.contains("&lt;!channel&gt;&amp;x"), "{text}");
     }
 }

@@ -28,6 +28,14 @@ Notable user-visible changes are documented here. This project follows
 - A Slack plan card clicked where no plan is parked approves and queues
   nothing. Slack approvals always carry the Slack actor.
 - Consultation summaries in the decision log start with `consultation: `.
+- The Statement marks a merge gate attempt the engine retired as `closed`,
+  and its schema types every field the export writes.
+- A seal floor file that reads `0` seals the log from its first line.
+- `POST /api/missions/:id/approve` and `approve-pending` refuse a body that
+  names an `actor` or `source` with a 422.
+- Slack shows plan approvals by source on the outcomes card, escapes mission
+  and branch names on its cards, and tells an allowed caller when a request
+  named no Slack user.
 
 ## 0.8.0 - 2026-12-29
 

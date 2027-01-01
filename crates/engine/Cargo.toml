@@ -7,7 +7,6 @@ license.workspace = true
 description = "Governed mission engine for auditable AI coding-agent work."
 readme.workspace = true
 repository.workspace = true
-homepage.workspace = true
 keywords.workspace = true
 categories.workspace = true
 
@@ -58,6 +57,8 @@ windows = { version = "0.62", features = [
 [dev-dependencies]
 kranz-acp = { workspace = true, features = ["conformance"] }
 proptest = "1"
+# Validates every statement.json the tests export against its schema.
+jsonschema = { version = "0.68", default-features = false }
 
 [[example]]
 name = "acp_governed_probe"

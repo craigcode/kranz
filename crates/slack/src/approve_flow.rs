@@ -4,8 +4,8 @@
 //! dispatch side of this flow hangs off.
 
 use crate::bridge::{
-    approve_mission, error_blocks, esc, mission_status, no_host_blocks, not_authorized_blocks_for,
-    post_thread_note, reply_ephemeral, retire_plan_card, SharedThreads,
+    approve_mission, error_blocks, esc, mission_status, no_host_blocks, post_thread_note,
+    reply_ephemeral, retire_plan_card, SharedThreads,
 };
 use crate::client::SlackClient;
 use crate::config::SlackConfig;
@@ -55,10 +55,9 @@ pub(crate) async fn approve_flow(
     start: bool,
     button: bool,
 ) {
-    let Some(approver) = crate::bridge::permission_actor(cfg, user_id)
-        .filter(|id| id.len() <= 256 && !id.contains(char::is_control))
-    else {
-        reply_ephemeral(cfg, client, response_url, &not_authorized_blocks_for(cfg)).await;
+    let Some(approver) = crate::bridge::permission_actor(cfg, user_id) else {
+        let blocks = crate::bridge::unnamed_actor_blocks(cfg, user_id);
+        reply_ephemeral(cfg, client, response_url, &blocks).await;
         return;
     };
 

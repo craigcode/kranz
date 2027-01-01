@@ -457,6 +457,7 @@ fn in_toto_statement_merge_checks_keep_verdict_and_disposition_distinct() {
     .unwrap();
     response.result.binding = request.params.binding.clone();
     use crate::gate_evaluation::lifecycle::{Consent, Disposition, Resolution};
+    let attempt_id = request.params.attempt_id.clone();
     let resolution = Resolution {
         id: crate::gate_evaluation::protocol::Id::try_from("decision".to_string()).unwrap(),
         attempt_id: request.params.attempt_id.clone(),
@@ -518,6 +519,7 @@ fn in_toto_statement_merge_checks_keep_verdict_and_disposition_distinct() {
     assert_eq!(pred["mergeGates"][0]["verdict"], "fail");
     assert_eq!(pred["mergeGates"][0]["disposition"], Value::Null);
     assert_eq!(pred["mergeGates"][0]["consumed"], false);
+    assert_eq!(pred["mergeGates"][0]["closed"], false);
 
     // A nested external gate consent must not reintroduce a Slack account
     // into the derived files. The source event remains intact.
@@ -553,6 +555,39 @@ fn in_toto_statement_merge_checks_keep_verdict_and_disposition_distinct() {
     assert!(fs::read_to_string(out.join("events.jsonl"))
         .unwrap()
         .contains("Uprivate-fixture"));
+
+    // A retired attempt must not read as one still waiting.
+    events.push(Event {
+        mission_id: "m-fixture".into(),
+        seq: events.len() as u64 + 1,
+        kind: EventKind::GateEvaluationClosed {
+            attempt_id,
+            reason: "superseded".into(),
+        },
+        ts: "2026-12-27T10:00:02Z".parse().unwrap(),
+    });
+    fs::write(paths.events_file(), seal_events(&events, None).unwrap()).unwrap();
+    let out = root.join("closed");
+    export_evidence_bundle(root, "m-fixture", &out).unwrap();
+    let statement = read_json(&out.join(STATEMENT_FILE));
+    let gate = &statement["predicate"]["mergeGates"][0];
+    assert_eq!(gate["closed"], true);
+    assert_eq!(gate["consumed"], false);
+
+    // The export above passed the schema check. These would not have.
+    use crate::evidence_bundle::statement::schema_violations;
+    schema_violations(&statement).unwrap();
+    for (pointer, bad) in [
+        ("/predicate/baseSha", json!("A".repeat(40))),
+        ("/predicate/log/authenticatedFrom", json!(0)),
+        ("/predicate/mergeGates/0/closed", json!("no")),
+        ("/predicate/headSource", json!("guess")),
+    ] {
+        let mut broken = statement.clone();
+        *broken.pointer_mut(pointer).expect(pointer) = bad;
+        let error = schema_violations(&broken).unwrap_err().to_string();
+        assert!(error.contains(pointer), "{pointer}: {error}");
+    }
 }
 
 #[test]

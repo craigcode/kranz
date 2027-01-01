@@ -129,7 +129,9 @@ the projection and the bundled `events.jsonl`.
   their candidate, live base and integration tree. Compare these with the
   actual merge before relying on an attempt. The checker verdict, engine
   disposition and consumption are distinct. Consumption alone does not
-  establish that the base advanced. A merge with no typed gate receipts
+  establish that the base advanced. `closed` is true for an attempt the
+  engine retired without using it, which sets it apart from one that is
+  still pending. A merge with no typed gate receipts
   has a null `mergeGates` field. No verdict is inferred from Git history
   or debug text.
 - `entries` follows `manifest.json` in order. Join by zero-based `index`

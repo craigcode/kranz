@@ -43,7 +43,12 @@ pub(super) fn resolve_subjects(
     {
         return None;
     }
-    let repo = GitRepo::open(root).ok()?;
+    // A refusal to read this repository is not a missing commit. Say why.
+    let repo = GitRepo::open(root)
+        .inspect_err(|error| {
+            tracing::warn!(%error, "statement.json omitted: the repository could not be opened")
+        })
+        .ok()?;
     // The same pin merge enforces wins even after branch deletion or
     // movement. Never substitute a live branch for a missing pinned object.
     let (head, source) = if let Some(pin) = crate::merge::validated_tip(events) {
@@ -324,7 +329,7 @@ fn merge_gates(chain: &ProvenanceChain) -> Option<Vec<Value>> {
                 "liveBaseCommit":live_base_commit.value, "integrationTree":integration_tree.value,
                 "verdict":result.and_then(|r| r.verdict), "status":result.map(|r| r.status),
                 "disposition":rec.resolution.as_ref().map(|r| r.disposition),
-                "consumed":rec.consumed.is_some(),
+                "consumed":rec.consumed.is_some(), "closed":rec.closed.is_some(),
             }))
         })
         .collect();
@@ -549,5 +554,30 @@ pub(super) fn serialize(
     let mut statement = json!({"_type":TYPE, "predicateType":PREDICATE, "subject":subjects});
     statement["predicate"] = predicate;
     statement.sort_all_objects();
+    #[cfg(test)]
+    schema_violations(&statement)?;
     to_json_bytes(&statement)
+}
+
+/// Every Statement a test exports is held to the published schema, so a
+/// field the schema forbids or mistypes fails the export that wrote it.
+#[cfg(test)]
+pub(super) fn schema_violations(statement: &Value) -> anyhow::Result<()> {
+    static SCHEMA: std::sync::LazyLock<jsonschema::Validator> = std::sync::LazyLock::new(|| {
+        let schema: Value = serde_json::from_str(include_str!(
+            "../../schemas/mission-statement.v0.1.schema.json"
+        ))
+        .expect("the Statement schema is JSON");
+        jsonschema::draft202012::new(&schema).expect("the Statement schema compiles")
+    });
+    let errors: Vec<String> = SCHEMA
+        .iter_errors(statement)
+        .map(|error| format!("{}: {error}", error.instance_path()))
+        .collect();
+    anyhow::ensure!(
+        errors.is_empty(),
+        "statement.json violates its schema:\n{}",
+        errors.join("\n")
+    );
+    Ok(())
 }
