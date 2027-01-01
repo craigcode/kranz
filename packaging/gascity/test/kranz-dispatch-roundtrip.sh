@@ -1536,7 +1536,10 @@ fi
 SCRUTINY_RIG_DIR="$SANDBOX/scrutiny-rig"
 mkdir -p "$SCRUTINY_RIG_DIR/.kranz"
 ( cd "$SCRUTINY_RIG_DIR" && git init -q && git config user.email "roundtrip@kranz.local" && git config user.name "roundtrip" )
-printf '{"skipScrutiny": true}\n' > "$SCRUTINY_RIG_DIR/.kranz/config.json"
+# The rig's own file says nothing: the refusal below has to come from the
+# merged answer `kranz config show` gives (the stub further down), which is
+# where an operator's global `skipScrutiny` shows up.
+printf '{}\n' > "$SCRUTINY_RIG_DIR/.kranz/config.json"
 
 SCRUTINY_CREATE_OUT=$(BD create "SCRUTINY fixture" --type task --json 2>&1)
 SCRUTINY_ID=$(printf '%s' "$SCRUTINY_CREATE_OUT" | unwrap | jq -r '.id // empty')
@@ -1589,14 +1592,66 @@ esac
 STUBEOF
     chmod +x "$SCRUTINY_STUB_BIN/gc"
 
-    GC_CITY="$SCRUTINY_CITY_DIR" KRANZ_RIG_DIR="$SCRUTINY_RIG_DIR" KRANZ_LABEL="kranz" \
-        KRANZ_SPOOL="$SCRUTINY_SPOOL_DIR" \
-        PATH="$SCRUTINY_STUB_BIN:$PATH" "$BIN_DIR/kranz-dispatch" >/dev/null 2>&1
+    # `kranz` stub: answers `config show` with whatever SCRUTINY_KRANZ_ANSWER
+    # holds, or fails when it is empty. Nothing else may be asked of it here.
+    SCRUTINY_KRANZ_ANSWER_FILE="$SANDBOX/scrutiny-kranz-answer"
+    cat > "$SCRUTINY_STUB_BIN/kranz" <<STUBEOF
+#!/bin/sh
+if [ "\${1:-} \${2:-}" = "config show" ] && [ -s "$SCRUTINY_KRANZ_ANSWER_FILE" ]; then
+    cat "$SCRUTINY_KRANZ_ANSWER_FILE"
+    exit 0
+fi
+echo "kranz-stub: cannot answer: kranz \$*" >&2
+exit 1
+STUBEOF
+    chmod +x "$SCRUTINY_STUB_BIN/kranz"
+    run_scrutiny_dispatch() {
+        : > "$SCRUTINY_CALLS_LOG"
+        GC_CITY="$SCRUTINY_CITY_DIR" KRANZ_RIG_DIR="$SCRUTINY_RIG_DIR" KRANZ_LABEL="kranz" \
+            KRANZ_SPOOL="$SCRUTINY_SPOOL_DIR" \
+            PATH="$SCRUTINY_STUB_BIN:$PATH" "$BIN_DIR/kranz-dispatch" >/dev/null 2>&1
+    }
+
+    # kranz cannot answer: the floor is unproven, so the bead is refused.
+    : > "$SCRUTINY_KRANZ_ANSWER_FILE"
+    run_scrutiny_dispatch
+    if ! grep -qF "could not say" "$SCRUTINY_CALLS_LOG" 2>/dev/null; then
+        fail_case "scrutiny-unknown-refused" "a REFUSED comment naming the unanswered floor" "$(cat "$SCRUTINY_CALLS_LOG" 2>/dev/null)"
+    elif grep -qE "update ${SCRUTINY_ID} --claim" "$SCRUTINY_CALLS_LOG" 2>/dev/null; then
+        fail_case "scrutiny-unknown-no-claim" "no claim when kranz cannot answer" "$(cat "$SCRUTINY_CALLS_LOG")"
+    else
+        echo "SCRUTINY-UNKNOWN: PASS (kranz could not answer: refused before any claim)"
+    fi
+
+    # A non-boolean answer is no answer.
+    printf '{"skipScrutiny": "false"}\n' > "$SCRUTINY_KRANZ_ANSWER_FILE"
+    run_scrutiny_dispatch
+    if ! grep -qF "could not say" "$SCRUTINY_CALLS_LOG" 2>/dev/null; then
+        fail_case "scrutiny-nonboolean-refused" "a REFUSED comment for a non-boolean skipScrutiny" "$(cat "$SCRUTINY_CALLS_LOG" 2>/dev/null)"
+    else
+        echo "SCRUTINY-NONBOOLEAN: PASS (a string skipScrutiny is refused as unanswered)"
+    fi
+
+    # Scrutiny on: no refusal, and dispatch goes on to the claim (which the
+    # gc stub fails, so nothing is spooled).
+    printf '{"skipScrutiny": false}\n' > "$SCRUTINY_KRANZ_ANSWER_FILE"
+    run_scrutiny_dispatch
+    if grep -qF "REFUSED" "$SCRUTINY_CALLS_LOG" 2>/dev/null; then
+        fail_case "scrutiny-on-not-refused" "no REFUSED comment when scrutiny is on" "$(cat "$SCRUTINY_CALLS_LOG")"
+    elif ! grep -qE "update ${SCRUTINY_ID} --claim" "$SCRUTINY_CALLS_LOG" 2>/dev/null; then
+        fail_case "scrutiny-on-claims" "a claim attempt when scrutiny is on" "$(cat "$SCRUTINY_CALLS_LOG")"
+    else
+        echo "SCRUTINY-ON: PASS (scrutiny on: no refusal, dispatch reached the claim)"
+    fi
+
+    # The merged config skips scrutiny although the rig's file does not.
+    printf '{"skipScrutiny": true}\n' > "$SCRUTINY_KRANZ_ANSWER_FILE"
+    run_scrutiny_dispatch
 
     SCRUTINY_STATUS=$(status_of "$SCRUTINY_ID")
     SCRUTINY_ASSIGNEE=$(BD show "$SCRUTINY_ID" --json 2>/dev/null | unwrap | jq -r '.assignee // empty')
 
-    if ! grep -qF "REFUSED" "$SCRUTINY_CALLS_LOG" 2>/dev/null; then
+    if ! grep -qF "disables the scrutiny validator" "$SCRUTINY_CALLS_LOG" 2>/dev/null; then
         fail_case "scrutiny-refused-comment" "a REFUSED comment logged for $SCRUTINY_ID" "$(cat "$SCRUTINY_CALLS_LOG" 2>/dev/null)"
     elif [ "$SCRUTINY_STATUS" != "open" ]; then
         fail_case "scrutiny-status-untouched" "open" "$SCRUTINY_STATUS"
