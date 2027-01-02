@@ -1023,7 +1023,10 @@ pub fn seal_floor_path(repo_root: &Path, mission_id: &str) -> Option<PathBuf> {
 /// recorded (so every line is grandfathered).
 pub fn read_seal_floor(repo_root: &Path, mission_id: &str) -> Option<u64> {
     let path = seal_floor_path(repo_root, mission_id)?;
-    std::fs::read_to_string(&path).ok()?.trim().parse().ok()
+    let floor: u64 = std::fs::read_to_string(&path).ok()?.trim().parse().ok()?;
+    // Seqs start at 1 and the engine never records 0. A file that says 0
+    // still seals every line, so read it as the first seq.
+    Some(floor.max(1))
 }
 
 /// Where a mission's HIGH-WATER MARK lives: the highest seq the engine has
@@ -1935,6 +1938,14 @@ mod tests {
         record_seal_floor(tmp.path(), "m-1", 99).unwrap();
         assert_eq!(read_seal_floor(tmp.path(), "m-1"), Some(7));
         assert_eq!(read_seal_floor(tmp.path(), "m-2"), None);
+    }
+
+    #[test]
+    fn a_zero_seal_floor_reads_as_the_first_seq() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        record_seal_floor(tmp.path(), "m-1", 3).unwrap();
+        std::fs::write(seal_floor_path(tmp.path(), "m-1").unwrap(), "0\n").unwrap();
+        assert_eq!(read_seal_floor(tmp.path(), "m-1"), Some(1));
     }
 
     #[test]

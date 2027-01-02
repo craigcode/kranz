@@ -113,7 +113,12 @@ fn fold_mission(health: &mut ContractHealth, events: &[Event]) {
     let mut waived_here = false;
     for event in events {
         match &event.kind {
-            EventKind::OrchestratorDecision { summary, .. } => {
+            // Engine-written records only: a consultation reply's first
+            // line is model prose and must not count as a lint or waiver.
+            kind @ EventKind::OrchestratorDecision { .. } => {
+                let Some(summary) = crate::merge::engine_decision_summary(kind) else {
+                    continue;
+                };
                 if let Some(rest) = summary.strip_prefix("contract lint:") {
                     health.lint_linted += 1;
                     if rest.contains("all command assertions correctly fail") {

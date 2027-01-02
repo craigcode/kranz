@@ -319,7 +319,8 @@ pub struct MissionOutcomes {
     /// failed; false when it is abandoned (or when there is none yet).
     /// Unlike [`Self::is_closed`], abandoned missions are excluded.
     pub autonomy_closed: bool,
-    pub plan_approval_sources: Vec<&'static str>,
+    /// Source of the one approval the reducer applies.
+    pub plan_approval_source: Option<&'static str>,
     pub latencies_ms: Vec<u64>,
     pub escalations: Vec<EscalationRow>,
     /// Σ worker.completed costUsd, with token-priced fallback for runs that
@@ -876,19 +877,17 @@ pub fn mission_outcomes(mission_id: &str, events: &[Event]) -> MissionOutcomes {
         comparison.folded.as_ref().map(|s| s.status),
         task_class.as_deref(),
     );
-    let plan_approval_sources = mission_events
-        .iter()
-        .filter_map(|event| match &event.kind {
-            EventKind::PlanApproved { approval, .. } => Some(
-                approval
-                    .as_ref()
-                    .map_or("unavailable", |a| a.source.as_str()),
-            ),
-            _ => None,
-        })
-        .collect();
+    // The reducer applies one approval; a later line is not a source.
+    let plan_approval_source = mission_events.iter().find_map(|event| match &event.kind {
+        EventKind::PlanApproved { approval, .. } => Some(
+            approval
+                .as_ref()
+                .map_or("unavailable", |a| a.source.as_str()),
+        ),
+        _ => None,
+    });
     MissionOutcomes {
-        plan_approval_sources,
+        plan_approval_source,
         outcome_reasons,
         interventions,
         is_closed,
@@ -1085,7 +1084,7 @@ pub fn compute_outcomes_with_options(
                 zero_intervention_missions += 1;
             }
         }
-        for source in out.plan_approval_sources {
+        if let Some(source) = out.plan_approval_source {
             *plan_approval_sources.entry(source.to_owned()).or_default() += 1;
         }
         all_latencies_ms.extend(out.latencies_ms);
@@ -1562,12 +1561,12 @@ mod tests {
             0,
             EventKind::PlanApproved {
                 plan: sample_plan(),
-                approval: Some(PlanApproval::repository(ApprovalSource::Exec)),
+                approval: Some(PlanApproval::repository(ApprovalSource::Exec).unwrap()),
                 base_sha: None,
             },
         )];
         let out = mission_outcomes("m-1", &events);
-        assert_eq!(out.plan_approval_sources, ["exec"]);
+        assert_eq!(out.plan_approval_source, Some("exec"));
         assert!(out.latencies_ms.is_empty());
         assert_eq!(out.interventions, 0);
         events.push(ev_ms(

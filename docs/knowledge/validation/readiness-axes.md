@@ -2,13 +2,15 @@
 title: The two readiness axes — AMM projection and contract/consent health
 owner: agent
 freshness: check-on-touch
-last_verified: 2026-12-28
+last_verified: 2026-12-31
 verified_against:
   - crates/cli/src/ready.rs
   - crates/cli/src/amm.rs
   - crates/engine/src/contract_health.rs
   - .kranz/tickets/amm-readiness-projection.md
 ---
+
+Rechecked 2026-12-31 (UTC) against `crates/engine/src/contract_health.rs`. Contract-lint and waiver counts read engine-written decisions only, so consultation text cannot add to them, and a partial waiver granted alongside fix features now counts. The two readiness axes and scoring model are unchanged.
 
 Rechecked 2026-12-28 (UTC) for 0.7.1. The 0.7.1 readiness check includes the serve address among runtime files. The scoring and readiness axes are unchanged.
 

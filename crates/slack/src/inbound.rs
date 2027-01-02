@@ -39,11 +39,11 @@ use crate::format::{
     APPROVE_GRANT_ACTION_ID, APPROVE_REVISION_ACTION_ID, CONFIG_BACKEND_ACTION,
     CONFIG_BACKEND_BLOCK, CONFIG_CALLBACK_ID, CONFIG_EFFORT_ACTION, CONFIG_EFFORT_BLOCK,
     CONFIG_MISSION_ACTION, CONFIG_MISSION_BLOCK, CONFIG_MODEL_ACTION, CONFIG_MODEL_BLOCK,
-    CONFIG_ROLE_ACTION, CONFIG_ROLE_BLOCK, DENY_GRANT_ACTION_ID, DENY_PERMISSION_ACTION_ID,
-    DRAFT_TICKET_ACTION_ID, MERGE_ACTION_ID, NEW_MISSION_CALLBACK_ID, NEW_MISSION_GOAL_ACTION,
-    NEW_MISSION_GOAL_BLOCK, NEW_TICKET_CALLBACK_ID, NEW_TICKET_CONTEXT_ACTION,
-    NEW_TICKET_CONTEXT_BLOCK, NEW_TICKET_GOAL_ACTION, NEW_TICKET_GOAL_BLOCK,
-    QUEUE_TICKET_ACTION_ID, REJECT_REVISION_ACTION_ID, START_ACTION_ID,
+    CONFIG_ROLE_ACTION, CONFIG_ROLE_BLOCK, CONSENT_SIGNAL_ACTION_ID, DENY_GRANT_ACTION_ID,
+    DENY_PERMISSION_ACTION_ID, DRAFT_TICKET_ACTION_ID, MERGE_ACTION_ID, NEW_MISSION_CALLBACK_ID,
+    NEW_MISSION_GOAL_ACTION, NEW_MISSION_GOAL_BLOCK, NEW_TICKET_CALLBACK_ID,
+    NEW_TICKET_CONTEXT_ACTION, NEW_TICKET_CONTEXT_BLOCK, NEW_TICKET_GOAL_ACTION,
+    NEW_TICKET_GOAL_BLOCK, QUEUE_TICKET_ACTION_ID, REJECT_REVISION_ACTION_ID, START_ACTION_ID,
 };
 use serde_json::Value;
 
@@ -229,6 +229,16 @@ pub enum Action {
     /// unknown ticket is a graceful error.
     Draft {
         slug: String,
+        user_id: Option<String>,
+        response_url: Option<String>,
+    },
+    /// "Consent and draft" button on a signal proposal card: record the
+    /// clicker's consent for `signal_id`, then draft `slug`. Gated like
+    /// [`Action::Draft`] and additionally needs a named Slack user. The
+    /// consent is refused when `slug` no longer carries `signal_id`.
+    ConsentSignal {
+        slug: String,
+        signal_id: String,
         user_id: Option<String>,
         response_url: Option<String>,
     },
@@ -462,6 +472,7 @@ fn route_interactive(payload: &Value) -> Action {
         Merge,
         QueueTicket,
         DraftTicket,
+        ConsentSignal,
         ApproveRevision,
         RejectRevision,
         ApproveGrant,
@@ -477,6 +488,7 @@ fn route_interactive(payload: &Value) -> Action {
             Some(id) if id == MERGE_ACTION_ID => ButtonKind::Merge,
             Some(id) if id == QUEUE_TICKET_ACTION_ID => ButtonKind::QueueTicket,
             Some(id) if id == DRAFT_TICKET_ACTION_ID => ButtonKind::DraftTicket,
+            Some(id) if id == CONSENT_SIGNAL_ACTION_ID => ButtonKind::ConsentSignal,
             Some(id) if id == APPROVE_REVISION_ACTION_ID => ButtonKind::ApproveRevision,
             Some(id) if id == REJECT_REVISION_ACTION_ID => ButtonKind::RejectRevision,
             Some(id) if id == APPROVE_GRANT_ACTION_ID => ButtonKind::ApproveGrant,
@@ -649,6 +661,19 @@ fn route_interactive(payload: &Value) -> Action {
                         user_id,
                         response_url,
                     },
+                    // A value that does not split into slug and signal id
+                    // names no signal to consent to.
+                    ButtonKind::ConsentSignal => {
+                        match crate::format::parse_consent_signal_button_value(&value) {
+                            Some((slug, signal_id)) => Action::ConsentSignal {
+                                slug,
+                                signal_id,
+                                user_id,
+                                response_url,
+                            },
+                            None => Action::Ignore,
+                        }
+                    }
                 };
             }
         }
@@ -1572,6 +1597,39 @@ pub fn config_patch_with_backend(
     Some(Value::Object(patch))
 }
 
+/// State-aware form for a change to a live mission. A role that will be on
+/// the local backend with `localModel` set sends that model, and `model`
+/// stays its Claude fallback, so the named model replaces `localModel`.
+/// Without this the change either fails validation or reports success and
+/// leaves the model in use untouched.
+pub fn config_patch_for(
+    current: &kranz_engine::types::MissionConfig,
+    role: &str,
+    backend: Option<&str>,
+    model: &str,
+    effort: Option<&str>,
+) -> Option<Value> {
+    let mut patch = config_patch_with_backend(role, backend, model, effort)?;
+    let role_cfg = match role {
+        "orchestrator" => &current.orchestrator,
+        "worker" => &current.worker,
+        "scrutiny" => &current.validator_scrutiny,
+        "functional" => &current.validator_functional,
+        _ => return None,
+    };
+    let local = backend.or(role_cfg.backend.as_deref()) == Some("local");
+    if local && role_cfg.local_model.is_some() {
+        let role_obj = patch
+            .as_object_mut()?
+            .values_mut()
+            .next()?
+            .as_object_mut()?;
+        let model = role_obj.remove("model")?;
+        role_obj.insert("localModel".to_string(), model);
+    }
+    Some(patch)
+}
+
 /// Strip a leading case-insensitive word `prefix` from `text`, requiring a word
 /// boundary (end of string or whitespace) after it. Returns the remainder.
 fn strip_ci_prefix<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
@@ -1724,6 +1782,39 @@ mod tests {
                 user_id: Some("Uclicker".into()),
                 response_url: Some("https://hooks.slack/b".into()),
             }
+        );
+    }
+
+    /// The consent button carries the slug and the signal id; a value that
+    /// names no signal routes nowhere.
+    #[test]
+    fn block_actions_consent_signal_button_routes_with_its_signal_id() {
+        let env = |value: &str| {
+            json!({
+                "type": "interactive",
+                "envelope_id": "env-c",
+                "payload": {
+                    "type": "block_actions",
+                    "user": { "id": "Uconsent" },
+                    "response_url": "https://hooks.slack/c",
+                    "actions": [
+                        { "action_id": CONSENT_SIGNAL_ACTION_ID, "value": value, "type": "button" }
+                    ]
+                }
+            })
+        };
+        assert_eq!(
+            route(&env("checkout sig-checkout"), &lookup_none()).action,
+            Action::ConsentSignal {
+                slug: "checkout".into(),
+                signal_id: "sig-checkout".into(),
+                user_id: Some("Uconsent".into()),
+                response_url: Some("https://hooks.slack/c".into()),
+            }
+        );
+        assert_eq!(
+            route(&env("checkout"), &lookup_none()).action,
+            Action::Ignore
         );
     }
 
@@ -3079,6 +3170,42 @@ mod tests {
                 "role {role} maps to {key} with reasoningEffort"
             );
         }
+    }
+
+    /// A role on the local backend with `localModel` set runs that model,
+    /// so naming a model for it must change `localModel` (2026-12-31 audit
+    /// M9).
+    #[test]
+    fn config_patch_for_targets_the_local_model_of_a_local_role() {
+        use kranz_engine::types::MissionConfig;
+        let mut cfg = MissionConfig::default();
+        cfg.worker.backend = Some("local".into());
+        cfg.worker.local_model = Some("qwen:7b".into());
+        assert_eq!(
+            config_patch_for(&cfg, "worker", None, "qwen:14b", None).unwrap(),
+            json!({ "worker": { "localModel": "qwen:14b" } })
+        );
+        assert_eq!(
+            config_patch_for(&cfg, "worker", Some("local"), "qwen:14b", Some("high")).unwrap(),
+            json!({ "worker": {
+                "backend": "local", "localModel": "qwen:14b", "reasoningEffort": "high"
+            } })
+        );
+        // Leaving the local backend, or a role with no local model, names
+        // the model the backend is sent.
+        assert_eq!(
+            config_patch_for(&cfg, "worker", Some("claude"), "opus", None).unwrap(),
+            json!({ "worker": { "backend": "claude", "model": "opus" } })
+        );
+        assert_eq!(
+            config_patch_for(&cfg, "scrutiny", None, "opus", None).unwrap(),
+            config_patch("scrutiny", "opus", None).unwrap()
+        );
+        cfg.worker.local_model = None;
+        assert_eq!(
+            config_patch_for(&cfg, "worker", None, "qwen:14b", None).unwrap(),
+            json!({ "worker": { "model": "qwen:14b" } })
+        );
     }
 
     #[test]

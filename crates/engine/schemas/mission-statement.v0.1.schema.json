@@ -56,7 +56,7 @@
     "maybeSeq": {"oneOf": [{"$ref": "#/$defs/seq"}, {"type": "null"}]},
     "maybeText": {"type": ["string", "null"]},
     "role": {"enum": ["worker", "orchestrator", "validator-scrutiny", "validator-functional"]},
-    "producer": {"enum": ["engine", "validator", "worker"]},
+    "producer": {"enum": ["engine", "validator", "worker", "unknown"]},
     "log": {
       "type": "object",
       "required": ["h", "eventCount", "verification", "chainedFrom", "authenticatedFrom"],
@@ -91,7 +91,17 @@
         "waivedFindings": {"type": "integer", "minimum": 1},
         "approvalSeq": {"$ref": "#/$defs/seq"},
         "allow": {"type": ["boolean", "null"]},
-        "revision": {"type": "integer", "minimum": 0}
+        "revision": {"type": "integer", "minimum": 0},
+        "ruleId": {"type": "string"},
+        "requestId": {"type": "string"},
+        "questionId": {"type": "string"},
+        "attemptId": {"type": "string"},
+        "milestoneId": {"$ref": "#/$defs/maybeText"},
+        "runId": {"type": "string"},
+        "from": {"enum": ["local", "frontier"]},
+        "to": {"enum": ["local", "frontier"]},
+        "selected": {"type": ["integer", "null"], "minimum": 0},
+        "disposition": {"enum": ["proceed", "block", "require-human"]}
       }
     },
     "session": {
@@ -123,7 +133,17 @@
         "signal": {"type": ["integer", "null"]},
         "judgmentOpportunity": {"type": ["boolean", "null"]},
         "timedOut": {"type": ["boolean", "null"]},
-        "couldNotStart": {"type": ["boolean", "null"]}
+        "couldNotStart": {"type": ["boolean", "null"]},
+        "stage": {"enum": ["validation", "validation-notdue", "final-gate"]},
+        "assertionId": {"type": "string"},
+        "failureDigest": {"$ref": "#/$defs/maybeText"},
+        "severity": {"type": "string"},
+        "localRunId": {"$ref": "#/$defs/maybeText"},
+        "confirmRunId": {"$ref": "#/$defs/maybeText"},
+        "confirmed": {"type": "array", "items": {"type": "string"}},
+        "disagreements": {"type": "integer", "minimum": 0},
+        "gate": {"type": "string"},
+        "surface": {"enum": ["approval", "final-gate"]}
       },
       "allOf": [
         {
@@ -137,14 +157,14 @@
           "if": {"properties": {"type": {"const": "worker.completed"}}},
           "then": {
             "required": ["role", "runResult", "runId"],
-            "properties": {"producer": {"enum": ["worker", "validator"]}}
+            "properties": {"producer": {"enum": ["worker", "validator", "unknown"]}}
           }
         }
       ]
     },
     "mergeGate": {
       "type": "object",
-      "required": ["seq", "gateId", "attemptId", "producer", "candidateCommit", "liveBaseCommit", "integrationTree", "verdict", "status", "consumed", "disposition"],
+      "required": ["seq", "gateId", "attemptId", "producer", "candidateCommit", "liveBaseCommit", "integrationTree", "verdict", "status", "consumed", "closed", "disposition"],
       "properties": {
         "seq": {"$ref": "#/$defs/seq"},
         "producer": {"const": "validator"},
@@ -156,6 +176,7 @@
         "verdict": {"enum": ["pass", "fail", null]},
         "status": {"enum": ["judged", "escalate", null]},
         "consumed": {"type": "boolean"},
+        "closed": {"type": "boolean"},
         "disposition": {"enum": ["proceed", "block", "require-human", null]}
       }
     },

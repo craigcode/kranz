@@ -34,7 +34,10 @@ re-readied after a reopen/refine (which fires `bead.updated`, not
    sibling kranz dispatcher) later drains it with `kranz work --once`. Fix cycles remain bounded by
    `KRANZ_MAX_CYCLES` (default 1).
    Rigs that disable the scrutiny validator are REFUSED (letter-over-spirit
-   risk; docs/gascity.md lesson 3) unless `KRANZ_ALLOW_UNVALIDATED=1`.
+   risk; docs/gascity.md lesson 3) unless `KRANZ_ALLOW_UNVALIDATED=1`. The
+   dispatcher asks `kranz config show` in the rig for the merged
+   `skipScrutiny`, so a value set in the operator's global config counts, and
+   it also refuses when kranz cannot answer.
    Multi-rig cities route by bead-id prefix via `gc rig list --json`.
 3. The mission's terminal state → City state:
 

@@ -2,7 +2,7 @@
 title: Child containment (children are hostile by default)
 owner: human
 freshness: check-on-touch
-last_verified: 2026-12-28
+last_verified: 2027-01-01
 verified_against:
   - AGENTS.md
   - crates/engine/src/agent_env.rs
@@ -19,6 +19,8 @@ verified_against:
   - crates/engine/src/validator_snapshot.rs
   - docs/acp-containment.md
 ---
+
+Rechecked 2027-01-01 (UTC) against the working-tree pack digest check added to `finalization.rs`: it reads the event log and the pack directory before the gate sandbox is created and runs no child, so the containment described here is unchanged.
 
 Rechecked 2026-12-28 (UTC) for 0.7.1. The Windows launcher now consumes the bounded plan reader before deleting the file. The suspended-child fixture checks command-line construction. The containment requirements and gate signal policy are unchanged.
 

@@ -496,6 +496,20 @@ $CLAIMED
 EOF
 }
 
+# The rig's effective `skipScrutiny`, as kranz itself resolves it: defaults,
+# then the operator's global config, then the rig's own file. `skipScrutiny`
+# is usually set in the global layer, which the rig's file alone never shows.
+# Prints `true` or `false`; prints `unknown` when kranz cannot answer or the
+# answer is not a boolean, and the caller refuses on anything but `false`.
+rig_skip_scrutiny() {
+    FLOOR=$( cd "$1" 2>/dev/null && kranz config show 2>/dev/null |
+        jq -r 'if (.skipScrutiny | type) == "boolean" then (.skipScrutiny | tostring) else "unknown" end' 2>/dev/null ) || FLOOR=unknown
+    case "$FLOOR" in
+        true|false) printf '%s\n' "$FLOOR" ;;
+        *) printf 'unknown\n' ;;
+    esac
+}
+
 reclaim_sweep
 
 if [ "${1:-}" = "--reclaim" ]; then
@@ -518,10 +532,18 @@ while IFS= read -r ID <&3; do
         gc bd comment "$ID" "kranz-dispatch: no routable rig for prefix '${ID%%-*}' (set KRANZ_RIG_DIR or register the rig); bead left open" >/dev/null 2>&1
         continue
     fi
-    if [ "${KRANZ_ALLOW_UNVALIDATED:-0}" != "1" ] &&
-        jq -e '.skipScrutiny == true' "$RIG_DIR/.kranz/config.json" >/dev/null 2>&1; then
-        gc bd comment "$ID" "kranz-dispatch: REFUSED — rig disables the scrutiny validator and autonomous missions with no adversarial reader satisfy the letter over the spirit (docs/gascity.md lesson 3). Re-enable scrutiny or set KRANZ_ALLOW_UNVALIDATED=1 deliberately." >/dev/null 2>&1
-        continue
+    if [ "${KRANZ_ALLOW_UNVALIDATED:-0}" != "1" ]; then
+        case "$(rig_skip_scrutiny "$RIG_DIR")" in
+            false) ;;
+            true)
+                gc bd comment "$ID" "kranz-dispatch: REFUSED — rig disables the scrutiny validator and autonomous missions with no adversarial reader satisfy the letter over the spirit (docs/gascity.md lesson 3). Re-enable scrutiny or set KRANZ_ALLOW_UNVALIDATED=1 deliberately." >/dev/null 2>&1
+                continue
+                ;;
+            *)
+                gc bd comment "$ID" "kranz-dispatch: REFUSED — \`kranz config show\` could not say whether this rig runs the scrutiny validator, so the scrutiny floor is unproven. Fix the rig's kranz config (or the kranz install), or set KRANZ_ALLOW_UNVALIDATED=1 deliberately." >/dev/null 2>&1
+                continue
+                ;;
+        esac
     fi
 
     # Atomic, first-wins claim BEFORE any spool write. A failed claim means

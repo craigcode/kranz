@@ -120,6 +120,26 @@ describe('PipelineView', () => {
     expect(rowC?.querySelectorAll('.pipeline-primary-action').length).toBe(0);
   });
 
+  it('labels an unconsented signal row and names its action Consent and draft', async () => {
+    vi.mocked(api.tickets).mockResolvedValueOnce([
+      makeTicket({ slug: 'sig-a', title: 'Sig A', state: 'new', signal: 'sig-1', signalProposal: 'unconsented' }),
+      makeTicket({ slug: 'fix-a', title: 'Fix A', state: 'new' }),
+    ]);
+    vi.mocked(api.missions).mockResolvedValueOnce([]);
+
+    render(<PipelineView />);
+
+    await screen.findByText('sig-a');
+    fireEvent.click(screen.getByText('All'));
+
+    const signalRow = (await screen.findByText('sig-a')).closest('li');
+    const plainRow = (await screen.findByText('fix-a')).closest('li');
+    expect(signalRow?.textContent).toContain('unconsented signal');
+    expect(signalRow?.querySelector('.pipeline-primary-action')?.textContent).toBe('Consent and draft');
+    expect(plainRow?.textContent).not.toContain('unconsented signal');
+    expect(plainRow?.querySelector('.pipeline-primary-action')?.textContent).toBe('Draft');
+  });
+
   it('reads the Reviewable queueing action as Queue / Queue for run, never Approve', async () => {
     vi.mocked(api.tickets).mockResolvedValueOnce([
       makeTicket({ slug: 'fix-b', title: 'Fix B', state: 'review' }),

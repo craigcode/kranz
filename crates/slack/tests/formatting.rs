@@ -435,7 +435,7 @@ fn help_lists_the_steering_commands() {
 #[test]
 fn outcomes_slack_card_shows_ratio_buckets_and_escalation_count() {
     let outcomes = Outcomes {
-        plan_approval_sources: Default::default(),
+        plan_approval_sources: [("exec".to_string(), 2), ("slack".to_string(), 1)].into(),
         outcome_reasons: None,
         autonomy_ratio: AutonomyRatio {
             closed_missions: 4,
@@ -537,6 +537,11 @@ fn outcomes_slack_card_shows_ratio_buckets_and_escalation_count() {
         text.contains('1'),
         "renders escalation count or <10m count: {text}"
     );
+    assert!(
+        text.contains("PLAN APPROVALS BY SOURCE\nexec 2 · slack 1")
+            || text.contains("PLAN APPROVALS BY SOURCE*\nexec 2 · slack 1"),
+        "renders approval sources: {text}"
+    );
 }
 
 #[test]
@@ -601,6 +606,7 @@ fn outcomes_slack_card_empty_history_renders_gracefully() {
         text.contains("0 escalation"),
         "renders zero-escalation summary: {text}"
     );
+    assert!(!text.contains("PLAN APPROVALS"), "{text}");
 }
 
 #[test]

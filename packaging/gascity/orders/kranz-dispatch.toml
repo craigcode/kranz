@@ -5,7 +5,9 @@
 #   - multi-rig cities: routing derives the rig from the bead id prefix via
 #     `gc rig list --json`; single-rig setups may pin KRANZ_RIG_DIR
 #   - kranz, jq, and the pack's bin/ must be on PATH (or absolute paths)
-#   - rigs with skipScrutiny=true are refused unless KRANZ_ALLOW_UNVALIDATED=1
+#   - rigs whose merged config (`kranz config show`) has skipScrutiny=true,
+#     or for which kranz cannot answer, are refused unless
+#     KRANZ_ALLOW_UNVALIDATED=1
 #
 # This order fires INSTANTLY on bead.created (the demo path). Two gaps are
 # covered by the sibling order kranz-dispatch-backstop.toml (slow cooldown):
