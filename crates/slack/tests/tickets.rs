@@ -501,6 +501,7 @@ fn gated_cfg_with(allow_users: Vec<String>, allow_all_users: bool) -> SlackConfi
         notify: NotifyFlags::default(),
         allow_users,
         allow_all_users,
+        restrict_reads: false,
         dashboard_url: None,
         instance_name: None,
     }

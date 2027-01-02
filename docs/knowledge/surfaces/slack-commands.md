@@ -104,6 +104,8 @@ Rechecked 2026-11-10 (UTC) against the plan-consent and branch-resolution fixes:
 
 Rechecked 2026-11-02 (UTC) against the signal intake pipeline: `SignalProposalReady` cards post an `allowUsers`-gated **Draft** button (`kranz_draft_ticket`) that records explicit operator consent on `signal-proposal: unconsented` tickets through `MissionHost::draft_async_with_consent` before starting a draft.
 
+Rechecked 2027-01-01 (UTC) against the signal consent card: the proposal card now names the signal's source and title and carries one **Consent and draft** button (`kranz_consent_signal`, value `<slug> <signal-id>`). `/kranz draft <slug>` and the older **Draft** button no longer record consent on an unconsented proposal; they answer with the same card. The click is gated like `draft`, needs a named Slack user, and is refused when the ticket no longer carries the signal the card named (`consent_signal_from_card` in `crates/slack/src/dispatch.rs`).
+
 Rechecked 2026-10-18 (UTC) against the security and correctness hardening sweep: plain-text button labels use control-character escaping, slug lengths are bounded, and ask sessions run with read/write tools disabled. Command routing and allowlists are unchanged.
 
 Rechecked 2026-09-26: permission cards render control characters visibly and omit Allow for ambiguous requests. Existing authenticated routing and exact binding checks remain in force.
@@ -158,6 +160,14 @@ Read-only slash actions don't even carry a `user_id` (structurally ungated). The
 one read-only action that *does* carry a `user_id` is `app_home_opened`
 (`Action::AppHome`), and it carries one only to target *which* user's home tab to
 publish — it is still ungated (its dispatch arm makes no `is_authorized` check).
+
+Reads stay open to every workspace member by default. An operator who wants
+them gated sets `slack.restrictReads: true`: the bridge loop then refuses any
+routed action, read-only ones included, whose envelope names no user the
+allowlist authorizes (`read_gate_refuses` in
+[bridge.rs](../../../crates/slack/src/bridge.rs), `SlackConfig::may_read`).
+The refusal is the standard not-authorized reply. The switch reuses the spend
+list, so an empty `allowUsers` without `allowAllUsers` refuses every read.
 Spend/mutation actions carry the invoking `user_id`, and their dispatch path —
 the `dispatch_action` arm itself or a gate helper it calls (`approve_flow`,
 `steer`, `revision_control`, `gate_draft_command`, `run_approve_ticket_command`,

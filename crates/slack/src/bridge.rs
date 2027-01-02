@@ -702,10 +702,22 @@ where
                                     envelope_type,
                                     "slack envelope routing refused"
                                 );
-                                reply_routing_error(cfg, client, &envelope, &esc(&error)).await;
+                                // Under `restrictReads` an unlisted caller
+                                // learns nothing from a routing refusal.
+                                let payload = envelope.get("payload").unwrap_or(&Value::Null);
+                                if cfg.may_read(envelope_user_id(payload)) {
+                                    reply_routing_error(cfg, client, &envelope, &esc(&error)).await;
+                                }
                                 continue;
                             }
                         };
+                        // Opt-in `restrictReads`: an unlisted caller gets the
+                        // standard refusal before any action, read-only ones
+                        // included, is dispatched.
+                        if read_gate_refuses(&target.cfg, &envelope, &target.routed.action) {
+                            reply_read_refusal(&target.cfg, client, &envelope).await;
+                            continue;
+                        }
                         // Slow (claude-spawning or engine-touching) actions run
                         // on a bounded spawned task pool so the read loop keeps
                         // answering pings without permitting unbounded concurrency.
@@ -792,6 +804,41 @@ async fn reply_routing_error(
     }
 }
 
+/// The Slack user an envelope names: top-level for slash commands, under
+/// `user` for interactive payloads, under `event` for Events API payloads.
+fn envelope_user_id(payload: &Value) -> Option<&str> {
+    payload
+        .get("user_id")
+        .and_then(Value::as_str)
+        .or_else(|| payload.pointer("/user/id").and_then(Value::as_str))
+        .or_else(|| payload.pointer("/event/user").and_then(Value::as_str))
+}
+
+/// Whether `slack.restrictReads` refuses this envelope outright. Off by
+/// default. When on, every routed action (the spend actions keep their own
+/// gates as well) needs a caller [`SlackConfig::is_authorized`] accepts, so an
+/// envelope naming no user is refused unless spend is open to everyone.
+/// `Ignore` is never answered.
+fn read_gate_refuses(cfg: &SlackConfig, envelope: &Value, action: &Action) -> bool {
+    if matches!(action, Action::Ignore) {
+        return false;
+    }
+    let payload = envelope.get("payload").unwrap_or(&Value::Null);
+    !cfg.may_read(envelope_user_id(payload))
+}
+
+/// Deliver the standard not-authorized reply for a [`read_gate_refuses`]
+/// refusal. Best-effort, like every other refusal reply.
+async fn reply_read_refusal(cfg: &SlackConfig, client: &SlackClient, envelope: &Value) {
+    let payload = envelope.get("payload").unwrap_or(&Value::Null);
+    let blocks = not_authorized_blocks_for(cfg);
+    if let Some(response_url) = payload.get("response_url").and_then(Value::as_str) {
+        reply_ephemeral(cfg, client, Some(response_url), &blocks).await;
+    } else if let Some((channel, user)) = routing_reply_target(payload) {
+        user_reply(cfg, client, None, &channel, Some(&user), &blocks).await;
+    }
+}
+
 /// Where a routing refusal can be delivered: `(channel, user)` for an
 /// ephemeral reply. Slash/action payloads carry these at the top level;
 /// Events API payloads (thread guidance messages, app events) carry them
@@ -827,6 +874,7 @@ fn is_slow_action(action: &Action) -> bool {
             | Action::ApproveMission { .. }
             | Action::QueueTicket { .. }
             | Action::Draft { .. }
+            | Action::ConsentSignal { .. }
             | Action::Ask { .. }
             | Action::WorkRun { .. }
             | Action::CreateTicket { .. }
@@ -1248,6 +1296,7 @@ pub(crate) fn apply_action(repo_root: &Path, action: &Action) -> Result<()> {
         | Action::QueueTicket { .. }
         | Action::ApproveStart { .. }
         | Action::Draft { .. }
+        | Action::ConsentSignal { .. }
         | Action::Ask { .. }
         | Action::Config { .. }
         | Action::Pause { .. }
@@ -2961,6 +3010,31 @@ mod tests {
     use tempfile::TempDir;
 
     #[test]
+    fn read_gate_refuses_unlisted_callers_only_when_restrict_reads_is_on() {
+        let mut cfg = test_cfg();
+        cfg.allow_users = vec!["U1".to_string()];
+        cfg.allow_all_users = false;
+        let status = Action::Todo { response_url: None };
+        let slash = |user: &str| json!({ "payload": { "user_id": user, "channel_id": "C1" } });
+        let click = json!({ "payload": { "user": { "id": "U9" } } });
+        let event = json!({ "payload": { "event": { "user": "U9", "channel": "C1" } } });
+        let unnamed = json!({ "payload": {} });
+
+        // Default: reads stay open to every member, named or not.
+        assert!(!read_gate_refuses(&cfg, &slash("U9"), &status));
+        assert!(!read_gate_refuses(&cfg, &unnamed, &status));
+
+        cfg.restrict_reads = true;
+        assert!(!read_gate_refuses(&cfg, &slash("U1"), &status));
+        assert!(read_gate_refuses(&cfg, &slash("U9"), &status));
+        assert!(read_gate_refuses(&cfg, &click, &status));
+        assert!(read_gate_refuses(&cfg, &event, &status));
+        assert!(read_gate_refuses(&cfg, &unnamed, &status));
+        // Nothing to refuse, so nothing to answer.
+        assert!(!read_gate_refuses(&cfg, &slash("U9"), &Action::Ignore));
+    }
+
+    #[test]
     fn routing_reply_target_reads_slash_and_event_payloads() {
         // Slash payload: coordinates at the top level.
         let slash = json!({ "user_id": "U1", "channel_id": "C1" });
@@ -3074,6 +3148,7 @@ mod tests {
             // pump, reconnects), so they deliberately acknowledge the open
             // posture.
             allow_all_users: true,
+            restrict_reads: false,
             dashboard_url: None,
             instance_name: None,
         }
@@ -3249,6 +3324,7 @@ mod tests {
             notify: Default::default(),
             allow_users: vec!["U1".into()],
             allow_all_users: false,
+            restrict_reads: false,
             dashboard_url: None,
             instance_name: None,
         };
@@ -3380,6 +3456,7 @@ mod tests {
             notify: NotifyFlags::default(),
             allow_users: vec!["U-allowed".into()],
             allow_all_users: false,
+            restrict_reads: false,
             dashboard_url: None,
             instance_name: None,
         };
@@ -4287,6 +4364,7 @@ mod tests {
             notify: NotifyFlags::default(),
             allow_users: vec!["U-allowed".into()],
             allow_all_users: false,
+            restrict_reads: false,
             dashboard_url: None,
             instance_name: None,
         };
@@ -4498,6 +4576,7 @@ mod tests {
             notify: NotifyFlags::default(),
             allow_users: vec!["U-allowed".into()],
             allow_all_users: false,
+            restrict_reads: false,
             dashboard_url: None,
             instance_name: None,
         };
@@ -4533,6 +4612,7 @@ mod tests {
             notify: NotifyFlags::default(),
             allow_users: vec!["U-allowed".into()],
             allow_all_users: false,
+            restrict_reads: false,
             dashboard_url: None,
             instance_name: None,
         };
@@ -4644,6 +4724,7 @@ mod tests {
             notify: NotifyFlags::default(),
             allow_users: vec!["U-allowed".into()],
             allow_all_users: false,
+            restrict_reads: false,
             dashboard_url: None,
             instance_name: None,
         };
@@ -4708,6 +4789,7 @@ mod tests {
             notify: NotifyFlags::default(),
             allow_users: vec!["U-allowed".into()],
             allow_all_users: false,
+            restrict_reads: false,
             dashboard_url: None,
             instance_name: None,
         };
@@ -4948,6 +5030,7 @@ mod tests {
             // the envelope, so this test deliberately acknowledges the open
             // posture.
             allow_all_users: true,
+            restrict_reads: false,
             dashboard_url: None,
             instance_name: None,
         };
@@ -4980,6 +5063,7 @@ mod tests {
             notify: NotifyFlags::default(),
             allow_users: vec![],
             allow_all_users: false,
+            restrict_reads: false,
             dashboard_url: None,
             instance_name: None,
         };
