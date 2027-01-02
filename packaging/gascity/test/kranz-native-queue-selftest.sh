@@ -215,6 +215,11 @@ case ${1:-} in
         rm -f .kranz/queue/*-"${3:-}".json
         echo "removed ${3:-} from the queue"
         ;;
+    config)
+        # The dispatcher's scrutiny floor: this rig keeps scrutiny on.
+        [ "${2:-}" = "show" ] || exit 1
+        echo '{"skipScrutiny": false}'
+        ;;
     abandon)
         MID=${2:-}
         jq '.mission.status = "abandoned"' ".kranz/missions/$MID/state.json" > ".kranz/missions/$MID/state.json.tmp"

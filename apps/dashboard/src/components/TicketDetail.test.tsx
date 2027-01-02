@@ -15,6 +15,7 @@ vi.mock('../lib/api', async () => {
       events: vi.fn(),
       draftTicket: vi.fn(),
       approveTicket: vi.fn(),
+      planMd: vi.fn(),
     },
   };
 });
@@ -72,6 +73,8 @@ beforeEach(() => {
   vi.mocked(api.events).mockReset();
   vi.mocked(api.draftTicket).mockReset();
   vi.mocked(api.approveTicket).mockReset();
+  vi.mocked(api.planMd).mockReset();
+  vi.mocked(api.planMd).mockResolvedValue({ markdown: 'Plan body.' });
   vi.mocked(api.tickets).mockResolvedValue([]);
   vi.mocked(api.missions).mockResolvedValue([]);
   vi.mocked(api.events).mockResolvedValue([]);
@@ -287,7 +290,9 @@ describe('TicketDetail', () => {
     const select = await screen.findByLabelText('Confirm traced-from-mission');
     fireEvent.change(select, { target: { value: 'm-cc22dd' } });
 
-    const draft = screen.getByRole('button', { name: 'Draft' });
+    expect(screen.queryByRole('button', { name: 'Draft' })).toBeFalsy();
+    expect(screen.getByText(/no human has consented/)).toBeTruthy();
+    const draft = screen.getByRole('button', { name: 'Consent and draft' });
     fireEvent.click(draft);
 
     await screen.findByText(/Draft progress/);
@@ -295,5 +300,32 @@ describe('TicketDetail', () => {
       consentSignal: true,
       tracedFromMission: 'm-cc22dd',
     });
+  });
+
+  it('drafts a consented signal ticket without sending consent again', async () => {
+    vi.mocked(api.ticket).mockResolvedValueOnce(
+      makeTicket({ state: 'new', signal: 'sig-123', signalProposal: 'consented', missionId: null }),
+    );
+    vi.mocked(api.draftTicket).mockResolvedValueOnce({ missionId: 'm-99' });
+    vi.mocked(api.missions).mockResolvedValue([]);
+
+    render(<TicketDetail slug="fix-b" />);
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Draft' }));
+    await waitFor(() => expect(api.draftTicket).toHaveBeenCalledWith('fix-b'));
+  });
+
+  it('shows the drafted plan above Queue for run on a review ticket', async () => {
+    vi.mocked(api.ticket).mockResolvedValueOnce(makeTicket({ state: 'review', missionId: 'm-42' }));
+    vi.mocked(api.planMd).mockResolvedValueOnce({ markdown: 'Step one of the plan.' });
+
+    render(<TicketDetail slug="fix-b" />);
+
+    const plan = await screen.findByText('Step one of the plan.');
+    expect(api.planMd).toHaveBeenCalledWith('m-42');
+    const queue = screen.getByRole('button', { name: 'Queue for run' });
+    expect(
+      plan.compareDocumentPosition(queue) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
   });
 });

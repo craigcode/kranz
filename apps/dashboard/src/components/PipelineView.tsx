@@ -23,7 +23,7 @@ const LazyBoardLens = lazy(() => import('./BoardLens'));
 
 /** Reviewable rows: the persisted plan + cost estimate, read inline off
  *  `GET /api/missions/:id/plan.md` — no navigation away from the pipeline. */
-function ReviewablePlan({ missionId }: { missionId: string }) {
+export function ReviewablePlan({ missionId }: { missionId: string }) {
   const [markdown, setMarkdown] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -357,7 +357,7 @@ export function PipelineView({
               : draftTicket(row.slug!))
           }
         >
-          {busy ? 'Drafting…' : action.label}
+          {busy ? 'Drafting…' : row.isUnconsentedSignal ? 'Consent and draft' : action.label}
         </button>
       );
     }
@@ -502,6 +502,14 @@ export function PipelineView({
             </span>
             {renderRowId(r)}
             <span className="picker-goal">{visible(r.title)}</span>
+            {r.isUnconsentedSignal === true && (
+              <span
+                className="ticket-blocker-badge"
+                title="raised by a monitoring signal; no human has consented to it yet"
+              >
+                unconsented signal
+              </span>
+            )}
             {showBlockedBadge && (
               <span className="ticket-blocker-badge" title={`blocked by ${blockedSummary}`}>
                 blocked by {blockedSummary}
