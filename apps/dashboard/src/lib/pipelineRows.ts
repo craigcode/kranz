@@ -16,6 +16,16 @@ export interface Row {
   missionCreatedAt?: string;
 }
 
+/** Mirror of the engine's `is_unconsented_signal_proposal`: a proposal flag
+ *  other than `consented`, or a `signal` with no flag at all. */
+export function isUnconsentedSignal(t: {
+  signal?: string | null;
+  signalProposal?: string | null;
+}): boolean {
+  if (t.signalProposal != null) return t.signalProposal.toLowerCase() !== 'consented';
+  return t.signal != null;
+}
+
 export function toWorkItemMission(m: MissionSummary): WorkItemMission {
   return { status: m.status as WorkItemMission['status'], merged: m.merged ?? null };
 }
@@ -38,7 +48,7 @@ export function buildRows(tickets: TicketSummary[], missions: MissionSummary[]):
       title: t.title,
       isBlocked: t.isBlocked,
       blockedBy: t.blockedBy,
-      isUnconsentedSignal: t.signalProposal === 'unconsented',
+      isUnconsentedSignal: isUnconsentedSignal(t),
       missionId: t.missionId ?? undefined,
       slug: t.slug,
       missionCreatedAt: mission?.createdAt,

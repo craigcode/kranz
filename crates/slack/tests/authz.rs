@@ -20,6 +20,7 @@ fn cfg_with(allow_users: Vec<&str>, allow_all_users: bool) -> SlackConfig {
         notify: NotifyFlags::default(),
         allow_users: allow_users.into_iter().map(String::from).collect(),
         allow_all_users,
+        restrict_reads: false,
         dashboard_url: None,
         instance_name: None,
     }

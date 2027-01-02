@@ -28,48 +28,31 @@ The live URL is `https://kranz.craigmartin.com/`. The Dockerfile serves only
 terminates public HTTPS. No database, volume, application secrets, build command,
 or custom start command is needed. Set the service health check to `/`.
 
-This folder is deployed as the `kranz-landing` service in the existing **Craig Martin
-Website** project, production environment. The existing `www.craigmartin.com`
-service uses `craigcode/cm-nextjs`; it does not need to be redeployed to add Kranz.
+This folder is deployed as its own Railway service, separate from any other
+site in the same project. Keep the project, environment and service IDs in
+your private deployment notes, not in this repository.
 
-- Project: `17c12516-1a0b-4be5-9291-6b5a61c9b0fc`
-- Production environment: `dab9bc7a-b381-4951-b3a4-1828b20616cc`
-- Existing website service: `156dd55b-4c21-4e84-8385-0d18487d3cf7`
-- Last successful GitHub-recorded website deployment: `9286f41d-2222-4cbc-b5be-0ba8ca78fb02`,
-  commit `4564d0a131c9c4041d76ffec0cde281e3d72e5f2`, December 7, 2025.
-  Verified against the active deployment before updating the site.
-- Website update: deployment `cd519796-78dd-43d5-8795-805515a7d8fd` succeeded
-  September 13, 2026. It adds the Kranz Projects card and patches Next.js to
-  14.2.35. Source is local branch `codex/add-kranz` at `c7edb46` in `cm-nextjs`;
-  it was uploaded with the Railway CLI and has not been pushed to GitHub.
-
-The landing page service ID is `27dbd8d5-9b78-49a6-bcbc-0f83e21a90f8`.
 Upload only this directory from the repository root:
 
 ```sh
 railway up apps/landing --path-as-root \
-  --project 17c12516-1a0b-4be5-9291-6b5a61c9b0fc \
-  --environment dab9bc7a-b381-4951-b3a4-1828b20616cc \
-  --service 27dbd8d5-9b78-49a6-bcbc-0f83e21a90f8
+  --project <project-id> \
+  --environment <environment-id> \
+  --service <landing-service-id>
 ```
 
 The upload and Docker context have explicit allowlists. Do not deploy the
-repository root or use the existing website's service ID for this upload.
+repository root or use another service's ID for this upload.
 
-Add `kranz.craigmartin.com` under the new service's public networking settings,
+Add `kranz.craigmartin.com` under the service's public networking settings,
 targeting its HTTP port. Copy the exact CNAME and ownership-verification TXT
 records Railway supplies into the `craigmartin.com` Cloudflare DNS zone, then
 verify Railway domain status, HTTPS, page content, and all local assets.
 
-Deployment `08bdda10-d958-4e0f-badd-e717e6c0ca58` built successfully on Railway
-on September 13, 2026. Deployment `e7f56285-9bf6-45b1-9681-6a826f3f8b73`
-then enabled the `/` health check and succeeded. The custom domain is live with
-valid HTTPS, verified ownership, and these Cloudflare DNS records (CNAME proxied):
-
 | Type | Name | Value |
 | --- | --- | --- |
-| CNAME | `kranz` | `6zwzlo7u.up.railway.app` |
-| TXT | `_railway-verify.kranz` | `railway-verify=55c6e9ca37e8aecbcdd36f2e97c0fccfe1c001c425d1fcaa0223150097a4bfbb` |
+| CNAME | `kranz` | `<target>.up.railway.app` (proxied) |
+| TXT | `_railway-verify.kranz` | `railway-verify=<token>` |
 
 `craigcode/kranz` is public; source and documentation links are accessible
 without signing in.

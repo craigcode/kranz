@@ -259,6 +259,23 @@ unaffected.
   that is UNTRACKED at `base_sha` (an operator-owned pack with no provable
   base history), both still load straight from disk, unaffected by any git
   history.
+- **A pack loaded from disk is digested at run start and checked at every
+  later load** (`pack::integrity`): run start records a SHA-256 over the
+  pack directory as an engine decision. Each worker and validator spawn and
+  the final gate recompute it before loading the pack. A different digest,
+  or a pack that can no longer be read, refuses the spawn (the run stops
+  with a config error) or parks the mission at the final gate before any
+  gate or assertion runs. Restore the directory (including removing files
+  generated since, such as caches) and resume or unblock, or abandon the
+  mission. A resume keeps the first digest.
+  - The digest covers every file and link under the directory except
+    `.git` and `.DS_Store` entries. A link is recorded by its target and
+    not followed. A FIFO, socket or device is recorded but never opened.
+  - When `packDir` is the repository root the digest covers `pack.toml`
+    and the loaded pack (its gates and the prompt and standards text it
+    read), not the rest of the repository.
+  - A disk pack over 10,000 files or 256 MiB fails at run start: commit it
+    or trim it.
 
 ## Flight Rules resolution and approval pinning (KRZ-342)
 

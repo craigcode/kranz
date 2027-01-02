@@ -309,6 +309,33 @@ impl MissionEngine {
             }
         }
 
+        // A pack read from the working tree must still be the pack run start
+        // recorded. Checked before any gate or assertion runs, so a pack
+        // rewritten during the mission never judges that mission.
+        {
+            let park_reason = crate::pack::integrity::ensure_unchanged(
+                &self.state.config,
+                &self.repo,
+                &self.paths,
+                self.state.mission.base_sha.as_deref(),
+            )
+            .err();
+            if let Some(reason) = park_reason {
+                let li = self.state.mission.milestones.len() - 1;
+                let last_milestone_id = self.state.mission.milestones[li].id.clone();
+                self.emit_decision(
+                    "working-tree pack changed since run start — parked",
+                    Some(reason.clone()),
+                )?;
+                self.emit(EventKind::MilestoneBlocked {
+                    block_context: Some(BlockContext::engine(BlockCause::Validation)),
+                    milestone_id: last_milestone_id,
+                    reason,
+                })?;
+                return Ok(None);
+            }
+        }
+
         let contract = self.state.mission.validation_contract.clone();
         let mut findings: Vec<Finding> = Vec::new();
         if let Some(review) = crate::review_artifact::parse_from_goal(&self.state.mission.goal)? {

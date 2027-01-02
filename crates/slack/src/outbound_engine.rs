@@ -370,8 +370,7 @@ where
                     let blocks = build_signal_proposal_ready(&SignalProposalReady {
                         ticket_slug: ticket_slug.clone(),
                         signal_id: signal_id.clone(),
-                        title: ticket.title.clone(),
-                        candidate_missions: ticket.signal_candidates.clone(),
+                        ..SignalProposalReady::of(&ticket)
                     });
                     let blocks = label_blocks(blocks, cfg.instance_name.as_deref());
                     match post(blocks).await {
@@ -704,6 +703,7 @@ mod tests {
             notify: NotifyFlags::default(),
             allow_users: vec![],
             allow_all_users: false,
+            restrict_reads: false,
             dashboard_url: None,
             instance_name: None,
         }

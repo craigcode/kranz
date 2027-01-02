@@ -39,11 +39,11 @@ use crate::format::{
     APPROVE_GRANT_ACTION_ID, APPROVE_REVISION_ACTION_ID, CONFIG_BACKEND_ACTION,
     CONFIG_BACKEND_BLOCK, CONFIG_CALLBACK_ID, CONFIG_EFFORT_ACTION, CONFIG_EFFORT_BLOCK,
     CONFIG_MISSION_ACTION, CONFIG_MISSION_BLOCK, CONFIG_MODEL_ACTION, CONFIG_MODEL_BLOCK,
-    CONFIG_ROLE_ACTION, CONFIG_ROLE_BLOCK, DENY_GRANT_ACTION_ID, DENY_PERMISSION_ACTION_ID,
-    DRAFT_TICKET_ACTION_ID, MERGE_ACTION_ID, NEW_MISSION_CALLBACK_ID, NEW_MISSION_GOAL_ACTION,
-    NEW_MISSION_GOAL_BLOCK, NEW_TICKET_CALLBACK_ID, NEW_TICKET_CONTEXT_ACTION,
-    NEW_TICKET_CONTEXT_BLOCK, NEW_TICKET_GOAL_ACTION, NEW_TICKET_GOAL_BLOCK,
-    QUEUE_TICKET_ACTION_ID, REJECT_REVISION_ACTION_ID, START_ACTION_ID,
+    CONFIG_ROLE_ACTION, CONFIG_ROLE_BLOCK, CONSENT_SIGNAL_ACTION_ID, DENY_GRANT_ACTION_ID,
+    DENY_PERMISSION_ACTION_ID, DRAFT_TICKET_ACTION_ID, MERGE_ACTION_ID, NEW_MISSION_CALLBACK_ID,
+    NEW_MISSION_GOAL_ACTION, NEW_MISSION_GOAL_BLOCK, NEW_TICKET_CALLBACK_ID,
+    NEW_TICKET_CONTEXT_ACTION, NEW_TICKET_CONTEXT_BLOCK, NEW_TICKET_GOAL_ACTION,
+    NEW_TICKET_GOAL_BLOCK, QUEUE_TICKET_ACTION_ID, REJECT_REVISION_ACTION_ID, START_ACTION_ID,
 };
 use serde_json::Value;
 
@@ -229,6 +229,16 @@ pub enum Action {
     /// unknown ticket is a graceful error.
     Draft {
         slug: String,
+        user_id: Option<String>,
+        response_url: Option<String>,
+    },
+    /// "Consent and draft" button on a signal proposal card: record the
+    /// clicker's consent for `signal_id`, then draft `slug`. Gated like
+    /// [`Action::Draft`] and additionally needs a named Slack user. The
+    /// consent is refused when `slug` no longer carries `signal_id`.
+    ConsentSignal {
+        slug: String,
+        signal_id: String,
         user_id: Option<String>,
         response_url: Option<String>,
     },
@@ -462,6 +472,7 @@ fn route_interactive(payload: &Value) -> Action {
         Merge,
         QueueTicket,
         DraftTicket,
+        ConsentSignal,
         ApproveRevision,
         RejectRevision,
         ApproveGrant,
@@ -477,6 +488,7 @@ fn route_interactive(payload: &Value) -> Action {
             Some(id) if id == MERGE_ACTION_ID => ButtonKind::Merge,
             Some(id) if id == QUEUE_TICKET_ACTION_ID => ButtonKind::QueueTicket,
             Some(id) if id == DRAFT_TICKET_ACTION_ID => ButtonKind::DraftTicket,
+            Some(id) if id == CONSENT_SIGNAL_ACTION_ID => ButtonKind::ConsentSignal,
             Some(id) if id == APPROVE_REVISION_ACTION_ID => ButtonKind::ApproveRevision,
             Some(id) if id == REJECT_REVISION_ACTION_ID => ButtonKind::RejectRevision,
             Some(id) if id == APPROVE_GRANT_ACTION_ID => ButtonKind::ApproveGrant,
@@ -649,6 +661,19 @@ fn route_interactive(payload: &Value) -> Action {
                         user_id,
                         response_url,
                     },
+                    // A value that does not split into slug and signal id
+                    // names no signal to consent to.
+                    ButtonKind::ConsentSignal => {
+                        match crate::format::parse_consent_signal_button_value(&value) {
+                            Some((slug, signal_id)) => Action::ConsentSignal {
+                                slug,
+                                signal_id,
+                                user_id,
+                                response_url,
+                            },
+                            None => Action::Ignore,
+                        }
+                    }
                 };
             }
         }
@@ -1757,6 +1782,39 @@ mod tests {
                 user_id: Some("Uclicker".into()),
                 response_url: Some("https://hooks.slack/b".into()),
             }
+        );
+    }
+
+    /// The consent button carries the slug and the signal id; a value that
+    /// names no signal routes nowhere.
+    #[test]
+    fn block_actions_consent_signal_button_routes_with_its_signal_id() {
+        let env = |value: &str| {
+            json!({
+                "type": "interactive",
+                "envelope_id": "env-c",
+                "payload": {
+                    "type": "block_actions",
+                    "user": { "id": "Uconsent" },
+                    "response_url": "https://hooks.slack/c",
+                    "actions": [
+                        { "action_id": CONSENT_SIGNAL_ACTION_ID, "value": value, "type": "button" }
+                    ]
+                }
+            })
+        };
+        assert_eq!(
+            route(&env("checkout sig-checkout"), &lookup_none()).action,
+            Action::ConsentSignal {
+                slug: "checkout".into(),
+                signal_id: "sig-checkout".into(),
+                user_id: Some("Uconsent".into()),
+                response_url: Some("https://hooks.slack/c".into()),
+            }
+        );
+        assert_eq!(
+            route(&env("checkout"), &lookup_none()).action,
+            Action::Ignore
         );
     }
 

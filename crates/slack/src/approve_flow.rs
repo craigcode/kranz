@@ -660,6 +660,7 @@ mod tests {
                 notify: Default::default(),
                 allow_users: vec!["U1".into(), "U2".into()],
                 allow_all_users: false,
+                restrict_reads: false,
                 dashboard_url: None,
                 instance_name: None,
             };
