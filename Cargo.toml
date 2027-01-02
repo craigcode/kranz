@@ -13,7 +13,6 @@ readme = "README.md"
 # release.yml and the Homebrew formula template reference this same craigcode/kranz
 # slug (see docs/releasing.md).
 repository = "https://github.com/craigcode/kranz"
-homepage = "https://github.com/craigcode/kranz"
 keywords = ["agent", "orchestration", "mission-control", "validation", "ai"]
 categories = ["development-tools", "command-line-utilities"]
 

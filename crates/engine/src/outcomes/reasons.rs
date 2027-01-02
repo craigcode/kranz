@@ -142,6 +142,15 @@ pub struct Observation {
     pub block_context: Option<BlockContext>,
     pub deadline: Option<Timestamp>,
 }
+/// These rows are exported in `cost.json` and printed by `kranz outcomes`.
+/// Keep the capability class and drop the Slack account identifier, as the
+/// derived chain does.
+fn actor_class(actor: &Actor) -> Actor {
+    match actor {
+        Actor::SlackUser(_) => Actor::SlackUser(String::new()),
+        other => other.clone(),
+    }
+}
 impl Observation {
     fn new(event: &Event, category: Category, detail: &str) -> Self {
         Self {
@@ -318,7 +327,7 @@ pub(super) fn mission(
             EventKind::PermissionResolved { resolution } => {
                 resolve(&mut rows, &mut pending, &format!("permission:{}", resolution.request_id), event.seq, ResolutionState::Resolved);
                 let mut row = Observation::new(event, Category::HumanPolicyBoundary, &resolution.reason);
-                row.actor = Some(resolution.actor.clone());
+                row.actor = Some(actor_class(&resolution.actor));
                 row.permission_request_id = Some(resolution.request_id.clone());
                 row.run_id = permissions.get(resolution.request_id.as_str()).map(|s| (*s).into());
                 row.stage = Some(protocol::Stage::CommandPermission);
@@ -375,7 +384,7 @@ pub(super) fn mission(
                 let mut row = Observation::new(event, Category::HumanPolicyBoundary, &resolution.rationale);
                 row.attempt_id = Some(resolution.attempt_id.as_str().into());
                 row.stage = attempts.get(resolution.attempt_id.as_str()).map(|r| r.request.params.stage);
-                row.actor = resolution.consent.as_ref().map(|c| c.actor.clone());
+                row.actor = resolution.consent.as_ref().map(|c| actor_class(&c.actor));
                 row
             }
             EventKind::GateResolutionConsumed { consumption } => {

@@ -658,8 +658,23 @@ impl MissionEngine {
 
         let events = crate::event_log::read_events_checked(&paths)?;
         let state = reducer::fold(&events)?;
-        if state.config.backend_kind(Role::Worker) == BackendKind::Local {
-            config::validate(&state.config)?;
+        // Any role can name the local backend, and escalation moves the
+        // worker off it while a validator stays. The allowlist recorded at
+        // creation may since have lost a host, so judge the endpoints
+        // against the operator's current one, as the readiness probe does.
+        if [
+            Role::Orchestrator,
+            Role::Worker,
+            Role::ValidatorScrutiny,
+            Role::ValidatorFunctional,
+        ]
+        .into_iter()
+        .any(|role| state.config.backend_kind(role) == BackendKind::Local)
+        {
+            let mut current = state.config.clone();
+            current.local_backend_allowed_hosts =
+                config::load(&repo_root)?.local_backend_allowed_hosts;
+            config::validate(&current)?;
         }
         // The most recent orchestrator session's sdk id (events are in seq
         // order, so the last matching worker.spawned wins).
@@ -1603,7 +1618,7 @@ impl MissionEngine {
         plan: Plan,
         source: crate::approval::ApprovalSource,
     ) -> Result<()> {
-        self.commit_approved_plan(plan, crate::approval::PlanApproval::repository(source))
+        self.commit_approved_plan(plan, crate::approval::PlanApproval::repository(source)?)
     }
 
     fn commit_approved_plan(
@@ -3296,6 +3311,22 @@ impl MissionEngine {
                 Some(pack.describe()),
             )?;
         }
+        // A pack read from the working tree has no git pin, so record what
+        // it held now. The final gate parks the mission if that changed.
+        // Recorded once: a resume keeps the first digest.
+        if let Some(digest) = crate::pack::integrity::working_tree_digest(
+            &self.state.config,
+            &self.repo,
+            &self.paths.repo_root,
+            self.state.mission.base_sha.as_deref(),
+        )
+        .map_err(EngineError::Config)?
+        {
+            let events = crate::event_log::read_events_checked(&self.paths)?;
+            if crate::pack::integrity::recorded_digest(&events).is_none() {
+                self.emit_decision(crate::pack::integrity::DIGEST_DECISION, Some(digest))?;
+            }
+        }
 
         // Branch isolation: workers commit on the mission branch, never on
         // whatever branch the operator (or a previous mission/draft) left
@@ -3760,7 +3791,9 @@ impl MissionEngine {
                  Decide how to proceed; you may adjust remaining work. Reply in plain text."
             ))
             .await?;
-        let summary = first_nonempty_line(&text).to_string();
+        // The first line is the model's own words. Label it so it can never
+        // read as one of the engine's summary markers.
+        let summary = format!("consultation: {}", first_nonempty_line(&text));
         self.emit_consult_decision(&summary, Some(text), seen)?;
         Ok(())
     }
@@ -11568,6 +11601,31 @@ pub(crate) mod tests {
         );
 
         engine.teardown_mission_worktree();
+    }
+
+    /// Resume re-validates every local role, not only the worker, and
+    /// judges its endpoint against the operator's current allowlist, not
+    /// the one recorded at creation (2026-12-31 audit H6).
+    #[test]
+    fn resume_validates_a_local_validator_against_the_current_allowlist() {
+        let Some((_dir, root)) = lessons_test_repo() else {
+            return;
+        };
+        let backend: Arc<dyn AgentBackend> = Arc::new(crate::backend_mock::MockBackend::new());
+        let mut cfg = MissionConfig::default();
+        cfg.validator_functional.backend = Some("local".into());
+        cfg.validator_functional.base_url = Some("http://models.invalid:8080".into());
+        cfg.validator_functional.context_budget = Some(16_384);
+        cfg.local_backend_allowed_hosts = vec!["models.invalid".into()];
+        let engine = MissionEngine::create(backend.clone(), &root, "goal", cfg).unwrap();
+        let mission_id = engine.state.mission.id.clone();
+        drop(engine);
+
+        let err = match MissionEngine::resume(backend, &root, &mission_id, LockForce::No) {
+            Ok(_) => panic!("a host the operator no longer allows must stop the resume"),
+            Err(err) => err.to_string(),
+        };
+        assert!(err.contains("validatorFunctional.baseUrl"), "{err}");
     }
 
     /// Recovery must keep the only copy of an uncommitted repair, including

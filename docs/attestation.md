@@ -78,7 +78,9 @@ The exporter preserves log order and uses one validated snapshot for both
 the projection and the bundled `events.jsonl`.
 
 - `missionId` and `baseSha` identify the mission and the base pinned at
-  approval. `planSha256` covers the latest approved or revised typed plan,
+  approval, in lowercase. Only the first `plan.approved` counts, because it
+  is the one the engine applies. A later one changes neither the base nor
+  the plan digest and is not listed as a decision. `planSha256` covers the latest approved or revised typed plan,
   serialized as compact JSON in Kranz field order without a trailing
   newline, as for the engine's gate input. Each approval or revision
   retains its own digest. The separate manifest entry for `plan.json`
@@ -99,11 +101,21 @@ the projection and the bundled `events.jsonl`.
   capability does not identify a person. The Statement omits Slack account
   IDs and decision prose. An orchestrator finding waiver reports only
   the recorded count (`waivedFindings`) and leaves the actor unknown.
-  It does not establish a human waiver.
+  It does not establish a human waiver. A standards waiver or attestation
+  appears only while it binds the approved standards pin, comes from a
+  human surface with a named approver and, for a waiver, has not expired
+  at the last event in the log. The finding and diff it covers are
+  checked at enforcement, not here. A record that no longer binds stays
+  in the verbatim log. A `milestone.unblocked` row the engine made itself,
+  after a workspace gate or a disk check cleared, carries `engine` as its
+  source and actor class. Any other unblock leaves both unknown. A
+  permission or gate resolution with no matching request fails the export.
 - `sessions` records each role, run, session ID, milestone, model and
   backend from `worker.spawned`. The exporter never substitutes today's
   configuration for missing history.
 - `results` identifies the producer as `engine`, `validator` or `worker`.
+  A finding or completion whose run was never spawned in the log, or whose
+  run ID was spawned twice, is kept with the producer `unknown`.
   Join by `runId` and `milestoneId` to inspect scrutiny and functional
   reviews separately. A worker verdict is its own report. A successful
   validator `runResult` means its report parsed, even if it found defects.
@@ -117,7 +129,9 @@ the projection and the bundled `events.jsonl`.
   their candidate, live base and integration tree. Compare these with the
   actual merge before relying on an attempt. The checker verdict, engine
   disposition and consumption are distinct. Consumption alone does not
-  establish that the base advanced. A merge with no typed gate receipts
+  establish that the base advanced. `closed` is true for an attempt the
+  engine retired without using it, which sets it apart from one that is
+  still pending. A merge with no typed gate receipts
   has a null `mergeGates` field. No verdict is inferred from Git history
   or debug text.
 - `entries` follows `manifest.json` in order. Join by zero-based `index`
@@ -126,7 +140,7 @@ the projection and the bundled `events.jsonl`.
   null status and a recorded path and digest.
 - `redactionFingerprints` contains fingerprints from `secret.redacted`
   events. Review the full bundle for sensitive operational details before
-  sharing it. In the derived chain, a nested Slack consent retains the
+  sharing it. In the derived chain and in `cost.json`, a Slack actor retains the
   actor class but has an empty account ID. Its verbatim log and retained artefacts contain more context
   than the Statement.
 

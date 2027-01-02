@@ -702,10 +702,22 @@ where
                                     envelope_type,
                                     "slack envelope routing refused"
                                 );
-                                reply_routing_error(cfg, client, &envelope, &esc(&error)).await;
+                                // Under `restrictReads` an unlisted caller
+                                // learns nothing from a routing refusal.
+                                let payload = envelope.get("payload").unwrap_or(&Value::Null);
+                                if cfg.may_read(envelope_user_id(payload)) {
+                                    reply_routing_error(cfg, client, &envelope, &esc(&error)).await;
+                                }
                                 continue;
                             }
                         };
+                        // Opt-in `restrictReads`: an unlisted caller gets the
+                        // standard refusal before any action, read-only ones
+                        // included, is dispatched.
+                        if read_gate_refuses(&target.cfg, &envelope, &target.routed.action) {
+                            reply_read_refusal(&target.cfg, client, &envelope).await;
+                            continue;
+                        }
                         // Slow (claude-spawning or engine-touching) actions run
                         // on a bounded spawned task pool so the read loop keeps
                         // answering pings without permitting unbounded concurrency.
@@ -792,6 +804,41 @@ async fn reply_routing_error(
     }
 }
 
+/// The Slack user an envelope names: top-level for slash commands, under
+/// `user` for interactive payloads, under `event` for Events API payloads.
+fn envelope_user_id(payload: &Value) -> Option<&str> {
+    payload
+        .get("user_id")
+        .and_then(Value::as_str)
+        .or_else(|| payload.pointer("/user/id").and_then(Value::as_str))
+        .or_else(|| payload.pointer("/event/user").and_then(Value::as_str))
+}
+
+/// Whether `slack.restrictReads` refuses this envelope outright. Off by
+/// default. When on, every routed action (the spend actions keep their own
+/// gates as well) needs a caller [`SlackConfig::is_authorized`] accepts, so an
+/// envelope naming no user is refused unless spend is open to everyone.
+/// `Ignore` is never answered.
+fn read_gate_refuses(cfg: &SlackConfig, envelope: &Value, action: &Action) -> bool {
+    if matches!(action, Action::Ignore) {
+        return false;
+    }
+    let payload = envelope.get("payload").unwrap_or(&Value::Null);
+    !cfg.may_read(envelope_user_id(payload))
+}
+
+/// Deliver the standard not-authorized reply for a [`read_gate_refuses`]
+/// refusal. Best-effort, like every other refusal reply.
+async fn reply_read_refusal(cfg: &SlackConfig, client: &SlackClient, envelope: &Value) {
+    let payload = envelope.get("payload").unwrap_or(&Value::Null);
+    let blocks = not_authorized_blocks_for(cfg);
+    if let Some(response_url) = payload.get("response_url").and_then(Value::as_str) {
+        reply_ephemeral(cfg, client, Some(response_url), &blocks).await;
+    } else if let Some((channel, user)) = routing_reply_target(payload) {
+        user_reply(cfg, client, None, &channel, Some(&user), &blocks).await;
+    }
+}
+
 /// Where a routing refusal can be delivered: `(channel, user)` for an
 /// ephemeral reply. Slash/action payloads carry these at the top level;
 /// Events API payloads (thread guidance messages, app events) carry them
@@ -827,6 +874,7 @@ fn is_slow_action(action: &Action) -> bool {
             | Action::ApproveMission { .. }
             | Action::QueueTicket { .. }
             | Action::Draft { .. }
+            | Action::ConsentSignal { .. }
             | Action::Ask { .. }
             | Action::WorkRun { .. }
             | Action::CreateTicket { .. }
@@ -1166,9 +1214,9 @@ fn approved_card(mission_id: &str, branch: Option<&str>, started: bool) -> Vec<V
     } else {
         (":white_check_mark:", "approved & queued")
     };
-    let mut headline = format!("{emoji} *Plan {verb} — `{mission_id}`*");
+    let mut headline = format!("{emoji} *Plan {verb} — `{}`*", esc(mission_id));
     if let Some(branch) = branch {
-        headline.push_str(&format!("\nbranch `{branch}`"));
+        headline.push_str(&format!("\nbranch `{}`", esc(branch)));
     }
     let followup = if started {
         "Progress posts in the mission thread · deep inspection in the web UI."
@@ -1248,6 +1296,7 @@ pub(crate) fn apply_action(repo_root: &Path, action: &Action) -> Result<()> {
         | Action::QueueTicket { .. }
         | Action::ApproveStart { .. }
         | Action::Draft { .. }
+        | Action::ConsentSignal { .. }
         | Action::Ask { .. }
         | Action::Config { .. }
         | Action::Pause { .. }
@@ -2150,9 +2199,9 @@ fn config_change(
     //    more than one mission is active.
     let mission_id = resolve_active_config_target(repo_root, mission_id)?;
     let paths = MissionPaths::new(repo_root, &mission_id);
-    let patch = crate::inbound::config_patch_with_backend(role, backend, model, effort)
-        .ok_or_else(|| anyhow::anyhow!("unknown role `{role}`"))?;
     let state = read_mission_state(&paths)?;
+    let patch = crate::inbound::config_patch_for(&state.config, role, backend, model, effort)
+        .ok_or_else(|| anyhow::anyhow!("unknown role `{role}`"))?;
     kranz_engine::config::apply_validated_patch_from(
         &state.config,
         &patch,
@@ -2316,7 +2365,7 @@ pub(crate) async fn revision_control(
                 cfg,
                 client,
                 response_url,
-                &error_blocks(&format!(":memo: {queued} for `{applied_to}`.")),
+                &error_blocks(&format!(":memo: {queued} for `{}`.", esc(&applied_to))),
             )
             .await;
         }
@@ -2377,7 +2426,13 @@ pub(crate) async fn permission_control(
     // The answer is recorded against its actor, so a blank or
     // whitespace-only id is no actor at all, `allowAllUsers` included.
     let Some(user_id) = permission_actor(cfg, user_id) else {
-        reply_ephemeral(cfg, client, response_url, &not_authorized_blocks_for(cfg)).await;
+        reply_ephemeral(
+            cfg,
+            client,
+            response_url,
+            &unnamed_actor_blocks(cfg, user_id),
+        )
+        .await;
         return;
     };
     let outcome = enqueue_permission_control(
@@ -2399,8 +2454,25 @@ pub(crate) async fn permission_control(
 
 /// The Slack user a one-call answer is attributed to: authorized and named.
 pub(crate) fn permission_actor<'a>(cfg: &SlackConfig, user_id: Option<&'a str>) -> Option<&'a str> {
-    let user_id = user_id.map(str::trim).filter(|u| !u.is_empty())?;
+    // The id is written into the log as the actor, so every caller gets the
+    // same bounds.
+    let user_id = user_id
+        .map(str::trim)
+        .filter(|u| !u.is_empty() && u.len() <= 256 && !u.contains(char::is_control))?;
     cfg.is_authorized(Some(user_id)).then_some(user_id)
+}
+
+/// The refusal for a caller [`permission_actor`] turned away. Someone the
+/// workspace does allow is told the request named no usable Slack user,
+/// which "not authorized" would hide.
+pub(crate) fn unnamed_actor_blocks(cfg: &SlackConfig, user_id: Option<&str>) -> Vec<Value> {
+    if cfg.is_authorized(user_id) {
+        error_blocks(
+            "This action is recorded against an identified Slack user, and this request did not name one.",
+        )
+    } else {
+        not_authorized_blocks_for(cfg)
+    }
 }
 
 fn enqueue_permission_control(
@@ -2457,7 +2529,7 @@ pub(crate) async fn grant_control(
                 cfg,
                 client,
                 response_url,
-                &error_blocks(&format!(":memo: {queued} for `{applied_to}`.")),
+                &error_blocks(&format!(":memo: {queued} for `{}`.", esc(&applied_to))),
             )
             .await;
         }
@@ -2544,7 +2616,9 @@ pub(crate) async fn question_control(
                 client,
                 response_url,
                 &error_blocks(&format!(
-                    ":memo: answer for question {question_id} queued for `{applied_to}`."
+                    ":memo: answer for question {} queued for `{}`.",
+                    esc(question_id),
+                    esc(&applied_to)
                 )),
             )
             .await;
@@ -2936,6 +3010,31 @@ mod tests {
     use tempfile::TempDir;
 
     #[test]
+    fn read_gate_refuses_unlisted_callers_only_when_restrict_reads_is_on() {
+        let mut cfg = test_cfg();
+        cfg.allow_users = vec!["U1".to_string()];
+        cfg.allow_all_users = false;
+        let status = Action::Todo { response_url: None };
+        let slash = |user: &str| json!({ "payload": { "user_id": user, "channel_id": "C1" } });
+        let click = json!({ "payload": { "user": { "id": "U9" } } });
+        let event = json!({ "payload": { "event": { "user": "U9", "channel": "C1" } } });
+        let unnamed = json!({ "payload": {} });
+
+        // Default: reads stay open to every member, named or not.
+        assert!(!read_gate_refuses(&cfg, &slash("U9"), &status));
+        assert!(!read_gate_refuses(&cfg, &unnamed, &status));
+
+        cfg.restrict_reads = true;
+        assert!(!read_gate_refuses(&cfg, &slash("U1"), &status));
+        assert!(read_gate_refuses(&cfg, &slash("U9"), &status));
+        assert!(read_gate_refuses(&cfg, &click, &status));
+        assert!(read_gate_refuses(&cfg, &event, &status));
+        assert!(read_gate_refuses(&cfg, &unnamed, &status));
+        // Nothing to refuse, so nothing to answer.
+        assert!(!read_gate_refuses(&cfg, &slash("U9"), &Action::Ignore));
+    }
+
+    #[test]
     fn routing_reply_target_reads_slash_and_event_payloads() {
         // Slash payload: coordinates at the top level.
         let slash = json!({ "user_id": "U1", "channel_id": "C1" });
@@ -3049,6 +3148,7 @@ mod tests {
             // pump, reconnects), so they deliberately acknowledge the open
             // posture.
             allow_all_users: true,
+            restrict_reads: false,
             dashboard_url: None,
             instance_name: None,
         }
@@ -3188,6 +3288,69 @@ mod tests {
         );
     }
 
+    /// With no host nothing is parked, so a card that names a plan cannot
+    /// be approving it. The click must not queue an already approved
+    /// mission; the slash twin, which names no plan, still may (2026-12-31
+    /// audit M8).
+    #[tokio::test]
+    async fn a_plan_bound_card_without_a_host_queues_nothing() {
+        use kranz_engine::events::{Event, EventKind};
+        let tmp = TempDir::new().unwrap();
+        seed_mission(tmp.path(), "m-a", "approved");
+        let paths = MissionPaths::new(tmp.path(), "m-a");
+        let event = Event {
+            seq: 2,
+            ts: Timestamp::now(),
+            mission_id: "m-a".to_string(),
+            kind: EventKind::PlanApproved {
+                approval: None,
+                plan: serde_json::from_value(serde_json::json!({
+                    "goal":"approved","validationContract":[],
+                    "milestones":[{"title":"M1","features":[
+                        {"title":"F1","spec":"s","validationCriteria":["c"]}]}],
+                }))
+                .unwrap(),
+                base_sha: None,
+            },
+        };
+        let mut log = std::fs::read_to_string(paths.events_file()).unwrap();
+        log.push_str(&serde_json::to_string(&event).unwrap());
+        log.push('\n');
+        std::fs::write(paths.events_file(), log).unwrap();
+        let cfg = SlackConfig {
+            bot_token: "fixture".into(),
+            app_token: "fixture".into(),
+            channel: "C1".into(),
+            notify: Default::default(),
+            allow_users: vec!["U1".into()],
+            allow_all_users: false,
+            restrict_reads: false,
+            dashboard_url: None,
+            instance_name: None,
+        };
+        let client = crate::client::SlackClient::new(&cfg).unwrap();
+        let threads = SharedThreads::load(tmp.path()).unwrap();
+        let click = |card: Option<&'static str>| {
+            crate::approve_flow::approve_flow(
+                &cfg,
+                &client,
+                tmp.path(),
+                &threads,
+                None,
+                "m-a",
+                card,
+                Some("U1"),
+                None,
+                false,
+                card.is_some(),
+            )
+        };
+        click(Some("aaaaaaaaaaaaaaaa")).await;
+        assert!(kranz_engine::queue::list(tmp.path()).is_empty());
+        click(None).await;
+        assert_eq!(kranz_engine::queue::list(tmp.path()).len(), 1);
+    }
+
     fn seed_mission(repo_root: &Path, mission_id: &str, goal: &str) {
         seed_with_config(
             repo_root,
@@ -3293,6 +3456,7 @@ mod tests {
             notify: NotifyFlags::default(),
             allow_users: vec!["U-allowed".into()],
             allow_all_users: false,
+            restrict_reads: false,
             dashboard_url: None,
             instance_name: None,
         };
@@ -4200,6 +4364,7 @@ mod tests {
             notify: NotifyFlags::default(),
             allow_users: vec!["U-allowed".into()],
             allow_all_users: false,
+            restrict_reads: false,
             dashboard_url: None,
             instance_name: None,
         };
@@ -4411,6 +4576,7 @@ mod tests {
             notify: NotifyFlags::default(),
             allow_users: vec!["U-allowed".into()],
             allow_all_users: false,
+            restrict_reads: false,
             dashboard_url: None,
             instance_name: None,
         };
@@ -4446,6 +4612,7 @@ mod tests {
             notify: NotifyFlags::default(),
             allow_users: vec!["U-allowed".into()],
             allow_all_users: false,
+            restrict_reads: false,
             dashboard_url: None,
             instance_name: None,
         };
@@ -4557,6 +4724,7 @@ mod tests {
             notify: NotifyFlags::default(),
             allow_users: vec!["U-allowed".into()],
             allow_all_users: false,
+            restrict_reads: false,
             dashboard_url: None,
             instance_name: None,
         };
@@ -4621,6 +4789,7 @@ mod tests {
             notify: NotifyFlags::default(),
             allow_users: vec!["U-allowed".into()],
             allow_all_users: false,
+            restrict_reads: false,
             dashboard_url: None,
             instance_name: None,
         };
@@ -4861,6 +5030,7 @@ mod tests {
             // the envelope, so this test deliberately acknowledges the open
             // posture.
             allow_all_users: true,
+            restrict_reads: false,
             dashboard_url: None,
             instance_name: None,
         };
@@ -4893,6 +5063,7 @@ mod tests {
             notify: NotifyFlags::default(),
             allow_users: vec![],
             allow_all_users: false,
+            restrict_reads: false,
             dashboard_url: None,
             instance_name: None,
         };
@@ -5696,10 +5867,34 @@ mod tests {
         assert_eq!(permission_actor(&cfg, None), None);
         assert_eq!(permission_actor(&cfg, Some("")), None);
         assert_eq!(permission_actor(&cfg, Some(" \t ")), None);
+        // Open spend does not make an unusable id an actor.
+        assert_eq!(permission_actor(&cfg, Some("U1\u{7}")), None);
+        assert_eq!(permission_actor(&cfg, Some(&"U".repeat(257))), None);
+        assert_eq!(
+            permission_actor(&cfg, Some(&"U".repeat(256))).map(str::len),
+            Some(256)
+        );
+        let text = serde_json::to_string(&unnamed_actor_blocks(&cfg, Some(""))).unwrap();
+        assert!(text.contains("identified Slack user"), "{text}");
 
         cfg.allow_all_users = false;
         cfg.allow_users = vec!["U1".into()];
         assert_eq!(permission_actor(&cfg, Some("U1")), Some("U1"));
         assert_eq!(permission_actor(&cfg, Some("U2")), None);
+        assert_eq!(
+            unnamed_actor_blocks(&cfg, Some("U2")),
+            not_authorized_blocks_for(&cfg)
+        );
+    }
+
+    #[test]
+    fn approved_card_escapes_the_mission_and_branch() {
+        let card = approved_card("m-<1>", Some("kranz/<!channel>&x"), true);
+        let text = card[0]["text"]["text"].as_str().unwrap();
+        assert!(
+            !text.contains("<!channel>") && !text.contains("m-<1>"),
+            "{text}"
+        );
+        assert!(text.contains("&lt;!channel&gt;&amp;x"), "{text}");
     }
 }

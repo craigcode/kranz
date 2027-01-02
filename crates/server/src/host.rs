@@ -2499,6 +2499,18 @@ pub(crate) async fn request_plan(
     Ok(Json(server.host.request_plan(&id).await?))
 }
 
+/// An approval through this API is recorded as the API's. A body that
+/// names its own approver is refused, as the ticket draft route does, so a
+/// client never believes a claim was recorded.
+fn refuse_claimed_approver(body: &serde_json::Map<String, Value>) -> Result<(), ApiError> {
+    if body.contains_key("actor") || body.contains_key("source") {
+        return Err(ApiError::unprocessable(
+            "the approval's actor and source are assigned by the server",
+        ));
+    }
+    Ok(())
+}
+
 /// `POST /api/missions/:id/approve` — body `{"plan":{...}}` →
 /// `200 {"branch":"kranz/mission-…"}`.
 pub(crate) async fn approve_mission(
@@ -2508,6 +2520,7 @@ pub(crate) async fn approve_mission(
 ) -> Result<Json<Value>, ApiError> {
     let id = valid_id(&server, id).await?;
     let value = parse_body(&body)?;
+    refuse_claimed_approver(&value)?;
     let plan = value
         .get("plan")
         .cloned()
@@ -2549,6 +2562,7 @@ pub(crate) async fn approve_pending_route(
 ) -> Result<Json<Value>, ApiError> {
     let id = valid_id(&server, id).await?;
     let value = parse_body(&body)?;
+    refuse_claimed_approver(&value)?;
     let start = value.get("start").and_then(Value::as_bool).unwrap_or(false);
     let expected_identity = value.get("planIdentity").and_then(Value::as_str);
     let branch = server.host.approve_pending(&id, expected_identity).await?;

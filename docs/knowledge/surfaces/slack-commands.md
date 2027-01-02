@@ -2,7 +2,7 @@
 title: Slack /kranz command surface
 owner: agent
 freshness: check-on-touch
-last_verified: 2026-12-29
+last_verified: 2027-01-01
 verified_against:
   - crates/engine/src/approval.rs
   - crates/slack/src/catalog.rs
@@ -21,6 +21,12 @@ verified_against:
   - crates/engine/src/event_log.rs
   - 'command: cargo test -p kranz-slack'
 ---
+
+Rechecked 2027-01-01 (UTC) against the audit's Low fixes. A Slack user ID that is empty, longer than 256 bytes or holds a control character is treated as unnamed, and an allowed caller is told the request named no user. Mission ids and branches in replies are escaped. The outcomes card lists plan approvals by source. REST approval refuses a body that names `actor` or `source` with 422. Command routing and allowlists are unchanged.
+
+Rechecked 2026-12-31 (UTC) against the audit's Medium fixes. `PlanningHost` has no unattributed approve: `approve_pending_as` is required and the composed default of `approve_pending_if_as` carries the Slack actor. A plan-bound card clicked with no host is refused like one whose plan is no longer parked. `/kranz config` on a local role with `localModel` set changes `localModel`. The approve flow runs its engine reads and queue writes on the blocking pool. The command surface is otherwise unchanged.
+
+Rechecked 2026-12-31 (UTC) against `crates/engine/src/event_log.rs`. Reading a sealed line now also checks its canonical form. The Slack command surface is unchanged.
 
 Rechecked 2026-12-29 (UTC) against the Slack bridge, dispatch, approval
 flow and both hosts. The slash command and plan card pass the authenticated
@@ -98,6 +104,8 @@ Rechecked 2026-11-10 (UTC) against the plan-consent and branch-resolution fixes:
 
 Rechecked 2026-11-02 (UTC) against the signal intake pipeline: `SignalProposalReady` cards post an `allowUsers`-gated **Draft** button (`kranz_draft_ticket`) that records explicit operator consent on `signal-proposal: unconsented` tickets through `MissionHost::draft_async_with_consent` before starting a draft.
 
+Rechecked 2027-01-01 (UTC) against the signal consent card: the proposal card now names the signal's source and title and carries one **Consent and draft** button (`kranz_consent_signal`, value `<slug> <signal-id>`). `/kranz draft <slug>` and the older **Draft** button no longer record consent on an unconsented proposal; they answer with the same card. The click is gated like `draft`, needs a named Slack user, and is refused when the ticket no longer carries the signal the card named (`consent_signal_from_card` in `crates/slack/src/dispatch.rs`).
+
 Rechecked 2026-10-18 (UTC) against the security and correctness hardening sweep: plain-text button labels use control-character escaping, slug lengths are bounded, and ask sessions run with read/write tools disabled. Command routing and allowlists are unchanged.
 
 Rechecked 2026-09-26: permission cards render control characters visibly and omit Allow for ambiguous requests. Existing authenticated routing and exact binding checks remain in force.
@@ -152,6 +160,14 @@ Read-only slash actions don't even carry a `user_id` (structurally ungated). The
 one read-only action that *does* carry a `user_id` is `app_home_opened`
 (`Action::AppHome`), and it carries one only to target *which* user's home tab to
 publish — it is still ungated (its dispatch arm makes no `is_authorized` check).
+
+Reads stay open to every workspace member by default. An operator who wants
+them gated sets `slack.restrictReads: true`: the bridge loop then refuses any
+routed action, read-only ones included, whose envelope names no user the
+allowlist authorizes (`read_gate_refuses` in
+[bridge.rs](../../../crates/slack/src/bridge.rs), `SlackConfig::may_read`).
+The refusal is the standard not-authorized reply. The switch reuses the spend
+list, so an empty `allowUsers` without `allowAllUsers` refuses every read.
 Spend/mutation actions carry the invoking `user_id`, and their dispatch path —
 the `dispatch_action` arm itself or a gate helper it calls (`approve_flow`,
 `steer`, `revision_control`, `gate_draft_command`, `run_approve_ticket_command`,
@@ -250,7 +266,7 @@ the entities would show literally. That is why `/kranz ticket show`'s header
 Approve buttons carry `<mission-id>:<plan-identity>` (the full sha256 of the
 plan's canonical JSON, including optional baseline/candidate expectations, shared with dashboard previews through
 `planning::plan_identity`). `approve_flow` commits through
-`PlanningHost::approve_pending_if`, which compares the clicked card's identity
+`PlanningHost::approve_pending_if_as`, which compares the clicked card's identity
 against the parked plan and commits while holding the engine and pending-plan
 locks. Failed approval leaves the original plan parked without a later restore
 that could overwrite a replacement.

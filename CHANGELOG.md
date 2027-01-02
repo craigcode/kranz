@@ -5,6 +5,58 @@ Notable user-visible changes are documented here. This project follows
 
 ## Unreleased
 
+### Consent and pack integrity
+
+- Slack no longer records signal consent from `/kranz draft` or the old
+  **Draft** button. An unconsented signal proposal answers with a card that
+  names the signal's source and title. Its **Consent and draft** button
+  records consent against that signal id under the clicking user and is
+  refused when the ticket no longer carries that signal.
+- The dashboard labels unconsented signal rows, names their action
+  **Consent and draft**, sends consent only for an unconsented proposal, and
+  shows the drafted plan above **Queue for run** on a ticket page.
+- `slack.restrictReads: true` gates read-only Slack commands by the same
+  allowlist as spend. The default keeps them open to workspace members.
+- A pack loaded from disk (an absolute `packDir`, or one not tracked at the
+  mission's base) is digested at run start. A later worker or validator
+  spawn is refused, and the final gate parks the mission, if the pack
+  changed. See [the pack contract](docs/pack-contract.md).
+- The Gas City `kranz-dispatch` script reads the merged `skipScrutiny` from
+  `kranz config show`, so a value set in the global config counts, and it
+  refuses to dispatch when kranz cannot answer.
+
+### Fixes from the pre-release audit
+
+- A sealed log line that no longer matches its canonical form is refused.
+  The Statement reads engine markers from engine-written decisions only,
+  lists a standards waiver or attestation only while it binds, counts only
+  the first plan approval, labels engine unblocks, keeps results with no
+  known producer as `unknown`, and resolves a branch recorded as
+  `heads/<name>`. Exports no longer carry a Slack account ID in
+  `cost.json` or `escalations.json`.
+- A plan approval whose source does not match its actor fails replay.
+- Routed local workers no longer lift the worker model floor for other
+  backends. Resume checks every local role against the current
+  `localBackendAllowedHosts`, which now matches IPv6 literals by address.
+  A `baseUrl` with whitespace is refused.
+- A local model request can be paused while in flight, and a response cut
+  short reports the read failure.
+- `kranz config role` checks the change before queueing it. On a local role
+  with `localModel` set, it and Slack `/kranz config` change `localModel`.
+  `kranz config set` accepts `backend`, `baseUrl`, `contextBudget`,
+  `temperature` and `acpCommand` on a role.
+- A Slack plan card clicked where no plan is parked approves and queues
+  nothing. Slack approvals always carry the Slack actor.
+- Consultation summaries in the decision log start with `consultation: `.
+- The Statement marks a merge gate attempt the engine retired as `closed`,
+  and its schema types every field the export writes.
+- A seal floor file that reads `0` seals the log from its first line.
+- `POST /api/missions/:id/approve` and `approve-pending` refuse a body that
+  names an `actor` or `source` with a 422.
+- Slack shows plan approvals by source on the outcomes card, escapes mission
+  and branch names on its cards, and tells an allowed caller when a request
+  named no Slack user.
+
 ## 0.8.0 - 2026-12-29
 
 ### Mission evidence

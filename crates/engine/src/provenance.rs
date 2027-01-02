@@ -340,8 +340,16 @@ pub fn provenance_chain(
         outcome: None,
     };
     if events.iter().any(|event| {
+        // Any of these is only a record once the reducer has matched it to
+        // its request, so an orphan fails the fold instead of exporting.
         event.mission_id == mission_id
-            && matches!(event.kind, EventKind::GateEvaluationRequested { .. })
+            && matches!(
+                event.kind,
+                EventKind::GateEvaluationRequested { .. }
+                    | EventKind::GateEvaluationFinished { .. }
+                    | EventKind::GateResolutionRecorded { .. }
+                    | EventKind::PermissionResolved { .. }
+            )
     }) {
         let mission_events: Vec<_> = events
             .iter()
@@ -384,9 +392,10 @@ pub fn provenance_chain(
                 chain.mission_branch = Some(mission_branch.clone());
                 config = Some(created.clone());
             }
+            // Only the approval the reducer applies moves the base.
             EventKind::PlanApproved {
                 base_sha, approval, ..
-            } => {
+            } if plan_approved_seq.is_none() => {
                 let record = crate::approval::ApprovalRecord::new(event.seq, approval.as_ref());
                 chain.base_sha = base_sha.clone();
                 plan_approved_seq = Some(event.seq);

@@ -541,7 +541,7 @@ async fn run_and_reconcile(
         match kranz_engine::git_ops::GitRepo::open(&repo).and_then(|r| {
             let paths = kranz_engine::paths::MissionPaths::new(&repo, &mission_id);
             let events = kranz_engine::event_log::read_events_checked(&paths)?;
-            let sealed = kranz_engine::merge::validated_tip(&events);
+            let sealed = kranz_engine::merge::validated_tip_checked(&events)?;
             push_scanned(
                 &r,
                 remote,

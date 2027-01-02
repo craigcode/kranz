@@ -58,10 +58,6 @@ impl PlanningHost for HostedPlanning {
         })
     }
 
-    fn approve_pending<'a>(&'a self, id: &'a str) -> BoxFuture<'a, anyhow::Result<Option<String>>> {
-        Box::pin(async move { self.0.try_approve_pending(id).await.map_err(plain) })
-    }
-
     fn approve_pending_as<'a>(
         &'a self,
         id: &'a str,
@@ -75,6 +71,9 @@ impl PlanningHost for HostedPlanning {
         })
     }
 
+    /// The shared identity-checked approval holds the engine and pending-plan
+    /// locks through commit, so a concurrent re-plan cannot replace the plan
+    /// or be overwritten by a failed approval. Overrides the trait's default.
     fn approve_pending_if_as<'a>(
         &'a self,
         id: &'a str,
@@ -89,24 +88,6 @@ impl PlanningHost for HostedPlanning {
                     expected_identity,
                     Actor::SlackUser(user.into()),
                 )
-                .await
-                .map_err(plain)?;
-            Ok(pending_outcome(outcome))
-        })
-    }
-
-    /// The shared identity-checked approval holds the engine and pending-plan
-    /// locks through commit, so a concurrent re-plan cannot replace the plan
-    /// or be overwritten by a failed approval. Overrides the trait's default.
-    fn approve_pending_if<'a>(
-        &'a self,
-        id: &'a str,
-        expected_identity: Option<&'a str>,
-    ) -> BoxFuture<'a, anyhow::Result<ApprovePendingOutcome>> {
-        Box::pin(async move {
-            let outcome = self
-                .0
-                .try_approve_pending_matching(id, expected_identity)
                 .await
                 .map_err(plain)?;
             Ok(pending_outcome(outcome))

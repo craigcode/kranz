@@ -2,7 +2,7 @@
 title: Positioning — kranz is a governance and evidence layer
 owner: operator
 freshness: check-on-touch
-last_verified: 2026-12-29
+last_verified: 2027-01-01
 verified_against:
   - crates/acp/src/lib.rs
   - docs/scoping/shared-acp-client.md
@@ -14,6 +14,10 @@ verified_against:
   - crates/engine/src/trace_export.rs
   - crates/cli/src/ready.rs
 ---
+
+Rechecked 2027-01-01 (UTC) by an agent under the human-note rule in `CONVENTIONS.md`, against `crates/engine/src/outcomes.rs`. The per-mission approval source is held as an `Option` instead of a list; the counts are the same. The positioning decision and freeze in this note are unchanged.
+
+Rechecked 2026-12-31 (UTC) against `crates/engine/src/outcomes.rs`. Outcomes count one approval source per mission, from the first `plan.approved`. This is evidence reporting; no positioning boundary moved.
 
 Rechecked 2026-12-29 (UTC) against the Beta 8 roadmap, `outcomes.rs` and
 `trace_export.rs`. Outcomes count approval sources separately from grant

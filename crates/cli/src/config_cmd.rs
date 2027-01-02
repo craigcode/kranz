@@ -629,6 +629,11 @@ fn schema_tree() -> Value {
         &mut cfg.validator_functional,
     ] {
         role.local_model = Some(String::new());
+        role.backend = Some(String::new());
+        role.base_url = Some(String::new());
+        role.acp_command = Some(String::new());
+        role.context_budget = Some(0);
+        role.temperature = Some(0.0);
         role.max_turns = Some(0);
         role.max_budget_usd = Some(0.0);
     }
@@ -734,9 +739,14 @@ pub fn role_change(
     effort: Option<&str>,
 ) -> Result<String> {
     let mission_id = control::resolve_active_mission(repo, explicit_mission)?;
-    let patch = kranz_slack::inbound::config_patch(role, model, effort)
-        .ok_or_else(|| anyhow!("unknown role `{role}`"))?;
     let paths = MissionPaths::new(repo, &mission_id);
+    let events = kranz_engine::event_log::read_events_checked(&paths)?;
+    let state = kranz_engine::reducer::fold(&events)?;
+    let patch = kranz_slack::inbound::config_patch_for(&state.config, role, None, model, effort)
+        .ok_or_else(|| anyhow!("unknown role `{role}`"))?;
+    // The drain applies this as an inbox patch. Run the same check now so a
+    // change it would drop is refused here instead of reported as applied.
+    config::apply_validated_patch_from(&state.config, &patch, config::PatchSource::Inbox)?;
     control::enqueue(&paths, &ControlCommand::ConfigChange { patch })
         .context("enqueue config change")?;
     Ok(mission_id)
@@ -1570,6 +1580,32 @@ mod tests {
             }
             other => panic!("expected ConfigChange, got {other:?}"),
         }
+    }
+
+    /// The same check the drain runs, before anything is enqueued
+    /// (2026-12-31 audit M9).
+    #[test]
+    fn role_refuses_a_patch_the_drain_would_reject_and_enqueues_nothing() {
+        let tmp = TempDir::new().unwrap();
+        seed_mission(tmp.path(), "m-cfg", false);
+        for model in ["-flag", "haiku"] {
+            assert!(role_change(tmp.path(), Some("m-cfg"), "worker", model, None).is_err());
+        }
+        assert!(drained(tmp.path(), "m-cfg").is_empty());
+    }
+
+    #[test]
+    fn local_endpoint_role_keys_are_known_config_paths() {
+        for key in [
+            "worker.backend",
+            "worker.baseUrl",
+            "worker.contextBudget",
+            "worker.temperature",
+            "worker.acpCommand",
+        ] {
+            check_schema_path(key).unwrap();
+        }
+        assert!(check_schema_path("worker.baseurl").is_err());
     }
 
     #[test]

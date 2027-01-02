@@ -457,6 +457,7 @@ fn in_toto_statement_merge_checks_keep_verdict_and_disposition_distinct() {
     .unwrap();
     response.result.binding = request.params.binding.clone();
     use crate::gate_evaluation::lifecycle::{Consent, Disposition, Resolution};
+    let attempt_id = request.params.attempt_id.clone();
     let resolution = Resolution {
         id: crate::gate_evaluation::protocol::Id::try_from("decision".to_string()).unwrap(),
         attempt_id: request.params.attempt_id.clone(),
@@ -518,6 +519,7 @@ fn in_toto_statement_merge_checks_keep_verdict_and_disposition_distinct() {
     assert_eq!(pred["mergeGates"][0]["verdict"], "fail");
     assert_eq!(pred["mergeGates"][0]["disposition"], Value::Null);
     assert_eq!(pred["mergeGates"][0]["consumed"], false);
+    assert_eq!(pred["mergeGates"][0]["closed"], false);
 
     // A nested external gate consent must not reintroduce a Slack account
     // into the derived files. The source event remains intact.
@@ -539,7 +541,13 @@ fn in_toto_statement_merge_checks_keep_verdict_and_disposition_distinct() {
         chain_json["gateEvaluations"][0]["resolution"]["consent"]["actor"]["kind"],
         "slack-user"
     );
-    for file in [CHAIN_FILE, STATEMENT_FILE, SUMMARY_FILE] {
+    for file in [
+        CHAIN_FILE,
+        STATEMENT_FILE,
+        SUMMARY_FILE,
+        COST_FILE,
+        ESCALATIONS_FILE,
+    ] {
         assert!(!fs::read_to_string(out.join(file))
             .unwrap()
             .contains("Uprivate-fixture"));
@@ -547,6 +555,39 @@ fn in_toto_statement_merge_checks_keep_verdict_and_disposition_distinct() {
     assert!(fs::read_to_string(out.join("events.jsonl"))
         .unwrap()
         .contains("Uprivate-fixture"));
+
+    // A retired attempt must not read as one still waiting.
+    events.push(Event {
+        mission_id: "m-fixture".into(),
+        seq: events.len() as u64 + 1,
+        kind: EventKind::GateEvaluationClosed {
+            attempt_id,
+            reason: "superseded".into(),
+        },
+        ts: "2026-12-27T10:00:02Z".parse().unwrap(),
+    });
+    fs::write(paths.events_file(), seal_events(&events, None).unwrap()).unwrap();
+    let out = root.join("closed");
+    export_evidence_bundle(root, "m-fixture", &out).unwrap();
+    let statement = read_json(&out.join(STATEMENT_FILE));
+    let gate = &statement["predicate"]["mergeGates"][0];
+    assert_eq!(gate["closed"], true);
+    assert_eq!(gate["consumed"], false);
+
+    // The export above passed the schema check. These would not have.
+    use crate::evidence_bundle::statement::schema_violations;
+    schema_violations(&statement).unwrap();
+    for (pointer, bad) in [
+        ("/predicate/baseSha", json!("A".repeat(40))),
+        ("/predicate/log/authenticatedFrom", json!(0)),
+        ("/predicate/mergeGates/0/closed", json!("no")),
+        ("/predicate/headSource", json!("guess")),
+    ] {
+        let mut broken = statement.clone();
+        *broken.pointer_mut(pointer).expect(pointer) = bad;
+        let error = schema_violations(&broken).unwrap_err().to_string();
+        assert!(error.contains(pointer), "{pointer}: {error}");
+    }
 }
 
 #[test]
@@ -578,4 +619,295 @@ fn in_toto_statement_ambiguous_or_indirect_merge_is_unavailable() {
     let indirect = merge(&base, &first);
     git(root, &["update-ref", "refs/heads/main", &indirect]);
     assert_eq!(git_repo.evidence_merge(&head, "main"), None);
+}
+
+/// A consultation reply is model prose. Its first line must never read as
+/// the engine's tip pin or waiver marker (2026-12-31 audit H2).
+#[test]
+fn in_toto_statement_ignores_markers_in_consultation_prose() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    let (base, head) = repo(root);
+    let prose = |summary: String| EventKind::OrchestratorDecision {
+        summary,
+        detail: Some("model reply".into()),
+        consumed_user_messages: Some(1),
+    };
+    seed_mission(
+        root,
+        "m-prose",
+        vec![
+            created(),
+            EventKind::PlanApproved {
+                plan: sample_plan(),
+                base_sha: Some(base.clone()),
+                approval: None,
+            },
+            prose(format!("{}{base}", crate::merge::VALIDATED_TIP_DECISION)),
+            prose("waived 3 finding(s): a-1, a-2, a-3".into()),
+            prose(format!(
+                "{}not-a-commit",
+                crate::merge::VALIDATED_TIP_DECISION
+            )),
+        ],
+    );
+    let out = root.join("m-prose");
+    export_evidence_bundle(root, "m-prose", &out).unwrap();
+    let statement = read_json(&out.join(STATEMENT_FILE));
+    let pred = &statement["predicate"];
+    assert_eq!(pred["headSource"], "local-branch");
+    assert_eq!(statement["subject"][0]["digest"]["gitCommit"], head);
+    assert!(pred["decisions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|row| row.get("waivedFindings").is_none()));
+}
+
+/// A recorded waiver or attestation is only authority while it binds the
+/// standing pin, comes from a human surface and has not expired
+/// (2026-12-31 audit H4).
+#[test]
+fn in_toto_statement_projects_only_binding_standards_decisions() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    let (base, _) = repo(root);
+    let rule = |id: &str, waivable: bool, checker: Option<&str>| {
+        json!({"id": id, "revision": 2, "rfc": "RFC-1", "level": "must",
+            "effectiveStatus": "enforced", "statement": "s", "waivable": waivable,
+            "checker": checker})
+    };
+    let mut plan = sample_plan();
+    plan.standards_manifest = Some(Box::new(
+        serde_json::from_value(json!({
+            "packName": "pack", "packDir": "pack", "standardsRoot": "standards",
+            "digest": "d".repeat(64), "source": "repo-tracked",
+            "rules": [rule("R-waivable", true, None), rule("R-fixed", false, None),
+                rule("R-manual", true, Some("manual-attestation"))],
+        }))
+        .unwrap(),
+    ));
+    let waiver = |rule: &str, approval_seq: u64, surface: &str, approver: &str, expires: &str| {
+        EventKind::StandardsWaiverApproved {
+            rule_id: rule.into(),
+            rule_revision: 2,
+            manifest_digest: "d".repeat(64),
+            approval_seq,
+            finding_fingerprint: "f".repeat(64),
+            paths: vec![],
+            diff_digest: "0".repeat(64),
+            reason: "private reason".into(),
+            approver: approver.into(),
+            surface: surface.into(),
+            expires_at: expires.parse().unwrap(),
+        }
+    };
+    let attestation = |rule: &str, surface: &str| EventKind::StandardsAttestationApproved {
+        rule_id: rule.into(),
+        rule_revision: 2,
+        manifest_digest: "d".repeat(64),
+        approval_seq: 2,
+        paths: vec![],
+        diff_digest: "0".repeat(64),
+        reason: "private reason".into(),
+        approver: "local-operator".into(),
+        surface: surface.into(),
+    };
+    let (live, past) = ("2999-01-01T00:00:00Z", "2000-01-01T00:00:00Z");
+    seed_mission(
+        root,
+        "m-waivers",
+        vec![
+            created(),
+            EventKind::PlanApproved {
+                plan,
+                base_sha: Some(base),
+                approval: None,
+            },
+            waiver("R-waivable", 2, "cli", "local-operator", live), // seq 3: binds
+            waiver("R-waivable", 2, "model", "local-operator", live),
+            waiver("R-waivable", 2, "cli", " ", live),
+            waiver("R-waivable", 2, "cli", "local-operator", past),
+            waiver("R-waivable", 0, "cli", "local-operator", live),
+            waiver("R-fixed", 2, "cli", "local-operator", live),
+            waiver("R-unknown", 2, "cli", "local-operator", live),
+            attestation("R-manual", "rest"), // seq 10: binds
+            attestation("R-manual", "model"),
+            attestation("R-waivable", "cli"),
+        ],
+    );
+    let out = root.join("m-waivers");
+    export_evidence_bundle(root, "m-waivers", &out).unwrap();
+    let pred = &read_json(&out.join(STATEMENT_FILE))["predicate"];
+    let rows: Vec<(u64, &str)> = pred["decisions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row.get("ruleId").is_some())
+        .map(|row| (row["seq"].as_u64().unwrap(), row["type"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            (3, "standards.waiver.approved"),
+            (10, "standards.attestation.approved")
+        ]
+    );
+}
+
+fn kind(value: Value) -> EventKind {
+    serde_json::from_value(value).unwrap()
+}
+
+/// A later `plan.approved` is not applied by the reducer, so it must not
+/// move the base, the plan digest or the decision list. Engine lifts are
+/// labelled, and a result with no known producer is kept (2026-12-31 audit
+/// M1, M3, M5, M6).
+#[test]
+fn in_toto_statement_keeps_the_effective_approval_and_unattributed_results() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    let (base, head) = repo(root);
+    let finding = |run: &str| EventKind::ValidationFinding {
+        run_id: run.into(),
+        milestone_id: "ms".into(),
+        finding: serde_json::from_value(json!({
+            "subject":"test","severity":"major","evidence":"e"
+        }))
+        .unwrap(),
+    };
+    let mut late = sample_plan();
+    late.goal = "replaced".into();
+    let unblocked = |reason: &str| {
+        kind(json!({"type":"milestone.unblocked","payload":{"milestoneId":"ms","reason":reason}}))
+    };
+    seed_mission(
+        root,
+        "m-late",
+        vec![
+            created(),
+            EventKind::PlanApproved {
+                plan: sample_plan(),
+                base_sha: Some(base.to_ascii_uppercase()),
+                approval: None,
+            },
+            unblocked(crate::workspace_gate::GATE_LIFT_REASON),
+            unblocked("user skipped findings"),
+            finding("never-spawned"),
+            completion("never-spawned", true),
+            worker_spawned(crate::reducer::ENGINE_RUN_ID, Role::Worker, "sonnet"),
+            worker_spawned(crate::reducer::ENGINE_RUN_ID, Role::Worker, "sonnet"),
+            finding(crate::reducer::ENGINE_RUN_ID),
+            EventKind::PlanApproved {
+                plan: late,
+                base_sha: None,
+                approval: None,
+            },
+            pin(&head),
+        ],
+    );
+    let out = root.join("m-late");
+    export_evidence_bundle(root, "m-late", &out).unwrap();
+    let statement = read_json(&out.join(STATEMENT_FILE));
+    let pred = &statement["predicate"];
+    assert_eq!(pred["baseSha"], json!(base));
+    let rows = |name: &str| pred[name].as_array().unwrap().clone();
+    let decisions = rows("decisions");
+    let approvals: Vec<_> = decisions
+        .iter()
+        .filter(|row| row["type"] == "plan.approved")
+        .collect();
+    assert_eq!(approvals.len(), 1);
+    assert_eq!(approvals[0]["seq"], 2);
+    assert_eq!(pred["planSha256"], approvals[0]["planSha256"]);
+    let lifts: Vec<_> = decisions
+        .iter()
+        .filter(|row| row["type"] == "milestone.unblocked")
+        .map(|row| (row["source"].clone(), row["actorClass"].clone()))
+        .collect();
+    assert_eq!(
+        lifts,
+        [
+            (json!("engine"), json!("engine")),
+            (Value::Null, Value::Null)
+        ]
+    );
+    let producers: Vec<_> = rows("results")
+        .iter()
+        .map(|row| (row["seq"].as_u64().unwrap(), row["producer"].clone()))
+        .collect();
+    assert_eq!(
+        producers,
+        [
+            (5, json!("unknown")),
+            (6, json!("unknown")),
+            (9, json!("unknown"))
+        ]
+    );
+}
+
+/// `current_branch` records `heads/<name>` when a tag shares the name
+/// (2026-12-31 audit M4).
+#[test]
+fn in_toto_statement_resolves_a_branch_recorded_with_its_heads_prefix() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    let (base, head) = repo(root);
+    let mut created = created();
+    if let EventKind::MissionCreated {
+        mission_branch,
+        base_branch,
+        ..
+    } = &mut created
+    {
+        *mission_branch = "heads/kranz/mission-x".into();
+        *base_branch = "heads/main".into();
+    }
+    seed_mission(
+        root,
+        "m-heads",
+        vec![
+            created.clone(),
+            EventKind::PlanApproved {
+                plan: sample_plan(),
+                base_sha: Some(base),
+                approval: None,
+            },
+        ],
+    );
+    let out = root.join("m-heads");
+    export_evidence_bundle(root, "m-heads", &out).unwrap();
+    let statement = read_json(&out.join(STATEMENT_FILE));
+    assert_eq!(statement["subject"][0]["digest"]["gitCommit"], head);
+    // The same branch under two spellings is still no delivered commit.
+    if let EventKind::MissionCreated { base_branch, .. } = &mut created {
+        *base_branch = "kranz/mission-x".into();
+    }
+    seed_mission(root, "m-same", vec![created]);
+    let out = root.join("m-same");
+    let outcome = export_evidence_bundle(root, "m-same", &out).unwrap();
+    assert_eq!(outcome.statement_status, NO_COMMIT);
+}
+
+/// A resolution with no request behind it is not a recorded decision
+/// (2026-12-31 audit M1).
+#[test]
+fn in_toto_statement_refuses_an_orphan_permission_resolution() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    repo(root);
+    seed_mission(
+        root,
+        "m-orphan",
+        vec![
+            created(),
+            kind(
+                json!({"type":"permission.resolved","payload":{"resolution":{
+                    "requestId":"r-1","bindingDigest":"d","allow":true,
+                    "actor":{"kind":"policy"},"reason":"",
+                }}}),
+            ),
+        ],
+    );
+    assert!(export_evidence_bundle(root, "m-orphan", &root.join("m-orphan")).is_err());
 }

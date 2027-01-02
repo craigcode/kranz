@@ -536,6 +536,24 @@ async fn approve_clears_parked_plan_so_no_stale_slack_approve() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["pending"], true);
 
+    // A body naming its own approver is refused on both routes and leaves
+    // the parked plan alone.
+    for (route, body) in [
+        ("approve", json!({ "plan": plan, "actor": "someone" })),
+        ("approve-pending", json!({ "source": "slack" })),
+    ] {
+        let (status, body) = post_json(
+            &app,
+            &format!("/api/missions/{id}/{route}"),
+            Some(TOKEN),
+            body,
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    }
+    let (_, body) = get_json(&app, &format!("/api/missions/{id}/pending-plan")).await;
+    assert_eq!(body["pending"], true);
+
     // Reproduce the OLD dashboard path: direct POST /approve with a
     // client-held copy of the plan, bypassing the pending-plan cache.
     let (status, body) = post_json(
