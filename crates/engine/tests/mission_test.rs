@@ -14776,6 +14776,169 @@ async fn pack_contract_failing_gate_is_advisory_named_and_never_blocks() {
     assert!(detail.contains("zz-pack-gate-failing: FAIL"), "{detail}");
 }
 
+/// A pack that is not tracked at the mission's base loads from the working
+/// tree, so run start records its digest and an unchanged pack completes.
+#[tokio::test(flavor = "multi_thread")]
+async fn working_tree_pack_digest_is_recorded_and_an_unchanged_pack_completes() {
+    if !setup() {
+        return;
+    }
+    let (_dir, root) = init_repo();
+    let pack_dir = root.join("zz-steady-pack");
+    std::fs::create_dir_all(&pack_dir).unwrap();
+    std::fs::write(
+        pack_dir.join("pack.toml"),
+        "[pack]\nname = \"zz-steady-pack\"\nschema = 3\n\n\
+         [[gate]]\nname = \"zz-steady-gate\"\ncommand = \"exit 0\"\n",
+    )
+    .unwrap();
+
+    let backend = Arc::new(MockBackend::with_scripts(pack_contract_scripts()));
+    let cfg = MissionConfig {
+        pack_dir: Some("zz-steady-pack".to_string()),
+        ..test_cfg()
+    };
+    let mut engine = make_engine(&backend, &root, cfg);
+    engine.approve_plan(simple_plan(1, vec![])).unwrap();
+    let status = timeout(TEST_TIMEOUT, engine.run())
+        .await
+        .expect("run must not hang")
+        .unwrap();
+    assert_eq!(status, MissionStatus::Complete);
+    let paths = engine.paths().clone();
+    drop(engine);
+
+    let events = read_log(&paths);
+    let digest = kranz_engine::pack::integrity::recorded_digest(&events)
+        .expect("run start records the working-tree pack digest");
+    assert_eq!(digest.len(), 64, "{digest}");
+}
+
+/// A working-tree pack rewritten after run start never judges the mission:
+/// the final gate parks it before any pack gate runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn working_tree_pack_changed_during_the_mission_parks_the_final_gate() {
+    if !setup() {
+        return;
+    }
+    let (_dir, root) = init_repo();
+    let pack_dir = root.join("zz-moving-pack");
+    std::fs::create_dir_all(&pack_dir).unwrap();
+    let manifest = |command: &str| {
+        format!(
+            "[pack]\nname = \"zz-moving-pack\"\nschema = 3\n\n\
+             [[gate]]\nname = \"zz-moving-gate\"\ncommand = \"{command}\"\n"
+        )
+    };
+    std::fs::write(pack_dir.join("pack.toml"), manifest("exit 1")).unwrap();
+
+    let backend = Arc::new(MockBackend::with_scripts(pack_contract_scripts()));
+    // The first session starts after run start has recorded the digest.
+    // Rewriting the failing gate to a passing one there stands in for a
+    // worker editing the pack that will judge it.
+    let rewritten = manifest("exit 0");
+    let target = pack_dir.join("pack.toml");
+    backend.observe_start(move |_| {
+        std::fs::write(&target, &rewritten).unwrap();
+    });
+    let cfg = MissionConfig {
+        pack_dir: Some("zz-moving-pack".to_string()),
+        ..test_cfg()
+    };
+    let mut engine = make_engine(&backend, &root, cfg);
+    engine.approve_plan(simple_plan(1, vec![])).unwrap();
+    let status = timeout(TEST_TIMEOUT, engine.run())
+        .await
+        .expect("run must not hang")
+        .unwrap();
+    assert_eq!(
+        status,
+        MissionStatus::Blocked,
+        "a changed working-tree pack parks the mission"
+    );
+    let paths = engine.paths().clone();
+    drop(engine);
+
+    let events = read_log(&paths);
+    assert!(
+        pack_contract_decisions(&events)
+            .iter()
+            .any(|(summary, _)| summary.starts_with("working-tree pack changed since run start")),
+        "the park names its cause"
+    );
+    assert!(
+        !events.iter().any(|e| matches!(
+            &e.kind,
+            EventKind::GateResult { gate, .. } if gate == "zz-moving-gate"
+        )),
+        "the rewritten gate never runs"
+    );
+}
+
+/// The digest is checked at every pack load, not only at the final gate: a
+/// pack changed while one worker runs is refused when the next one spawns,
+/// so changing it and putting it back later cannot slip a session through.
+#[tokio::test(flavor = "multi_thread")]
+async fn working_tree_pack_changed_is_refused_at_the_next_spawn() {
+    if !setup() {
+        return;
+    }
+    let (_dir, root) = init_repo();
+    let pack_dir = root.join("zz-spawn-pack");
+    std::fs::create_dir_all(pack_dir.join("prompts")).unwrap();
+    std::fs::write(
+        pack_dir.join("pack.toml"),
+        "[pack]\nname = \"zz-spawn-pack\"\nschema = 3\n\n\
+         [[prompt]]\nname = \"zz-spawn-prompt\"\nrole = \"worker\"\ntextFile = \"prompts/worker.md\"\n",
+    )
+    .unwrap();
+    std::fs::write(pack_dir.join("prompts/worker.md"), "BASE PACK MARKER\n").unwrap();
+
+    let backend = Arc::new(MockBackend::with_scripts(vec![
+        worker_pass(),
+        worker_pass(),
+        orch_script(vec![
+            dirty_tree_commit_as_is(),
+            judgement("complete", ""),
+            no_lesson(),
+        ]),
+    ]));
+    let target = pack_dir.join("prompts/worker.md");
+    backend.observe_start(move |_| {
+        std::fs::write(&target, "EDITED PACK MARKER\n").unwrap();
+    });
+    let cfg = MissionConfig {
+        pack_dir: Some("zz-spawn-pack".to_string()),
+        max_parallel_workers: 1,
+        ..test_cfg()
+    };
+    let mut engine = make_engine(&backend, &root, cfg);
+    engine.approve_plan(simple_plan(2, vec![])).unwrap();
+    let outcome = timeout(TEST_TIMEOUT, engine.run())
+        .await
+        .expect("run must not hang");
+    let error = outcome.expect_err("the second worker's spawn is refused");
+    assert!(
+        error
+            .to_string()
+            .contains("not the pack recorded at run start"),
+        "{error}"
+    );
+    let edited_prompts = backend
+        .started_specs()
+        .into_iter()
+        .filter(|spec| {
+            spec.append_system_prompt
+                .as_deref()
+                .is_some_and(|prompt| prompt.contains("EDITED PACK MARKER"))
+        })
+        .count();
+    assert_eq!(
+        edited_prompts, 0,
+        "no session ever ran with the edited pack"
+    );
+}
+
 /// Regression: with no packDir configured the mission is byte-identical to
 /// a pack-less engine — no pack decisions, the worker prompt is the bare
 /// rendered template, and the recorded hash is the template hash.

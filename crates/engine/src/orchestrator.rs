@@ -3311,6 +3311,22 @@ impl MissionEngine {
                 Some(pack.describe()),
             )?;
         }
+        // A pack read from the working tree has no git pin, so record what
+        // it held now. The final gate parks the mission if that changed.
+        // Recorded once: a resume keeps the first digest.
+        if let Some(digest) = crate::pack::integrity::working_tree_digest(
+            &self.state.config,
+            &self.repo,
+            &self.paths.repo_root,
+            self.state.mission.base_sha.as_deref(),
+        )
+        .map_err(EngineError::Config)?
+        {
+            let events = crate::event_log::read_events_checked(&self.paths)?;
+            if crate::pack::integrity::recorded_digest(&events).is_none() {
+                self.emit_decision(crate::pack::integrity::DIGEST_DECISION, Some(digest))?;
+            }
+        }
 
         // Branch isolation: workers commit on the mission branch, never on
         // whatever branch the operator (or a previous mission/draft) left

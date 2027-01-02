@@ -73,6 +73,23 @@ pub const QUEUE_TICKET_ACTION_ID: &str = "kranz_queue_ticket";
 /// and routes through the existing [`crate::inbound::Action::Draft`] path
 /// gated by `allow_users` (`signal-intake-10-surfaces`).
 pub const DRAFT_TICKET_ACTION_ID: &str = "kranz_draft_ticket";
+/// `action_id` for the "Consent and draft" button on a signal proposal card.
+/// Its value is `<ticket-slug> <signal-id>`, so the consent the click records
+/// is bound to the signal the card named ([`consent_signal_button_value`]).
+pub const CONSENT_SIGNAL_ACTION_ID: &str = "kranz_consent_signal";
+
+/// Button value for [`CONSENT_SIGNAL_ACTION_ID`]. Neither a ticket slug nor a
+/// signal id can hold a space, so one separates them.
+pub fn consent_signal_button_value(ticket_slug: &str, signal_id: &str) -> String {
+    format!("{ticket_slug} {signal_id}")
+}
+
+/// Inverse of [`consent_signal_button_value`]: `(ticket_slug, signal_id)`.
+pub fn parse_consent_signal_button_value(value: &str) -> Option<(String, String)> {
+    let (slug, signal_id) = value.trim().split_once(' ')?;
+    (!slug.is_empty() && !signal_id.is_empty() && !signal_id.contains(' '))
+        .then(|| (slug.to_string(), signal_id.to_string()))
+}
 
 /// `callback_id` of the new-mission modal ([`build_new_mission_modal`]); its
 /// `view_submission` routes to [`crate::inbound::Action::NewMission`].
@@ -1148,13 +1165,45 @@ pub struct SignalProposalReady {
     pub ticket_slug: String,
     pub signal_id: String,
     pub title: String,
+    /// The monitoring source that raised the signal, when the proposal
+    /// ticket records one.
+    pub source: Option<String>,
     pub candidate_missions: Vec<String>,
 }
 
+impl SignalProposalReady {
+    /// The card inputs for an unconsented signal proposal ticket. The source
+    /// is the `Source:` line triage writes into the ticket's Context.
+    pub fn of(ticket: &kranz_engine::ticket::Ticket) -> Self {
+        let source = ticket
+            .context
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("Source:"))
+            .map(|source| source.trim().to_string())
+            .filter(|source| !source.is_empty());
+        SignalProposalReady {
+            ticket_slug: ticket.slug.clone(),
+            signal_id: ticket
+                .signal
+                .clone()
+                .unwrap_or_else(|| format!("sig-{}", ticket.slug)),
+            title: ticket.title.clone(),
+            source,
+            candidate_missions: ticket.signal_candidates.clone(),
+        }
+    }
+}
+
 /// Waiting signal proposal notification (`signal-intake-10-surfaces`):
-/// posts once when a monitoring signal is triaged into an undrafted proposal,
-/// linking to the existing Draft action behind `allow_users`.
+/// posts once when a monitoring signal is triaged into an undrafted proposal.
+/// It is also the reply to a draft request on an unconsented proposal. The
+/// card names the signal's source and title, and its one button records
+/// consent for that signal before drafting, behind `allow_users`.
 pub fn build_signal_proposal_ready(s: &SignalProposalReady) -> Vec<Value> {
+    let source_line = match s.source.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+        Some(source) => format!("\nSource: `{}`", clip_to(&escape_mrkdwn(source), 200)),
+        None => "\nSource: not recorded".to_string(),
+    };
     let candidates_line = if s.candidate_missions.is_empty() {
         String::new()
     } else {
@@ -1173,8 +1222,9 @@ pub fn build_signal_proposal_ready(s: &SignalProposalReady) -> Vec<Value> {
         // and the whole text object stay under Slack's limits.
         section(&clip_to(
             &format!(
-                "*{}*\nSignal `{}` → ticket `{}` (undrafted; awaiting human consent).{}",
+                "*{}*{}\nSignal `{}` → ticket `{}` (undrafted; awaiting human consent).{}",
                 clip(&escape_mrkdwn(s.title.trim())),
+                source_line,
                 escape_mrkdwn(&s.signal_id),
                 escape_mrkdwn(&s.ticket_slug),
                 candidates_line
@@ -1186,16 +1236,16 @@ pub fn build_signal_proposal_ready(s: &SignalProposalReady) -> Vec<Value> {
             "elements": [
                 {
                     "type": "button",
-                    "text": { "type": "plain_text", "text": "Draft proposal" },
+                    "text": { "type": "plain_text", "text": "Consent and draft" },
                     "style": "primary",
-                    "action_id": DRAFT_TICKET_ACTION_ID,
-                    "value": s.ticket_slug,
+                    "action_id": CONSENT_SIGNAL_ACTION_ID,
+                    "value": consent_signal_button_value(&s.ticket_slug, &s.signal_id),
                 }
             ]
         }),
         context(&format!(
-            "Or run `/kranz draft {}` (restricted to `allowUsers`).",
-            escape_mrkdwn(&s.ticket_slug)
+            "The button records your consent for signal `{}` under your Slack user, then drafts a plan. Restricted to `allowUsers`.",
+            escape_mrkdwn(&s.signal_id)
         )),
     ]
 }
@@ -4000,6 +4050,7 @@ mod tests {
             ticket_slug: "sig-ticket".into(),
             signal_id: "sig-1".into(),
             title: "<!channel> ".repeat(2000),
+            source: Some("<!here> ".repeat(2000)),
             candidate_missions: (0..400).map(|i| format!("m-{i:06}")).collect(),
         });
         for block in &blocks {
@@ -4013,7 +4064,36 @@ mod tests {
         }
         let text = all_text(&blocks);
         assert!(!text.contains("<!channel>"), "{text}");
+        assert!(!text.contains("<!here>"), "{text}");
         assert!(text.contains("sig-1"), "{text}");
+    }
+
+    /// The card names the source and title and its one button is the consent
+    /// button, carrying the slug and the signal id the consent is bound to.
+    #[test]
+    fn signal_proposal_card_names_the_source_and_binds_the_button_to_the_signal() {
+        let blocks = build_signal_proposal_ready(&SignalProposalReady {
+            ticket_slug: "sig-ticket".into(),
+            signal_id: "sig-1".into(),
+            title: "Checkout 500s".into(),
+            source: Some("sentry".into()),
+            candidate_missions: Vec::new(),
+        });
+        let text = all_text(&blocks);
+        assert!(text.contains("Checkout 500s"), "{text}");
+        assert!(text.contains("Source: `sentry`"), "{text}");
+        let button = &blocks
+            .iter()
+            .find(|b| b["type"] == "actions")
+            .expect("actions block")["elements"][0];
+        assert_eq!(button["action_id"], CONSENT_SIGNAL_ACTION_ID);
+        assert_eq!(button["text"]["text"], "Consent and draft");
+        assert_eq!(
+            parse_consent_signal_button_value(button["value"].as_str().unwrap()),
+            Some(("sig-ticket".to_string(), "sig-1".to_string()))
+        );
+        assert_eq!(parse_consent_signal_button_value("only-a-slug"), None);
+        assert_eq!(parse_consent_signal_button_value("a b c"), None);
     }
 
     /// Mission ids, statuses, slugs and ticket states on the Home tab come

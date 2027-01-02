@@ -14,6 +14,8 @@ import { renderMarkdown } from '../lib/markdown';
 import { relTime } from '../lib/format';
 import { repoHash } from '../lib/routes';
 import { visible } from '../lib/presentation';
+import { isUnconsentedSignal } from '../lib/pipelineRows';
+import { ReviewablePlan } from './PipelineView';
 import type { MissionEvent, Ticket } from '../lib/types';
 
 function describeEvent(e: MissionEvent): string {
@@ -108,6 +110,7 @@ function TicketContent({ slug }: { slug: string }) {
     );
   }
 
+  const needsConsent = isUnconsentedSignal(ticket);
   const showApprove = ticket.state === 'review' || ticket.state === 'parked';
   const ticketBusy = ticketBusySlug !== null;
   const approveDisabled = ticket.isBlocked || ticketBusy;
@@ -182,8 +185,14 @@ function TicketContent({ slug }: { slug: string }) {
             )}
             <div>
               <span className="dim">consent </span>
-              <code>{visible(ticket.signalProposal ?? 'consented')}</code>
+              <code>{needsConsent ? 'unconsented' : 'consented'}</code>
             </div>
+            {needsConsent && (
+              <p className="dim">
+                A monitoring signal raised this ticket and no human has consented to it.
+                Consent and draft records your consent, then drafts a plan.
+              </p>
+            )}
             {ticket.tracedFromMission != null && (
               <div>
                 <span className="dim">traced from mission </span>
@@ -225,17 +234,23 @@ function TicketContent({ slug }: { slug: string }) {
           </div>
         )}
 
+        {showApprove && ticket.missionId != null && (
+          <div className="ticket-section" data-testid="ticket-plan-under-review">
+            <div className="section-label">Plan under review</div>
+            <ReviewablePlan key={ticket.missionId} missionId={ticket.missionId} />
+          </div>
+        )}
+
         <div className="composer-row">
           <button
             type="button"
             className="btn-small"
             disabled={ticketBusy}
             onClick={() => {
-              const isSignal = ticket.signal != null || ticket.signalProposal != null;
               const traced = selectedTracedMission.trim();
-              if (isSignal || traced !== '') {
+              if (needsConsent || traced !== '') {
                 void draftTicket(slug, {
-                  consentSignal: isSignal ? true : undefined,
+                  consentSignal: needsConsent ? true : undefined,
                   tracedFromMission: traced !== '' ? traced : undefined,
                 });
               } else {
@@ -243,7 +258,7 @@ function TicketContent({ slug }: { slug: string }) {
               }
             }}
           >
-            Draft
+            {needsConsent ? 'Consent and draft' : 'Draft'}
           </button>
           {showApprove && (
             <button

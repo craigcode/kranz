@@ -67,7 +67,9 @@ Slack; forensics one tap away in the browser.
    money-spending action (new/draft/start). Unlisted users get an ephemeral
    "not authorized" reply. An EMPTY list fails closed for privileged actions
    unless the operator deliberately opens spend with
-   `slack.allowAllUsers: true`.
+   `slack.allowAllUsers: true`. Read-only commands stay open to every
+   workspace member unless the operator sets `slack.restrictReads: true`,
+   which gates them by the same list.
 2. **Always-on host.** Slack management needs `kranz serve --slack` running and
    hosting engines (the M2.5 registry). Same as web hosting; exactly what an
    M6 Railway deployment provides.
